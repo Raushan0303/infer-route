@@ -74,7 +74,9 @@ def pct(xs, p):
     return xs[min(len(xs) - 1, int(len(xs) * p))]
 
 
-async def timed(fn, n, expect):
+async def timed(fn, n, expect, warmup=5):
+    for _ in range(warmup):  # first calls pay connection setup; keep them out of the tail
+        await fn()
     out, hits = [], 0
     for _ in range(n):
         t0 = time.perf_counter()
@@ -82,10 +84,12 @@ async def timed(fn, n, expect):
         out.append((time.perf_counter() - t0) * 1000)
         hits += source == expect
     return {"n": n, "hit_rate": round(hits / n, 3),
-            "p50_ms": round(statistics.median(out), 3), "p99_ms": round(pct(out, 0.99), 3)}
+            "p50_ms": round(statistics.median(out), 3), "p95_ms": round(pct(out, 0.95), 3),
+            "p99_ms": round(pct(out, 0.99), 3), "max_ms": round(max(out), 3)}
 
 
-async def main(label):
+async def main(args):
+    label = args.label
     redis = aioredis.from_url(REDIS_URL, decode_responses=True)
     exact, semantic = ExactMatchCache(redis), SemanticCache(redis, StubEmbedding())
     pipeline = CachePipeline(exact, semantic, RequestCoalescer(), CountingUpstream())
@@ -97,7 +101,7 @@ async def main(label):
     async def exact_hit():
         _, source = await pipeline.process(tenant, req("exact prompt"))
         return source
-    results["exact"] = await timed(exact_hit, 500, "exact")
+    results["exact"] = await timed(exact_hit, args.exact_trials, "exact")
 
     semantic_pipeline = CachePipeline(ColdExact(redis), semantic, RequestCoalescer(), CountingUpstream())
     for n in (10, 100, 1000):
@@ -105,7 +109,7 @@ async def main(label):
         for i in range(n):
             await semantic.set(tenant, req(f"entry {i}"), RESP)
         before = await redis.scard(semantic._index_key(tenant))
-        trials = 30 if n == 1000 else 100
+        trials = args.trials
 
         async def semantic_hit():
             # identical text → similarity 1.0 → should be a semantic hit
@@ -125,4 +129,6 @@ async def main(label):
 if __name__ == "__main__":
     p = argparse.ArgumentParser()
     p.add_argument("--label", default="run")
-    asyncio.run(main(p.parse_args().label))
+    p.add_argument("--trials", type=int, default=100, help="semantic lookups per index size")
+    p.add_argument("--exact-trials", type=int, default=500)
+    asyncio.run(main(p.parse_args()))

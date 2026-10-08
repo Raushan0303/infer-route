@@ -1,0 +1,42 @@
+{
+  "label": "p95",
+  "embedding": "local stub \u2014 excludes the embedding API round trip",
+  "exact": {
+    "n": 2000,
+    "hit_rate": 1.0,
+    "p50_ms": 0.294,
+    "p95_ms": 0.846,
+    "p99_ms": 1.498,
+    "max_ms": 6.217
+  },
+  "semantic@10": {
+    "n": 300,
+    "hit_rate": 1.0,
+    "p50_ms": 3.551,
+    "p95_ms": 5.463,
+    "p99_ms": 7.629,
+    "max_ms": 8.095,
+    "entries_before": 10,
+    "entries_after": 10
+  },
+  "semantic@100": {
+    "n": 300,
+    "hit_rate": 0.997,
+    "p50_ms": 33.346,
+    "p95_ms": 37.741,
+    "p99_ms": 40.421,
+    "max_ms": 48.588,
+    "entries_before": 100,
+    "entries_after": 100
+  },
+  "semantic@1000": {
+    "n": 300,
+    "hit_rate": 0.99,
+    "p50_ms": 331.277,
+    "p95_ms": 377.188,
+    "p99_ms": 419.997,
+    "max_ms": 560.633,
+    "entries_before": 1000,
+    "entries_after": 1000
+  }
+}
