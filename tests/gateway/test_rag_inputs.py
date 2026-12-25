@@ -63,3 +63,18 @@ async def test_an_id_at_the_length_limit_is_stored(harness):
 
 def test_the_id_limit_is_the_rag_tables_column_width():
     assert f"id VARCHAR({routes.RAG_DOCUMENT_ID_MAX_CHARS}) NOT NULL" in RAG_SCHEMA_SQL
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("path, body, param", [
+    ("/v1/rag/query", '{"query":"zebra \\ud800 stripes"}', "query"),
+    ("/v1/rag/upsert", '{"documents":[{"id":"d1","content":"zebra \\ud800 stripes"}]}', "documents.content[0]"),
+    ("/v1/embeddings", '{"input":["fine","zebra \\udfff"]}', "input[1]"),
+], ids=["query", "upsert-content", "embeddings-input"])
+async def test_text_with_a_lone_surrogate_is_a_400_not_a_500(harness, path, body, param):
+    # Valid JSON, but no UTF-8 text: sizing it (str.encode) raised UnicodeEncodeError, a 500.
+    _rag_service(harness)
+    r = await harness.request("POST", path, content=body.encode(), headers={"Content-Type": "application/json"})
+    assert r.status_code == 400, r.text
+    error = r.json()["error"]
+    assert (error["code"], error["param"]) == ("invalid_value", param)

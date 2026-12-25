@@ -60,7 +60,7 @@ class CircuitBreaker:
         failure_threshold: int = None,
         cooldown_seconds: int = None,
         half_open_max_calls: int = None,
-        half_open_timeout_s: float = None,
+        half_open_timeout_s: float | None = None,
         clock: Callable[[], float] = _wall_clock,
     ):
         self.provider_id = provider_id

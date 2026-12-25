@@ -7,6 +7,7 @@ Besides the OpenAI fields, every reply carries InferRoute's own:
              and adjusted_params when a field was sent as another value
 """
 import uuid
+from typing import Any
 
 from app.gateway.models import InferRouteRequest, InferRouteResponse, OpenAIChatCompletionResponse
 from app.routing.pricing import CallCost
@@ -53,7 +54,7 @@ def routing_block(
     tier: str | None,
     ab_variant: str | None,
 ) -> dict:
-    block = {
+    block: dict[str, Any] = {
         "provider": response.provider,
         "model": response.model,  # the model that actually answered
         "requested_model": request.model,

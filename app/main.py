@@ -99,6 +99,23 @@ def _semantic_cache_embeddings() -> EmbeddingService | None:
     return None
 
 
+def _redis_client():
+    """A client for the gateway's Redis whose callers wait for a free connection, never fail for want of one.
+
+    redis-py's default pool raises at once for a connection past its size
+    (100). The rate limiter and the quota fail open on any Redis error, so a
+    burst of more than 100 checks at once let every request through: a probe
+    sent 1,000 at a 100-token bucket and all 1,000 passed. Here a caller past
+    INFERROUTE_REDIS_MAX_CONNECTIONS waits up to INFERROUTE_REDIS_POOL_TIMEOUT_S
+    for a connection, and only then fails (open, counted, for the limits).
+    """
+    import redis.asyncio as aioredis
+    pool = aioredis.BlockingConnectionPool.from_url(
+        settings.redis_url, max_connections=settings.redis_max_connections,
+        timeout=settings.redis_pool_timeout_s, decode_responses=True)
+    return aioredis.Redis.from_pool(pool)  # the client owns the pool: aclose() closes its connections
+
+
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     # Before anything else: refuse unsafe settings (app/auth/setup.py). The
@@ -122,8 +139,7 @@ async def lifespan(app: FastAPI):
         )
 
     # Redis client for classifier cache
-    import redis.asyncio as aioredis
-    redis_client = aioredis.from_url(settings.redis_url, decode_responses=True)
+    redis_client = _redis_client()
 
     classifier = ComplexityClassifier(
         classifier_adapter=classifier_adapter,
@@ -286,8 +302,7 @@ async def lifespan(app: FastAPI):
     app.state.registry = registry
 
     # Rate limiting + quota
-    import redis.asyncio as aioredis
-    redis_client = aioredis.from_url(settings.redis_url, decode_responses=True)
+    redis_client = _redis_client()
 
     if settings.rate_limit_enabled:
         app.state.rate_limiter = TokenBucketRateLimiter(redis_client)

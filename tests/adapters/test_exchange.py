@@ -29,7 +29,7 @@ class ClosedStream:
     def __init__(self, head: bytes) -> None:
         self._left = [head] if head else []
 
-    async def read(self, max_bytes: int, timeout: float | None = None) -> bytes:
+    async def read(self, max_bytes: int, timeout: float | None = None) -> bytes:  # noqa: ASYNC109 - httpcore's stream interface names it
         return self._left.pop(0) if self._left else b""
 
 

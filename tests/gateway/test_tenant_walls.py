@@ -37,7 +37,7 @@ from app.rag.rag_service import RAGService
 from app.rag.retriever import HybridRetriever
 from app.rag.store import Document, VectorStore
 from tests.gateway.app_harness import ADMIN_TOKEN
-from tests.postgres_server import fresh_dsn, migrated  # noqa: F401
+from tests.postgres_server import migrated
 
 REAL_REDIS_URL = "INFERROUTE_TEST_REDIS_URL"
 
@@ -135,9 +135,12 @@ class JoinCountingCoalescer(RequestCoalescer):
     def __init__(self):
         super().__init__()
         self.joined = 0
+        self.both_joined = asyncio.Event()
 
     async def join(self, key, factory, then=None):
         self.joined += 1
+        if self.joined >= 2:
+            self.both_joined.set()
         return await super().join(key, factory, then=then)
 
 
@@ -167,8 +170,7 @@ async def _two_in_flight(redis, first_tenant: str, second_tenant: str, request: 
     async with asyncio.timeout(10):
         # Both have missed the cache and reached the coalescer: each has
         # either called upstream or is waiting on the other's call.
-        while coalescer.joined < 2:
-            await asyncio.sleep(0.001)
+        await coalescer.both_joined.wait()
     upstream.release()
     (_, first_status), (_, second_status) = await asyncio.gather(first, second)
     return upstream.calls, {first_status, second_status}

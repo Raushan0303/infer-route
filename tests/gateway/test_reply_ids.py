@@ -39,7 +39,7 @@ async def test_a_cached_reply_has_an_id_of_its_own(harness):
 
 @pytest.mark.asyncio
 async def test_coalesced_followers_each_get_an_id_of_their_own(harness):
-    release = asyncio.Event()
+    release, called = asyncio.Event(), asyncio.Event()
 
     class SlowAdapter:
         def __init__(self):
@@ -47,6 +47,7 @@ async def test_coalesced_followers_each_get_an_id_of_their_own(harness):
 
         async def complete(self, request, extra_headers=None):
             self.requests.append(request)
+            called.set()
             await release.wait()
             return reply(id=UPSTREAM_ID)
 
@@ -56,8 +57,8 @@ async def test_coalesced_followers_each_get_an_id_of_their_own(harness):
     adapter = SlowAdapter()
     _with_cache(harness, adapter)
     calls = [asyncio.ensure_future(harness.chat()) for _ in range(3)]
-    while not adapter.requests:
-        await asyncio.sleep(0.01)
+    async with asyncio.timeout(5):
+        await called.wait()
     await asyncio.sleep(0.05)  # the other two have joined the call in flight
     release.set()
     bodies = [(await call).json() for call in calls]

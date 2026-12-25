@@ -157,7 +157,7 @@ def _fits_once_holds_settle(tokens: int, *, used: tuple[int, int], limits: tuple
     so this can be wrong for a call that fits only if they used nothing; the
     short Retry-After then costs one more refusal, not hours of waiting.
     """
-    return all(window_used + tokens <= limit for window_used, limit in zip(used, limits))
+    return all(window_used + tokens <= limit for window_used, limit in zip(used, limits, strict=True))
 
 
 class QuotaEnforcer:

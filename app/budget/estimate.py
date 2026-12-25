@@ -251,3 +251,10 @@ def token_bound(request: InferRouteRequest, providers: list[ProviderHealth], *, 
                                 output_token_bound(request, provider.adapter, assumed_output_tokens))
               for provider in serving_providers(target, providers)]
     return max(bounds, default=_window_tokens(measured, request.model, request.output_cap or assumed_output_tokens))
+
+
+def bound_counts_a_fallback(request: InferRouteRequest, providers: list[ProviderHealth]) -> bool:
+    """Whether token_bound() counts a server-side refusal fallback's attempt: a candidate for `request` offers one."""
+    target = parse_model(request.model, providers)
+    return any(_fallback_models(provider, _candidate_model(target, provider, request))
+               for provider in serving_providers(target, providers))

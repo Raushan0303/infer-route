@@ -60,7 +60,7 @@ class ProviderHealth:
 
 class LoadBalancingStrategy(Protocol):
 
-    def select(self, providers: list[ProviderHealth], request: object = None) -> ProviderHealth | None:
+    async def select(self, providers: list[ProviderHealth], request: object = None) -> ProviderHealth | None:
         ...
 
 

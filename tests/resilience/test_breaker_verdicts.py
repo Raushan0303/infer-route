@@ -20,7 +20,7 @@ import pytest
 from app.adapters.errors import ProviderError
 from app.gateway.models import InferRouteResponse, InferRouteUsage
 from app.resilience.circuit_breaker import CircuitBreaker, CircuitBreakerState
-from app.resilience.failover import FailoverChain, NoProviderAvailable
+from app.resilience.failover import FailoverChain, NoProviderAvailable, ProvidersExhausted
 from app.resilience.retry_budget import RetryBudget
 
 COOLDOWN_S = 15
@@ -102,7 +102,7 @@ async def test_a_test_call_refused_before_sending_gives_its_slot_back():
     async def refused(provider):
         raise ProviderError.unsupported(provider.provider_id, "seed is not supported", param="seed")
 
-    with pytest.raises(Exception):
+    with pytest.raises(ProvidersExhausted):
         await chain.execute([P("a")], refused)
 
     assert (await _served(chain)).content == "ok"

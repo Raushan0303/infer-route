@@ -81,6 +81,7 @@ async def test_a_call_larger_than_the_whole_token_quota_is_a_400_not_a_429(harne
     assert r.status_code == 400, r.text
     error = r.json()["error"]
     assert error["code"] == "request_exceeds_quota" and error["requested_tokens"] > 1000
+    assert "max_tokens" in error["message"] and "fallback" not in error["message"]  # here a lower one helps
     assert "retry-after" not in r.headers
     assert not adapter.requests
     assert await enforcer.used(tenant_id_for_name("acme")) == (0, 0)
@@ -159,21 +160,57 @@ async def test_a_call_a_refusal_fallback_may_answer_holds_both_attempts_against_
     r = await harness.chat(key, max_tokens=1000)
     assert (r.status_code, r.json()["error"]["code"]) == (400, "request_exceeds_quota")
     assert r.json()["error"]["requested_tokens"] > 2000
+    # The input and the output cap both count twice: the message names the
+    # fallback, and each thing that helps (RC2-1, SKM-1). Here the output cap
+    # is most of the bound, so a lower max_tokens is what fits.
+    message = r.json()["error"]["message"]
+    assert "refusal fallback" in message and "INFERROUTE_ANTHROPIC_REFUSAL_FALLBACKS" in message
+    assert "a lower max_tokens" in message
+    await harness.keys.set_tenant_limits("beta", Limits(daily_tokens=1500))  # a day of its own
+    assert (await harness.chat(await harness.issue("beta"), max_tokens=500)).status_code == 200
     harness.sonnet(reply())
     assert (await harness.chat(key, max_tokens=1000)).status_code == 200
 
 
 @pytest.mark.asyncio
-async def test_a_long_context_call_to_a_1m_window_model_fits_the_shipped_daily_quota(harness):
+async def test_a_call_with_no_max_tokens_is_told_a_lower_one_helps_when_a_fallback_doubles_its_bound(harness):
+    # No max_tokens: each attempt counts the adapter's default output cap, so
+    # a short prompt's bound is almost all output, and setting max_tokens is
+    # the fix the 400 must name (SKM-1).
+    harness.providers(anthropic=("claude-sonnet-5-5", ("claude-*",), FallbackAdapter(reply())))
+    harness.keys_mode()
+    harness.quotas()
+    await harness.keys.set_tenant_limits("acme", Limits(daily_tokens=20_000))
+    key = await harness.issue("acme")
+    r = await harness.chat(key)
+    assert (r.status_code, r.json()["error"]["code"]) == (400, "request_exceeds_quota")
+    message = r.json()["error"]["message"]
+    assert "a lower max_tokens" in message and "provider's default" in message
+    assert (await harness.chat(key, max_tokens=1000)).status_code == 200
+
+
+@pytest.mark.asyncio
+async def test_a_long_context_call_to_a_1m_window_model_without_a_refusal_fallback_fits_the_shipped_daily_quota(
+        harness):
     # A 990 KB prompt, no max_tokens, at the default 1,000,000 tokens a day: its
     # bound is the model's window (input and output together), so it fits a day
     # nothing else has used (SK8-2). It was a 400 request_exceeds_quota.
-    adapter = harness.sonnet(reply(usage=InferRouteUsage(input_tokens=250_000, output_tokens=500)))
+    # claude-haiku-5-5 has a 1M window and no refusal fallback in production
+    # (checked here). A model with one (claude-sonnet-5-5, say) counts a second
+    # attempt, and the same call is a 400 at this quota (the test above).
+    from app.adapters.anthropic import AnthropicAdapter
+    from app.routing.model_catalog import context_window
+    production = AnthropicAdapter(base_url="https://api.anthropic.com/v1", api_key="test", model="claude-haiku-5-5")
+    assert production.server_fallback_models("claude-haiku-5-5") == ()
+    assert context_window("claude-haiku-5-5") == 1_000_000
+    adapter = FakeAdapter(reply(model="claude-haiku-5-5", usage=InferRouteUsage(input_tokens=250_000,
+                                                                                output_tokens=500)))
+    harness.providers(anthropic=("claude-haiku-5-5", ("claude-*",), adapter))
     harness.keys_mode()
     enforcer = harness.quotas()
     key = await harness.issue("acme")
     assert settings.quota_daily_token_limit == 1_000_000
-    r = await harness.chat(key, messages=[{"role": "user", "content": "a" * 990_000}])
+    r = await harness.chat(key, model="claude-haiku-5-5", messages=[{"role": "user", "content": "a" * 990_000}])
     assert r.status_code == 200, r.text
     assert len(adapter.requests) == 1
     assert await enforcer.used(tenant_id_for_name("acme")) == (250_500, 250_500)

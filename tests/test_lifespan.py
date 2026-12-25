@@ -100,6 +100,21 @@ def test_openai_and_groq_enforce_the_output_cap_the_budget_bound_assumes(client)
         assert adapter.payload_for(request)[field] == bound == settings.budget_assumed_output_tokens, provider_id
 
 
+def test_every_redis_user_waits_for_a_free_connection(monkeypatch, production_keys):
+    # redis-py's default pool raised at once past 100 connections, and the
+    # rate limit and the quota failed open on it (tests/ratelimit/test_gateway_redis_pool.py).
+    from redis.asyncio import BlockingConnectionPool
+    monkeypatch.setattr(settings, "budget_enabled", True)  # off for the other suites (tests/conftest.py)
+    with TestClient(app, base_url="http://127.0.0.1"):
+        state = app.state
+        users = {"rate limiter": state.rate_limiter._redis, "quota": state.quota_enforcer._redis,
+                 "budget ledger": state.budget_ledger._redis, "cache": state.redis,
+                 "classifier cache": state.registry.strategy_instance._classifier._redis}
+    for name, redis in users.items():
+        assert isinstance(redis.connection_pool, BlockingConnectionPool), name
+        assert redis.connection_pool.max_connections == settings.redis_max_connections, name
+
+
 def test_shutdown_with_mcp_off_runs_every_step(monkeypatch, production_keys):
     # mcp_gateway was only assigned when MCP was on: shutdown raised NameError
     # at its first line and skipped every close after it.

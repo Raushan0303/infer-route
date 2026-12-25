@@ -88,7 +88,7 @@ class Settings(BaseSettings):
     # and dense text (base64, CJK, emoji) runs well past one token per two
     # bytes, which the old default of 2 assumed. A value above 1 would make the
     # budget hold an under-estimate again, so it is refused at startup.
-    budget_bytes_per_token: float = Field(1.0, gt=0, le=1.0)
+    budget_bytes_per_token: float = Field(default=1.0, gt=0, le=1.0)
     # The least one image is held at. Each model is held at the most one image
     # can bill on it (the catalog's max_image_tokens: gpt-4o-mini 48,169, and
     # a model the catalog lacks the same) when that is higher.
@@ -105,6 +105,12 @@ class Settings(BaseSettings):
     bounded_load_eps: float = 0.25
 
     redis_url: str = "redis://localhost:6379/0"
+    # The gateway's Redis connections (app/main.py, _redis_client): at most this
+    # many per client, and a caller past them waits up to the timeout for one
+    # to come free. redis-py's own pool raised at once instead, and the rate
+    # limit and the quota failed open on it.
+    redis_max_connections: int = Field(default=100, gt=0)
+    redis_pool_timeout_s: float = Field(default=5.0, gt=0)
 
     postgres_dsn: str = "postgresql://postgres:postgres@localhost:5432/inferroute"
 
@@ -166,9 +172,11 @@ class Settings(BaseSettings):
     circuit_breaker_cooldown_seconds: int = 15
     circuit_breaker_half_open_max_calls: int = 1
     # A half-open test call with no verdict for this long reopens the breaker,
-    # for a new test after the cooldown. Longer than any call can last (connect
-    # 10 s plus read 120 s), so only a test call lost to a path that records
-    # nothing reaches it.
+    # for a new test after the cooldown. It bounds a lost test call (one that
+    # ended on a path that records nothing), not the longest call: Claude's
+    # calls stream, and their 120 s read timeout applies between chunks, so a
+    # healthy long reply can outlast it. Then one more test call goes out after
+    # the cooldown; the first is not cut off, and its success still closes the breaker.
     circuit_breaker_half_open_timeout_s: float = 150.0
 
     # Background provider probes (app/routing/health_checker.py). A provider

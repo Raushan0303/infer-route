@@ -58,7 +58,7 @@ export INFERROUTE_ADMIN_TOKEN="$(python -c 'import secrets; print(secrets.token_
 
 ### Passwords for the development stores
 
-`docker-compose.yml` is for one machine: it publishes Redis, Postgres, Prometheus and Grafana on 127.0.0.1 only, and takes their passwords from the environment, with no default. `docker compose up` (and `make infra`) stops, naming the variable, until each is set. Put them in `.env` (compose reads it too) or the environment, and point the gateway at the stores with the same passwords:
+`docker-compose.yml` is for one machine: it publishes Redis, Postgres, Prometheus and Grafana on 127.0.0.1 only, and takes their passwords from the environment, with no default. Every compose command reads the whole file, so `docker compose up`, `down` and `stop` (and `make infra`, `make stop`, `make clean`) all stop, naming the variable, until each is set; a stack started from the earlier file cannot be stopped with this one until then. Put them in `.env` (compose reads it too) or the environment, and point the gateway at the stores with the same passwords:
 
 ```bash
 export REDIS_PASSWORD="$(python -c 'import secrets; print(secrets.token_urlsafe(24))')"
@@ -118,8 +118,8 @@ For a quick local try without keys, start the gateway with `INFERROUTE_AUTH_MODE
 ### Run tests
 
 ```bash
-# Full suite (1062 tests; 4 need Redis on :6390 and 28 a throwaway Postgres,
-# and skip without them; tests/contract needs meshloop installed and skips without it)
+# Full suite (1893 tests; 85 need Redis or a throwaway Postgres, named by
+# INFERROUTE_TEST_*, and skip without them; tests/contract needs meshloop installed and skips without it)
 make test
 # or: .venv/bin/python -m pytest tests/ -v
 # With the services (TEST_ENV names an env file that sets the INFERROUTE_TEST_* variables), a missing one fails:
@@ -415,7 +415,7 @@ infer-route/
 │       ├── constants.py                 #   Redis key prefixes, circuit breaker states
 │       └── database.py                  #   asyncpg pool + usage_log persistence
 │
-├── tests/                               # 1062 tests across all modules
+├── tests/                               # 1893 tests across all modules
 │   ├── gateway/                         #   310 tests — routes, wire contract, streaming, errors, usage, admin
 │   ├── adapters/                        #   213 tests — OpenAI and Anthropic translation, streaming, errors
 │   ├── routing/                         #   99 tests — pinning, pricing, catalog, strategies, replicas, health
@@ -766,7 +766,7 @@ The status says whose fault a failure was, so a client knows whether a retry can
 | 400 | `invalid_json`, `unsupported_parameter`, `invalid_value`, `missing_required_parameter`, `unsupported_value` | The request is malformed, or asks for something InferRoute cannot honour; `param` names the field |
 | 400 | `unsupported_content` | No provider serving the model can read the input (an image for a text-only model) |
 | 400 | `model_price_unknown` | The tenant has a USD cap and the model has no known price, so the cap cannot be enforced |
-| 400 | `request_exceeds_quota` | The call's token bound (input plus output cap, at most the model's context window, twice where a Claude server-side fallback may also answer) is larger than the tenant's or key's whole daily or monthly token quota, so no reset makes room; `requested_tokens` gives the bound. Lower `max_tokens` or send less input |
+| 400 | `request_exceeds_quota` | The call's token bound (input plus output cap, at most the model's context window, twice where a Claude server-side fallback may also answer) is larger than the tenant's or key's whole daily or monthly token quota, so no reset makes room; `requested_tokens` gives the bound. Lower `max_tokens` or send less input. Where the bound counts a fallback attempt the message says so: the input and the output cap then both count twice. A lower `max_tokens` helps where the output cap is most of the bound (a short prompt, or no `max_tokens`, when each attempt counts the adapter's default cap of 16,000), less input where the prompt is. At the shipped 1,000,000-token day a prompt above about 484 KB without `max_tokens`, or about 500 KB with a small one (about 120,000 real tokens of English), is refused. Send less, or have the operator raise `INFERROUTE_QUOTA_DAILY_TOKEN_LIMIT` or turn `INFERROUTE_ANTHROPIC_REFUSAL_FALLBACKS` off |
 | 400, 404, 413, 422 | the provider's | A provider refused the request itself: its status and message, with `error.provider`. A pinned request stops there; an `"auto"` request tries the next provider first, and gets this error only when every provider refused it |
 | 400 | `invalid_value` (`param` `tool_choice`, `messages`, ...) | A shape the chosen Claude model rejects, found before any call: forced `tool_choice` on Sonnet 5.5, Opus 5.5, Fable/Mythos 5.1-5.2; a conversation that does not start with a user turn; an assistant prefill on a model without prefill; a JSON schema that cannot be enforced |
 | 401 | `missing_api_key`, `invalid_api_key` | No key, an unknown key, or a revoked one |
@@ -890,7 +890,7 @@ curl -X POST http://localhost:8070/v1/admin/keys \
 A tenant or key with a USD cap cannot spend past it, however many calls are in flight:
 
 1. Before any provider is called, InferRoute reserves an upper bound of what the call can cost: its input at one token per UTF-8 byte (no byte-level tokenizer makes more, whatever the text: base64, CJK, emoji), capped at the model's context window, plus its output cap (`max_tokens`, else the cap InferRoute sends the provider), priced at the dearest model that might answer, in the dearest region it might run in (Claude's `inference_geo: "us"` costs 1.1x), with a Claude server-side fallback counted as a second attempt. One Redis Lua script checks every cap the call falls under (tenant and key, month and day) and holds the amount in all of them, or in none. Context that RAG adds is covered by a second hold before the call, and is capped at `INFERROUTE_RAG_MAX_CONTEXT_BYTES` (64 KiB).
-2. After the call, the hold settles at the true cost and gives the rest back. It is released in full when no provider ran the call: an error or a cancellation before the request reached one, or an error answer from the provider (a 4xx or 5xx, a 429 included). An attempt the provider billed, or may have, is charged instead: its bound when the request went out and no answer came (a read timeout, a connection dropped while the reply was awaited, a cancel while the provider had it), and the reply's true cost when a reply came that the caller must not or did not get (it broke the caller's strict schema, or the request was cancelled while the gateway cached it). One case is still open: a cancel that lands while the gateway settles the hold itself, after the reply is in hand, can give the hold back. A stream the client left part-way is charged an estimate from the bytes it relayed, never nothing.
+2. After the call, the hold settles at the true cost and gives the rest back. It is released in full when no provider ran the call: an error or a cancellation before the request reached one, or an error answer from the provider (a 4xx or 5xx, a 429 included). An attempt the provider billed, or may have, is charged instead: its bound when the request went out and no answer came (a read timeout, a connection dropped while the reply was awaited, a cancel while the provider had it), and the reply's true cost when a reply came that the caller must not or did not get (it broke the caller's strict schema, or the request was cancelled while the gateway cached it). Two cases are still open. A 200 reply the gateway cannot read (not JSON, no choices, a broken tool call, a Claude stream that ended before its last event) is not charged yet, though the provider billed it: the call fails over (or, with no other provider, is a 502), and only a reply served is paid for. And a cancel that lands while the gateway settles the hold, after the reply is in hand, can cut the settle off: the hold then stays reserved and is charged in full when it expires (step 3), not at the reply's true cost. It is never given back. A stream the client left part-way is charged an estimate from the bytes it relayed, never nothing.
 3. A hold whose settle never arrives (the instance crashed, or Redis was unreachable at the end) is charged in full when it expires (`INFERROUTE_BUDGET_RESERVATION_TTL_S`), not forgotten: the call may well have been billed, and forgetting it would let the next calls past the cap.
 
 A call that does not fit is refused with a 402, which clients do not retry (nothing changes before the period resets):
@@ -973,9 +973,9 @@ Every setting is an environment variable with the `INFERROUTE_` prefix (or a lin
 | USD budgets | `BUDGET_ENABLED` (`true`), `BUDGET_DEFAULT_MONTHLY_USD` and `BUDGET_DEFAULT_DAILY_USD` (none), `BUDGET_RESERVATION_TTL_S` (`900`), `BUDGET_STORE_TIMEOUT_S` (`2.0`), `BUDGET_BYTES_PER_TOKEN` (`1.0`, and no more), `BUDGET_TOKENS_PER_IMAGE` (`5000`), `BUDGET_ASSUMED_OUTPUT_TOKENS` (`16384`) |
 | Rate limits and quotas | `RATE_LIMIT_ENABLED` (`true`), `RATE_LIMIT_CAPACITY` (`100`), `RATE_LIMIT_REFILL_RATE` (`10.0` per second), `QUOTA_ENABLED` (`true`), `QUOTA_DAILY_TOKEN_LIMIT` (`1000000`), `QUOTA_MONTHLY_TOKEN_LIMIT` (`10000000`) |
 | Cache | `CACHE_ENABLED` (`true`), `CACHE_TTL_SECONDS` (`3600`), `CACHE_SIMILARITY_THRESHOLD` (`0.95`), `CACHE_EMBEDDING_MODEL` (`text-embedding-3-small`). The semantic cache embeds with OpenAI when `OPENAI_API_KEY` is set, or with `CACHE_EMBEDDING_BASE_URL` (and its own `CACHE_EMBEDDING_API_KEY`); with neither it is off and the exact cache stays on. An embedding waits at most `CACHE_EMBEDDING_TIMEOUT_S` (`2.0`), and the write after a reply runs in the background |
-| Usage and RAG | `USAGE_OUTBOX_PATH` (`.inferroute/usage_outbox.jsonl`), `RAG_MAX_CONTEXT_BYTES` (64 KiB), `EMBEDDING_MAX_INPUTS` (`2048`), `EMBEDDING_MAX_INPUT_BYTES` (32 KiB), `RAG_MEMORY_MAX_DOCUMENTS_PER_TENANT` (`2000`) and `RAG_MEMORY_MAX_BYTES_PER_TENANT` (64 MiB) in each process's memory, `FEEDBACK_MEMORY_MAX_ENTRIES` (`1000`), `FEEDBACK_MAX_COMMENT_CHARS` (`2000`) |
+| Usage and RAG | `USAGE_OUTBOX_PATH` (`.inferroute/usage_outbox.jsonl`), `RAG_MAX_CONTEXT_BYTES` (64 KiB), `EMBEDDING_MAX_INPUTS` (`2048`), `EMBEDDING_MAX_INPUT_BYTES` (32 KiB), `RAG_MEMORY_MAX_DOCUMENTS_PER_TENANT` (`2000`) and `RAG_MEMORY_MAX_BYTES_PER_TENANT` (64 MiB) in each process's memory (per tenant: in open mode, which serves this machine only, each bearer string is a tenant of its own, so they bound a process only in keys mode), `FEEDBACK_MEMORY_MAX_ENTRIES` (`1000`), `FEEDBACK_MAX_COMMENT_CHARS` (`2000`) |
 | Resilience | `CIRCUIT_BREAKER_FAILURE_THRESHOLD` (`5`), `CIRCUIT_BREAKER_COOLDOWN_SECONDS` (`15`), `HEALTH_CHECK_INTERVAL_S` (`10`), `HEALTH_CHECK_FAILURE_THRESHOLD` (`3`), `RETRY_BUDGET_MAX_CONCURRENT` (`50`) |
-| Stores | `REDIS_URL` (`redis://localhost:6379/0`), `POSTGRES_DSN` |
+| Stores | `REDIS_URL` (`redis://localhost:6379/0`), `REDIS_MAX_CONNECTIONS` (`100` per client) and `REDIS_POOL_TIMEOUT_S` (`5`: how long a caller past them waits for a free connection; after that a rate-limit or quota check fails open, counted in `inferroute_limit_checks_failed_open_total`), `POSTGRES_DSN` |
 | Off by default | `EXPERIMENTS_ENABLED` (an A/B test moves traffic to another model), `SHADOW_TRAFFIC_ENABLED` (every shadow call is billed) |
 | Tracing | `TRACING_ENABLED` (`true`), `OTLP_EXPORTER_ENDPOINT` (empty turns OTLP export off), `TRACE_CONTENT_TENANTS` (empty: no prompt or answer text on any trace; tenant names, comma-separated, or `*`), `LANGFUSE_*`, `LANGSMITH_*` |
 
@@ -1035,33 +1035,35 @@ Pin a model for agents: with `"auto"`, each turn is routed on its own and may la
 
 ## Test Results
 
-### Full suite: 1062 tests
+### Full suite: 1893 tests
 
 | Category | Tests | What they cover |
 |---|---|---|
-| **gateway** | 310 | The chat wire contract (with the OpenAI SDK as client), streaming and its accounting, errors and statuses, auto failover, budgets and quotas on the route (concurrent quota holds, RAG context), embeddings metering (a retrieval the RAG cache answers is free), keys mode, admin API, the operator-only surfaces (`/metrics`, health details, MCP endpoints), open mode's local-callers rule, body size limits, internal errors that name nothing, `/v1/models`, `/v1/usage`, the usage log and its outbox (each row written once), attempts a provider never answered (charged and logged, not failed over), replies that must not be used (charged once, not failed over), a stream whose provider withdraws text it sent, CORS, trace correlation, tenant isolation, raw API key never exported |
-| **adapters** | 213 | OpenAI and Anthropic translation both ways, streaming, error classification, prompt caching, server-side fallbacks, no sampling params on current Claude models, system-message placement, forced tool choice, strict schemas (rewritten and checked), cut-off tool calls, `max_completion_tokens`, free health check; against a real local server, a kept connection the server closed unread (sent again, and counted), one it held and then dropped (not sent again: it may have run, also when the gateway's event loop was busy as the request went out) and an answer that is not HTTP; which closes count as unread, from the time they came |
-| **auth** | 99 | Key format and hashing, JSON and Postgres key stores, the authenticator, the failed-auth throttle, the settings the gateway refuses to start with, the admin CLI |
-| **routing** | 99 | Model pinning, pricing (regional premium, the dated-snapshot table), model catalog (image allowances), strategies, cost computation, health checker; replica policies, bounded load, ring stability, replica kill test |
-| **cache** | 62 | Exact cache hit/miss, semantic cache cosine similarity (Python 3.11 too), the embedding timeout and background write, coalescer dedup, pipeline integration, what an agent must never be served from the cache |
-| **budget** | 56 | The cost bound (images per model), an unanswered attempt's charge, the Redis ledger under concurrency, reserve / settle / release, expired holds charged in full |
+| **gateway** | 730 | The chat wire contract (with the OpenAI SDK as client), streaming and its accounting, errors and statuses, auto failover, budgets and quotas on the route (concurrent quota holds, RAG context), embeddings metering (a retrieval the RAG cache answers is free), keys mode, admin API, the operator-only surfaces (`/metrics`, health details, MCP endpoints), open mode's local-callers rule, body size limits, internal errors that name nothing, `/v1/models`, `/v1/usage`, the usage log and its outbox (each row written once), attempts a provider never answered (charged and logged, not failed over), replies that must not be used (charged once, not failed over), a stream whose provider withdraws text it sent, CORS, trace correlation, tenant isolation, raw API key never exported |
+| **adapters** | 254 | OpenAI and Anthropic translation both ways, streaming, error classification, prompt caching, server-side fallbacks, no sampling params on current Claude models, system-message placement, forced tool choice, strict schemas (rewritten and checked), cut-off tool calls, `max_completion_tokens`, free health check; against a real local server, a kept connection the server closed unread (sent again, and counted), one it held and then dropped (not sent again: it may have run, also when the gateway's event loop was busy as the request went out) and an answer that is not HTTP; which closes count as unread, from the time they came |
+| **auth** | 101 | Key format and hashing, JSON and Postgres key stores, the authenticator, the failed-auth throttle, the settings the gateway refuses to start with, the admin CLI |
+| **routing** | 153 | Model pinning, pricing (regional premium, the dated-snapshot table), model catalog (image allowances), strategies, cost computation, health checker; replica policies, bounded load, ring stability, replica kill test |
+| **cache** | 66 | Exact cache hit/miss, semantic cache cosine similarity (Python 3.11 too), the embedding timeout and background write, coalescer dedup, pipeline integration, what an agent must never be served from the cache |
+| **budget** | 292 | The cost bound (images per model), an unanswered attempt's charge, the Redis ledger under concurrency, reserve / settle / release, expired holds charged in full |
 | **evals** | 30 | Feedback storage, side-by-side comparison, routing-quality answer extraction, Wilson and paired-bootstrap intervals, MMLU sampling spread |
-| **resilience** | 29 | Circuit breaker CLOSED→OPEN→HALF_OPEN, failover chain and failure kinds, retry budget |
-| **observability** | 25 | W3C traceparent propagation, span creation, LLM trace attributes, Langfuse backend, the no-network guard, the gateway's own databases kept off developers' ports |
+| **resilience** | 36 | Circuit breaker CLOSED→OPEN→HALF_OPEN, failover chain and failure kinds, retry budget |
+| **observability** | 28 | W3C traceparent propagation, span creation, LLM trace attributes, Langfuse backend, the no-network guard, the gateway's own databases kept off developers' ports |
 | **contract** | 24 | Real meshloop agents through the real app: tool runs, cache tokens and cost, pinning, how runs stop, errors and retries, a resumed run, the response cache, attribution; and a check that CI has meshloop |
-| **ratelimit** | 21 | Token bucket atomicity, quotas checked before the call and scoped per key, fair queue module |
-| **core** | 25 | Postgres reconnect backoff, the migration (no table rewrite, indexes built concurrently in the background, pgvector optional, retried off the request path, a start with nothing to add asks for no table lock), the schema |
+| **ratelimit** | 43 | Token bucket atomicity, quotas checked before the call and scoped per key, fair queue module |
+| **core** | 29 | Postgres reconnect backoff, the migration (no table rewrite, indexes built concurrently in the background, pgvector optional, retried off the request path, a start with nothing to add asks for no table lock), the schema |
 | **experiments** | 17 | A/B router hash distribution and end-to-end routing, shadow traffic, drift detection |
-| **mcp** | 13 | Tool registration, invocation, circuit breaker per tool replica |
-| **rag** | 29 | Vector store CRUD, documents keyed per tenant and namespace on a real Postgres (upserts that go in under the old key and the new; two batches of the same ids in opposite orders both go in), hybrid retrieval (BM25 + dense + RRF), RAG service caching and the embedding call each query made |
-| **lifespan** | 10 | `app/main.py` with provider keys set: each provider's catalog, aliases and options, where pinned models route, and a shutdown that runs every step |
+| **mcp** | 14 | Tool registration, invocation, circuit breaker per tool replica |
+| **rag** | 39 | Vector store CRUD, documents keyed per tenant and namespace on a real Postgres (upserts that go in under the old key and the new; two batches of the same ids in opposite orders both go in), hybrid retrieval (BM25 + dense + RRF), RAG service caching and the embedding call each query made |
+| **lifespan** | 13 | `app/main.py` with provider keys set: each provider's catalog, aliases and options, where pinned models route, and a shutdown that runs every step |
+| **tooling** | 24 | The development compose file's rules, CI's tools (the mypy baseline, the lock check, ruff's settings), the flag that turns skips into failures, and the test Redis fixture |
 
-Four tests need Redis at `INFERROUTE_TEST_REDIS_URL` (default `redis://localhost:6390/0`) and skip without it. Twenty-eight need a throwaway Postgres server: `INFERROUTE_TEST_POSTGRES_DSN` (with pgvector) and `INFERROUTE_TEST_POSTGRES_PLAIN_DSN` (without), see `tests/postgres_server.py`. `tests/contract` needs meshloop installed and skips without it, except where `INFERROUTE_REQUIRE_MESHLOOP=1`: CI sets it and installs meshloop at a pinned commit (`.github/workflows/ci.yml`). No test reaches the network: `tests/conftest.py` lets only loopback connect. It also points the gateway's own `INFERROUTE_POSTGRES_DSN` and `INFERROUTE_REDIS_URL` at a closed port, so a test run never writes to a developer's own databases. The money suites (budget ledger, holds, quotas, the token bucket) run each Lua test twice: on fakeredis, and on the real Redis `INFERROUTE_TEST_REDIS_URL` names (tests/redis_server.py), whose budget, quota and rate-limit keys they delete; point it at a throwaway database. CI runs the whole suite on Python 3.11–3.14 with Redis and both Postgres servers, and with `INFERROUTE_TEST_REQUIRE_SERVICES=1`, so a test that skips fails; `make ci` runs the same steps on this machine.
+The tests that need Redis at `INFERROUTE_TEST_REDIS_URL` skip without it (there is no default: name a throwaway database). Those that need a throwaway Postgres server skip without one: `INFERROUTE_TEST_POSTGRES_DSN` (with pgvector) and `INFERROUTE_TEST_POSTGRES_PLAIN_DSN` (without), see `tests/postgres_server.py`. `tests/contract` needs meshloop installed and skips without it, except where `INFERROUTE_REQUIRE_MESHLOOP=1`: CI sets it and installs meshloop at a pinned commit (`.github/workflows/ci.yml`). No test reaches the network: `tests/conftest.py` lets only loopback connect. It also points the gateway's own `INFERROUTE_POSTGRES_DSN` and `INFERROUTE_REDIS_URL` at a closed port, so a test run never writes to a developer's own databases. The money suites (budget ledger, holds, quotas, the token bucket) run each Lua test twice: on fakeredis, and on the real Redis `INFERROUTE_TEST_REDIS_URL` names (tests/redis_server.py), whose budget, quota and rate-limit keys they delete; point it at a throwaway database. CI runs the whole suite on Python 3.11–3.14 with Redis and both Postgres servers, and with `INFERROUTE_TEST_REQUIRE_SERVICES=1`, so a test that skips fails; `make ci` runs the same steps on this machine.
 
 ```bash
 $ make test
-============== 1033 passed, 28 skipped, 1 xfailed ==============
-# with Redis and both Postgres servers: 1061 passed, 1 xfailed
+============== 1807 passed, 85 skipped, 1 xfailed ==============
+# with Redis and both Postgres servers: 1891 passed, 1 skipped, 1 xfailed
+# (the skip: the Redis restart test also needs INFERROUTE_TEST_REDIS_FLUSHABLE=1)
 ```
 
 The xfail is the meshloop gap described in [Use it from meshloop](#use-it-from-meshloop).
@@ -1112,7 +1114,7 @@ The xfail is the meshloop gap described in [Use it from meshloop](#use-it-from-m
 | Schema | Pydantic v2 | Request/response validation, settings management |
 | DB driver | asyncpg | Fast async PostgreSQL access |
 | Provider SDK | anthropic (official) | Claude Messages API: streaming, prompt caching, server-side fallbacks |
-| Testing | pytest + pytest-asyncio | 1062 tests across all modules; fake providers, no network |
+| Testing | pytest + pytest-asyncio | 1893 tests across all modules; fake providers, no network |
 
 ---
 

@@ -56,3 +56,19 @@ async def test_a_long_or_malformed_field_is_a_400_and_nothing_is_kept(harness, f
     assert r.status_code == 400
     assert (r.json()["error"]["code"], r.json()["error"]["param"]) == ("invalid_value", param)
     assert feedback.get_entries() == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("body, param", [
+    ('{"trace_id": "t\\ud800", "thumbs": "up"}', "trace_id"),
+    ('{"trace_id": "t1", "thumbs": "up", "comment": "c\\ud800"}', "comment"),
+], ids=["trace-id", "comment"])
+async def test_a_lone_surrogate_is_a_400_and_nothing_is_kept(harness, feedback, body, param):
+    # Valid JSON and no text: Postgres cannot store it, and the reply echoing
+    # the trace id failed on it, a 500 after the entry was kept, so each of
+    # meshloop's retries kept it again (SKM-2).
+    r = await harness.request("POST", "/v1/feedback", content=body.encode(),
+                              headers={"content-type": "application/json"})
+    assert r.status_code == 400, r.text
+    assert (r.json()["error"]["code"], r.json()["error"]["param"]) == ("invalid_value", param)
+    assert feedback.get_entries() == []

@@ -66,7 +66,7 @@ class FeedbackStore:
         except Exception as e:
             logger.warning("Failed to persist feedback to Postgres (in-memory only): %s", e)
 
-    async def get_stats(self, model: str = None, tenant_id: str | None = None) -> dict:
+    async def get_stats(self, model: str | None = None, tenant_id: str | None = None) -> dict:
         """Counts of the feedback on `model` (any model when None) given by `tenant_id` (every tenant when None)."""
         model = model or None
         try:

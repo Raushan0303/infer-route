@@ -10,9 +10,11 @@ import json
 
 import pytest
 
+from app.gateway import routes
 from app.mcp.gateway import MCPGateway
 from app.mcp.registry import MCPRegistry
 from app.rag.rag_service import RAGService
+from app.rag.retriever import HybridRetriever
 from app.rag.store import VectorStore
 from tests.gateway.app_harness import reply
 from tests.rag.test_store import _EarlierKeyTable
@@ -116,13 +118,10 @@ async def test_rag_upsert_takes_an_id_and_metadata_at_their_limits(harness):
     assert remembered["x" * 128].metadata == at_the_limit
 
 
-# Metadata JSON can hold that json.dumps(...).encode() could not size: a lone
-# surrogate escape is valid JSON, and ensure_ascii=False kept it for a strict
-# UTF-8 encode that raised (a 500 clients retry).
+# Metadata at the limits the size walk counts to. (A lone surrogate, which a
+# first version took, is refused: see the poison tests below.)
 METADATA_AT_THE_LIMITS = {
     "32-levels": _nested(32),
-    "lone-surrogate-value": {"a": "x\ud800y"},
-    "lone-surrogate-key": {"\udfff": 1},
     "2-byte-chars-at-the-limit": {"b": "ü" * ((40 * 1024 - 8) // 2)},
 }
 
@@ -140,6 +139,48 @@ async def test_rag_upsert_takes_any_json_metadata_within_the_limits(harness, nam
     assert r.status_code == 200 and r.json()["count"] == 1
     [remembered] = store._store.values()
     assert remembered["d1"].metadata == metadata
+
+
+# JSON that json.loads takes and no reply can carry: FastAPI encodes a reply as
+# strict UTF-8 with allow_nan=False. Stored, each made every later
+# /v1/rag/query that returned the document a 500, which clients retry.
+POISON_DOCUMENTS = {
+    "lone-surrogate-in-a-metadata-value": ('{"id":"d1","content":"zebra stripes","metadata":{"a":"x\\ud800y"}}',
+                                           "documents[0].metadata"),
+    "lone-surrogate-in-a-metadata-key": ('{"id":"d1","content":"zebra stripes","metadata":{"x\\udfff":1}}',
+                                         "documents[0].metadata"),
+    "nan-in-metadata": ('{"id":"d1","content":"zebra stripes","metadata":{"a":NaN}}', "documents[0].metadata"),
+    "infinity-in-metadata": ('{"id":"d1","content":"zebra stripes","metadata":{"a":[1,-Infinity]}}',
+                             "documents[0].metadata"),
+    "lone-surrogate-in-the-id": ('{"id":"d\\ud800","content":"zebra stripes"}', "documents[0].id"),
+}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("name", POISON_DOCUMENTS)
+async def test_rag_upsert_refuses_what_no_query_reply_can_carry(harness, name):
+    document, param = POISON_DOCUMENTS[name]
+    harness.open_mode()
+    store = VectorStore(_EarlierKeyTable(taken=set()))
+    harness.set_state(rag_embedding=None, rag_service=RAGService(store, HybridRetriever(store)))
+    up = await harness.request("POST", "/v1/rag/upsert", content=('{"documents":[' + document + "]}").encode(),
+                               headers={"Content-Type": "application/json"})
+    query = await harness.request("POST", "/v1/rag/query", json={"query": "zebra stripes"})
+
+    assert up.status_code == 400
+    assert (up.json()["error"]["code"], up.json()["error"]["param"]) == ("invalid_value", param)
+    assert query.status_code == 200 and query.json()["count"] == 0
+
+
+@pytest.mark.parametrize("metadata", [{"a": [0] * 100_000}, {"a": ["x" * 100] * 10_000}],
+                         ids=["its-commas-pass-the-cap", "its-members-pass-the-cap"])
+def test_the_metadata_size_walk_stops_at_its_cap(monkeypatch, metadata):
+    """An 8 MiB body holding 4 million zeros held the event loop 4.5 s: the walk sized every member first."""
+    sized = []
+    dumps = json.dumps
+    monkeypatch.setattr(routes.json, "dumps", lambda value, **kw: sized.append(value) or dumps(value, **kw))
+    assert routes._compact_json_bytes(metadata, max_depth=32, max_bytes=40 * 1024) is None
+    assert len(sized) < 500  # about 400 strings of 100 bytes fill 40 KiB; the zeros are never reached
 
 
 def _upsert_body_with_metadata_nested(levels: int) -> bytes:

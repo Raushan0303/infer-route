@@ -16,7 +16,7 @@ import pytest
 from app.gateway import routes
 from app.gateway.usage_row import UsageRow
 from tests.core.test_migration_postgres import EARLIER_USAGE_LOG
-from tests.postgres_server import fresh_dsn, migrated  # noqa: F401
+from tests.postgres_server import migrated
 
 INT4_MAX = 2**31 - 1
 

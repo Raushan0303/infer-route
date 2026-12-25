@@ -1,5 +1,6 @@
 import asyncio
 import logging
+from typing import Any
 
 logger = logging.getLogger("inferroute")
 
@@ -13,11 +14,11 @@ class RequestCoalescer:
     def __init__(self):
         self._in_flight: dict[str, asyncio.Future] = {}
 
-    async def coalesce(self, key: str, factory) -> any:
+    async def coalesce(self, key: str, factory) -> Any:
         result, _ = await self.join(key, factory)
         return result
 
-    async def join(self, key: str, factory, then=None) -> tuple[any, bool]:
+    async def join(self, key: str, factory, then=None) -> tuple[Any, bool]:
         """Run factory once per key; returns (result, True) to the caller that ran it.
 
         Followers that arrive while it is in flight share its result and get
@@ -52,7 +53,7 @@ class RequestCoalescer:
             self._in_flight.pop(key, None)
 
     @staticmethod
-    async def _lead(future: asyncio.Future, factory) -> any:
+    async def _lead(future: asyncio.Future, factory) -> Any:
         """factory's result, also handed to the followers waiting on `future`; or its error, to them too."""
         try:
             result = await factory()

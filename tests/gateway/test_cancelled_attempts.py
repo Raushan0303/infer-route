@@ -57,7 +57,7 @@ async def _cancel_once_received(harness, key: str, server, body: dict, *, then_w
     """Send `body`, and cancel the call once the server has read it (and `then_wait_s` later)."""
     call = asyncio.ensure_future(harness.chat(key, **body))
     async with asyncio.timeout(5):
-        while not server.received:
+        while not server.received:  # noqa: ASYNC110 - the loopback server keeps a list, with no event to wait on
             await asyncio.sleep(0.01)
     await asyncio.sleep(then_wait_s)
     call.cancel()
@@ -141,7 +141,7 @@ async def test_a_request_cancelled_before_it_went_out_costs_nothing(harness):
         try:
             first = asyncio.ensure_future(harness.chat(key, **GPT_4O))
             async with asyncio.timeout(5):
-                while not server.received:
+                while not server.received:  # noqa: ASYNC110 - the loopback server keeps a list, with no event to wait on
                     await asyncio.sleep(0.01)
             second = asyncio.ensure_future(harness.chat(key, **{**GPT_4O, "user": "second"}))
             await asyncio.sleep(0.2)  # waiting for the pool's only connection

@@ -118,12 +118,45 @@ async def test_invalid_requests_are_openai_style_400s(body, param, code):
 
 
 @pytest.mark.asyncio
-async def test_body_that_is_not_json_is_a_400():
+@pytest.mark.parametrize("body", [
+    b"{nope",
+    # json.loads refuses each with a ValueError or a RecursionError, which were a 500
+    b'{"model":"m","messages":[],"max_tokens":' + b"9" * 5000 + b"}",
+    b'{"model":"m","messages":[],"x":' + b"[" * 200_000 + b"]" * 200_000 + b"}",
+], ids=["not-json", "integer-past-4300-digits", "nested-past-the-parser"])
+async def test_body_that_is_not_json_is_a_400(body):
     install({"anthropic": (*CLAUDE, FakeAdapter())})
     transport = httpx.ASGITransport(app=app)
     async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
-        r = await client.post("/v1/chat/completions", content=b"{nope", headers={"content-type": "application/json"})
+        r = await client.post("/v1/chat/completions", content=body, headers={"content-type": "application/json"})
     assert r.status_code == 400 and r.json()["error"]["code"] == "invalid_json"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("body,param", [
+    (b'{"model":"claude-sonnet-5-5","messages":[{"role":"user","content":"hi \\ud800"}]}', "messages[0].content"),
+    # json.loads reads a surrogate's own UTF-8 bytes too (surrogatepass)
+    (b'{"model":"claude-sonnet-5-5","messages":[{"role":"user","content":"hi \xed\xa0\x80"}]}',
+     "messages[0].content"),
+    (b'{"model":"claude-sonnet-5-5","messages":[{"role":"user","content":"hi"}],"user":"u\\udfff"}', "user"),
+    (b'{"model":"claude-sonnet-5-5","messages":[{"role":"user","content":"hi"}],"tools":[{"type":"function",'
+     b'"function":{"name":"f","parameters":{"type":"object","properties":{"p\\ud800":{"type":"string"}}}}}]}',
+     "tools[0].function.parameters.properties"),
+    (b'{"model":"claude-sonnet-5-5","messages":[{"role":"user","content":"hi"}],"x\\ud800":1}', None),
+], ids=["content", "content-utf8-bytes", "user", "tool-schema-key", "field-name"])
+async def test_a_lone_surrogate_anywhere_in_a_chat_body_is_a_400_not_a_500(body, param):
+    # Valid JSON and no text. In a message it failed the budget's size check,
+    # a 500 meshloop retries twice before ending the run (SKM-2); elsewhere it
+    # reached the provider's body or the 400's own message, which fail the same way.
+    adapter = FakeAdapter()
+    install({"anthropic": (*CLAUDE, adapter)})
+    transport = httpx.ASGITransport(app=app)
+    async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+        r = await client.post("/v1/chat/completions", content=body, headers={"content-type": "application/json"})
+    assert r.status_code == 400, r.text
+    assert (r.json()["error"]["code"], r.json()["error"]["param"]) == ("invalid_value", param)
+    assert "lone surrogate" in r.json()["error"]["message"]
+    assert not adapter.requests
 
 
 # ----------------------------------------------------------------------

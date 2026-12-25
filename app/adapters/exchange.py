@@ -147,7 +147,7 @@ class _ObservedStream:
     def __init__(self, stream: Any) -> None:
         self._stream = stream
 
-    async def read(self, max_bytes: int, timeout: float | None = None) -> bytes:
+    async def read(self, max_bytes: int, timeout: float | None = None) -> bytes:  # noqa: ASYNC109 - httpcore's stream interface names it
         exchange = _READING_HEAD.get()
         if exchange is not None:
             exchange.head_read = True
@@ -156,14 +156,14 @@ class _ObservedStream:
             exchange.answer_began = True
         return data
 
-    async def write(self, buffer: bytes, timeout: float | None = None) -> None:
+    async def write(self, buffer: bytes, timeout: float | None = None) -> None:  # noqa: ASYNC109 - httpcore's stream interface names it
         await self._stream.write(buffer, timeout)
 
     async def aclose(self) -> None:
         await self._stream.aclose()
 
     async def start_tls(self, ssl_context: Any, server_hostname: str | None = None,
-                        timeout: float | None = None) -> "_ObservedStream":
+                        timeout: float | None = None) -> "_ObservedStream":  # noqa: ASYNC109 - httpcore's stream interface names it
         return _ObservedStream(await self._stream.start_tls(ssl_context, server_hostname, timeout))
 
     def get_extra_info(self, info: str) -> Any:
@@ -176,12 +176,12 @@ class _ObservedBackend:
     def __init__(self, backend: Any) -> None:
         self._backend = backend
 
-    async def connect_tcp(self, host: str, port: int, timeout: float | None = None,
+    async def connect_tcp(self, host: str, port: int, timeout: float | None = None,  # noqa: ASYNC109 - httpcore's backend interface names it
                           local_address: str | None = None, socket_options: Any = None) -> _ObservedStream:
         return _ObservedStream(await self._backend.connect_tcp(
             host, port, timeout=timeout, local_address=local_address, socket_options=socket_options))
 
-    async def connect_unix_socket(self, path: str, timeout: float | None = None,
+    async def connect_unix_socket(self, path: str, timeout: float | None = None,  # noqa: ASYNC109 - httpcore's backend interface names it
                                   socket_options: Any = None) -> _ObservedStream:
         return _ObservedStream(await self._backend.connect_unix_socket(
             path, timeout=timeout, socket_options=socket_options))

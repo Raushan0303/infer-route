@@ -13,7 +13,7 @@ from pydantic import ValidationError
 from app.adapters.errors import ProviderError
 from app.auth.authenticator import Principal, default_tenant_limits
 from app.auth.keys import Limits
-from app.budget.estimate import token_bound
+from app.budget.estimate import bound_counts_a_fallback, token_bound
 from app.budget.hold import BoundSettings, BudgetHold, open_hold, open_spend_hold
 from app.cache.policy import CachePolicy
 from app.gateway.access import (
@@ -187,12 +187,14 @@ class QuotaHolds:
                     logger.warning("Quota settle failed (non-fatal): %s", e)
 
 
-async def _reserve_quota(request: Request, principal: Principal, tokens: int) -> QuotaHolds:
+async def _reserve_quota(request: Request, principal: Principal, tokens: int, *,
+                         fallback_counted: bool = False) -> QuotaHolds:
     """The quota's hard stop, BEFORE any provider is called: let the call in and hold `tokens`.
 
     Checking after the call (as before) threw away replies that were already
     billed; checking without holding let concurrent calls all see the same
-    room. Raises the 429 when a scope is used up.
+    room. Raises the 429 when a scope is used up. `fallback_counted`: `tokens`
+    includes a refusal fallback's attempt (the 400 for a call too large says so).
     """
     quota_enforcer = getattr(request.app.state, "quota_enforcer", None)
     if quota_enforcer is None:
@@ -205,7 +207,7 @@ async def _reserve_quota(request: Request, principal: Principal, tokens: int) ->
         if not result.allowed:
             await QuotaHolds(held).release()
             if result.exceeds_limit:
-                raise _larger_than_quota(label, tokens)
+                raise _larger_than_quota(label, tokens, fallback_counted=fallback_counted)
             raise GatewayError(
                 429, _quota_refusal_message(label, result),
                 error_type="rate_limit_error", code="quota_exceeded",
@@ -228,15 +230,31 @@ def _quota_refusal_message(label: str, result: QuotaResult) -> str:
     return f"Token quota exceeded for this {label}"
 
 
-def _larger_than_quota(label: str, tokens: int) -> GatewayError:
+def _larger_than_quota(label: str, tokens: int, *, fallback_counted: bool = False) -> GatewayError:
     """A call whose token bound is more than a whole quota window: a 400, since no reset makes room for it.
 
-    A 429 would have meshloop wait and retry a call that can never fit.
+    A 429 would have meshloop wait and retry a call that can never fit. When
+    the bound counts a refusal fallback's attempt, the input and the output
+    cap both count twice, so either can be what fills it: the message says so,
+    and what else helps.
     """
+    if fallback_counted:
+        advice = ("That includes a second attempt by a server-side refusal fallback model, which runs if the "
+                  "first model declines, so the input and the output cap both count twice. Send less input or "
+                  "a lower max_tokens (without one, the output cap is the provider's default), or ask the "
+                  "gateway's operator to raise the quota or to turn refusal fallbacks off "
+                  "(INFERROUTE_ANTHROPIC_REFUSAL_FALLBACKS).")
+    else:
+        advice = "Send less input, or (on a chat call) a lower max_tokens."
     return GatewayError(
         400, f"This call can count up to {tokens} tokens against this {label}'s token quota, more than its "
-             "whole daily or monthly limit. Send less input, or (on a chat call) a lower max_tokens.",
+             f"whole daily or monthly limit. {advice}",
         code="request_exceeds_quota", extra={"requested_tokens": tokens})
+
+
+def _chat_bound_counts_a_fallback(request: Request, internal_request: InferRouteRequest) -> bool:
+    registry = getattr(request.app.state, "registry", None)
+    return bound_counts_a_fallback(internal_request, registry.get_all() if registry else [])
 
 
 def _chat_token_bound(request: Request, internal_request: InferRouteRequest) -> int:
@@ -592,10 +610,12 @@ def _call_cost(request: Request, response: InferRouteResponse) -> CallCost:
 async def _parse_chat_request(request: Request) -> InferRouteRequest:
     try:
         body = await request.json()
-    except (json.JSONDecodeError, UnicodeDecodeError):
+    except (ValueError, RecursionError):  # as in _json_body: each is the caller's body, so a 400, not a 500
         raise GatewayError(400, "The request body is not valid JSON", code="invalid_json") from None
     if not isinstance(body, dict):
         raise GatewayError(400, "The request body must be a JSON object", code="invalid_json")
+    # metadata has its own check, whose 400 says everything metadata may not hold.
+    _refuse_lone_surrogates(body, skip=("metadata",))
     try:
         return InferRouteRequest.model_validate(body)
     except ValidationError as e:
@@ -950,7 +970,8 @@ async def chat_completions(request: Request, response_headers: Response):
             retrieval = _MeteredRetrieval(request, principal, rag_service)
             rag_transform, rag_metadata = _build_rag_transform(retrieval, tenant_id, namespace)
 
-    quota = await _reserve_quota(request, principal, _chat_token_bound(request, internal_request))
+    quota = await _reserve_quota(request, principal, _chat_token_bound(request, internal_request),
+                                 fallback_counted=_chat_bound_counts_a_fallback(request, internal_request))
     if internal_request.stream:
         return await _stream_chat(request, principal, internal_request, extra_headers, metadata, rag_transform,
                                   quota)
@@ -1088,13 +1109,18 @@ _MAX_FEEDBACK_TRACE_ID_CHARS = 64
 
 
 def _check_feedback_text(trace_id, comment) -> None:
-    """A 400 for a trace id or comment that is not a short string: each entry is kept in memory too."""
-    if not isinstance(trace_id, str) or len(trace_id) > _MAX_FEEDBACK_TRACE_ID_CHARS:
-        raise GatewayError(400, f"trace_id must be a string of at most {_MAX_FEEDBACK_TRACE_ID_CHARS} characters",
-                           code="invalid_value", param="trace_id")
+    """A 400 for a trace id or comment that is not a short string: each entry is kept in memory too.
+
+    A lone surrogate is refused too: Postgres cannot store one, and the reply
+    echoing the trace id failed on it, a 500 after the feedback was recorded.
+    """
+    if (not isinstance(trace_id, str) or len(trace_id) > _MAX_FEEDBACK_TRACE_ID_CHARS
+            or not _is_unicode(trace_id)):
+        raise GatewayError(400, f"trace_id must be a string of at most {_MAX_FEEDBACK_TRACE_ID_CHARS} characters, "
+                                "with no lone surrogate", code="invalid_value", param="trace_id")
     limit = settings.feedback_max_comment_chars
-    if comment is not None and (not isinstance(comment, str) or len(comment) > limit):
-        raise GatewayError(400, f"comment must be a string of at most {limit} characters",
+    if comment is not None and (not isinstance(comment, str) or len(comment) > limit or not _is_unicode(comment)):
+        raise GatewayError(400, f"comment must be a string of at most {limit} characters, with no lone surrogate",
                            code="invalid_value", param="comment")
 
 
@@ -1166,16 +1192,65 @@ def _embedding_inputs(value, param: str) -> list[str]:
     if len(texts) > settings.embedding_max_inputs:
         raise GatewayError(400, f"{param} has {len(texts)} items; at most {settings.embedding_max_inputs} "
                                 "are taken per request", code="invalid_value", param=param)
-    too_long = next((i for i, t in enumerate(texts) if len(t.encode()) > settings.embedding_max_input_bytes), None)
-    if too_long is not None:
-        where = param if isinstance(value, str) else f"{param}[{too_long}]"
-        raise GatewayError(400, f"{where} is longer than {settings.embedding_max_input_bytes} bytes",
-                           code="invalid_value", param=where)
+    for index, text in enumerate(texts):
+        where = param if isinstance(value, str) else f"{param}[{index}]"
+        try:
+            size = len(text.encode())
+        except UnicodeEncodeError:  # a lone surrogate: valid JSON ("\\ud800"), and no text
+            raise GatewayError(400, f"{where} holds a lone surrogate (such as \\ud800), which is not text",
+                               code="invalid_value", param=where) from None
+        if size > settings.embedding_max_input_bytes:
+            raise GatewayError(400, f"{where} is longer than {settings.embedding_max_input_bytes} bytes",
+                               code="invalid_value", param=where)
     return texts
 
 
-# rag_documents.id is VARCHAR(128): a longer id failed the whole batch's write.
-_MAX_RAG_DOCUMENT_ID_CHARS = 128
+def _is_unicode(text: str) -> bool:
+    """False for a str holding a lone surrogate: valid JSON ("\\ud800"), but no UTF-8 text, nor any reply, carries it."""
+    try:
+        text.encode("utf-8")
+    except UnicodeEncodeError:
+        return False
+    return True
+
+
+def _refuse_lone_surrogates(body: dict, *, skip: tuple[str, ...] = ()) -> None:
+    """A 400 naming a string (or key) in `body` that holds a lone surrogate, outside its `skip` fields.
+
+    Valid JSON ("\\ud800", or its UTF-8 bytes, which json.loads reads with
+    surrogatepass) and no text: the budget's size check, a provider's body and
+    any reply that echoes it fail on it, each a 500 that meshloop retries. The
+    whole body is checked at C speed first; only a body that fails is walked
+    to name the field, without recursion, so no nesting json.loads took
+    overflows the stack.
+    """
+    try:
+        json.dumps(body, ensure_ascii=False).encode()
+        return
+    except (UnicodeEncodeError, RecursionError):
+        pass
+    if not all(_is_unicode(key) for key in body):
+        raise GatewayError(400, "A field name in the request body holds a lone surrogate (such as \\ud800), "
+                                "which is not text", code="invalid_value")
+    stack: list[tuple[str, object]] = [(key, item) for key, item in body.items() if key not in skip]
+    while stack:
+        where, value = stack.pop()
+        if isinstance(value, str):
+            if not _is_unicode(value):
+                raise GatewayError(400, f"{where} holds a lone surrogate (such as \\ud800), which is not text",
+                                   code="invalid_value", param=where)
+        elif isinstance(value, dict):
+            if not all(_is_unicode(key) for key in value):
+                raise GatewayError(400, f"A key in {where} holds a lone surrogate (such as \\ud800), which is "
+                                        "not text", code="invalid_value", param=where)
+            stack.extend((f"{where}.{key}", item) for key, item in value.items())
+        elif isinstance(value, list):
+            stack.extend((f"{where}[{index}]", item) for index, item in enumerate(value))
+
+
+# rag_documents.id is VARCHAR(128) (app/core/database.py): a longer id failed the whole batch's
+# write, leaving the documents in one instance's memory only.
+RAG_DOCUMENT_ID_MAX_CHARS = 128
 # Pinecone's limit on a record's metadata, so metadata that fits there fits here.
 _MAX_RAG_DOCUMENT_METADATA_BYTES = 40 * 1024
 # Levels of objects and arrays a document's metadata may nest. json.loads takes
@@ -1184,14 +1259,22 @@ _MAX_RAG_DOCUMENT_METADATA_BYTES = 40 * 1024
 _MAX_RAG_DOCUMENT_METADATA_DEPTH = 32
 
 
-def _compact_json_bytes(value: object, *, max_depth: int) -> int | None:
-    """The UTF-8 bytes of `value` (parsed JSON) as compact JSON, or None if it nests deeper than `max_depth`.
+def _compact_json_bytes(value: object, *, max_depth: int, max_bytes: int) -> int | None:
+    """The UTF-8 bytes of `value` (parsed JSON) as compact JSON, or None if it cannot be kept.
+
+    None when it nests deeper than `max_depth`, passes `max_bytes`, or holds
+    what no JSON reply can carry: a lone surrogate such as "\\ud800" (json.loads
+    takes it; a reply's strict UTF-8 encode raises) or NaN and Infinity
+    (json.loads takes them; a reply is encoded with allow_nan=False). Stored,
+    either made every later /v1/rag/query that returned the document a 500.
 
     Counted by walking the value with a loop instead of json.dumps(): dumps
     recurses, so metadata nested some 70,000 deep raised RecursionError (a
-    500), and encoding its output strictly raised UnicodeEncodeError on a
-    lone surrogate such as "\\ud800", which is valid JSON (another 500). A
-    lone surrogate is counted as the 3 bytes "surrogatepass" gives it.
+    500). The walk stops as soon as the count passes `max_bytes`, and counts a
+    container's brackets and separators before it queues the members, so a
+    list of 4 million zeros (an 8 MiB body) is refused at once instead of
+    holding the event loop for seconds: it never visits more than about
+    `max_bytes` items.
     """
     total, pending = 0, [(value, 1)]
     while pending:
@@ -1202,37 +1285,55 @@ def _compact_json_bytes(value: object, *, max_depth: int) -> int | None:
             total += 2 + max(len(item) - 1, 0)  # the brackets and the commas
             if isinstance(item, dict):
                 total += len(item)  # the colons
+            if total > max_bytes:
+                return None
+            if isinstance(item, dict):
                 pending.extend((key, depth) for key in item)
                 pending.extend((member, depth + 1) for member in item.values())
             else:
                 pending.extend((member, depth + 1) for member in item)
-        elif isinstance(item, str):
-            total += len(json.dumps(item, ensure_ascii=False).encode("utf-8", "surrogatepass"))
+            continue
+        if isinstance(item, str):
+            if len(item) + 2 > max_bytes - total or not _is_unicode(item):  # each character is a byte or more
+                return None
+            total += len(json.dumps(item, ensure_ascii=False).encode("utf-8"))
+        elif isinstance(item, float) and not math.isfinite(item):
+            return None
         else:  # a number, true, false or null
             total += len(json.dumps(item))
+        if total > max_bytes:
+            return None
     return total
 
 
-def _check_rag_document_fields(documents: list[dict]) -> None:
-    """A 400 for a document whose id or metadata is not a bounded value.
+def _check_rag_documents(documents: list[dict]) -> None:
+    """A 400 naming the first document field (`documents[i].id` or `.metadata`) the RAG store cannot keep.
 
-    Each document's id and metadata stay in this process's memory beside
-    its text (app/rag/store.py), so neither may be as big as the request.
+    An id must be a non-empty string the RAG table can hold: Postgres refused
+    any other, so the document lived in one instance's memory only (a 200
+    with persisted false), and a list or an object failed inside the gateway
+    (a 500). Each document's id and metadata also stay in this process's
+    memory beside its text (app/rag/store.py), so neither may be as big as
+    the request, and both go back in query replies, so both must be JSON a
+    reply can carry.
     """
     for i, document in enumerate(documents):
         doc_id = document["id"]
-        if not isinstance(doc_id, str) or not doc_id or len(doc_id) > _MAX_RAG_DOCUMENT_ID_CHARS:
-            raise GatewayError(400, f"documents[{i}].id must be a string of 1-{_MAX_RAG_DOCUMENT_ID_CHARS} "
-                                    "characters", code="invalid_value", param=f"documents[{i}].id")
+        if (not isinstance(doc_id, str) or not doc_id or len(doc_id) > RAG_DOCUMENT_ID_MAX_CHARS
+                or not _is_unicode(doc_id)):
+            raise GatewayError(400, f"documents[{i}].id must be a non-empty string of at most "
+                                    f"{RAG_DOCUMENT_ID_MAX_CHARS} characters, with no lone surrogate",
+                               code="invalid_value", param=f"documents[{i}].id")
         metadata = document.get("metadata")
         if metadata is None:
             continue
-        size = (_compact_json_bytes(metadata, max_depth=_MAX_RAG_DOCUMENT_METADATA_DEPTH)
-                if isinstance(metadata, dict) else None)
-        if size is None or size > _MAX_RAG_DOCUMENT_METADATA_BYTES:
+        if not isinstance(metadata, dict) or _compact_json_bytes(
+                metadata, max_depth=_MAX_RAG_DOCUMENT_METADATA_DEPTH,
+                max_bytes=_MAX_RAG_DOCUMENT_METADATA_BYTES) is None:
             raise GatewayError(400, f"documents[{i}].metadata must be an object of at most "
                                     f"{_MAX_RAG_DOCUMENT_METADATA_BYTES} bytes as compact JSON, nested at "
-                                    f"most {_MAX_RAG_DOCUMENT_METADATA_DEPTH} levels deep",
+                                    f"most {_MAX_RAG_DOCUMENT_METADATA_DEPTH} levels deep, with no lone "
+                                    "surrogate and no NaN or Infinity",
                                code="invalid_value", param=f"documents[{i}].metadata")
 
 
@@ -1378,25 +1479,6 @@ async def rag_query(request: Request):
     return {"results": results, "namespace": namespace, "count": len(results)}
 
 
-# rag_documents.id is VARCHAR(128) (app/core/database.py): a longer id is refused by Postgres.
-RAG_DOCUMENT_ID_MAX_CHARS = 128
-
-
-def _check_document_ids(documents: list[dict]) -> None:
-    """Each id a non-empty string the RAG table can hold, or the 400 that names the first that is not.
-
-    Postgres refused any other id, so the document lived in one instance's
-    memory only (a 200 with persisted false), and a list or an object failed
-    inside the gateway (a 500).
-    """
-    for index, document in enumerate(documents):
-        doc_id = document["id"]
-        if not isinstance(doc_id, str) or not doc_id or len(doc_id) > RAG_DOCUMENT_ID_MAX_CHARS:
-            raise GatewayError(400, f"documents[{index}].id must be a non-empty string of at most "
-                                    f"{RAG_DOCUMENT_ID_MAX_CHARS} characters", code="invalid_value",
-                               param=f"documents[{index}].id")
-
-
 @router.post("/v1/rag/upsert")
 async def rag_upsert(request: Request):
     principal = require_tenant(request)
@@ -1410,8 +1492,7 @@ async def rag_upsert(request: Request):
     if not isinstance(documents, list) or not all(isinstance(d, dict) and "id" in d for d in documents):
         raise GatewayError(400, "documents must be a list of objects with an id and a content",
                            code="invalid_value", param="documents")
-    _check_document_ids(documents)
-    _check_rag_document_fields(documents)
+    _check_rag_documents(documents)
     texts = _embedding_inputs([d.get("content") for d in documents], "documents.content")
 
     rag_service = getattr(request.app.state, "rag_service", None)

@@ -98,7 +98,7 @@ async def test_thinking_written_with_context_that_has_since_changed_is_left_out_
     harness.set_state(rag_service=ChangingRetrieval(["Refunds take 5 days."],
                                                     ["Order 7 is final sale.", "Refunds take 5 days."]))
     history = [QUESTION]
-    for turn in range(3):
+    for _turn in range(3):
         r = await harness.chat(messages=history, tools=TOOLS, namespace="docs")
         assert r.status_code == 200
         answer = r.json()["choices"][0]["message"]
