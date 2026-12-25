@@ -1,0 +1,243 @@
+"""One access line and one count per request, failures included, with what the request came to.
+
+Before, the only line per request was an INFO line that production threw
+away, with no id, tenant, provider or cost, and the error counter said
+provider="unknown" and counted a tenant's spent budget like a provider
+outage (OBS-02, OBS-05). AccessLogMiddleware is the outermost layer, so it
+sees every response: the 401s and 429s of auth and rate limiting, the 413
+of the body limit, a crash's 500, and a stream to its last byte.
+
+What the request came to is noted while it is served (note()): the provider
+and model last tried, by the attempt observer (app/observability/attempts.py);
+the model that answered and the cost, by the chat route; how a stream ended.
+The error code is read from the error body the gateway wrote, whichever
+layer wrote it, or from the stream's own error event.
+
+The metric labels are the route's template, the status code, a cause from a
+fixed vocabulary (error_cause), and the provider: never a string a tenant
+chooses (package 9's rule). The tenant is on the log line, not on the metric.
+"""
+import json
+import logging
+import time
+from dataclasses import dataclass, field
+
+import fastapi.routing
+from starlette.datastructures import Headers
+from starlette.routing import Match, get_route_path
+from starlette.types import ASGIApp, Message, Receive, Scope, Send
+
+from app.observability.logs import EVENT_FIELDS, bind_request_state, current_request_state, unbind_request_state
+from app.observability.metrics import http_request_duration, http_responses_total
+
+logger = logging.getLogger("inferroute.access")
+
+# What the request came to, as the layers inside noted it: in the request's state under this key.
+NOTES = "inferroute_outcome"
+# An error body is a few hundred bytes; more is not an error body worth reading.
+_MAX_ERROR_BODY = 64 * 1024
+# nginx's code for a client that went away before the response: no response was sent.
+CLIENT_CLOSED = 499
+NO_PROVIDER = "none"
+
+# Causes named by the gateway's own error codes. Every other response's
+# cause follows from its status (error_cause).
+_CAUSE_BY_CODE = {
+    "quota_exceeded": "quota",
+    "request_exceeds_quota": "quota",
+    "budget_exceeded": "budget",
+    "model_price_unknown": "budget",
+    "budget_store_unavailable": "budget_store_unavailable",
+    "key_registry_unavailable": "key_store_unavailable",
+    "no_provider_available": "no_provider",
+    "schema_validation_failed": "unusable_reply",
+    "schema_enforcement_failed": "unusable_reply",
+    "streamed_text_withdrawn": "unusable_reply",
+    "too_many_failed_authentications": "authentication",
+    "internal_error": "internal",
+}
+# The causes that are a provider's failure, whatever status the caller got for it.
+PROVIDER_CAUSES = frozenset({"provider_error", "provider_timeout", "provider_rate_limited"})
+
+
+def error_cause(status: int, code: str | None, *, provider_tried: bool) -> str:
+    """Why the request failed, in words an alert can group by: "none" for a success.
+
+    A fixed set of values, so the label cannot grow with what callers send:
+    a provider's own error code (passed on with its 4xx) is never a value.
+    """
+    if status < 400:
+        return "none"
+    if code in _CAUSE_BY_CODE:
+        return _CAUSE_BY_CODE[code]
+    if code == "upstream_error":  # a provider failed, whatever status it failed with (a stream keeps its own)
+        return "provider_timeout" if status == 504 else "provider_error"
+    if status == 401:
+        return "authentication"
+    if status == 402:
+        return "budget"
+    if status == 403:
+        return "permission"
+    if status == 429:
+        # The gateway's own limiter refuses before any provider is tried.
+        return "provider_rate_limited" if provider_tried else "rate_limited"
+    if status == CLIENT_CLOSED:
+        return "client_closed"
+    if status < 500:
+        return "invalid_request"
+    return {500: "internal", 502: "provider_error", 503: "unavailable", 504: "provider_timeout"}.get(status, "other")
+
+
+def note(**fields) -> None:
+    """Record what the request being served came to, for its access line. A no-op outside a request."""
+    state = current_request_state()
+    if state is not None:
+        state.setdefault(NOTES, {}).update(fields)
+
+
+def noted() -> dict:
+    state = current_request_state()
+    return dict(state.get(NOTES, {})) if state is not None else {}
+
+
+@dataclass
+class _Response:
+    """What went out: the status, and an error body's code."""
+
+    status: int | None = None
+    error_code: str | None = None
+    _body: bytearray | None = None
+    _content_type: str = ""
+
+    def observe(self, message: Message) -> None:
+        if message["type"] == "http.response.start":
+            self.status = message["status"]
+            self._content_type = Headers(raw=message.get("headers", [])).get("content-type", "")
+            if self.status >= 400 and "json" in self._content_type:
+                self._body = bytearray()
+        elif message["type"] == "http.response.body" and self._body is not None:
+            room = _MAX_ERROR_BODY - len(self._body)
+            if room > 0:
+                self._body += message.get("body", b"")[:room]
+            if not message.get("more_body", False):
+                self.error_code = _error_code(bytes(self._body))
+                self._body = None
+
+
+def _error_code(body: bytes) -> str | None:
+    """The code of an OpenAI-shaped error body ({"error": {"code": ...}}), or None."""
+    try:
+        error = json.loads(body).get("error")
+    except (ValueError, AttributeError):
+        return None
+    code = error.get("code") if isinstance(error, dict) else None
+    return code if isinstance(code, str) else None
+
+
+def route_template(scope: Scope) -> str:
+    """The route's path template ("/v1/mcp/tools/{tool_name}/invoke"), never the path a caller wrote.
+
+    A request refused before routing (a 401) has no route in its scope yet,
+    so the app's routes are matched here, as the router would.
+    """
+    route = scope.get("route")
+    if route is not None and getattr(route, "path", None):
+        return route.path
+    for candidate in _routes_of(scope.get("app")):
+        try:
+            match, _ = candidate.matches(scope)
+        except Exception:  # a route that cannot judge this scope does not match it
+            continue
+        if match == Match.FULL and getattr(candidate, "path", None):
+            return candidate.path
+    return "unmatched"
+
+
+def _routes_of(app) -> list:
+    routes = list(getattr(getattr(app, "router", None), "routes", []))
+    # FastAPI 0.120+ keeps an included router as one entry of app.routes, its routes in its
+    # contexts; earlier releases copy each included route into app.routes.
+    iter_route_contexts = getattr(fastapi.routing, "iter_route_contexts", None)
+    return list(iter_route_contexts(routes)) if iter_route_contexts is not None else routes
+
+
+@dataclass
+class _AccessLine:
+    scope: Scope
+    state: dict
+    response: _Response
+    seconds: float
+    outcome: dict = field(default_factory=dict)
+
+    def fields(self) -> dict:
+        status = self.response.status or CLIENT_CLOSED
+        # A stream says 200 before it fails: its error event names the code, and its own status the cause.
+        error_code = self.response.error_code or self.outcome.get("error_code")
+        cause_status = self.outcome.get("error_status", status) if status < 400 else status
+        provider = self.outcome.get("provider") or NO_PROVIDER
+        client = self.scope.get("client")
+        return {
+            "method": self.scope.get("method"),
+            "path": get_route_path(self.scope),
+            "route": route_template(self.scope),
+            "status": status,
+            "duration_ms": round(self.seconds * 1000, 1),
+            "error_code": error_code,
+            "cause": error_cause(cause_status, error_code, provider_tried=provider != NO_PROVIDER),
+            "provider": provider,
+            "model": self.outcome.get("model"),
+            "cost_usd": self.outcome.get("cost_usd"),
+            "cost_status": self.outcome.get("cost_status"),
+            "cache": self.outcome.get("cache"),
+            "stream_outcome": self.outcome.get("stream_outcome"),
+            "client": client[0] if client else None,
+        }
+
+
+class AccessLogMiddleware:
+    """Binds the request's state for every log line written while it is served, then writes its access line.
+
+    Outermost, so every response passes through it, and so the ids the
+    layers inside learn (the request id, the trace, the tenant) are in the
+    state it bound by the time any line is written.
+    """
+
+    def __init__(self, app: ASGIApp):
+        self.app = app
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        if scope["type"] != "http":
+            await self.app(scope, receive, send)
+            return
+        state = scope.setdefault("state", {})
+        token = bind_request_state(state)
+        response = _Response()
+        started = time.monotonic()
+
+        async def watched_send(message: Message) -> None:
+            response.observe(message)
+            await send(message)
+
+        try:
+            await self.app(scope, receive, watched_send)
+        finally:
+            try:
+                self._record(_AccessLine(scope, state, response, time.monotonic() - started,
+                                         dict(state.get(NOTES, {}))))
+            except Exception:  # the access line must never cost the caller its response
+                logger.exception("Writing the access line failed")
+            unbind_request_state(token)
+
+    @staticmethod
+    def _record(line: _AccessLine) -> None:
+        fields = line.fields()
+        labels = {"route": fields["route"], "cause": fields["cause"]}
+        http_responses_total.labels(status_code=str(fields["status"]), provider=fields["provider"], **labels).inc()
+        http_request_duration.labels(**labels).observe(line.seconds)
+        level = logging.WARNING if fields["status"] >= 500 or fields["cause"] in _PROVIDER_CAUSES else logging.INFO
+        logger.log(level, "%s %s %s %.1fms", fields["method"], fields["path"], fields["status"],
+                   fields["duration_ms"], extra={EVENT_FIELDS: {"event": "access", **fields}})
+
+
+# Causes that mean a provider, not the caller, failed: worth a WARNING even under a 200 stream.
+_PROVIDER_CAUSES = frozenset({"provider_error", "provider_timeout", "unusable_reply", "internal"})

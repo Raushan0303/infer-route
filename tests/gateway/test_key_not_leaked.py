@@ -6,6 +6,7 @@ everything the gateway exports: Prometheus output, trace span attributes,
 headers sent upstream, and the usage-log row. No Redis or Postgres needed.
 """
 import uuid
+from contextlib import contextmanager
 from types import SimpleNamespace
 
 import httpx
@@ -23,17 +24,22 @@ class FakeSpan:
         self.attributes = dict(attributes)
         self.trace_id = "0" * 32
         self.span_id = "0" * 16
+        self.provider = self.request_model = ""
 
 
 class FakeTracing:
-    """Records every attribute set on every span."""
+    """Records every attribute set on every span (the interface of app/observability/tracing.py TracingContext)."""
 
     def __init__(self):
         self.seen = []
 
-    def start_span(self, name, trace_id=None, parent_id="", attributes=None):
+    def start_span(self, name, trace_id=None, parent_id="", attributes=None, observation_type="span"):
         self.seen.append(dict(attributes or {}))
         return FakeSpan(attributes or {})
+
+    @contextmanager
+    def active(self, span):
+        yield
 
     def set_llm_attributes(self, span, attributes=None, **kwargs):
         self.seen.append(dict(attributes or {}))

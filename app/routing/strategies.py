@@ -206,13 +206,8 @@ class IntelligenceAware:
 
         complexity, source = await self.classify_complexity(request)
 
-        prompt_preview = ""
-        if request and hasattr(request, "messages"):
-            prompt_preview = message_text(request.messages[0])[:60] if request.messages else ""
-        logger.info(
-            "IntelligenceAware: complexity=%s source=%s prompt='%s...'",
-            complexity, source, prompt_preview,
-        )
+        # No prompt text here: the logs carry no tenant content (package 9's rule), at any level.
+        logger.debug("IntelligenceAware: complexity=%s source=%s", complexity, source)
 
         tier_map = {
             "simple": ["cheap", "standard", "premium"],

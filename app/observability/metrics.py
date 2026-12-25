@@ -44,6 +44,40 @@ request_duration = Histogram(
     buckets=[0.1, 0.5, 1.0, 2.0, 5.0, 10.0, 30.0, 60.0, 120.0],
 )
 
+# Every response, failures included, by why it failed (app/observability/access_log.py).
+# Labels are the gateway's own: the route's template, the status, a cause from
+# a fixed list, and the provider last tried ("none" when none was).
+http_responses_total = Counter(
+    "inferroute_http_responses_total",
+    "Responses by route, status, cause (none, invalid_request, authentication, rate_limited, quota, budget, "
+    "provider_error, provider_timeout, provider_rate_limited, unusable_reply, no_provider, internal, ...) "
+    "and the provider last tried",
+    ["route", "status_code", "cause", "provider"],
+)
+
+http_request_duration = Histogram(
+    "inferroute_http_request_duration_seconds",
+    "Time from a request's arrival to its last byte, for every outcome",
+    ["route", "cause"],
+    buckets=[0.05, 0.1, 0.5, 1.0, 2.0, 5.0, 10.0, 30.0, 60.0, 120.0],
+)
+
+# One per call to a provider (app/observability/attempts.py): failover shows as
+# several attempts for one request. model_family is from a fixed list.
+provider_attempts_total = Counter(
+    "inferroute_provider_attempts_total",
+    "Calls to a provider, by outcome (success, caller_error, rate_limited, provider_error, unanswered, "
+    "unusable_reply, unsupported, gateway_error, cancelled)",
+    ["provider", "model_family", "outcome"],
+)
+
+provider_attempt_duration = Histogram(
+    "inferroute_provider_attempt_duration_seconds",
+    "Time a provider took to answer one call (a stream: to its first event), failures included",
+    ["provider", "outcome"],
+    buckets=[0.1, 0.5, 1.0, 2.0, 5.0, 10.0, 30.0, 60.0, 120.0],
+)
+
 provider_in_flight = Gauge(
     METRIC_PROVIDER_IN_FLIGHT,
     "In-flight requests per provider",

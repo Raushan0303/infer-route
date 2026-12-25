@@ -810,6 +810,108 @@ A skeptic's review of this pass proved four problems. Each was reproduced first,
 - Default taken 2026-12-25, owner to confirm: a lone surrogate anywhere in a chat body is a 400 `invalid_value`, `user` and tool schemas included (`user` used to get a 200, and the fake adapter never encoded it; a real provider's body cannot carry it). `metadata` keeps its own check and message, and RAG and embeddings keep theirs.
 - Default taken 2026-12-25, owner to confirm: a chat body `json.loads` refuses with a `ValueError` or a `RecursionError` is a 400 `invalid_json`, as on the other JSON routes.
 
+## Package 10 (SEE-FAILURES): what changed and why
+
+A failed call is now as visible as a good one. Each item was reproduced first at abdea11 (a probe test per item, run on an extract of that commit: all seven failed), and each fix has a test that fails with the fix taken out and passes once the file is put back byte for byte (31 bite checks).
+
+**Logs: JSON lines, each with its request's ids (OBS-02, OP-09)**
+
+- Nothing configured logging. Under uvicorn the `inferroute` logger had no handler and an effective level of WARNING (probe P1), so every INFO line was dropped, and WARNING lines reached stderr through Python's last-resort handler as a bare message: no time, level, logger or request id. A pinned model's provider 5xx wrote no line at all, only the INFO request line production dropped (P2).
+- `app/observability/logs.py`: the lifespan's first step, `configure_logging()`, puts one handler on the root logger that writes to stdout, as JSON lines by default (`INFERROUTE_LOG_FORMAT=text` for a laptop), with the gateway's lines from `INFERROUTE_LOG_LEVEL` (INFO) up and libraries' from WARNING. uvicorn's own lines go through it too, and its access line is turned off: the gateway writes its own.
+- Every line carries `time`, `level`, `logger`, `message` and, when written while a request is served, its `request_id`, `trace_id`, `span_id`, `tenant_id` (the opaque id) and `key_id` (never a key). The outermost middleware binds the request's state for the life of the request, and a filter on the handler reads it as it is when the line is written, so a line written after auth has the tenant. An exception's line has `error_type` and `traceback`. Lines are ASCII with JSON escapes, so a lone surrogate (an `os.fsdecode` file name in a tool's output) or a stdout that is not UTF-8 cannot stop a line being written.
+- One access line per request (`app/observability/access_log.py`, `AccessLogMiddleware`, outside even the request-id middleware): `method`, `path` (no query), `route` (the route's template), `status`, `duration_ms`, `error_code` (read from the error body, whichever layer wrote it, or from a stream's error event), `cause`, `provider`, `model`, `cost_usd`, `cost_status`, `cache`, `stream_outcome` and `client`. It is INFO, or WARNING for a 5xx and for a provider's failure under a 200 stream. 401s and 429s from auth and rate limiting, the body limit's 413 and a crash's 500 each get one. The old per-request INFO line (`metrics_middleware`, which recorded no metric) is gone with its middleware.
+- A WARNING line for every failed provider attempt (`app/observability/attempts.py`): `provider`, `model`, `outcome`, `status`, `code`, `duration_ms` and `detail` (the start of the provider's error message, the caller-safe text; for a gateway bug only the exception's class). An attempt refused before it was sent (`unsupported`) is INFO; a cancelled one writes nothing.
+- The 500 `internal_error` line now carries the request id the caller got, as README's error table promised ("its `X-Request-Id` finds the detail in the logs").
+- The usage-outbox replay and the late migration `get_pool()` can start each run outside any request (`start_outside_request` in `app/observability/logs.py`): started by whichever request found Postgres back, they would otherwise have stamped every line they wrote, for as long as they ran (a late migration retries for minutes), with that one request's and tenant's ids.
+- No line carries prompt or answer text, at any level. Turning INFO on made one such line live: `IntelligenceAware`, the strategy every `model="auto"` call goes through, logged the first 60 characters of the first message (often the tenant's system prompt) with the request's ids. That line now has only the complexity and its source, at DEBUG (`app/routing/strategies.py`). Tested with a prompt holding an email address, on a pinned model and on `auto` through the production strategy with every level on.
+- A billed attempt the caller got only an error from (a reply that broke a strict schema, an attempt that got no answer) puts its charge on the access line: `cost_usd` and `cost_status` as its usage row has them (`priced` with the amount, or `unknown`), added up when there are several, and unknown if any of them is. They said `null` before, while the tenant was charged.
+
+**Spans: an error says so, and each provider attempt is a span (OBS-03)**
+
+- `end_span` always set status OK, the HTTP status became one string attribute (`llm.attributes = "{...}"`), a failed request's span had `provider=''`, and there were no child spans (P3: a pinned provider 503, returned as a 502, was one span with status OK).
+- A request that fails on the gateway's or a provider's side (a 5xx) is an ERROR span with `error.type` (the gateway's error code, which `gateway_error_handler` now notes on the request, or the status), `inferroute.error.cause` (the access line's cause, for any 4xx or 5xx) and `http.response.status_code`, and names the provider and model it last tried. A crash is `internal_error`, cause `internal`. A stream that breaks off after its 200 is an ERROR span with the code its error event carried; a client that leaves is not an error.
+- Any 4xx (a bad body, a spent budget, a quota, a model the key may not use) keeps `error.type`, `inferroute.error.cause` and `http.response.status_code`, but its span's status is left unset, as OpenTelemetry's HTTP conventions say for a SERVER span: trace tools' error rates and error-based sampling then count the gateway's and the providers' failures, not callers' mistakes (`is_failure` in `app/observability/tracing_backend.py`). That includes the one 4xx that is not the caller's: the 429 when every provider is rate-limited. It shows as `inferroute.error.cause="provider_rate_limited"` on the request span, as the attempts' CLIENT spans, which are ERROR whatever their status, and in `inferroute_http_responses_total{cause="provider_rate_limited"}`.
+- Each provider attempt is a CLIENT span named `chat {model}`, a child of the request's span (the request span is made current around the route, `TracingContext.active`), with `gen_ai.operation.name`, `gen_ai.provider.name`, `gen_ai.request.model`, and on success the response model, id and usage; a failed attempt is ERROR with `error.type` (its outcome) and the provider's status. Failover shows as two attempts under one request. The attempt observer wraps the action `FailoverChain` runs, from `RoutingService` (`observed(action, model_for=plan.model_for)`), so `app/resilience/failover.py` is untouched. It makes a span only while the request's span is recording: with tracing off it makes none.
+- The request span carries `inferroute.request_id`.
+
+**Metrics: the provider and the cause of every failure (OBS-05)**
+
+- At abdea11 every chat failure counted as `inferroute_request_total{provider="unknown", status="error"}`, a 402 for a spent budget did not count at all (P4), a quota 429 never moved `inferroute_quota_exceeded_total` (P5: it had no caller), and duration was observed on success only.
+- `inferroute_http_responses_total{route, status_code, cause, provider}` counts every response, failures included, with `inferroute_http_request_duration_seconds{route, cause}` for every outcome. `cause` is one of a fixed list (`error_cause` in `app/observability/access_log.py`): `none`, `invalid_request`, `authentication`, `permission`, `rate_limited` (the gateway's own limiter), `provider_rate_limited`, `quota`, `budget`, `budget_store_unavailable`, `key_store_unavailable`, `no_provider`, `provider_error`, `provider_timeout`, `unusable_reply`, `internal`, `unavailable`, `client_closed`, `other`. A provider's own error code passed on with its 4xx is never a value. `route` is the route's template (`unmatched` for a path no route serves), so made-up paths add one series however many there are (tested with 30).
+- `inferroute_provider_attempts_total{provider, model_family, outcome}` and `inferroute_provider_attempt_duration_seconds{provider, outcome}`, one per call to a provider. `outcome`: `success`, `caller_error`, `rate_limited`, `provider_error`, `unanswered`, `unusable_reply`, `unsupported`, `gateway_error`, `cancelled`. `model_family` is the catalog's name for the model (a dated snapshot as its family), or `other`: a pinned name is the caller's string.
+- `inferroute_quota_exceeded_total{tenant_id}` now counts each quota refusal, the 429 and the 400 `request_exceeds_quota`. The fail-open counter from package 2 (`inferroute_limit_checks_failed_open_total`) is unchanged.
+- `inferroute_request_total` names the provider last tried on a failure, where it said `unknown` (still `unknown` when no provider was tried).
+
+**Langfuse records cost (OBS-06)**
+
+- The backend opened every observation as a Langfuse "span", and on a span the SDK's `update()` drops `model`, `usage_details` and `cost_details` (a probe against the installed langfuse 5.3.0, offline). So README's "Cost/tokens as first-class traces" was false, and the four tests passed only because their fake took any field.
+- A chat request is now a "generation" (`observation_type`, passed from `tracing_middleware`), with its model, usage and the gateway's own cost; other routes stay spans. A request the gateway or a provider failed (5xx, a provider's failure under a stream's 200, or the 429 when every provider is rate-limited) is an ERROR observation, and a caller's 4xx (the gateway's own rate limit included) a WARNING one, each with the error type as its status message. Langfuse records no attempt observations, so without that 429 rule a provider rate-limit outage would never show as an ERROR there (`_langfuse_level`). Tests run the real SDK with an in-memory exporter and read what it stores.
+
+**The outbox counters have tests (OBS-09)**
+
+- `inferroute_usage_rows_{spooled,replayed,dropped,sanitized}_total` were read by no test. The usage-log tests now check that each path moves its counter, and only it: rows kept and replayed, a row Postgres rejects, a row stored made storable, an outbox line that is not a row, and a new case, a row the outbox cannot keep (a full disk) while Postgres is away, which counts as dropped. No code changed for this.
+
+**Names other tools read (OBS-11)**
+
+- The span had every LLM field twice (`input_tokens` and `llm.input_tokens`) and nothing under `gen_ai.*` (P6). It now has each fact once, under the OpenTelemetry names (`app/observability/genai.py`): `gen_ai.operation.name`, `gen_ai.provider.name`, `gen_ai.request.model`, `gen_ai.response.model`, `gen_ai.response.finish_reasons`, `gen_ai.usage.input_tokens` (cached included, as the conventions ask), `gen_ai.usage.output_tokens`, `gen_ai.usage.cache_read.input_tokens`, `gen_ai.usage.cache_creation.input_tokens`, `error.type`; the stable HTTP names `http.request.method`, `url.path`, `url.scheme`, `http.route`, `http.response.status_code`; and `inferroute.*` for what the conventions have no name for (`cost_usd`, left off when unknown, `cost_status`, `cache_hit`, `routing_decision`, `complexity`, `tenant_id`, `request_id`, `error.cause`, `rag.*`). Opted-in message text keeps package 9's `llm.prompt` and `llm.completion`.
+
+**Joining a client's trace (OBS-12, the gateway's side)**
+
+- The gateway already accepted a valid incoming `traceparent` and returned `X-Request-Id` on every response, errors included (`tests/gateway/test_trace_correlation.py`, `test_internal_errors.py`): that part did not reproduce. New tests pin it through this package's surfaces: a caller's trace id is the trace of the request span, of its attempt spans and of its access line, and a 401, a 404 for an unknown path, a 413 and a 502 each carry `X-Request-Id`, the same id as their access line. meshloop's side (send a `traceparent`, keep `X-Request-Id` per step) is in the lead's queue for meshloop.
+
+**What a caller will notice**
+
+- Nothing on the wire: no response, status or header changed.
+- An operator will: stdout is JSON lines (uvicorn's text access line is gone); the exported span's attribute names changed (a trace dashboard on `cost_usd`, `provider`, `input_tokens`, `http.url` or `llm.*` must move to the names above); each provider attempt is a child span; Langfuse shows chat requests as generations with cost; new metrics as above, and `inferroute_request_total` failures name a provider.
+
+**Settings a deployer may add (both optional)**
+
+- `INFERROUTE_LOG_FORMAT`: `json` (default) or `text`.
+- `INFERROUTE_LOG_LEVEL`: `DEBUG`, `INFO` (default), `WARNING` or `ERROR`, for the gateway's own lines.
+- Metrics to alert on: `inferroute_http_responses_total{cause="provider_error"|"provider_timeout"|"unusable_reply"|"internal"}` by `provider`, and `inferroute_provider_attempts_total{outcome!="success"}` by `provider` (alert rules are package 14's).
+
+**Tests changed on purpose**
+
+- `tests/gateway/test_llm_span.py::test_the_exported_span_has_the_cost_and_cache_tokens`: picks the SERVER span (the attempt is a second, CLIENT span) and reads the new names.
+- `tests/gateway/test_trace_content.py`: picks the request span through a helper that also checks the attempt span carries no text; the provider and tokens under the `gen_ai.*` names; `url.scheme` and `url.path` in place of `http.url`.
+- `tests/gateway/test_cors.py::test_cors_wraps_auth_and_the_request_id_wraps_everything`: the access log is outermost, the request id second, CORS third.
+- `tests/gateway/test_key_not_leaked.py`: its fake tracing context takes `observation_type` and has `active()`, and its fake span has `provider` and `request_model`, as `TracingContext` and `LLMTraceSpan` now do.
+- `tests/gateway/test_usage_log.py`: five tests assert the outbox counters (no other assertion changed), and one is new.
+- `tests/conftest.py`: an autouse fixture puts logging back as it was after each test, since the real lifespan now configures it for the process.
+- New: `tests/gateway/test_see_failures.py` (42 tests: logs, spans, metrics, request ids, billed failures' cost, background work outside a request) and seven tests with the real Langfuse SDK in `tests/observability/test_langfuse_backend.py`.
+
+**Defaults taken**
+
+- Default taken 2026-12-25, owner to confirm: logs are JSON lines on stdout by default; `INFERROUTE_LOG_FORMAT=text` switches to text for local development.
+- Default taken 2026-12-25, owner to confirm: metric labels are the provider, the model family and the error cause (plus the route's template and the status code), never a string a tenant chooses. The tenant is on the log line and the span, not on the new metrics.
+- Default taken 2026-12-25, owner to confirm: the gateway accepts an incoming `traceparent` and returns its own `X-Request-Id` on every response, errors included. A caller's own request id is not kept (OBS-12's `client_request_id` is not done).
+- Default taken 2026-12-25, owner to confirm: Prometheus metrics keep the `inferroute_` prefix; the OpenTelemetry `gen_ai.*` names are used on spans, not as metric names.
+- Default taken 2026-12-25, owner to confirm: the model family label is the catalog's name for the model (`family_of`, then the price table or `MODEL_SPECS`), else `other`. That is about 40 values today, one per catalog model, not one per vendor family.
+- Default taken 2026-12-25, owner to confirm: the gateway configures logging in its lifespan, for the whole process (root handler, uvicorn's loggers), and turns uvicorn's access line off. A deployer who wants their own logging config sets it after startup or runs without this lifespan.
+- Default taken 2026-12-25, owner to confirm: the access line is INFO for a response that did not fail on the provider's side, WARNING for a 5xx and for a provider's failure under a 200 stream; a failed attempt is WARNING, `unsupported` INFO. A refusal of the caller (4xx) stays INFO: it is the caller's, and WARNING would drown the provider's failures.
+- Default taken 2026-12-25, owner to confirm: the access line carries the client's address (`client`, as uvicorn's line did), for abuse and auth-failure investigations.
+- Default taken 2026-12-25, owner to confirm: a failed attempt's line carries the first 300 characters of the provider's error message (`ProviderError.message`, already safe to show the caller). It can in principle quote part of a request (a provider naming a bad field's value); the alternative was status and code only, which says less about what went wrong.
+- Default taken 2026-12-25, owner to confirm: the span attribute names change outright (no transition period with both names): no dashboard reads them yet, and both would be the duplication OBS-11 asked to remove.
+- Default taken 2026-12-25, owner to confirm: only `/v1/chat/completions` is a Langfuse generation. Embeddings and RAG calls carry no model or usage on their span yet, so an "embedding" observation would be empty.
+- Default taken 2026-12-25, owner to confirm: no 4xx is an error on the OpenTelemetry request span (status unset, `error.type` and `inferroute.error.cause` kept), as the HTTP conventions say for a SERVER span; only a 5xx or a provider's failure under a stream's 200 is an ERROR there. The 429 when every provider is rate-limited is the exception in Langfuse only: an ERROR observation, because Langfuse has no attempt observations to show the outage, while trace tools have the attempts' ERROR CLIENT spans. Every other 4xx is a WARNING observation. A dashboard of 4xx refusals filters on `error.type`, `inferroute.error.cause` or `http.response.status_code`.
+- Default taken 2026-12-25, owner to confirm: the `IntelligenceAware` routing line is DEBUG and carries no prompt text; per request, the complexity of a non-streamed `auto` call is still on its span (`inferroute.complexity`).
+
+**Left for later**
+
+- 401s and limiter 429s still get no span: `tracing_middleware` runs inside auth and rate limiting. Their access line and metrics cover them.
+- Child spans for the classifier, RAG retrieval, the budget and quota checks and the usage insert (OBS-03's second half).
+- Embedding calls (`/v1/embeddings`, RAG) do not go through the failover chain, so they get no attempt span, line or metric.
+- The `traceparent` sent upstream still names the request span, not the attempt span. Making the attempt the parent needs the headers built per attempt, inside the action.
+- Langfuse `user_id` and `session_id` (the tenant, a `run_id` from metadata) are not set; the tenant is in the metadata.
+- `service.version` on the trace resource is still the hard-coded "0.1.0" (package 12's build version).
+
+**For the lead, when merging**
+
+- Files of other packages touched, each minimally: `app/routing/strategies.py` (the `IntelligenceAware` log line: no prompt text, DEBUG; `message_text` is still used by the heuristic); `app/core/database.py` (`_run_in_background` starts its task with `start_outside_request`, and its import); `app/routing/routing_service.py` (`RoutePlan.model_for`, and `observed(...)` around the two actions handed to `FailoverChain.execute`; package 5's breakers per provider and model should keep that wrapper, and `failover.py` is untouched); `app/gateway/errors.py` (one line in `gateway_error_handler`; package 16 normalizes errors: keep the line, and the access line reads `{"error": {"code"}}` from the body); `app/main.py` (the lifespan's first line, `metrics_middleware` removed, `AccessLogMiddleware` added outermost; packages 5, 7 and 12 edit this file: a new middleware of theirs goes inside the access log); `app/gateway/middleware.py` (`tracing_middleware`, `CHAT_PATH`, `metrics_middleware` deleted); `app/core/config.py` (two settings); `tests/conftest.py`, `tests/gateway/test_cors.py`, `tests/gateway/test_key_not_leaked.py`.
+- Package 12 (entrypoint): logging is set in the lifespan, so it works under `server.py`, the `uvicorn` command line or a process manager; `--no-access-log` is not needed. Keep one worker per process (OBS-10) or the new counters jump like the old ones.
+- A new gateway error code gets its cause from its status unless it is added to `_CAUSE_BY_CODE` in `app/observability/access_log.py`.
+- No package added, so no `make lock`. Copy the two settings into `.env.example`.
+
 ## What an existing caller will notice (changed on purpose)
 
 1. A call without an `ir_` key gets a 401. For local use, `INFERROUTE_AUTH_MODE=open`.

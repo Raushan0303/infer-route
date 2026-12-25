@@ -3,6 +3,7 @@ import pytest
 from opentelemetry import trace as otel_trace
 from opentelemetry.sdk.trace.export import SimpleSpanProcessor
 from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
+from opentelemetry.trace import SpanKind
 
 from app.gateway.models import InferRouteUsage
 from app.observability.tracing import TracingContext
@@ -54,13 +55,15 @@ async def test_an_unpriced_model_s_span_has_an_unknown_cost_not_zero(harness, en
 async def test_the_exported_span_has_the_cost_and_cache_tokens(harness, ended_spans, exported):
     harness.sonnet(reply(usage=USAGE))
     r = await harness.chat()
-    # One span per request, the gateway's, in the trace X-Trace-Id names (FastAPI's
-    # own spans would be a second server span, in a trace of their own).
-    [span] = exported.get_finished_spans()
+    # One server span per request, the gateway's, in the trace X-Trace-Id names (FastAPI's
+    # own spans would be a second server span, in a trace of their own). Changed on
+    # purpose: each provider attempt is now a CLIENT span under it (OBS-03).
+    [span] = [s for s in exported.get_finished_spans() if s.kind == SpanKind.SERVER]
     assert f"{span.context.trace_id:032x}" == r.headers["x-trace-id"]
     assert f"{span.context.span_id:016x}" == r.headers["x-span-id"]
     attributes = span.attributes
-    assert attributes["cost_usd"] == pytest.approx(r.json()["cost_usd"])
-    assert (attributes["input_tokens"], attributes["cache_read_tokens"], attributes["cache_write_tokens"]) == \
-        (1000, 400, 100)
-    assert attributes["cost_status"] == "priced"
+    # Renamed on purpose (OBS-11): the GenAI conventions' names, and inferroute.* for the cost.
+    assert attributes["inferroute.cost_usd"] == pytest.approx(r.json()["cost_usd"])
+    assert (attributes["gen_ai.usage.input_tokens"], attributes["gen_ai.usage.cache_read.input_tokens"],
+            attributes["gen_ai.usage.cache_creation.input_tokens"]) == (1000, 400, 100)
+    assert attributes["inferroute.cost_status"] == "priced"

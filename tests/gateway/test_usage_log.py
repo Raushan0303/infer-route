@@ -6,6 +6,7 @@ from contextlib import asynccontextmanager
 
 import asyncpg
 import pytest
+from prometheus_client import REGISTRY
 
 from app.core.database import DatabaseUnavailable
 from app.gateway import routes
@@ -77,6 +78,29 @@ def outbox(monkeypatch, tmp_path):
     return box
 
 
+_ROW_COUNTERS = ("spooled", "replayed", "dropped", "sanitized")
+
+
+class RowCounters:
+    """How far each usage-row counter (inferroute_usage_rows_<what>_total) moved since it was made (OBS-09).
+
+    usage_rows_dropped_total is the one signal that billing rows were lost,
+    so each path that moves a counter is checked to move it, and only it.
+    """
+
+    def __init__(self):
+        self._start = self._read()
+
+    @staticmethod
+    def _read() -> dict[str, float]:
+        return {what: REGISTRY.get_sample_value(f"inferroute_usage_rows_{what}_total") or 0.0
+                for what in _ROW_COUNTERS}
+
+    def moved(self) -> dict[str, float]:
+        now = self._read()
+        return {what: now[what] - self._start[what] for what in _ROW_COUNTERS if now[what] != self._start[what]}
+
+
 @pytest.mark.asyncio
 async def test_a_down_database_never_fails_the_request(monkeypatch, caplog, outbox):
     caplog.set_level(logging.DEBUG, logger="inferroute")
@@ -91,6 +115,7 @@ async def test_a_down_database_never_fails_the_request(monkeypatch, caplog, outb
 
 @pytest.mark.asyncio
 async def test_rows_made_while_postgres_is_away_are_kept_and_written_when_it_is_back(monkeypatch, outbox):
+    counters = RowCounters()
     monkeypatch.setattr(routes, "db", RecordingDB(fail=DatabaseUnavailable("backing off")))
     await routes._log_usage("t_1", "anthropic", "claude-sonnet-5-5", 100, 10, cost_usd=0.0003, request_id="req_a")
     await routes._log_usage("t_1", "anthropic", "claude-sonnet-5-5", 200, 20, cost_usd=0.0006, request_id="req_b")
@@ -105,6 +130,7 @@ async def test_rows_made_while_postgres_is_away_are_kept_and_written_when_it_is_
     kept_at = back.executed[1][1][-1]
     assert kept_at is not None and kept_at.tzinfo is not None  # the time the row was made, not the replay's
     assert not outbox.pending()
+    assert counters.moved() == {"spooled": 2, "replayed": 2}
 
 
 @pytest.mark.asyncio
@@ -135,9 +161,11 @@ async def test_appends_from_another_worker_during_a_replay_are_not_lost(monkeypa
 
 @pytest.mark.asyncio
 async def test_a_row_postgres_rejects_is_dropped_loudly_not_kept_to_fail_again(monkeypatch, caplog, outbox):
+    counters = RowCounters()
     monkeypatch.setattr(routes, "db", RecordingDB(fail=asyncpg.DataError("numeric field overflow")))
     await routes._log_usage("t_1", "p", "m", 1, 1, request_id="req_bad")
     assert not outbox.pending()
+    assert counters.moved() == {"dropped": 1}
     errors = [r for r in caplog.records if r.levelno == logging.ERROR]
     assert len(errors) == 1 and "req_bad" in errors[0].getMessage()
 
@@ -154,7 +182,9 @@ async def test_a_billed_row_postgres_refuses_goes_in_once_more_made_storable(mon
     # A provider's own name for the model that answered can be longer than the column.
     db = RecordingDB(refuse=_refuse_over_wide_models)
     monkeypatch.setattr(routes, "db", db)
+    counters = RowCounters()
     await routes._log_usage("t_1", "vllm", "m" * 200, 1000, 200, cost_usd=0.004, request_id="req_long")
+    assert counters.moved() == {"sanitized": 1}
     [(_, args)] = db.executed
     assert args[2] == "m" * 128 and args[18] is True  # model cut to its column, sanitized
     assert (args[3], args[4], args[6]) == (1000, 200, 0.004)  # tokens and cost as billed
@@ -204,6 +234,22 @@ async def test_rows_an_earlier_build_kept_are_written_when_replayed(monkeypatch,
 async def test_a_line_that_is_not_a_row_is_dropped_as_such_not_blamed_on_postgres(monkeypatch, caplog, outbox):
     outbox.append({"something": "else", "created_at": "2026-12-24T09:30:00+00:00"})
     monkeypatch.setattr(routes, "db", RecordingDB())
+    counters = RowCounters()
     assert await routes.replay_usage_outbox() == 0
+    assert counters.moved() == {"dropped": 1}
     (error,) = [r.getMessage() for r in caplog.records if r.levelno == logging.ERROR]
     assert "not a usage row" in error and "Postgres" not in error and '"something": "else"' in error
+
+
+@pytest.mark.asyncio
+async def test_a_row_the_outbox_cannot_keep_while_postgres_is_away_counts_as_dropped(monkeypatch, caplog, outbox):
+    def full_disk(kept):
+        raise OSError(28, "No space left on device")
+
+    monkeypatch.setattr(outbox, "append", full_disk)
+    monkeypatch.setattr(routes, "db", RecordingDB(fail=DatabaseUnavailable("down")))
+    counters = RowCounters()
+    await routes._log_usage("t_1", "p", "m", 1, 1, request_id="req_lost")
+    assert counters.moved() == {"dropped": 1}  # lost, not kept: spooled stays where it was
+    (error,) = [r.getMessage() for r in caplog.records if r.levelno == logging.ERROR]
+    assert "req_lost" in error and "LOST" in error

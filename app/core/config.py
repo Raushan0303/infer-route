@@ -236,6 +236,12 @@ class Settings(BaseSettings):
     mcp_circuit_breaker_threshold: int = 3
     mcp_circuit_breaker_cooldown: int = 10
 
+    # Log lines (app/observability/logs.py): JSON lines on stdout by default,
+    # each with its request's ids; "text" reads better on a laptop. The level
+    # is the gateway's own lines'; libraries say only what went wrong.
+    log_format: Literal["json", "text"] = "json"
+    log_level: Literal["DEBUG", "INFO", "WARNING", "ERROR"] = "INFO"
+
     tracing_enabled: bool = True
     tracing_service: str = "langfuse"
     otlp_exporter_endpoint: str = "http://localhost:4318/v1/traces"  # empty = no OTLP export
