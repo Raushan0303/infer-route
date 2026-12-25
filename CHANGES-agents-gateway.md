@@ -293,6 +293,65 @@ Each finding was reproduced first with its probe. Each fix has a regression test
 - `tests/adapters/test_kept_connections.py`: the module docstring says which closes are sent again. Nothing it checked before was loosened.
 - `RAGEmbeddingService` takes an optional httpx `transport`, so a test can run the real service on a `MockTransport`.
 
+## Package 9 (SAFE-TELEMETRY): what changed and why
+
+Each item was reproduced first, with a test or a probe that failed on the code before this package, and each fix was taken out again to watch its tests fail, then put back byte for byte.
+
+**Prompt and answer text stay out of traces unless a tenant opts in (OBS-01, SEC-G6)**
+
+- Every chat put the first 2,000 characters of its prompt and of its answer on the trace: on the exported OpenTelemetry span as `llm.prompt` and `llm.completion`, and in Langfuse as the observation's input and output. Tracing is on by default, and every tenant's traces land in one store with its own access rules and retention, so a tenant's customer data (a lead's email address, a quote) went there too. The OpenTelemetry GenAI conventions make message content opt-in for this reason.
+- Now the text is recorded only for a tenant named in `INFERROUTE_TRACE_CONTENT_TENANTS` (registry tenant names, comma-separated; `*` for every caller, open mode included). Everything else on the span (tokens, cost, provider, model, routing decision) is unchanged. The check sits where the text is gathered (`_record_llm_trace`), so neither the OpenTelemetry span nor the Langfuse backend ever receives it.
+- The request span's `http.url` no longer carries the query string: it is the caller's text too.
+
+**Names a caller chooses are no longer metric labels (SEC-G3, OBS-04, PERF-12)**
+
+- A probe on the code before this package: 1,000 chats with random RAG namespaces added 20,000 Prometheus samples, and 1,000 calls to random MCP tool names added 2,000, each kept until restart and written into every scrape. A 1 MB namespace was accepted.
+- `inferroute_rag_query_total`, `inferroute_rag_augmented_total` and `inferroute_rag_context_tokens` lose their `namespace` label. The first two keep `tenant_id`, which the operator controls.
+- `inferroute_mcp_tool_invoke_total` labels only tools someone registered. A call to a tool with no registered replica is a 404 `tool_not_found` (`param: "tool_name"`), counted under `tool_name="unknown", status="not_found"`. Before, it was a 502, which meshloop retries, under a series of its own.
+- A RAG namespace is 1-64 characters of `A-Z`, `a-z`, `0-9`, `.`, `_`, `:` or `-`, starting with a letter or digit, on chat and on `/v1/rag/query` and `/v1/rag/upsert`. Anything else is a 400 `invalid_value` with `param: "namespace"`, before any embedding is paid for. An empty `namespace` on chat still means no retrieval.
+- `/metrics` is rendered in FastAPI's thread pool (a plain `def` endpoint). Rendering a large registry takes a second or more, and inside the event loop every tenant's requests waited for it on each scrape.
+
+**The feedback list and the in-memory RAG store are bounded (SEC-G3)**
+
+- Feedback was kept in a Python list that never shrank, with comments of any size. Now this process keeps the newest `INFERROUTE_FEEDBACK_MEMORY_MAX_ENTRIES` (1,000) entries, which only the stats read while Postgres is away; Postgres still keeps every entry. A comment over `INFERROUTE_FEEDBACK_MAX_COMMENT_CHARS` (2,000) characters, a comment that is not a string, or a `trace_id` that is not a string of at most 64 characters (the column's width) is a 400 `invalid_value`.
+- Every RAG upsert was also kept in memory, where keyword search reads it, without limit. Now each tenant may hold at most `INFERROUTE_RAG_MEMORY_MAX_DOCUMENTS_PER_TENANT` (2,000) documents and about `INFERROUTE_RAG_MEMORY_MAX_BYTES_PER_TENANT` (64 MiB) in one process's memory. Past either, the tenant's oldest documents leave memory, counted in the new `inferroute_rag_documents_forgotten_total{tenant_id}` and logged at WARNING. The caps are per tenant, so one tenant's upserts never push out another's documents.
+- The byte cap counts every object a remembered document holds, sized one by one with `sys.getsizeof`: its id, its text, each token of its keyword-index entry, its embedding and its metadata, plus a measured 640 bytes for the entries that hold them. A first version estimated 10 times the text plus 32 bytes per embedding number. It left out the id and the metadata, so 40 documents of 5-byte text with 1 MiB of metadata each held 10 times a 4 MiB cap, and it came out 3 times low for text of many short distinct words, each its own string in the token list. Measured with tracemalloc, what the store now counts is within 2% of what it holds, for each of those shapes and for embeddings.
+- `/v1/rag/upsert` bounds what each document brings besides its text, which was already at most `INFERROUTE_EMBEDDING_MAX_INPUT_BYTES`: an `id` must be a string of 1-128 characters (the width of `rag_documents.id`; a longer one failed the whole batch's write to Postgres, leaving it in memory only), and `metadata`, when given and not null, an object of at most 40 KiB as compact JSON, nested at most 32 levels deep. Anything else is a 400 `invalid_value` naming the document (`param: "documents[1].id"`, `"documents[1].metadata"`), before any embedding is paid for.
+- The metadata's size is counted by walking it with a loop, not with `json.dumps(...).encode()`. That first version answered a 500 (which clients retry) for two kinds of valid JSON: a lone surrogate escape such as `"\ud800"` in a key or a value, which the strict UTF-8 encode refused, and metadata nested some 70,000 levels deep, which `json.loads` parses but `json.dumps` cannot write back before its `RecursionError`. Both are now taken or refused like any other metadata; a lone surrogate counts as 3 bytes. The depth cap also keeps the store's own `json.dumps` of the metadata, and the JSON of later query replies, within the stack.
+- The RAG and embeddings routes (`_json_body`) answer a 400 `invalid_json` for any body Python cannot parse. A body nested past the parser's stack (`RecursionError`), or holding an integer past Python's 4,300-digit limit (a plain `ValueError`, not a `JSONDecodeError`), was a 500.
+
+**What a caller will notice**
+
+- Traces carry no prompt or answer text unless the tenant is named in `INFERROUTE_TRACE_CONTENT_TENANTS`.
+- A RAG `namespace` outside the shape above is a 400 `invalid_value` on chat and on `/v1/rag/*`. A namespace already stored in Postgres under another shape can no longer be named.
+- A call to an MCP tool that nobody registered is a 404 `tool_not_found`, not a 502. A registered tool whose replicas are all down is still a 502.
+- `POST /v1/feedback` refuses a comment over 2,000 characters and a `trace_id` over 64 with a 400.
+- `/v1/rag/upsert` refuses with a 400 a document whose `id` is not a string of 1-128 characters, or whose `metadata` is not an object (or null) of at most 40 KiB as compact JSON, nested at most 32 levels deep.
+- The RAG metrics have no `namespace` label. A dashboard that grouped by it must drop it.
+- Keyword search on one instance finds only the newest documents per tenant within the caps. Dense search and reads by id go to Postgres first, as before. A document stored while Postgres was away (`persisted: false`) and then pushed out of memory is gone.
+
+**Settings a deployer may add (all optional; the defaults are safe)**
+
+- `INFERROUTE_TRACE_CONTENT_TENANTS` (empty: no tenant's text on traces).
+- `INFERROUTE_FEEDBACK_MEMORY_MAX_ENTRIES` (`1000`) and `INFERROUTE_FEEDBACK_MAX_COMMENT_CHARS` (`2000`).
+- `INFERROUTE_RAG_MEMORY_MAX_DOCUMENTS_PER_TENANT` (`2000`) and `INFERROUTE_RAG_MEMORY_MAX_BYTES_PER_TENANT` (`67108864`, 64 MiB).
+
+**Defaults taken**
+
+- Default taken 2026-12-25, owner to confirm: prompt and answer text reach traces only for tenants named in `INFERROUTE_TRACE_CONTENT_TENANTS`, empty by default. It is a deployer setting, not a field in the tenant's plan: no key-store schema change, and the deployer, who runs the trace store, is the one who agrees to hold the text. There is no per-request header yet.
+- Default taken 2026-12-25, owner to confirm: a namespace is 1-64 characters of letters (either case), digits, `.`, `_`, `:` and `-`. The security map suggested lower case only; upper case is kept so that existing mixed-case namespaces keep working.
+- Default taken 2026-12-25, owner to confirm: feedback keeps 1,000 entries in memory, and a comment is at most 2,000 characters (the security map suggested 2 KB). Postgres is the record, so the memory copy only needs to serve stats while Postgres is away.
+- Default taken 2026-12-25, owner to confirm: the in-memory RAG store keeps at most 2,000 documents and about 64 MiB per tenant, and drops the oldest past either cap (it does not refuse the upsert). A refusal would come after the paid embedding, and would fail upserts that Postgres had taken. With 1536-number embeddings the byte cap is reached first: at about 1,200 documents of 500 bytes of text, 750 of 4 KB, and 190 of 32 KiB.
+- Default taken 2026-12-25, owner to confirm: a RAG document's `id` is at most 128 characters (the column's width) and its `metadata` at most 40 KiB as compact JSON (Pinecone's limit on a record's metadata, so metadata that fits there fits here). Metadata may hold any JSON, as before; check_metadata's string-pairs rule for chat is not applied, since RAG metadata commonly holds page numbers and tag lists.
+- Default taken 2026-12-25, owner to confirm: RAG metadata nests at most 32 levels of objects and arrays. Metadata is a few flat fields; 32 leaves room for any real document while staying far inside what `json.dumps` can write.
+- Default taken 2026-12-25, owner to confirm: a call to an MCP tool with no registered replica is a 404 `tool_not_found`, not a 502. It is the caller's mistake, and meshloop retries a 502. A registered tool whose replicas are all down stays a 502. The registry lives in each process's memory, so after a restart, or on another instance, a tool is a 404 until an admin registers it there again.
+
+**Tests changed on purpose**
+
+- `tests/mcp/test_gateway.py`: `test_invoke_no_replicas` becomes `test_invoke_an_unregistered_tool_is_not_found` (`MCPToolNotFound`, not `RuntimeError`), and a new `test_invoke_no_healthy_replicas` keeps the `RuntimeError` for a registered tool whose replicas are all down.
+- `tests/rag/test_store_memory_cap.py`: `test_the_byte_cap_counts_text_and_embeddings_across_namespaces` sizes its cap from what one document counts instead of the first version's 10x-text formula.
+- New: `tests/gateway/test_trace_content.py`, `tests/observability/test_metric_cardinality.py` (1,000 random names add no series), `tests/gateway/test_caller_chosen_names.py`, `tests/gateway/test_feedback_bounds.py`, `tests/rag/test_store_memory_cap.py`, `tests/gateway/test_metrics_off_the_loop.py`.
+
 ## What an existing caller will notice (changed on purpose)
 
 1. A call without an `ir_` key gets a 401. For local use, `INFERROUTE_AUTH_MODE=open`.

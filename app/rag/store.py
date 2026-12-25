@@ -1,9 +1,12 @@
 import logging
 import json
+import sys
+from collections import OrderedDict
 from dataclasses import dataclass, field
 
 from app.core.config import settings
 from app.core.database import Database, db
+from app.observability.metrics import rag_documents_forgotten_total
 
 logger = logging.getLogger("inferroute")
 
@@ -94,19 +97,77 @@ def _in_id_order(documents: list[Document]) -> list[Document]:
     return [last_by_id[doc_id] for doc_id in sorted(last_by_id)]
 
 
+# Measured with tracemalloc: what a remembered document holds besides the
+# objects _memory_cost sizes one by one (its Document, its keyword-index
+# entry dict, and its slots in the namespace maps and the eviction order)
+# came to about 550 bytes; rounded up.
+_MEMORY_BYTES_PER_DOCUMENT = 640
+
+
+def _memory_cost(doc: Document, keyword_entry: dict) -> int:
+    """The bytes of this process's memory `doc` and its keyword-index entry hold, sized object by object.
+
+    Everything a caller chooses the size of is counted: the id, the text,
+    each token's own string, the embedding and the metadata. An estimate
+    from the text's length alone left out the id and the metadata (40
+    documents of 5-byte text with 1 MiB of metadata each held 10x the cap),
+    and came out 3x low for text of many short distinct words, each its own
+    string in the token list.
+    """
+    tokens = keyword_entry["token_list"]
+    return (_MEMORY_BYTES_PER_DOCUMENT
+            + sys.getsizeof(doc.id) + sys.getsizeof(doc.content)
+            + sys.getsizeof(tokens) + sum(map(sys.getsizeof, tokens)) + sys.getsizeof(keyword_entry["tokens"])
+            + sys.getsizeof(doc.embedding) + sum(map(sys.getsizeof, doc.embedding))
+            + _parsed_json_size(doc.metadata))
+
+
+def _parsed_json_size(value: object) -> int:
+    """The bytes a parsed JSON value holds: its containers and everything in them.
+
+    A loop, not recursion, so deeply nested metadata cannot hit the
+    recursion limit; each object is counted once.
+    """
+    total, seen, pending = 0, set(), [value]
+    while pending:
+        item = pending.pop()
+        if id(item) in seen:
+            continue
+        seen.add(id(item))
+        total += sys.getsizeof(item)
+        if isinstance(item, dict):
+            pending.extend(item.keys())
+            pending.extend(item.values())
+        elif isinstance(item, (list, tuple)):
+            pending.extend(item)
+    return total
+
+
 class VectorStore:
     """A tenant's documents, by namespace and id: the same key in memory and in Postgres.
 
     Document ids are the client's own, so two tenants (or two namespaces)
     may each hold a "faq-1"; neither may read or replace the other's
     (app/core/database.py RAG_KEY_COLUMNS).
+
+    Memory holds at most `max_documents` documents and about `max_bytes` per
+    tenant; past either, the tenant's oldest leave memory (Postgres keeps
+    them). Uncapped, one tenant's upserts grew the process until it was
+    killed, taking every tenant down with it. Per tenant, so no tenant's
+    upserts push another's documents out.
     """
 
-    def __init__(self, database: Database | None = None):
+    def __init__(self, database: Database | None = None, *, max_documents: int | None = None,
+                 max_bytes: int | None = None):
         # "tenant:namespace" -> document id -> the document, and its BM25 entry.
         self._store: dict[str, dict[str, Document]] = {}
         self._bm25_index: dict[str, dict[str, dict]] = {}
         self._db = database or db
+        # Per tenant, oldest first: ("tenant:namespace", document id) -> its memory cost.
+        self._remembered: dict[str, OrderedDict[tuple[str, str], int]] = {}
+        self._remembered_bytes: dict[str, int] = {}
+        self._max_documents = max_documents or settings.rag_memory_max_documents_per_tenant
+        self._max_bytes = max_bytes or settings.rag_memory_max_bytes_per_tenant
 
     def _ns_key(self, tenant_id: str, namespace: str) -> str:
         return f"{tenant_id}:{namespace}"
@@ -155,12 +216,41 @@ class VectorStore:
             # Replaces the entry of an earlier upsert of this id: its old text
             # must not keep matching queries.
             tokens = doc.content.lower().split()
-            bm25_index[doc.id] = {
+            keyword_entry = bm25_index[doc.id] = {
                 "id": doc.id,
                 "tokens": set(tokens),
                 "token_list": tokens,
                 "content": doc.content,
             }
+            self._count_in(tenant_id, ns_key, doc.id, _memory_cost(doc, keyword_entry))
+        self._forget_oldest_past_caps(tenant_id)
+
+    def _count_in(self, tenant_id: str, ns_key: str, doc_id: str, cost: int) -> None:
+        """Record the document as the tenant's newest remembered one (an upsert of its id replaces the old count)."""
+        order = self._remembered.setdefault(tenant_id, OrderedDict())
+        replaced = order.pop((ns_key, doc_id), 0)
+        order[(ns_key, doc_id)] = cost
+        self._remembered_bytes[tenant_id] = self._remembered_bytes.get(tenant_id, 0) - replaced + cost
+
+    def _forget_oldest_past_caps(self, tenant_id: str) -> None:
+        order = self._remembered.get(tenant_id)
+        forgotten = 0
+        while order and (len(order) > self._max_documents or self._remembered_bytes[tenant_id] > self._max_bytes):
+            (ns_key, doc_id), cost = order.popitem(last=False)
+            self._remembered_bytes[tenant_id] -= cost
+            self._forget(ns_key, doc_id)
+            forgotten += 1
+        if forgotten:
+            rag_documents_forgotten_total.labels(tenant_id=tenant_id).inc(forgotten)
+            logger.warning("RAG memory cap: %d of tenant %s's oldest documents left this process's memory "
+                           "(Postgres keeps those it has)", forgotten, tenant_id)
+
+    def _forget(self, ns_key: str, doc_id: str) -> None:
+        for documents in (self._store, self._bm25_index):
+            namespace = documents.get(ns_key, {})
+            namespace.pop(doc_id, None)
+            if not namespace:
+                documents.pop(ns_key, None)
 
     async def query_dense(
         self,

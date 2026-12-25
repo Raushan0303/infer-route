@@ -32,6 +32,7 @@ from app.gateway.models import (
     InferRouteUsage,
     TextPart,
     UnsupportedValue,
+    check_namespace,
     message_text,
 )
 from app.gateway.openai_format import chat_completion, routing_block
@@ -86,13 +87,9 @@ def _record_llm_trace(request: Request, response, provider: str, cache_hit: bool
     if tracing_ctx is None or span is None:
         return
 
-    internal_request = getattr(request.state, "internal_request", None)
-    prompt_text = " ".join(message_text(m) for m in internal_request.messages) if internal_request else ""
     usage = usage or getattr(response, "usage", None) or InferRouteUsage(input_tokens=0, output_tokens=0)
 
     attributes = dict(
-        prompt=prompt_text[:2000],
-        completion=(getattr(response, "content", None) or "")[:2000],
         model=getattr(response, "model", "") or "",
         provider=provider,
         input_tokens=usage.input_tokens,
@@ -113,7 +110,24 @@ def _record_llm_trace(request: Request, response, provider: str, cache_hit: bool
         attributes["rag_retrieved"] = rag_metadata.get("retrieved", 0)
         attributes["rag_context_tokens"] = rag_metadata.get("context_tokens", 0)
 
+    if _traces_content(current_principal(request)):
+        internal_request = getattr(request.state, "internal_request", None)
+        prompt_text = " ".join(message_text(m) for m in internal_request.messages) if internal_request else ""
+        attributes["prompt"] = prompt_text[:2000]
+        attributes["completion"] = (getattr(response, "content", None) or "")[:2000]
+
     tracing_ctx.set_llm_attributes(span, **attributes)
+
+
+def _traces_content(principal: Principal) -> bool:
+    """True when this caller's tenant opted in to prompt and answer text on its traces.
+
+    Off unless the deployer names the tenant (or "*") in
+    trace_content_tenants: message text holds the tenant's customers' data,
+    and the trace store is shared by every tenant.
+    """
+    opted_in = {name.strip() for name in settings.trace_content_tenants.split(",") if name.strip()}
+    return "*" in opted_in or (principal.tenant is not None and principal.tenant in opted_in)
 
 
 def _build_trace_headers(request: Request) -> dict | None:
@@ -497,8 +511,8 @@ def _build_rag_transform(rag_service, tenant_id: str, namespace: str, top_k: int
         rag_metadata["context_tokens"] = context_tokens
 
         # Track metrics
-        rag_augmented_total.labels(tenant_id=tenant_id, namespace=namespace).inc()
-        rag_context_tokens.labels(namespace=namespace).observe(context_tokens)
+        rag_augmented_total.labels(tenant_id=tenant_id).inc()
+        rag_context_tokens.observe(context_tokens)
 
         # A copy, not a mutation: the original keys the cache. Every other
         # message and field (tool turns, tools, sampling) is kept as it was.
@@ -970,6 +984,7 @@ async def submit_feedback(request: Request):
 
     if not trace_id or thumbs not in ("up", "down"):
         raise HTTPException(status_code=400, detail="trace_id and thumbs (up/down) required")
+    _check_feedback_text(trace_id, comment)
 
     feedback_store = getattr(request.app.state, "feedback_store", None)
     if feedback_store is None:
@@ -977,6 +992,21 @@ async def submit_feedback(request: Request):
 
     await feedback_store.record(trace_id=trace_id, thumbs=thumbs, comment=comment)
     return {"status": "recorded", "trace_id": trace_id, "thumbs": thumbs}
+
+
+# feedback.trace_id is VARCHAR(64); a trace id is 32 hex characters.
+_MAX_FEEDBACK_TRACE_ID_CHARS = 64
+
+
+def _check_feedback_text(trace_id, comment) -> None:
+    """A 400 for a trace id or comment that is not a short string: each entry is kept in memory too."""
+    if not isinstance(trace_id, str) or len(trace_id) > _MAX_FEEDBACK_TRACE_ID_CHARS:
+        raise GatewayError(400, f"trace_id must be a string of at most {_MAX_FEEDBACK_TRACE_ID_CHARS} characters",
+                           code="invalid_value", param="trace_id")
+    limit = settings.feedback_max_comment_chars
+    if comment is not None and (not isinstance(comment, str) or len(comment) > limit):
+        raise GatewayError(400, f"comment must be a string of at most {limit} characters",
+                           code="invalid_value", param="comment")
 
 
 @router.get("/v1/feedback/stats")
@@ -1050,6 +1080,68 @@ def _embedding_inputs(value, param: str) -> list[str]:
         raise GatewayError(400, f"{where} is longer than {settings.embedding_max_input_bytes} bytes",
                            code="invalid_value", param=where)
     return texts
+
+
+# rag_documents.id is VARCHAR(128): a longer id failed the whole batch's write.
+_MAX_RAG_DOCUMENT_ID_CHARS = 128
+# Pinecone's limit on a record's metadata, so metadata that fits there fits here.
+_MAX_RAG_DOCUMENT_METADATA_BYTES = 40 * 1024
+# Levels of objects and arrays a document's metadata may nest. json.loads takes
+# far deeper nesting than json.dumps (here, in the store, in a query's reply)
+# can write back before its RecursionError; metadata is a few flat fields.
+_MAX_RAG_DOCUMENT_METADATA_DEPTH = 32
+
+
+def _compact_json_bytes(value: object, *, max_depth: int) -> int | None:
+    """The UTF-8 bytes of `value` (parsed JSON) as compact JSON, or None if it nests deeper than `max_depth`.
+
+    Counted by walking the value with a loop instead of json.dumps(): dumps
+    recurses, so metadata nested some 70,000 deep raised RecursionError (a
+    500), and encoding its output strictly raised UnicodeEncodeError on a
+    lone surrogate such as "\\ud800", which is valid JSON (another 500). A
+    lone surrogate is counted as the 3 bytes "surrogatepass" gives it.
+    """
+    total, pending = 0, [(value, 1)]
+    while pending:
+        item, depth = pending.pop()
+        if isinstance(item, (dict, list)):
+            if depth > max_depth:
+                return None
+            total += 2 + max(len(item) - 1, 0)  # the brackets and the commas
+            if isinstance(item, dict):
+                total += len(item)  # the colons
+                pending.extend((key, depth) for key in item)
+                pending.extend((member, depth + 1) for member in item.values())
+            else:
+                pending.extend((member, depth + 1) for member in item)
+        elif isinstance(item, str):
+            total += len(json.dumps(item, ensure_ascii=False).encode("utf-8", "surrogatepass"))
+        else:  # a number, true, false or null
+            total += len(json.dumps(item))
+    return total
+
+
+def _check_rag_document_fields(documents: list[dict]) -> None:
+    """A 400 for a document whose id or metadata is not a bounded value.
+
+    Each document's id and metadata stay in this process's memory beside
+    its text (app/rag/store.py), so neither may be as big as the request.
+    """
+    for i, document in enumerate(documents):
+        doc_id = document["id"]
+        if not isinstance(doc_id, str) or not doc_id or len(doc_id) > _MAX_RAG_DOCUMENT_ID_CHARS:
+            raise GatewayError(400, f"documents[{i}].id must be a string of 1-{_MAX_RAG_DOCUMENT_ID_CHARS} "
+                                    "characters", code="invalid_value", param=f"documents[{i}].id")
+        metadata = document.get("metadata")
+        if metadata is None:
+            continue
+        size = (_compact_json_bytes(metadata, max_depth=_MAX_RAG_DOCUMENT_METADATA_DEPTH)
+                if isinstance(metadata, dict) else None)
+        if size is None or size > _MAX_RAG_DOCUMENT_METADATA_BYTES:
+            raise GatewayError(400, f"documents[{i}].metadata must be an object of at most "
+                                    f"{_MAX_RAG_DOCUMENT_METADATA_BYTES} bytes as compact JSON, nested at "
+                                    f"most {_MAX_RAG_DOCUMENT_METADATA_DEPTH} levels deep",
+                               code="invalid_value", param=f"documents[{i}].metadata")
 
 
 async def _metered_embedding(request: Request, principal: Principal, model: str, texts: list[str], *,
@@ -1138,7 +1230,10 @@ async def _metered_rag_query(request: Request, principal: Principal, rag_service
 async def _json_body(request: Request) -> dict:
     try:
         body = await request.json()
-    except (json.JSONDecodeError, UnicodeDecodeError):
+    # ValueError covers JSONDecodeError, UnicodeDecodeError and an integer
+    # past Python's 4,300-digit limit; RecursionError, nesting deeper than
+    # the parser's stack. Each is the caller's body, so a 400, not a 500.
+    except (ValueError, RecursionError):
         raise GatewayError(400, "The request body is not valid JSON", code="invalid_json") from None
     if not isinstance(body, dict):
         raise GatewayError(400, "The request body must be a JSON object", code="invalid_json")
@@ -1160,12 +1255,20 @@ async def create_embeddings(request: Request):
     return {"data": [{"embedding": e, "index": i} for i, e in enumerate(embeddings)], "model": rag_embedding.model}
 
 
+def _body_namespace(body: dict) -> str:
+    """The request's RAG namespace ("default" when it names none), or a 400."""
+    try:
+        return check_namespace(body.get("namespace", "default"))
+    except UnsupportedValue as e:
+        raise GatewayError(400, str(e), code=e.code, param=e.param) from None
+
+
 @router.post("/v1/rag/query")
 async def rag_query(request: Request):
     principal = require_tenant(request)
     body = await _json_body(request)
     tenant_id = principal.tenant_id
-    namespace = body.get("namespace", "default")
+    namespace = _body_namespace(body)
     query = body.get("query")
     top_k = body.get("top_k")
 
@@ -1186,7 +1289,7 @@ async def rag_upsert(request: Request):
     principal = require_tenant(request)
     body = await _json_body(request)
     tenant_id = principal.tenant_id
-    namespace = body.get("namespace", "default")
+    namespace = _body_namespace(body)
     documents = body.get("documents", [])
 
     if not documents:
@@ -1194,6 +1297,7 @@ async def rag_upsert(request: Request):
     if not isinstance(documents, list) or not all(isinstance(d, dict) and "id" in d for d in documents):
         raise GatewayError(400, "documents must be a list of objects with an id and a content",
                            code="invalid_value", param="documents")
+    _check_rag_document_fields(documents)
     texts = _embedding_inputs([d.get("content") for d in documents], "documents.content")
 
     rag_service = getattr(request.app.state, "rag_service", None)
@@ -1232,10 +1336,15 @@ async def mcp_invoke(tool_name: str, request: Request):
     if mcp_gateway is None:
         raise HTTPException(status_code=503, detail="MCP gateway not available")
 
-    from app.mcp.gateway import MCPToolError
+    from app.mcp.gateway import MCPToolError, MCPToolNotFound
     try:
         result = await mcp_gateway.invoke(tool_name, payload)
         return {"status": "ok", "tool": tool_name, "result": result}
+    except MCPToolNotFound:
+        # A 404, not the 502 of an outage: a client retries a 502, and this
+        # name will never be served until an operator registers it.
+        raise GatewayError(404, "No MCP tool of this name is registered", code="tool_not_found",
+                           param="tool_name") from None
     except MCPToolError as e:
         raise HTTPException(status_code=422, detail=f"Tool error: {e}")
     except RuntimeError as e:

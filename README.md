@@ -16,7 +16,7 @@
 
 1. **InferRoute owns pricing; the caller owns its run's budget.** A price table (`app/routing/pricing.py`) holds each model's USD rates per 1M tokens for input, output, cache reads and cache writes (they differ: GPT-4o charges 4x more for output than input). InferRoute computes `cost_usd` per call from the provider's real token counts, at the rates of the model that actually answered, and returns it in the response, or `null` when it has no price (never a guess). Callers (like AgentMesh and its meshloop agents) never keep a pricing table that goes stale when a provider changes rates. A tenant's own USD cap is enforced by InferRoute too ([Budgets](#budgets-402)).
 2. **The router is application-agnostic by rule.** If a piece of code needs to know what an "agent" or a "workflow" is, it doesn't belong in InferRoute — it would work identically for a Temporal-orchestrated agent, a raw `curl` script, or a Jupyter notebook. This is what keeps the gateway reusable across projects.
-3. **LLM-level tracing is a pluggable backend, not a Jaeger side-effect.** Distributed tracing (OpenTelemetry → Jaeger) shows the request path across services; Langfuse shows the LLM call itself — prompt, completion, tokens, cost, routing decision — as a first-class `TracingBackend` that can swap to LangSmith without touching call sites.
+3. **LLM-level tracing is a pluggable backend, not a Jaeger side-effect.** Distributed tracing (OpenTelemetry → Jaeger) shows the request path across services; Langfuse shows the LLM call itself — tokens, cost, routing decision, and the prompt and completion for tenants the deployer opts in (`TRACE_CONTENT_TENANTS`) — as a first-class `TracingBackend` that can swap to LangSmith without touching call sites.
 
 ---
 
@@ -607,7 +607,7 @@ Each needs the admin token (`INFERROUTE_ADMIN_TOKEN`) as the bearer.
 | `GET` | `/v1/mcp/tools` | List registered MCP tools; replica endpoints only for the admin token |
 | `POST` | `/v1/mcp/servers/register` | Register an MCP server: `tools/list` discovers its tools (admin token) |
 | `POST` | `/v1/mcp/tools/{name}/register` | Register a replica for one tool (admin token) |
-| `POST` | `/v1/mcp/tools/{name}/invoke` | `tools/call` on a healthy replica (per-replica breakers, failover) |
+| `POST` | `/v1/mcp/tools/{name}/invoke` | `tools/call` on a healthy replica (per-replica breakers, failover). A tool nobody registered is a 404 `tool_not_found` |
 
 ### Routing config endpoints
 
@@ -660,7 +660,7 @@ curl -X POST http://localhost:8070/v1/chat/completions \
 | `stop`, `seed`, `frequency_penalty`, `presence_penalty`, `user` | Forwarded where supported (`stop` and `user` become Claude's `stop_sequences` and `metadata.user_id`). A provider that cannot take one is skipped; if none can, the answer is a 400 naming the field. |
 | `stream`, `stream_options` | See [Streaming](#streaming). |
 | `metadata` | InferRoute's own: what the call was for, up to 16 string pairs (keys up to 64 characters, values up to 512). Stored with the call's usage row and groupable in `/v1/usage`; never sent to a provider. Also accepted as an `X-InferRoute-Metadata` header holding a JSON object; when both name a key, the body wins. |
-| `namespace` | InferRoute's own: put context retrieved from this RAG namespace in front of the last user message. Never sent to a provider. |
+| `namespace` | InferRoute's own: put context retrieved from this RAG namespace in front of the last user message. 1-64 characters of `A-Z`, `a-z`, `0-9`, `.`, `_`, `:` or `-`, starting with a letter or digit (else a 400 `invalid_value`; the same on `/v1/rag/*`). Never sent to a provider. |
 | `store`, `service_tier`, `safety_identifier`, `prompt_cache_key` | Accepted so stock clients work; never forwarded. |
 
 Any other field is a 400 naming it (`unsupported_parameter`), and so are `n` other than 1, `logprobs`, and a `tool_choice` naming a tool that is not in `tools`: a field dropped in silence would quietly change the answer.
@@ -952,11 +952,11 @@ Every setting is an environment variable with the `INFERROUTE_` prefix (or a lin
 | USD budgets | `BUDGET_ENABLED` (`true`), `BUDGET_DEFAULT_MONTHLY_USD` and `BUDGET_DEFAULT_DAILY_USD` (none), `BUDGET_RESERVATION_TTL_S` (`900`), `BUDGET_STORE_TIMEOUT_S` (`2.0`), `BUDGET_BYTES_PER_TOKEN` (`2.0`), `BUDGET_TOKENS_PER_IMAGE` (`5000`), `BUDGET_ASSUMED_OUTPUT_TOKENS` (`16384`) |
 | Rate limits and quotas | `RATE_LIMIT_ENABLED` (`true`), `RATE_LIMIT_CAPACITY` (`100`), `RATE_LIMIT_REFILL_RATE` (`10.0` per second), `QUOTA_ENABLED` (`true`), `QUOTA_DAILY_TOKEN_LIMIT` (`1000000`), `QUOTA_MONTHLY_TOKEN_LIMIT` (`10000000`) |
 | Cache | `CACHE_ENABLED` (`true`), `CACHE_TTL_SECONDS` (`3600`), `CACHE_SIMILARITY_THRESHOLD` (`0.95`), `CACHE_EMBEDDING_MODEL` (`text-embedding-3-small`). The semantic cache embeds with OpenAI when `OPENAI_API_KEY` is set, or with `CACHE_EMBEDDING_BASE_URL` (and its own `CACHE_EMBEDDING_API_KEY`); with neither it is off and the exact cache stays on. An embedding waits at most `CACHE_EMBEDDING_TIMEOUT_S` (`2.0`), and the write after a reply runs in the background |
-| Usage and RAG | `USAGE_OUTBOX_PATH` (`.inferroute/usage_outbox.jsonl`), `RAG_MAX_CONTEXT_BYTES` (64 KiB), `EMBEDDING_MAX_INPUTS` (`2048`), `EMBEDDING_MAX_INPUT_BYTES` (32 KiB) |
+| Usage and RAG | `USAGE_OUTBOX_PATH` (`.inferroute/usage_outbox.jsonl`), `RAG_MAX_CONTEXT_BYTES` (64 KiB), `EMBEDDING_MAX_INPUTS` (`2048`), `EMBEDDING_MAX_INPUT_BYTES` (32 KiB), `RAG_MEMORY_MAX_DOCUMENTS_PER_TENANT` (`2000`) and `RAG_MEMORY_MAX_BYTES_PER_TENANT` (64 MiB) in each process's memory, `FEEDBACK_MEMORY_MAX_ENTRIES` (`1000`), `FEEDBACK_MAX_COMMENT_CHARS` (`2000`) |
 | Resilience | `CIRCUIT_BREAKER_FAILURE_THRESHOLD` (`5`), `CIRCUIT_BREAKER_COOLDOWN_SECONDS` (`15`), `HEALTH_CHECK_INTERVAL_S` (`10`), `HEALTH_CHECK_FAILURE_THRESHOLD` (`3`), `RETRY_BUDGET_MAX_CONCURRENT` (`50`) |
 | Stores | `REDIS_URL` (`redis://localhost:6379/0`), `POSTGRES_DSN` |
 | Off by default | `EXPERIMENTS_ENABLED` (an A/B test moves traffic to another model), `SHADOW_TRAFFIC_ENABLED` (every shadow call is billed) |
-| Tracing | `TRACING_ENABLED` (`true`), `OTLP_EXPORTER_ENDPOINT` (empty turns OTLP export off), `LANGFUSE_*`, `LANGSMITH_*` |
+| Tracing | `TRACING_ENABLED` (`true`), `OTLP_EXPORTER_ENDPOINT` (empty turns OTLP export off), `TRACE_CONTENT_TENANTS` (empty: no prompt or answer text on any trace; tenant names, comma-separated, or `*`), `LANGFUSE_*`, `LANGSMITH_*` |
 
 ---
 
@@ -1087,7 +1087,7 @@ The xfail is the meshloop gap described in [Use it from meshloop](#use-it-from-m
 | Rate limiting | Redis Lua scripts | Atomic token bucket under concurrent access |
 | Metrics | Prometheus + Grafana | Request rate, latency, cache hits, circuit breaker state |
 | Tracing | OpenTelemetry + Jaeger | Distributed traces across InferRoute → provider |
-| LLM tracing | Langfuse | Prompt/completion/cost/tokens as first-class traces |
+| LLM tracing | Langfuse | Cost/tokens (and prompt/completion, for opted-in tenants) as first-class traces |
 | Schema | Pydantic v2 | Request/response validation, settings management |
 | DB driver | asyncpg | Fast async PostgreSQL access |
 | Provider SDK | anthropic (official) | Claude Messages API: streaming, prompt caching, server-side fallbacks |

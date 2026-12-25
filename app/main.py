@@ -486,6 +486,9 @@ app.include_router(usage_router)
 app.include_router(admin_router)
 
 
+# A plain def, so FastAPI runs it in its thread pool: rendering every series
+# takes a while on a big registry, and inside the event loop every tenant's
+# requests would wait for it on each scrape.
 @app.get("/metrics")
-async def metrics():
+def metrics():
     return Response(content=generate_latest(), media_type="text/plain; version=0.0.4; charset=utf-8")

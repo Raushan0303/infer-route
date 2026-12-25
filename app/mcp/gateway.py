@@ -27,6 +27,15 @@ class MCPToolError(Exception):
     """The tool ran and reported an error (CallToolResult.is_error)."""
 
 
+class MCPToolNotFound(LookupError):
+    """No replica was ever registered for the tool: the caller's mistake, not an outage."""
+
+
+# The tool_name label of a call to a tool nobody registered. The caller
+# writes the name in the URL, so it must not become a series of its own.
+UNKNOWN_TOOL_LABEL = "unknown"
+
+
 def _payload(result) -> dict:
     if result.structured_content is not None:
         return result.structured_content
@@ -68,6 +77,10 @@ class MCPGateway:
     async def invoke(self, tool_name: str, arguments: dict) -> dict:
         tried = []
         last_error = None
+
+        if not self._registry.knows(tool_name):
+            mcp_tool_invoke_total.labels(tool_name=UNKNOWN_TOOL_LABEL, status="not_found").inc()
+            raise MCPToolNotFound(tool_name)
 
         replicas = self._registry.get_healthy(tool_name)
         if not replicas:
