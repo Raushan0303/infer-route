@@ -88,7 +88,7 @@ def _format_time(value: datetime | None) -> str | None:
     return value.isoformat() if value else None
 
 
-_INT_LIMITS = ("requests_per_minute", "daily_tokens", "monthly_tokens")
+_INT_LIMITS = ("requests_per_minute", "daily_tokens", "monthly_tokens", "max_in_flight")
 _USD_LIMITS = ("daily_usd", "monthly_usd")
 
 
@@ -101,6 +101,9 @@ class Limits:
     monthly_tokens: int | None = None
     daily_usd: float | None = None
     monthly_usd: float | None = None
+    # Calls to a model route in flight at once. Unset: scaled from the plan's
+    # rate limit (app/resilience/in_flight.py tenant_in_flight_limit).
+    max_in_flight: int | None = None
 
     @classmethod
     def from_dict(cls, data: dict | None) -> "Limits":

@@ -12,6 +12,7 @@ from app.gateway.catalog import catalog_router
 from app.gateway.routes import router as gateway_router, start_usage_replay, stop_usage_replay
 from app.gateway.usage import usage_router
 from app.gateway.errors import GatewayError, gateway_error_handler
+from app.gateway.in_flight import InFlightLimitMiddleware
 from app.gateway.middleware import (
     BodySizeLimitMiddleware,
     RequestIdMiddleware,
@@ -484,7 +485,7 @@ app.add_exception_handler(GatewayError, gateway_error_handler)
 
 # Starlette runs the LAST registered middleware FIRST (outermost). Register
 # innermost → outermost so a request flows request-id → CORS → trace-context
-# → body-size → metrics → auth → rate_limit → tracing → route. auth must run before
+# → body-size → metrics → auth → in-flight → rate_limit → tracing → route. auth must run before
 # rate_limit and tracing because both read request.state.tenant_id
 # (tests/gateway/test_tenant_isolation.py). CORS sits outside auth so a
 # browser can read a 401 or 429. request-id is outermost so every response,
@@ -492,6 +493,8 @@ app.add_exception_handler(GatewayError, gateway_error_handler)
 # auth and rate limiting so their 401s and 429s carry X-Trace-Id too.
 app.middleware("http")(tracing_middleware)
 app.middleware("http")(rate_limit_middleware)
+# Inside auth, which names the tenant, and before any route reads a body.
+app.add_middleware(InFlightLimitMiddleware)
 app.middleware("http")(auth_middleware)
 app.middleware("http")(metrics_middleware)
 app.add_middleware(BodySizeLimitMiddleware)

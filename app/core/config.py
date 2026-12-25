@@ -178,6 +178,16 @@ class Settings(BaseSettings):
     # healthy long reply can outlast it. Then one more test call goes out after
     # the cooldown; the first is not cut off, and its success still closes the breaker.
     circuit_breaker_half_open_timeout_s: float = 150.0
+    # Besides failure_threshold failures in a row, a breaker opens when at
+    # least this share of the calls in the last window failed, once the
+    # window holds circuit_breaker_minimum_calls calls: a provider failing
+    # every other call never fails five in a row (RR-2). Each time it opens
+    # again, without a whole window closed in between, its cooldown doubles,
+    # up to the maximum.
+    circuit_breaker_failure_rate: float = Field(default=0.5, gt=0, le=1)
+    circuit_breaker_minimum_calls: int = Field(default=10, gt=0)
+    circuit_breaker_window_s: float = Field(default=60.0, gt=0)
+    circuit_breaker_max_cooldown_seconds: int = Field(default=300, gt=0)
 
     # Background provider probes (app/routing/health_checker.py). A provider
     # leaves routing only after this many failed probes in a row, and comes
@@ -186,7 +196,35 @@ class Settings(BaseSettings):
     health_check_failure_threshold: int = 3
     health_check_timeout_s: float = 5.0
 
-    retry_budget_max_concurrent: int = 50
+    # Attempts in flight to providers, in this process: a backstop under
+    # gateway_max_in_flight (each request makes one attempt at a time), so it
+    # used to be the only cap, at 50, and one tenant's calls took every slot.
+    # Past it, a call is a 503 gateway_overloaded.
+    retry_budget_max_concurrent: int = 512
+
+    # --- Fair share (app/resilience/in_flight.py, app/resilience/upstream_share.py) ---
+    # Calls to a model route (chat, embeddings, RAG) in flight in this
+    # process, for every tenant together: overload protection only. Past it,
+    # a 503 gateway_overloaded with Retry-After. Each tenant also has its
+    # own in-flight limit, from its plan (Limits.max_in_flight), past which
+    # it gets a 429 tenant_concurrency_limit.
+    gateway_max_in_flight: int = Field(default=512, gt=0)
+    # The most messages, tools, and content parts, tool calls and reasoning
+    # details in all messages, one chat request may hold, checked before the
+    # body is validated: validation time grows with the count, and a 32 MiB
+    # body can hold millions of tiny messages (app/gateway/request_caps.py).
+    max_chat_messages: int = Field(default=4096, gt=0)
+    max_chat_content_parts: int = Field(default=4096, gt=0)
+    max_chat_tools: int = Field(default=1024, gt=0)
+    max_chat_tool_calls: int = Field(default=4096, gt=0)
+    max_chat_reasoning_details: int = Field(default=4096, gt=0)
+    # Each provider account's own request rate limit, as this process may
+    # use it, comma-separated: "anthropic=4000,openai=5000" (requests a
+    # minute). Each tenant gets a share weighted by its plan's rate limit,
+    # and may borrow what other tenants leave unused. A provider not listed
+    # is not shared out. Several gateway processes on one account: divide
+    # the account's limit among them.
+    upstream_requests_per_minute: str = ""
 
     # Off by default: an experiment silently moves traffic to another model.
     experiments_enabled: bool = False

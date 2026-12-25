@@ -1,5 +1,6 @@
 import time
 import logging
+from collections import deque
 from collections.abc import Callable
 from dataclasses import dataclass
 from enum import Enum
@@ -36,6 +37,37 @@ class Admission:
 # The values the inferroute_circuit_breaker_state gauge documents.
 _GAUGE_VALUES = {CircuitBreakerState.CLOSED: 0, CircuitBreakerState.OPEN: 1, CircuitBreakerState.HALF_OPEN: 2}
 
+_WINDOW_BUCKETS = 10  # the failure window is counted in this many slices, so its memory does not grow with traffic
+
+
+class FailureWindow:
+    """Calls and failures over the last `window_s` seconds, in fixed slices."""
+
+    def __init__(self, window_s: float, clock: Callable[[], float]):
+        self._slice_s = window_s / _WINDOW_BUCKETS
+        self._clock = clock
+        self._slices: deque[list[int]] = deque()  # [slice number, calls, failures], oldest first
+
+    def add(self, failed: bool) -> None:
+        number = int(self._clock() // self._slice_s)
+        self._drop_old(number)
+        if not self._slices or self._slices[-1][0] != number:
+            self._slices.append([number, 0, 0])
+        self._slices[-1][1] += 1
+        self._slices[-1][2] += int(failed)
+
+    def counts(self) -> tuple[int, int]:
+        """(calls, failures) in the window."""
+        self._drop_old(int(self._clock() // self._slice_s))
+        return sum(s[1] for s in self._slices), sum(s[2] for s in self._slices)
+
+    def clear(self) -> None:
+        self._slices.clear()
+
+    def _drop_old(self, number: int) -> None:
+        while self._slices and self._slices[0][0] <= number - _WINDOW_BUCKETS:
+            self._slices.popleft()
+
 
 class CircuitBreaker:
     """Stops calls to a provider that keeps failing, and lets one test call through after a cooldown.
@@ -52,6 +84,14 @@ class CircuitBreaker:
     call, which passes while chat calls fail or hang (overload), and closing
     on it would send every call to such a provider where the breaker lets
     one test call through.
+
+    It opens on `failure_threshold` failures in a row, or on a failure rate:
+    at least `failure_rate` of the calls in the last `window_s`, once there
+    are `minimum_calls` of them. Only failures in a row used to count, so a
+    provider failing every other call never opened (RR-2). Each time it opens
+    again without having stayed closed for a whole window, it stays open
+    twice as long, up to `max_cooldown_s`, so a provider that keeps failing
+    is tested less and less often.
     """
 
     def __init__(
@@ -62,6 +102,12 @@ class CircuitBreaker:
         half_open_max_calls: int = None,
         half_open_timeout_s: float | None = None,
         clock: Callable[[], float] = _wall_clock,
+        *,
+        failure_rate: float | None = None,
+        minimum_calls: int | None = None,
+        window_s: float | None = None,
+        max_cooldown_s: float | None = None,
+        report_state: bool = True,
     ):
         self.provider_id = provider_id
         self._failure_threshold = failure_threshold or settings.circuit_breaker_failure_threshold
@@ -69,11 +115,24 @@ class CircuitBreaker:
         self._half_open_max = half_open_max_calls or settings.circuit_breaker_half_open_max_calls
         self._half_open_timeout = half_open_timeout_s or settings.circuit_breaker_half_open_timeout_s
         self._clock = clock
+        self._failure_rate = failure_rate or settings.circuit_breaker_failure_rate
+        self._minimum_calls = minimum_calls or settings.circuit_breaker_minimum_calls
+        self._window_s = window_s or settings.circuit_breaker_window_s
+        self._max_cooldown = max(self._cooldown, max_cooldown_s or settings.circuit_breaker_max_cooldown_seconds)
+        # False for a breaker whose name must not become a metric label (one per tenant).
+        self._report_state = report_state
 
+        self._window = FailureWindow(self._window_s, clock)
+        self._trips = 0  # times opened since it last stayed closed for a whole window
+        self._open_for = float(self._cooldown)  # this opening's cooldown
+        self._closed_at = clock()
         self._failure_count = 0
         self._last_failure_time = 0.0
         self._half_open_calls = 0
         self._test_round = 0  # counts the half-open rounds, so a slot is handed back only to its own round
+        # Test calls of rounds before this one are overtaken by a later
+        # failure verdict (each opening sets it), so their success no longer closes.
+        self._first_live_round = 1
         self._test_started_at = 0.0  # when the oldest test call still out took its slot
         self._set_state(CircuitBreakerState.CLOSED)
 
@@ -81,12 +140,25 @@ class CircuitBreaker:
         # Every state change goes through here, so the gauge always shows the
         # state routing acts on (it used to be set once, to 0, at startup).
         self._state = state
-        circuit_breaker_state.labels(provider=self.provider_id).set(_GAUGE_VALUES[state])
+        if self._report_state:
+            circuit_breaker_state.labels(provider=self.provider_id).set(_GAUGE_VALUES[state])
+
+    def spawn(self, name: str, *, report_state: bool = True) -> "CircuitBreaker":
+        """A new, closed breaker with this one's settings and clock: one for another deployment, or a tenant."""
+        return CircuitBreaker(
+            name, self._failure_threshold, self._cooldown, self._half_open_max, self._half_open_timeout,
+            self._clock, failure_rate=self._failure_rate, minimum_calls=self._minimum_calls,
+            window_s=self._window_s, max_cooldown_s=self._max_cooldown, report_state=report_state)
+
+    @property
+    def cooldown_s(self) -> float:
+        """How long the current (or last) opening lasts before a test call."""
+        return self._open_for
 
     @property
     def state(self) -> CircuitBreakerState:
         if self._state == CircuitBreakerState.OPEN:
-            if self._clock() - self._last_failure_time >= self._cooldown:
+            if self._clock() - self._last_failure_time >= self._open_for:
                 self._set_state(CircuitBreakerState.HALF_OPEN)
                 self._half_open_calls = 0
                 self._test_round += 1
@@ -141,29 +213,83 @@ class CircuitBreaker:
                 and self._half_open_calls > 0):
             self._half_open_calls -= 1
 
-    async def record_success(self):
-        if self._state == CircuitBreakerState.HALF_OPEN:
-            logger.info("Circuit breaker %s: HALF_OPEN → CLOSED (probe succeeded)", self.provider_id)
+    async def record_success(self, admission: Admission | None = None):
+        """The provider answered the call `admission` let through.
+
+        Only a test call closes a breaker that opened. A success of a call let
+        in while the breaker was closed is no verdict, or a half-broken
+        provider under load would be closed again by the next call that
+        happened to succeed, while the real test call is still out.
+
+        A test call still counts when it outlasts the half-open timeout and
+        the breaker has moved on to a new round, half-open or open again:
+        healthy Claude calls can last longer than that timeout, and ignoring
+        them would keep such a provider's breaker from ever closing. It stops
+        counting once a newer verdict exists (a failed test call, or a close
+        and a new opening), since its answer is older than that verdict.
+
+        A caller that keeps no admissions (None: the MCP gateway) has its
+        success taken as the test call's while half-open.
+        """
+        if self._state == CircuitBreakerState.CLOSED:
+            self._window.add(failed=False)
+        elif self._closes_on_success(admission):
+            logger.info("Circuit breaker %s: %s → CLOSED (test call succeeded)",
+                        self.provider_id, self._state.name)
+            self._close()
+        else:
+            return
         self._failure_count = 0
         self._half_open_calls = 0
-        if self._state != CircuitBreakerState.CLOSED:
-            self._set_state(CircuitBreakerState.CLOSED)
+
+    def _closes_on_success(self, admission: Admission | None) -> bool:
+        """Whether a success ends this opening: a test call's, from a round no verdict has overtaken."""
+        if admission is None:
+            return self._state == CircuitBreakerState.HALF_OPEN
+        return admission.test_round is not None and admission.test_round >= self._first_live_round
 
     async def record_failure(self):
         self._failure_count += 1
         self._last_failure_time = self._clock()
 
         if self._state == CircuitBreakerState.HALF_OPEN:
-            self._reopen()
-            logger.warning("Circuit breaker %s: HALF_OPEN → OPEN (probe failed)", self.provider_id)
-        elif self._failure_count >= self._failure_threshold:
-            self._set_state(CircuitBreakerState.OPEN)
-            logger.warning(
-                "Circuit breaker %s: CLOSED → OPEN (%d consecutive failures)",
-                self.provider_id, self._failure_count,
-            )
+            self._trip()
+            logger.warning("Circuit breaker %s: HALF_OPEN → OPEN (probe failed; open for %.0fs)",
+                           self.provider_id, self._open_for)
+            return
+        if self._state != CircuitBreakerState.CLOSED:
+            return  # a call let in before it opened: the opening already counted
+        self._window.add(failed=True)
+        calls, failures = self._window.counts()
+        if self._failure_count >= self._failure_threshold:
+            self._trip()
+            logger.warning("Circuit breaker %s: CLOSED → OPEN (%d consecutive failures; open for %.0fs)",
+                           self.provider_id, self._failure_count, self._open_for)
+        elif calls >= self._minimum_calls and failures >= self._failure_rate * calls:
+            self._trip()
+            logger.warning("Circuit breaker %s: CLOSED → OPEN (%d of the last %d calls failed; open for %.0fs)",
+                           self.provider_id, failures, calls, self._open_for)
+
+    def _trip(self) -> None:
+        """Open, for twice as long as last time unless it stayed closed for a whole window since."""
+        now = self._clock()
+        if self._state == CircuitBreakerState.CLOSED and now - self._closed_at >= self._window_s:
+            self._trips = 0
+        self._trips += 1
+        self._open_for = min(self._cooldown * 2 ** (self._trips - 1), self._max_cooldown)
+        self._first_live_round = self._test_round + 1
+        self._last_failure_time = now
+        self._half_open_calls = 0
+        self._set_state(CircuitBreakerState.OPEN)
+
+    def _close(self) -> None:
+        self._closed_at = self._clock()
+        self._window.clear()  # what failed before the opening has been judged already
+        self._set_state(CircuitBreakerState.CLOSED)
 
     def reset(self):
         self._failure_count = 0
         self._half_open_calls = 0
-        self._set_state(CircuitBreakerState.CLOSED)
+        self._trips = 0
+        self._open_for = float(self._cooldown)
+        self._close()

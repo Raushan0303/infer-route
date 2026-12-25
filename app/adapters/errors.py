@@ -19,6 +19,13 @@ from `kind` alone:
 - UNSUPPORTED: this provider cannot take the request as written (a field it
   has no equivalent for), found before any call. Another provider may honour
   it, so try the next one; if none can, the caller gets that 400.
+- HELD_BACK: the gateway kept the call back, and nothing was sent: no
+  connection to the provider came free in time, the gateway was at its limit
+  of attempts in flight, or the tenant had used its share of the provider
+  account's rate limit. The provider proved nothing, so no breaker hears of
+  it (PERF-01). Try the next one; if none can take it, the caller gets the
+  status the error carries (503 gateway_overloaded, 429
+  upstream_share_exhausted), with Retry-After.
 """
 import email.utils
 import math
@@ -65,6 +72,7 @@ class FailureKind(StrEnum):
     RATE_LIMITED = "rate_limited"
     PROVIDER = "provider"
     UNSUPPORTED = "unsupported"
+    HELD_BACK = "held_back"
 
 
 def classify_status(status: int, error_code: str | None = None, error_type: str | None = None) -> FailureKind:
@@ -179,6 +187,25 @@ class ProviderError(Exception):
         """The request cannot be translated for this provider: a 400 unless another provider can take it."""
         return cls(provider_id, FailureKind.UNSUPPORTED, 400, message,
                    error_type="invalid_request_error", code=code, param=param)
+
+    @classmethod
+    def held_back(cls, provider_id: str, status: int, message: str, *, code: str,
+                  retry_after_s: float) -> "ProviderError":
+        """The gateway kept the call back before sending it: `status` and `code` are what the caller gets."""
+        error_type = "rate_limit_error" if status == 429 else "server_error"
+        return cls(provider_id, FailureKind.HELD_BACK, status, message, error_type=error_type, code=code,
+                   retry_after_s=retry_after_s)
+
+    @classmethod
+    def pool_full(cls, provider_id: str) -> "ProviderError":
+        """No connection to the provider came free in time: the gateway is busy, the provider proved nothing.
+
+        It used to be a 504 "timed out waiting for the provider" that charged
+        the breaker, so about 100 long streams filling one provider's pool
+        opened its breaker for every tenant (PERF-01).
+        """
+        return cls.held_back(provider_id, 503, "no connection to the provider came free in time; the gateway is "
+                             "busy", code="gateway_overloaded", retry_after_s=1)
 
     @classmethod
     def unusable_reply(cls, provider_id: str, message: str, *, code: str,

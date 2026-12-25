@@ -193,8 +193,10 @@ Routing Service ─────────────────── app/ro
     ▼
 Failover Chain ──────────────────── app/resilience/failover.py
     ├── For each provider in ordered list:
-    │     Check circuit breaker (skip if OPEN)
-    │     Acquire retry budget slot
+    │     Check the circuit breaker of this model at this provider, and
+    │       the tenant's own one for its timeouts (skip if OPEN)
+    │     Take the tenant's share of the provider account's rate limit
+    │     Acquire an attempt slot
     │     Call provider adapter
     │     If success → return
     │     If the request itself was refused (400/404/413/422):
@@ -202,7 +204,8 @@ Failover Chain ──────────────────── app/
     │       elsewhere would refuse it too); "auto" → next provider
     │       (another model may take it), the error if all refuse
     │     If failure → next provider (a reply that cannot be used, or
-    │       an account out of credit, does not trip the breaker)
+    │       an account out of credit, does not trip the breaker; nor does
+    │       a full connection pool, which sent nothing)
     │
     └── All providers failed → 502 (all rate-limited → 429 with
         Retry-After; none healthy → 503)
@@ -253,7 +256,7 @@ graph TB
     end
 
     subgraph Failover["Failover Chain"]
-        CB["Circuit Breakers<br/>per-provider"]
+        CB["Circuit Breakers<br/>per model and provider"]
         RB["Retry Budget<br/>bounded concurrency"]
     end
 
@@ -367,9 +370,9 @@ infer-route/
 │   │   └── embedding.py                 #   Embedding service for semantic cache
 │   │
 │   ├── resilience/                      # ── Fault Tolerance ──
-│   │   ├── circuit_breaker.py           #   Per-provider circuit breaker (CLOSED → OPEN → HALF_OPEN)
+│   │   ├── circuit_breaker.py           #   Circuit breaker (CLOSED → OPEN → HALF_OPEN), per model (breakers.py)
 │   │   ├── failover.py                  #   FailoverChain — tries providers in order, skips OPEN breakers
-│   │   └── retry_budget.py              #   Bounded retry concurrency (prevents retry storms)
+│   │   └── retry_budget.py              #   Attempts in flight, a backstop under the in-flight caps (in_flight.py)
 │   │
 │   ├── ratelimit/                       # ── Rate Limiting ──
 │   │   ├── token_bucket.py              #   Redis Lua token bucket (atomic, per-tenant and per-key)
@@ -528,7 +531,9 @@ The providers are ordered by score, and the failover chain tries them in that or
 
 Without circuit breakers, if OpenAI goes down, every request to OpenAI times out (30s each), then fails over to Anthropic. With 100 concurrent requests, that's 100 × 30s = 50 minutes of wasted time waiting for timeouts.
 
-With circuit breakers, after 5 consecutive failures, OpenAI's breaker goes OPEN. All subsequent requests skip OpenAI instantly (no timeout wait) and go straight to Anthropic. The breaker goes HALF_OPEN after the cooldown (15 seconds by default, `INFERROUTE_CIRCUIT_BREAKER_COOLDOWN_SECONDS`) — one test request is sent. If it succeeds, the breaker closes. If it fails, it stays OPEN.
+With circuit breakers, after 5 consecutive failures, or half of at least 10 calls in the last minute, OpenAI's breaker goes OPEN. All subsequent requests skip OpenAI instantly (no timeout wait) and go straight to Anthropic. The breaker goes HALF_OPEN after the cooldown (15 seconds by default, `INFERROUTE_CIRCUIT_BREAKER_COOLDOWN_SECONDS`) — one test request is sent. If it succeeds, the breaker closes. If it fails, it opens again for twice as long (up to 5 minutes).
+
+The breaker is per deployment: one model at one provider, so Opus overloaded does not refuse Sonnet. A timeout waiting for the answer counts only against the tenant whose call timed out, on a breaker of that tenant's own, so one tenant's long prompts cannot open the provider for everyone; a connection that cannot be made, in time or at all, counts for everyone. A full connection pool sent nothing and counts against no breaker.
 
 **Result:** failover from a down provider happens in <1ms instead of 30s.
 
@@ -774,14 +779,18 @@ The status says whose fault a failure was, so a client knows whether a retry can
 | 403 | `model_not_allowed` | The key's model allowlist does not include the model |
 | 403 | `admin_not_a_tenant`, `admin_required`, `admin_disabled`, `other_tenant`, `open_mode_loopback_only` | The admin token tried a model call; a tenant key called an admin endpoint; no admin token is configured; a tenant asked for another tenant's data; open mode was reached from off the machine |
 | 404 | `model_not_found` | No provider here serves the named model |
+| 400 | `too_many_messages`, `too_many_tools`, `too_many_content_parts`, `too_many_tool_calls`, `too_many_reasoning_details` | The chat body holds more messages (`INFERROUTE_MAX_CHAT_MESSAGES`, 4,096) or tools (`INFERROUTE_MAX_CHAT_TOOLS`, 1,024), or more content parts, tool calls or reasoning details in all its messages (`INFERROUTE_MAX_CHAT_CONTENT_PARTS`, `_TOOL_CALLS`, `_REASONING_DETAILS`, 4,096 each), than a request may; checked before the body is validated |
 | 413 | `request_too_large` | The body is larger than the endpoint takes (chat 32 MiB, embeddings and RAG 8 MiB, others 1 MiB; `INFERROUTE_MAX_BODY_BYTES_*`) |
 | 429 | `too_many_failed_authentications` | This address failed authentication `INFERROUTE_AUTH_FAILURE_LIMIT` times (20) within the window (60 s); until it ends, only `ir_` keys are checked from it. `Retry-After` gives the seconds |
 | 429 | `rate_limit_exceeded` | The tenant's (or key's) request rate; `Retry-After` gives the seconds to wait |
 | 429 | `quota_exceeded` | The tenant's or key's daily or monthly token quota has no room left for the call's token bound; `Retry-After` is the seconds until the window short of room resets, or 15 when only the holds of calls still in flight are in the way (`held_by_calls_in_flight: true`: they settle to what they used within seconds). In the body, `retry_at` is that wait as a unix time (read it, or the header); `reset_at` is when the window resets |
 | 429 | `rate_limit_exceeded` | Every provider for the request is rate-limited; `Retry-After` is the soonest wait one of them gave |
+| 429 | `tenant_concurrency_limit` | The tenant (or key) already has its plan's calls in flight (`max_in_flight`; unset, one per 20 requests a minute of its rate limit, at least 2: 30 for the default plan), on a model route; `Retry-After: 1`. A stream counts until it ends |
+| 429 | `upstream_share_exhausted` | The tenant has used its share of the provider account's rate limit (`INFERROUTE_UPSTREAM_REQUESTS_PER_MINUTE`, shared by plan rate limit) and none is free to borrow; `Retry-After` is when room frees up |
 | 500 | `internal_error` | The gateway itself failed: a bug, or a component it depends on (the RAG store's Redis, say). The message is generic, since the exception's text can name internal hosts; its `X-Request-Id` finds the detail in the logs |
 | 502 | `upstream_error`, `schema_validation_failed`, `schema_enforcement_failed` | Every provider tried failed (5xx, timeouts, refused connections, an account out of credit, an answer that is not HTTP). Or a reply broke the caller's strict schema, or Claude's own enforcement: the provider billed that reply, so the caller is charged it, a usage row `attempt:unusable` records it, and it is not sent to another provider. The message names the broken rule by its place in the schema, never the value |
-| 503 | `no_provider_available`, `key_registry_unavailable`, `budget_store_unavailable` | Nothing could be tried: no healthy provider, or a store the request depends on is down. A capped tenant is refused rather than run unmetered |
+| 503 | `no_provider_available`, `key_registry_unavailable`, `budget_store_unavailable` | Nothing could be tried: no healthy provider, every circuit breaker for the request open (for a tenant whose own calls kept timing out, its own breaker), or a store the request depends on is down. A capped tenant is refused rather than run unmetered |
+| 503 | `gateway_overloaded` | The gateway itself is full: `INFERROUTE_GATEWAY_MAX_IN_FLIGHT` (512) calls in flight in this process, or no connection to the provider came free in time. Nothing was sent; `Retry-After: 1`. Counted in `inferroute_gateway_overloaded_total` by cause |
 | 504 | `upstream_error` | The provider took the request and did not answer before its read timeout (a connection dropped while waiting is a 502). It may still run the call and bill it, so the request is not sent to another provider. A capped tenant is charged the attempt's cost bound, a token quota counts the tokens the attempt held, and the attempt leaves a usage row with `cost_status: "unknown"`. A kept connection that the server closed as the request arrived (before any byte of answer, head included, and within 0.25 s of the request going out) never had its request read, so the request is sent again, once (`inferroute_requests_resent_total`). A later close may follow a run: it is a 502, charged and recorded the same way |
 
 #### Streaming
@@ -974,7 +983,8 @@ Every setting is an environment variable with the `INFERROUTE_` prefix (or a lin
 | Rate limits and quotas | `RATE_LIMIT_ENABLED` (`true`), `RATE_LIMIT_CAPACITY` (`100`), `RATE_LIMIT_REFILL_RATE` (`10.0` per second), `QUOTA_ENABLED` (`true`), `QUOTA_DAILY_TOKEN_LIMIT` (`1000000`), `QUOTA_MONTHLY_TOKEN_LIMIT` (`10000000`) |
 | Cache | `CACHE_ENABLED` (`true`), `CACHE_TTL_SECONDS` (`3600`), `CACHE_SIMILARITY_THRESHOLD` (`0.95`), `CACHE_EMBEDDING_MODEL` (`text-embedding-3-small`). The semantic cache embeds with OpenAI when `OPENAI_API_KEY` is set, or with `CACHE_EMBEDDING_BASE_URL` (and its own `CACHE_EMBEDDING_API_KEY`); with neither it is off and the exact cache stays on. An embedding waits at most `CACHE_EMBEDDING_TIMEOUT_S` (`2.0`), and the write after a reply runs in the background |
 | Usage and RAG | `USAGE_OUTBOX_PATH` (`.inferroute/usage_outbox.jsonl`), `RAG_MAX_CONTEXT_BYTES` (64 KiB), `EMBEDDING_MAX_INPUTS` (`2048`), `EMBEDDING_MAX_INPUT_BYTES` (32 KiB), `RAG_MEMORY_MAX_DOCUMENTS_PER_TENANT` (`2000`) and `RAG_MEMORY_MAX_BYTES_PER_TENANT` (64 MiB) in each process's memory (per tenant: in open mode, which serves this machine only, each bearer string is a tenant of its own, so they bound a process only in keys mode), `FEEDBACK_MEMORY_MAX_ENTRIES` (`1000`), `FEEDBACK_MAX_COMMENT_CHARS` (`2000`) |
-| Resilience | `CIRCUIT_BREAKER_FAILURE_THRESHOLD` (`5`), `CIRCUIT_BREAKER_COOLDOWN_SECONDS` (`15`), `HEALTH_CHECK_INTERVAL_S` (`10`), `HEALTH_CHECK_FAILURE_THRESHOLD` (`3`), `RETRY_BUDGET_MAX_CONCURRENT` (`50`) |
+| Resilience | `CIRCUIT_BREAKER_FAILURE_THRESHOLD` (`5` in a row), `CIRCUIT_BREAKER_FAILURE_RATE` (`0.5`) of at least `CIRCUIT_BREAKER_MINIMUM_CALLS` (`10`) in `CIRCUIT_BREAKER_WINDOW_S` (`60`), `CIRCUIT_BREAKER_COOLDOWN_SECONDS` (`15`, doubling on each opening again up to `CIRCUIT_BREAKER_MAX_COOLDOWN_SECONDS`, `300`), `HEALTH_CHECK_INTERVAL_S` (`10`), `HEALTH_CHECK_FAILURE_THRESHOLD` (`3`), `RETRY_BUDGET_MAX_CONCURRENT` (`512` attempts in flight) |
+| Fair share | `GATEWAY_MAX_IN_FLIGHT` (`512` calls in flight per process), `MAX_CHAT_MESSAGES` (`4096`), `MAX_CHAT_TOOLS` (`1024`), `MAX_CHAT_CONTENT_PARTS`, `MAX_CHAT_TOOL_CALLS`, `MAX_CHAT_REASONING_DETAILS` (`4096` each, over all messages), `UPSTREAM_REQUESTS_PER_MINUTE` (empty; `anthropic=4000,openai=5000`: each provider account's request limit as this process may use it). A tenant's in-flight limit is its plan's `max_in_flight` (`--max-in-flight`) |
 | Stores | `REDIS_URL` (`redis://localhost:6379/0`), `REDIS_MAX_CONNECTIONS` (`100` per client) and `REDIS_POOL_TIMEOUT_S` (`5`: how long a caller past them waits for a free connection; after that a rate-limit or quota check fails open, counted in `inferroute_limit_checks_failed_open_total`), `POSTGRES_DSN` |
 | Off by default | `EXPERIMENTS_ENABLED` (an A/B test moves traffic to another model), `SHADOW_TRAFFIC_ENABLED` (every shadow call is billed) |
 | Tracing | `TRACING_ENABLED` (`true`), `OTLP_EXPORTER_ENDPOINT` (empty turns OTLP export off), `TRACE_CONTENT_TENANTS` (empty: no prompt or answer text on any trace; tenant names, comma-separated, or `*`), `LANGFUSE_*`, `LANGSMITH_*` |
@@ -1080,7 +1090,7 @@ The xfail is the meshloop gap described in [Use it from meshloop](#use-it-from-m
 
 **Request coalescing** — If two clients send the same query at the same time (both cache misses), only one upstream call is made. The second client awaits the first's result. Cuts duplicate concurrent calls to zero.
 
-**Circuit breaker** — A reliability pattern that stops calling a failing provider after N consecutive failures. CLOSED (normal) → OPEN (fail fast, don't call) → HALF_OPEN (one test call to check recovery). Prevents cascading failures and eliminates timeout waits on down providers.
+**Circuit breaker** — A reliability pattern that stops calling a failing provider after N consecutive failures (here also on a failure rate, per model at each provider). CLOSED (normal) → OPEN (fail fast, don't call) → HALF_OPEN (one test call to check recovery). Prevents cascading failures and eliminates timeout waits on down providers.
 
 **Failover chain** — An ordered list of providers to try. If the first provider fails (or its circuit breaker is OPEN), the next provider is tried. Continues until one succeeds or all fail.
 

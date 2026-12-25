@@ -20,7 +20,7 @@ import pytest
 from app.adapters.errors import ProviderError
 from app.gateway.models import InferRouteResponse, InferRouteUsage
 from app.resilience.circuit_breaker import CircuitBreaker, CircuitBreakerState
-from app.resilience.failover import FailoverChain, NoProviderAvailable, ProvidersExhausted
+from app.resilience.failover import FailoverChain, ProvidersExhausted
 from app.resilience.retry_budget import RetryBudget
 
 COOLDOWN_S = 15
@@ -117,8 +117,9 @@ async def test_a_test_slot_the_retry_budget_stopped_is_given_back():
     assert await budget.acquire()  # another call holds the only budget slot
     chain = FailoverChain({"a": breaker}, budget)
 
-    with pytest.raises(NoProviderAvailable):
+    with pytest.raises(ProvidersExhausted) as refused:  # the gateway's own limit, not an open breaker
         await _served(chain)
+    assert [e.code for e in refused.value.held_back] == ["gateway_overloaded"]
     await budget.release()
 
     assert (await _served(chain)).content == "ok"
