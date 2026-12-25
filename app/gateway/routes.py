@@ -1611,8 +1611,13 @@ def _sees_health_details(request: Request) -> bool:
 
 
 @router.get("/v1/health")
-async def health(request: Request):
+async def health(request: Request, response: Response):
     """Liveness for anyone; providers, MCP replicas and the migration state for the operator."""
+    if getattr(request.app.state, "shutting_down", False):
+        # Set by the production entrypoint on SIGTERM (app/serve.py): a load
+        # balancer sees the 503 while requests are still served, and moves away.
+        response.status_code = 503
+        return {"status": "shutting_down", "service": "inferroute"}
     routing_service = request.app.state.routing_service
     if routing_service is None:
         return {"status": "starting", "service": "inferroute"}

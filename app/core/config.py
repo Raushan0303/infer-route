@@ -18,10 +18,19 @@ class ProviderConfig(BaseModel):
 
 
 class Settings(BaseSettings):
-    # The address server.py binds. Loopback by default: serving the network
-    # is a deliberate choice, and auth_mode "open" refuses it.
+    # The address the gateway binds (app/serve.py, and server.py in
+    # development). Loopback by default: serving the network is a deliberate
+    # choice, and auth_mode "open" refuses it.
     gateway_host: str = "127.0.0.1"
     gateway_port: int = 8070
+    # Shutdown under the production entrypoint (app/serve.py). On SIGTERM,
+    # health answers 503 and requests are still served for shutdown_drain_s,
+    # so a load balancer moves away before the listener closes; then requests
+    # in flight get graceful_shutdown_timeout_s to finish before they are
+    # cancelled (uvicorn's own default waits forever). A container's stop
+    # grace period must be longer than the two together.
+    shutdown_drain_s: int = Field(default=5, ge=0)
+    graceful_shutdown_timeout_s: int = Field(default=30, ge=0)
 
     # HMAC secret for deriving opaque tenant IDs from tenant names and keys
     # (app/gateway/tenancy.py). Set a long random value per deployment BEFORE

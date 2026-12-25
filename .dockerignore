@@ -1,0 +1,7 @@
+# Everything is left out of the build context except what the Dockerfile copies, so a local
+# .env, key store, outbox or virtualenv never reaches the build (tests/test_dockerfile.py).
+*
+!app/
+!requirements.lock
+**/__pycache__
+**/*.pyc

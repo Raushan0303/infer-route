@@ -1,4 +1,4 @@
-.PHONY: help venv lock check-lock lint test test-services test-ci ci dev infra gateway stop clean \
+.PHONY: help venv lock check-lock lint test test-services test-ci ci dev infra gateway serve stop clean \
 	test-routing test-cache test-resilience test-ratelimit test-rag test-mcp
 
 # bash, not /bin/sh (dash on Ubuntu has no `source`), and a recipe stops at its first failing command.
@@ -97,8 +97,11 @@ infra: ## Start Redis + Postgres + Prometheus + Grafana via docker-compose
 	@echo "  Prometheus:   http://localhost:9090"
 	@echo "  Grafana:      http://localhost:3000"
 
-gateway: ## Start the InferRoute gateway (INFERROUTE_GATEWAY_HOST:INFERROUTE_GATEWAY_PORT, default 127.0.0.1:8070)
+gateway: ## Start the development gateway, reloading on file changes (INFERROUTE_GATEWAY_HOST:INFERROUTE_GATEWAY_PORT, default 127.0.0.1:8070)
 	$(PYTHON) server.py
+
+serve: ## Start the gateway as production does (python -m app.serve: no reloader, one worker, bounded shutdown)
+	$(PYTHON) -m app.serve
 
 dev: ## Start everything — infra + gateway
 	@echo "Run each in a separate terminal:"
