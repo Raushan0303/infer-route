@@ -7,7 +7,6 @@ import asyncio
 import logging
 
 import anyio
-import fakeredis
 import pytest
 
 from app.auth.keys import Limits
@@ -22,11 +21,6 @@ SONNET = ProviderHealth(provider_id="anthropic", adapter=object(), base_url="",
                         default_model="claude-sonnet-5-5", model_patterns=("claude-*",))
 FREE = ProviderHealth(provider_id="vllm", adapter=object(), base_url="", default_model="llama-3-8b",
                       model_patterns=("llama-*",), flat_price=True)
-
-
-@pytest.fixture
-def redis():
-    return fakeredis.FakeAsyncRedis(decode_responses=True)
 
 
 @pytest.fixture

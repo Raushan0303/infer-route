@@ -19,7 +19,7 @@ from app.gateway.usage_row import UsageRow
 from app.observability.metrics import usage_rows_dropped_total
 from tests.gateway.app_harness import FakeAdapter, reply
 from tests.gateway.test_usage_log import _earlier_line
-from tests.postgres_server import fresh_dsn, migrated  # noqa: F401
+from tests.postgres_server import migrated
 
 REAL_LOG_USAGE = routes._log_usage  # taken before a harness swaps in its capture
 

@@ -84,6 +84,14 @@ socket.socket.connect = _guarded_connect
 socket.socket.connect_ex = _guarded_connect_ex
 socket.getaddrinfo = _guarded_getaddrinfo
 
+# In CI (INFERROUTE_TEST_REQUIRE_SERVICES=1) a test that skips fails instead.
+from tests.require_services import pytest_make_collect_report, pytest_runtest_makereport  # noqa: F401
+
+# The service fixtures (redis; fresh_dsn and plain_dsn), for every test module, without an import
+# in each. An imported fixture reads to pyflakes as a name the test's parameter redefines, and
+# silencing that (F811) would also hide a duplicated test, whose first copy never runs.
+pytest_plugins = ["tests.redis_server", "tests.postgres_server"]
+
 import pytest
 from unittest.mock import AsyncMock, MagicMock
 from app.routing.strategies import ProviderHealth

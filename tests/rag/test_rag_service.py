@@ -19,8 +19,9 @@ async def test_rag_query_returns_results():
     service = RAGService(store, retriever, redis=None)
 
     results = await service.query("tenant_a", "ns1", "machine learning")
-    # Without embedding service, only BM25 runs
-    assert isinstance(results, list)
+    # Without an embedding service only BM25 runs: the document with both query terms ranks first.
+    assert [(r["doc_id"], r["source"]) for r in results] == [("d1", "bm25"), ("d2", "bm25")]
+    assert results[0]["score"] > results[1]["score"]
 
 
 @pytest.mark.asyncio

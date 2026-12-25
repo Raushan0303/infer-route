@@ -1,0 +1,12 @@
+# Test and development tools, on top of what the gateway runs on (requirements.txt).
+# Both files are hand-edited inputs: `make lock` compiles them into requirements.lock and
+# requirements-dev.lock (exact versions, with hashes), and CI installs requirements-dev.lock.
+-r requirements.txt
+pytest>=8.0
+pytest-asyncio>=0.23.0
+pytest-timeout>=2.3
+# The money suites run their Lua on fakeredis everywhere, and on a real Redis where
+# INFERROUTE_TEST_REDIS_URL names one (tests/redis_server.py).
+fakeredis[lua]>=2.42
+ruff>=0.17
+mypy>=2.5
