@@ -64,6 +64,9 @@ def test_key_names_and_model_patterns_are_checked():
     assert check_model_patterns(None) == ()
     with pytest.raises(ValueError):
         check_model_patterns("claude-*")  # a string, not a list
+    for pattern in ("claude-\ud800", "claude-\x00", "claude\n*"):  # the admin CLI reaches this check too
+        with pytest.raises(ValueError):
+            check_model_patterns([pattern])
 
 
 def test_limits_validate_names_and_values():

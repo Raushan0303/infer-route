@@ -6,6 +6,7 @@ import stat
 
 import pytest
 
+from app.auth.audit import AuditEntry
 from app.auth.keys import Limits
 from app.auth.registry import KeyRegistry
 from app.auth.store import JsonFileKeyStore, KeyStoreError
@@ -92,4 +93,4 @@ async def test_duplicate_ids_are_refused(path):
     registry = KeyRegistry(store)
     _, record = await registry.issue("acme", "prod")
     with pytest.raises(KeyStoreError):
-        await store.add_key(record)
+        await store.add_key(record, AuditEntry(record.created_at, "test", "key.issue"))

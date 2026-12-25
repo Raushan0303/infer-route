@@ -11,6 +11,13 @@ from app.core.config import settings
 
 logger = logging.getLogger("inferroute")
 
+# The longest a tenant-data write (a RAG upsert, feedback, a routing config)
+# waits for a pooled connection. asyncpg's default is to wait for ever, so a
+# busy pool held a write past any bound; past this the write takes its
+# Postgres-unavailable path. Its request's deadline
+# (app/gateway/write_deadline.py) bounds the whole write in any case.
+POOL_ACQUIRE_TIMEOUT_S = 5.0
+
 
 # The startup migration runs in three steps, so that a slow or failing step
 # cannot take the gateway's billing record down with it:
@@ -149,6 +156,46 @@ CREATE TABLE IF NOT EXISTS api_keys (
     allowed_models TEXT[] NOT NULL DEFAULT '{}'
 );
 
+-- When a key stops working (set when it is issued, or by a rotation's grace
+-- period), and the scopes it may use (NULL = all, as for every key made
+-- before). No default: instant on a table of any size.
+ALTER TABLE api_keys ADD COLUMN IF NOT EXISTS expires_at TIMESTAMPTZ;
+ALTER TABLE api_keys ADD COLUMN IF NOT EXISTS scopes TEXT[];
+
+-- Operator tokens for the admin API (app/auth/keys.py ProvisioningToken):
+-- hashes only, and each limited to the tenants whose names start with its prefix.
+CREATE TABLE IF NOT EXISTS provisioning_tokens (
+    token_id VARCHAR(32) PRIMARY KEY,
+    token_hash CHAR(64) NOT NULL UNIQUE,
+    name VARCHAR(128) NOT NULL,
+    tenant_prefix VARCHAR(64) NOT NULL,
+    scopes TEXT[] NOT NULL,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    expires_at TIMESTAMPTZ,
+    revoked_at TIMESTAMPTZ
+);
+
+-- Every change to the tables above, written in the change's own transaction
+-- (app/auth/store.py). Public handles only: never a key, a token or a hash.
+CREATE TABLE IF NOT EXISTS audit_log (
+    id BIGSERIAL PRIMARY KEY,
+    at TIMESTAMPTZ NOT NULL,
+    actor VARCHAR(128) NOT NULL,
+    action VARCHAR(64) NOT NULL,
+    tenant VARCHAR(64),
+    subject VARCHAR(64),
+    request_id VARCHAR(64),
+    detail JSONB NOT NULL DEFAULT '{}'::jsonb
+);
+
+-- The names of deleted tenants (DELETE /v1/admin/tenants/{tenant}), never
+-- reused: a tenant's id is derived from its name, and its usage_log rows
+-- outlive it, so a new tenant under the name would read the old one's.
+CREATE TABLE IF NOT EXISTS deleted_tenants (
+    tenant VARCHAR(64) PRIMARY KEY,
+    deleted_at TIMESTAMPTZ NOT NULL
+);
+
 -- Per-tenant limits shared by all of a tenant's keys (its plan).
 CREATE TABLE IF NOT EXISTS tenant_limits (
     tenant VARCHAR(64) PRIMARY KEY,
@@ -178,6 +225,7 @@ CREATE INDEX IF NOT EXISTS idx_feedback_created_at ON feedback(created_at);
 CREATE INDEX IF NOT EXISTS idx_usage_log_tenant_id ON usage_log(tenant_id);
 CREATE INDEX IF NOT EXISTS idx_usage_log_created_at ON usage_log(created_at);
 CREATE INDEX IF NOT EXISTS idx_api_keys_tenant ON api_keys(tenant);
+CREATE INDEX IF NOT EXISTS idx_audit_log_tenant ON audit_log(tenant, id);
 CREATE INDEX IF NOT EXISTS idx_routing_configs_tenant ON routing_configs(tenant_id);
 CREATE UNIQUE INDEX IF NOT EXISTS idx_routing_configs_lookup ON routing_configs(tenant_id, config_id);
 """)

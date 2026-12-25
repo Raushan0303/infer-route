@@ -9,6 +9,7 @@ import logging
 from app.gateway.models import InferRouteRequest, InferRouteResponse, message_text
 from app.core.config import settings
 from app.core.constants import CACHE_KEY_PREFIX_SEMANTIC
+from app.auth.tenant_data import delete_keys_matching
 
 logger = logging.getLogger("inferroute")
 
@@ -82,6 +83,11 @@ class SemanticCache:
     def _entry_key(self, tenant_id: str, entry_id: str, namespace: str = None, partition: str = "") -> str:
         ns = namespace or "_default"
         return f"{CACHE_KEY_PREFIX_SEMANTIC}:{tenant_id}:{ns}:{partition}:{entry_id}"
+
+    async def forget_tenant(self, tenant_id: str) -> int:
+        """Delete every entry and index of `tenant_id` (a deleted tenant): how many keys went."""
+        return (await delete_keys_matching(self._redis, f"{CACHE_KEY_PREFIX_SEMANTIC}:{tenant_id}:*")
+                + await delete_keys_matching(self._redis, f"{CACHE_KEY_PREFIX_SEMANTIC}:index:{tenant_id}:*"))
 
     async def get(self, tenant_id: str, request: InferRouteRequest) -> InferRouteResponse | None:
         if not semantic_eligible(request):

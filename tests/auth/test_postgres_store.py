@@ -5,17 +5,20 @@ from datetime import datetime, timezone
 
 import pytest
 
+from app.auth.audit import AuditEntry
 from app.auth.keys import KeyRecord, Limits, TenantPolicy
-from app.auth.store import JsonFileKeyStore, KeyStoreError, PostgresKeyStore, build_key_store
+from app.auth.store import JsonFileKeyStore, KeyStoreError, PostgresKeyStore, TenantDeleted, build_key_store
 
 CREATED = datetime(2026, 12, 25, 9, 30, tzinfo=timezone.utc)
+AUDIT = AuditEntry(CREATED, "admin", "test.change", tenant="acme")
 
 
 class FakeConnection:
-    def __init__(self, rows=None, fail=None):
+    def __init__(self, rows=None, fail=None, deleted_tenants=()):
         self.calls: list[tuple[str, str, tuple]] = []
         self.rows = rows or []
         self.fail = fail
+        self.deleted_tenants = set(deleted_tenants)
 
     async def _answer(self, method, sql, args):
         self.calls.append((method, " ".join(sql.split()), args))
@@ -31,7 +34,14 @@ class FakeConnection:
 
     async def fetchrow(self, sql, *args):
         rows = await self._answer("fetchrow", sql, args)
+        if "FROM deleted_tenants" in sql:
+            return {"?column?": 1} if args[0] in self.deleted_tenants else None
         return rows[0] if rows else None
+
+    @asynccontextmanager
+    async def transaction(self):
+        self.calls.append(("transaction", "BEGIN", ()))
+        yield
 
 
 class FakeDatabase:
@@ -50,7 +60,8 @@ class FakeDatabase:
 
 def key_row(**overrides):
     row = {"key_id": "key_1", "key_hash": "a" * 64, "tenant": "acme", "name": "prod", "created_at": CREATED,
-           "revoked_at": None, "limits": json.dumps({"monthly_usd": 5.0}), "allowed_models": ["claude-*"]}
+           "revoked_at": None, "limits": json.dumps({"monthly_usd": 5.0}), "allowed_models": ["claude-*"],
+           "expires_at": None, "scopes": None}
     return {**row, **overrides}
 
 
@@ -62,10 +73,14 @@ def record() -> KeyRecord:
 @pytest.mark.asyncio
 async def test_add_key_stores_the_hash_limits_and_allowlist():
     conn = FakeConnection()
-    await PostgresKeyStore(FakeDatabase(conn)).add_key(record())
-    method, sql, args = conn.calls[0]
+    await PostgresKeyStore(FakeDatabase(conn)).add_key(record(), AUDIT)
+    assert conn.calls[0][0] == "transaction"  # the key and its audit entry together
+    assert_tenant_locked_and_checked(conn.calls[1:3], "acme")
+    method, sql, args = conn.calls[3]
     assert sql.startswith("INSERT INTO api_keys") and "$7::jsonb" in sql
-    assert args == ("key_1", "a" * 64, "acme", "prod", CREATED, None, '{"monthly_usd": 5.0}', ["claude-*"])
+    assert args == ("key_1", "a" * 64, "acme", "prod", CREATED, None, '{"monthly_usd": 5.0}', ["claude-*"], None, None)
+    assert conn.calls[4][1].startswith("INSERT INTO audit_log") and conn.calls[4][2][:3] == (CREATED, "admin",
+                                                                                           "test.change")
 
 
 @pytest.mark.asyncio
@@ -81,11 +96,11 @@ async def test_find_by_hash_reads_a_row_back_into_a_record():
 async def test_revoke_keeps_an_earlier_revocation_and_reports_a_missing_key():
     conn = FakeConnection(rows=[key_row(revoked_at=CREATED)])
     store = PostgresKeyStore(FakeDatabase(conn))
-    revoked = await store.revoke_key("key_1", datetime(2026, 12, 26, tzinfo=timezone.utc))
+    revoked = await store.revoke_key("key_1", datetime(2026, 12, 26, tzinfo=timezone.utc), AUDIT)
     assert revoked.revoked_at == CREATED
-    assert "COALESCE(revoked_at, $2)" in conn.calls[0][1]
+    assert "COALESCE(revoked_at, $2)" in conn.calls[1][1]
     conn.rows = []
-    assert await store.revoke_key("key_missing", CREATED) is None
+    assert await store.revoke_key("key_missing", CREATED, AUDIT) is None
 
 
 @pytest.mark.asyncio
@@ -102,11 +117,31 @@ async def test_list_keys_filters_by_tenant():
 async def test_tenant_policies_upsert():
     conn = FakeConnection(rows=[{"tenant": "acme", "limits": {"requests_per_minute": 60}, "updated_at": CREATED}])
     store = PostgresKeyStore(FakeDatabase(conn))
-    await store.set_tenant(TenantPolicy(tenant="acme", limits=Limits(requests_per_minute=60), updated_at=CREATED))
-    assert "ON CONFLICT (tenant) DO UPDATE" in conn.calls[0][1]
+    await store.set_tenant(TenantPolicy(tenant="acme", limits=Limits(requests_per_minute=60), updated_at=CREATED),
+                           AUDIT)
+    assert_tenant_locked_and_checked(conn.calls[1:3], "acme")
+    assert "ON CONFLICT (tenant) DO UPDATE" in conn.calls[3][1]
     policy = await store.get_tenant("acme")
     assert policy.limits == Limits(requests_per_minute=60)
     assert [p.tenant for p in await store.list_tenants()] == ["acme"]
+
+
+def assert_tenant_locked_and_checked(calls, tenant):
+    """A change under a tenant name first takes the name's lock, then looks for its deletion (in that order)."""
+    (_, lock_sql, lock_args), (_, check_sql, check_args) = calls
+    assert lock_sql == "SELECT pg_advisory_xact_lock($1, hashtext($2))" and lock_args[1] == tenant
+    assert "FROM deleted_tenants WHERE tenant = $1" in check_sql and check_args == (tenant,)
+
+
+@pytest.mark.asyncio
+async def test_no_key_plan_or_tenant_is_made_under_a_deleted_tenant_name():
+    conn = FakeConnection(deleted_tenants={"acme"})
+    store = PostgresKeyStore(FakeDatabase(conn))
+    policy = TenantPolicy(tenant="acme", limits=Limits(), updated_at=CREATED)
+    for change in (store.add_key(record(), AUDIT), store.set_tenant(policy, AUDIT), store.create_tenant(policy, AUDIT)):
+        with pytest.raises(TenantDeleted):  # the caller's mistake, not a KeyStoreError (a 503)
+            await change
+    assert not any(sql.startswith("INSERT") for _, sql, _ in conn.calls)
 
 
 @pytest.mark.asyncio

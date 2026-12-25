@@ -33,9 +33,24 @@ def check_auth_settings(settings=default_settings) -> None:
     if not settings.admin_token:
         logger.info("No INFERROUTE_ADMIN_TOKEN: the admin surfaces (keys, promote, MCP and routing-config "
                     "writes) refuse every request")
-    elif len(settings.admin_token) < _SHORT_ADMIN_TOKEN:
+    else:
+        _refuse_short_token("INFERROUTE_ADMIN_TOKEN", settings.admin_token)
+    readonly = settings.admin_readonly_token
+    if readonly:
+        if not settings.admin_token:
+            raise UnsafeAuthConfig("INFERROUTE_ADMIN_READONLY_TOKEN is set without INFERROUTE_ADMIN_TOKEN, which "
+                                   "turns every admin surface off, the read-only admin's included: set the admin "
+                                   "token too, or unset the read-only one")
+        _refuse_short_token("INFERROUTE_ADMIN_READONLY_TOKEN", readonly)
+        if readonly == settings.admin_token:
+            # The admin token is checked first, so the "read-only" token would change everything.
+            raise UnsafeAuthConfig("INFERROUTE_ADMIN_READONLY_TOKEN is the admin token: give it a value of its own")
+
+
+def _refuse_short_token(name: str, value: str) -> None:
+    if len(value) < _SHORT_ADMIN_TOKEN:
         raise UnsafeAuthConfig(
-            f"INFERROUTE_ADMIN_TOKEN is shorter than {_SHORT_ADMIN_TOKEN} characters, short enough to guess: "
+            f"{name} is shorter than {_SHORT_ADMIN_TOKEN} characters, short enough to guess: "
             "set a long random value (e.g. `python -c \"import secrets; print(secrets.token_urlsafe(48))\"`)")
 
 
@@ -65,6 +80,7 @@ def build_authenticator(settings=default_settings, registry: KeyRegistry | None 
         registry=registry,
         admin_token=settings.admin_token,
         metrics_token=settings.metrics_token,
+        readonly_admin_token=settings.admin_readonly_token,
         cache_ttl_s=settings.key_cache_ttl_s,
         throttle=FailedAuthThrottle(settings.auth_failure_limit, settings.auth_failure_window_s),
     )

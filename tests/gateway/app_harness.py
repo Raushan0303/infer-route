@@ -31,6 +31,7 @@ from app.routing.provider_registry import ProviderRegistry
 from app.routing.routing_service import RoutingService
 
 ADMIN_TOKEN = "admin-token-" + "0123456789abcdef" * 2
+READONLY_ADMIN_TOKEN = "readonly-admin-token-" + "fedcba9876543210" * 2
 _MISSING = object()
 SONNET = ("claude-sonnet-5-5", ("claude-*",))
 

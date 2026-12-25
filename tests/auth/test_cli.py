@@ -25,7 +25,7 @@ def store_path(tmp_path):
 
 def settings(store_path, admin_token=ADMIN_TOKEN):
     return SimpleNamespace(admin_token=admin_token, key_store="json", key_store_path=str(store_path),
-                           key_cache_ttl_s=30.0)
+                           key_cache_ttl_s=30.0, key_rotation_grace_s=24 * 3600.0)
 
 
 def run(store_path, *argv, token=ADMIN_TOKEN, admin_token=ADMIN_TOKEN):
@@ -125,3 +125,20 @@ def test_python_dash_m_runs_it():
                             env={"PATH": "", "INFERROUTE_ADMIN_TOKEN": "", "INFERROUTE_OTLP_EXPORTER_ENDPOINT": ""},
                             timeout=60)
     assert result.returncode == 1 and "INFERROUTE_ADMIN_TOKEN is not set" in result.stderr
+
+
+def test_a_key_is_created_with_an_expiry_and_scopes_and_rotated(store_path):
+    code, out, err = run(store_path, "keys", "create", "--tenant", "acme", "--name", "ci",
+                         "--expires-at", "2099-01-01T00:00:00+00:00", "--scopes", "chat, rag")
+    assert code == 0, err
+    created = json.loads(out)
+    assert created["expires_at"] == "2099-01-01T00:00:00+00:00" and created["scopes"] == ["chat", "rag"]
+    code, out, err = run(store_path, "keys", "rotate", created["key_id"], "--grace-s", "60")
+    assert code == 0, err
+    rotated = json.loads(out)
+    assert rotated["key"].startswith("ir_") and rotated["key"] != created["key"] and "shown again" in err
+    assert rotated["replaces"]["key_id"] == created["key_id"] and rotated["scopes"] == ["chat", "rag"]
+    code, _, err = run(store_path, "keys", "rotate", created["key_id"], "--grace-s", str(10 * 24 * 3600))
+    assert code == 1 and "--grace-s" in err
+    entries = json.loads(store_path.read_text())["audit"]
+    assert [(e["actor"], e["action"]) for e in entries] == [("cli", "key.issue"), ("cli", "key.rotate")]

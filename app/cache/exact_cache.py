@@ -5,6 +5,7 @@ import logging
 from app.gateway.models import InferRouteRequest, InferRouteResponse
 from app.core.config import settings
 from app.core.constants import CACHE_KEY_PREFIX_EXACT
+from app.auth.tenant_data import delete_keys_matching
 
 logger = logging.getLogger("inferroute")
 
@@ -68,6 +69,10 @@ class ExactMatchCache:
             await self._redis.setex(key, ttl, response.model_dump_json())
         except Exception as e:
             logger.debug("Exact cache write failed (Redis error): %s", e)
+
+    async def forget_tenant(self, tenant_id: str) -> int:
+        """Delete every reply cached for `tenant_id` (a deleted tenant): how many went."""
+        return await delete_keys_matching(self._redis, f"{CACHE_KEY_PREFIX_EXACT}:{tenant_id}:*")
 
     async def close(self):
         pass

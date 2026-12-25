@@ -600,23 +600,30 @@ Base URL: `http://localhost:8070`. Every path except `/v1/health` needs `Authori
 
 ### Admin endpoints
 
-Each needs the admin token (`INFERROUTE_ADMIN_TOKEN`) as the bearer.
+The bearer is the admin token (`INFERROUTE_ADMIN_TOKEN`, the break-glass token: every endpoint), the read-only admin token (`INFERROUTE_ADMIN_READONLY_TOKEN`: every `GET`), or a provisioning token (`irp_...`: what its scopes allow, for tenants whose names start with its `tenant_prefix`). The "Who" column says which. Every change is written to the audit log in the same transaction as the change.
 
-| Method | Path | Description |
-|---|---|---|
-| `POST` | `/v1/admin/keys` | Issue a key: `{"tenant", "name", "limits"?, "allowed_models"?}`. The response is the only time the key is shown |
-| `GET` | `/v1/admin/keys?tenant=` | List key records, never a key or its hash (`include_revoked=true` adds revoked ones) |
-| `POST` | `/v1/admin/keys/{key_id}/revoke` | Revoke a key; this instance refuses it at once |
-| `GET` | `/v1/admin/tenants` | List tenant plans |
-| `GET` | `/v1/admin/tenants/{tenant}` | One tenant's plan, and the limits in effect (gateway defaults filled in) |
-| `PUT` | `/v1/admin/tenants/{tenant}` | Set a tenant's plan: `{"limits": {...}}` replaces it |
+| Method | Path | Who | Description |
+|---|---|---|---|
+| `POST` | `/v1/admin/keys` | `keys:create` | Issue a key: `{"tenant", "name", "limits"?, "allowed_models"?, "expires_at"?, "scopes"?}`. `scopes` from `chat`, `embeddings`, `rag`, `mcp` (none: all of them); `expires_at` an ISO-8601 time with a zone. The response is the only time the key is shown |
+| `GET` | `/v1/admin/keys?tenant=` | `read` | List key records, never a key or its hash (`include_revoked=true` adds revoked ones) |
+| `POST` | `/v1/admin/keys/{key_id}/revoke` | `keys:revoke` | Revoke a key; this instance refuses it at once |
+| `POST` | `/v1/admin/keys/{key_id}/rotate` | `keys:create` and `keys:revoke` | A new key with the old one's tenant, name, limits, models and scopes; the old key keeps working `INFERROUTE_KEY_ROTATION_GRACE_S` (24 h), or less with `{"grace_s": N}` (0: at once) |
+| `POST` | `/v1/admin/tenants` | `tenants:create` | Create a tenant on the gateway's default limits: `{"tenant"}`; 409 `tenant_exists` if it exists, 409 `tenant_deleted` if a tenant of that name was deleted (a deleted name is never reused) |
+| `GET` | `/v1/admin/tenants` | `read` | List tenant plans |
+| `GET` | `/v1/admin/tenants/{tenant}` | `read` | One tenant's plan, and the limits in effect (gateway defaults filled in) |
+| `PUT` | `/v1/admin/tenants/{tenant}` | admin | Set a tenant's plan: `{"limits": {...}}` replaces it |
+| `DELETE` | `/v1/admin/tenants/{tenant}` | admin | Delete the tenant: its keys, plan, RAG documents, routing configs, feedback and cached replies. Its `usage_log` rows stay as the billing record until `INFERROUTE_USAGE_RETENTION_DAYS` (400). Needs Postgres reachable (503 `tenant_data_unavailable`, nothing deleted); a 503 `cache_purge_failed` means send it again. The name is retired (`retired` in the reply): no tenant, key or plan is made under it again; a name that never held anything is left free. Other instances may serve a cached key for `key_cache_ttl_s`, and each write they let in (a RAG upsert, feedback, a routing config) ends, or is rolled back, within `INFERROUTE_TENANT_WRITE_DEADLINE_S` (90 s) of its key check: send the DELETE again after `repeat_after_s` (the reply says: the two plus 5 s, 125 s by default) to remove what they wrote. A reply that a chat or a RAG query caches meanwhile is not removed by it; no key can read it, and it expires with its cache |
+| `POST` | `/v1/admin/provisioning-tokens` | admin | Issue a provisioning token: `{"name", "tenant_prefix", "scopes", "expires_at"?}`, scopes from `tenants:create`, `keys:create`, `keys:revoke`, `read`. Shown once |
+| `GET` | `/v1/admin/provisioning-tokens` | admin, read-only admin | List them (`include_revoked=true` adds revoked ones) |
+| `POST` | `/v1/admin/provisioning-tokens/{token_id}/revoke` | admin | Revoke one |
+| `GET` | `/v1/admin/audit?tenant=&limit=` | admin, read-only admin | The audit log, newest first: who (`admin`, `provisioner:<token_id>`, `cli`), what, which tenant and key, the request id |
 
 ### RAG endpoints
 
 | Method | Path | Description |
 |---|---|---|
 | `POST` | `/v1/rag/query` | Query the RAG store (hybrid retrieval); the query's embedding is metered at what the provider billed. A query the RAG cache answers makes no embedding call, so it is free and leaves no usage row |
-| `POST` | `/v1/rag/upsert` | Insert/update documents in the RAG store; their embeddings are metered. `persisted` says whether Postgres has them (false: Postgres was away, or refused the batch and rolled it back whole, so this instance's memory only). While an existing table still has its old id-only key, reusing an id another tenant or namespace holds is a 503 `rag_store_migrating` (`Retry-After: 60`) that stores nothing of the batch |
+| `POST` | `/v1/rag/upsert` | Insert/update documents in the RAG store; their embeddings are metered. `persisted` says whether Postgres has them (false: Postgres was away, or refused the batch and rolled it back whole, so this instance's memory only). While an existing table still has its old id-only key, reusing an id another tenant or namespace holds is a 503 `rag_store_migrating` (`Retry-After: 60`) that stores nothing of the batch. The body, the embedding call and the store write share one deadline, `INFERROUTE_TENANT_WRITE_DEADLINE_S` (90 s) from the key check: a body still arriving then is a 408 `request_timeout` (`Retry-After: 1`), an embedding call or store write still running is a 504 `write_deadline_exceeded` (`Retry-After: 5`), and the write is rolled back. `/v1/feedback` and `POST /v1/routing/configs` have the same deadline |
 
 ### MCP endpoints
 
@@ -769,11 +776,13 @@ The status says whose fault a failure was, so a client knows whether a retry can
 | 400 | `request_exceeds_quota` | The call's token bound (input plus output cap, at most the model's context window, twice where a Claude server-side fallback may also answer) is larger than the tenant's or key's whole daily or monthly token quota, so no reset makes room; `requested_tokens` gives the bound. Lower `max_tokens` or send less input. Where the bound counts a fallback attempt the message says so: the input and the output cap then both count twice. A lower `max_tokens` helps where the output cap is most of the bound (a short prompt, or no `max_tokens`, when each attempt counts the adapter's default cap of 16,000), less input where the prompt is. At the shipped 1,000,000-token day a prompt above about 484 KB without `max_tokens`, or about 500 KB with a small one (about 120,000 real tokens of English), is refused. Send less, or have the operator raise `INFERROUTE_QUOTA_DAILY_TOKEN_LIMIT` or turn `INFERROUTE_ANTHROPIC_REFUSAL_FALLBACKS` off |
 | 400, 404, 413, 422 | the provider's | A provider refused the request itself: its status and message, with `error.provider`. A pinned request stops there; an `"auto"` request tries the next provider first, and gets this error only when every provider refused it |
 | 400 | `invalid_value` (`param` `tool_choice`, `messages`, ...) | A shape the chosen Claude model rejects, found before any call: forced `tool_choice` on Sonnet 5.5, Opus 5.5, Fable/Mythos 5.1-5.2; a conversation that does not start with a user turn; an assistant prefill on a model without prefill; a JSON schema that cannot be enforced |
-| 401 | `missing_api_key`, `invalid_api_key` | No key, an unknown key, or a revoked one |
+| 401 | `missing_api_key`, `invalid_api_key` | No key, an unknown key, or a revoked or expired one |
 | 402 | `budget_exceeded` | The call might cost more than the tenant's or key's USD budget has left (see [Budgets](#budgets-402)) |
-| 403 | `model_not_allowed` | The key's model allowlist does not include the model |
-| 403 | `admin_not_a_tenant`, `admin_required`, `admin_disabled`, `other_tenant`, `open_mode_loopback_only` | The admin token tried a model call; a tenant key called an admin endpoint; no admin token is configured; a tenant asked for another tenant's data; open mode was reached from off the machine |
+| 403 | `model_not_allowed` | The key's model allowlist does not include the model (a chat's, or the embedding model on `/v1/embeddings`) |
+| 403 | `admin_not_a_tenant`, `admin_required`, `admin_disabled`, `other_tenant`, `open_mode_loopback_only` | An admin or operator token tried a model call; a tenant key called an admin endpoint; no admin token is configured; a tenant asked for another tenant's data (or a provisioning token for a tenant outside its prefix); open mode was reached from off the machine |
+| 403 | `insufficient_scope` | A key's scopes do not include the route (`chat`, `embeddings`, `rag`, `mcp`; a chat with a `namespace` needs `rag` too), or an operator token called what it may not |
 | 404 | `model_not_found` | No provider here serves the named model |
+| 408 | `request_timeout` | A write's body (RAG upsert, feedback, routing config) had not arrived within `INFERROUTE_TENANT_WRITE_DEADLINE_S` (90 s) of the key check; nothing was stored. `Retry-After: 1` |
 | 413 | `request_too_large` | The body is larger than the endpoint takes (chat 32 MiB, embeddings and RAG 8 MiB, others 1 MiB; `INFERROUTE_MAX_BODY_BYTES_*`) |
 | 429 | `too_many_failed_authentications` | This address failed authentication `INFERROUTE_AUTH_FAILURE_LIMIT` times (20) within the window (60 s); until it ends, only `ir_` keys are checked from it. `Retry-After` gives the seconds |
 | 429 | `rate_limit_exceeded` | The tenant's (or key's) request rate; `Retry-After` gives the seconds to wait |
@@ -782,6 +791,7 @@ The status says whose fault a failure was, so a client knows whether a retry can
 | 500 | `internal_error` | The gateway itself failed: a bug, or a component it depends on (the RAG store's Redis, say). The message is generic, since the exception's text can name internal hosts; its `X-Request-Id` finds the detail in the logs |
 | 502 | `upstream_error`, `schema_validation_failed`, `schema_enforcement_failed` | Every provider tried failed (5xx, timeouts, refused connections, an account out of credit, an answer that is not HTTP). Or a reply broke the caller's strict schema, or Claude's own enforcement: the provider billed that reply, so the caller is charged it, a usage row `attempt:unusable` records it, and it is not sent to another provider. The message names the broken rule by its place in the schema, never the value |
 | 503 | `no_provider_available`, `key_registry_unavailable`, `budget_store_unavailable` | Nothing could be tried: no healthy provider, or a store the request depends on is down. A capped tenant is refused rather than run unmetered |
+| 504 | `write_deadline_exceeded` | A write (RAG upsert, feedback, routing config) had not finished its embedding call and store write within `INFERROUTE_TENANT_WRITE_DEADLINE_S` (90 s) of the key check. It was abandoned and its transaction rolled back (a COMMIT already sent in the last instant may still have landed; an upsert retried replaces by id). `Retry-After: 5` |
 | 504 | `upstream_error` | The provider took the request and did not answer before its read timeout (a connection dropped while waiting is a 502). It may still run the call and bill it, so the request is not sent to another provider. A capped tenant is charged the attempt's cost bound, a token quota counts the tokens the attempt held, and the attempt leaves a usage row with `cost_status: "unknown"`. A kept connection that the server closed as the request arrived (before any byte of answer, head included, and within 0.25 s of the request going out) never had its request read, so the request is sent again, once (`inferroute_requests_resent_total`). A later close may follow a run: it is a 502, charged and recorded the same way |
 
 #### Streaming
@@ -842,10 +852,12 @@ The listing holds each provider's default model and every model in the price tab
 
 ### Auth and keys
 
-- **`auth_mode` "keys"** (the default). Every call sends `Authorization: Bearer ir_...` (`ir_` and 43 more characters). A key belongs to one tenant, and the registry keeps only its SHA-256 hash: in a JSON file by default, in Postgres with `INFERROUTE_KEY_STORE=postgres` (the production choice). A key may carry its own limits and a model allowlist. Each instance reuses a lookup for `INFERROUTE_KEY_CACHE_TTL_S` (30 s): a revocation through the admin API applies at once on that instance, and on the others within 30 s.
+- **`auth_mode` "keys"** (the default). Every call sends `Authorization: Bearer ir_...` (`ir_` and 43 more characters). A key belongs to one tenant, and the registry keeps only its SHA-256 hash: in a JSON file by default, in Postgres with `INFERROUTE_KEY_STORE=postgres` (the production choice). A key may carry its own limits, a model allowlist, scopes and an expiry. Each instance reuses a lookup for `INFERROUTE_KEY_CACHE_TTL_S` (30 s): a revocation or rotation through the admin API applies at once on that instance, and on the others within 30 s. An expiry applies on the second everywhere.
 - **`auth_mode` "open"**, for local development. Any bearer string is accepted and names its own tenant. Served only to callers on this machine: a request that arrived on another interface, came from another address, carries proxy headers, names a foreign host, or comes from a web page not in `INFERROUTE_CORS_ALLOW_ORIGINS` gets a 403 `open_mode_loopback_only` that says which. The startup refuses open mode off loopback and with CORS `*`.
 - **The tenant secret** (`INFERROUTE_TENANT_ID_SECRET`) turns tenant names into the opaque IDs that budgets, quotas, metrics and usage rows are keyed by. Keys mode refuses to start with the development default. Set it before issuing keys and never change it: a new secret starts every tenant afresh.
-- **The admin token** (`INFERROUTE_ADMIN_TOKEN`, sent as the bearer) manages keys and tenant plans, in either mode. It is not a tenant, so it cannot make model calls. When it is unset, the admin endpoints refuse every request; one shorter than 32 characters is refused at startup.
+- **The admin token** (`INFERROUTE_ADMIN_TOKEN`, sent as the bearer) manages keys and tenant plans, in either mode. It is the break-glass token: keep it out of products' environments, and give a product (distribution-os) a provisioning token instead. It is not a tenant, so it cannot make model calls. When it is unset, the admin endpoints refuse every request; one shorter than 32 characters is refused at startup.
+- **Provisioning tokens** (`irp_...`, issued by the admin: `POST /v1/admin/provisioning-tokens`) create tenants and keys, and revoke and rotate keys, for tenants whose names start with the token's `tenant_prefix` only. They never set a tenant's caps, delete a tenant or read a tenant's documents or usage, and they are not tenants. Only their hash is stored.
+- **The read-only admin token** (`INFERROUTE_ADMIN_READONLY_TOKEN`, at least 32 characters, not the admin token, and only with the admin token set: without it every admin surface is off) reads what the admin reads (the admin `GET`s, every tenant's usage, feedback and routing configs, the A/B stats) and changes nothing.
 - **The metrics token** (`INFERROUTE_METRICS_TOKEN`) is what a Prometheus scrape of `/metrics` sends (the admin token works too; a tenant key never does). Open mode lets a local caller scrape without it, but not the Prometheus container. See `prometheus.yml`.
 - **Failed authentications are throttled** per client address: after `INFERROUTE_AUTH_FAILURE_LIMIT` (20) in `INFERROUTE_AUTH_FAILURE_WINDOW_S` (60 s), the address gets 429 `too_many_failed_authentications` for anything but an `ir_` key until the window ends, so the admin and metrics tokens cannot be guessed online, while real keys behind the same NAT keep working. `inferroute_auth_failures_total` counts the refusals by reason.
 
@@ -855,6 +867,7 @@ From a shell (the CLI asks for the admin token, or reads it from stdin with `--a
 python -m app.admin keys create --tenant acme --name "video-studio prod" --monthly-usd 50 --models "claude-*"
 python -m app.admin keys list --tenant acme
 python -m app.admin keys revoke key_0123456789abcdef
+python -m app.admin keys rotate key_0123456789abcdef --grace-s 3600
 python -m app.admin tenants set acme --monthly-usd 500 --rpm 600
 python -m app.admin tenants list
 ```
@@ -966,7 +979,7 @@ Every setting is an environment variable with the `INFERROUTE_` prefix (or a lin
 | Area | Settings (default) |
 |---|---|
 | Serving | `GATEWAY_HOST` (`127.0.0.1`), `GATEWAY_PORT` (`8070`), `CORS_ALLOW_ORIGINS` (empty: no browser origin may call), `TENANT_ID_SECRET` (keys mode refuses the default; set it once, before issuing keys), `MAX_BODY_BYTES_CHAT` (32 MiB), `MAX_BODY_BYTES_EMBEDDINGS` (8 MiB), `MAX_BODY_BYTES_DEFAULT` (1 MiB) |
-| Auth | `AUTH_MODE` (`keys`), `ADMIN_TOKEN` (empty: admin endpoints off; at least 32 characters), `METRICS_TOKEN` (empty: only the admin token may scrape), `AUTH_FAILURE_LIMIT` (`20`) per `AUTH_FAILURE_WINDOW_S` (`60`), `OPEN_MODE_ALLOWED_HOSTS` (`localhost,127.0.0.1,::1`), `KEY_STORE` (`json`; `postgres` in production), `KEY_STORE_PATH` (`.inferroute/keys.json`), `KEY_CACHE_TTL_S` (`30`) |
+| Auth | `AUTH_MODE` (`keys`), `ADMIN_TOKEN` (empty: admin endpoints off; at least 32 characters), `METRICS_TOKEN` (empty: only the admin token may scrape), `AUTH_FAILURE_LIMIT` (`20`) per `AUTH_FAILURE_WINDOW_S` (`60`), `OPEN_MODE_ALLOWED_HOSTS` (`localhost,127.0.0.1,::1`), `KEY_STORE` (`json`; `postgres` in production), `KEY_STORE_PATH` (`.inferroute/keys.json`), `KEY_CACHE_TTL_S` (`30`), `TENANT_WRITE_DEADLINE_S` (`90`: the most a write a key lets in may take, body included), `ADMIN_READONLY_TOKEN` (empty: no read-only admin), `KEY_ROTATION_GRACE_S` (`86400`), `USAGE_RETENTION_DAYS` (`400`; `0` keeps every usage row; otherwise at least `62`) |
 | Providers | `ANTHROPIC_API_KEY`, `ANTHROPIC_MODEL` (`claude-sonnet-5-5`, the premium tier), `ANTHROPIC_CHEAP_MODEL` (empty: no cheap Claude tier), `OPENAI_API_KEY`, `GROQ_API_KEY`, `VLLM_BASE_URL`, `VLLM_REPLICA_URLS`. A hosted provider is registered only when its key is set; vLLM always is |
 | Models served | `OPENAI_DEFAULT_MODEL` (`gpt-4o-mini`) and `OPENAI_MODELS` (`gpt-*,chatgpt-*,o1*,o3*,o4*`), likewise `GROQ_*` and `VLLM_*`. Anthropic serves `claude-*` |
 | Claude requests | `ANTHROPIC_PROMPT_CACHING` (`true`), `ANTHROPIC_REFUSAL_FALLBACKS` (`true`: server-side fallbacks on the models that offer them), `ANTHROPIC_DEFAULT_MAX_TOKENS` (`16000`) |

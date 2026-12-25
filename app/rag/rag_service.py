@@ -3,6 +3,7 @@ import logging
 import time
 from dataclasses import dataclass
 from app.core.config import settings
+from app.auth.tenant_data import delete_keys_matching
 from app.core.constants import RAG_KEY_PREFIX
 from app.rag.embeddings import EmbeddingCall
 from app.rag.store import Document, UpsertResult, VectorStore
@@ -28,6 +29,17 @@ class RAGService:
         self._retriever = retriever
         self._redis = redis
         self._cache_ttl = settings.rag_cache_ttl
+
+    def forget_tenant_documents(self, tenant_id: str) -> int:
+        """Drop a deleted tenant's documents from this process's memory: how many went.
+
+        Its rows in Postgres go with the tenant's keys (app/auth/tenant_data.py).
+        """
+        return self._store.forget_tenant(tenant_id)
+
+    async def forget_tenant_cache(self, tenant_id: str) -> int:
+        """Delete a deleted tenant's cached query results: how many keys went."""
+        return await delete_keys_matching(self._redis, f"{RAG_KEY_PREFIX}:{tenant_id}:*") if self._redis else 0
 
     def _cache_key(self, tenant_id: str, namespace: str, query: str) -> str:
         import hashlib

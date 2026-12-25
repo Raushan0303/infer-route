@@ -2,7 +2,9 @@
 
     python -m app.admin keys create --tenant acme --name "video-studio prod" --monthly-usd 50
     python -m app.admin keys list --tenant acme
+    python -m app.admin keys create --tenant acme --name ci --expires-at 2027-03-31T00:00:00+00:00 --scopes chat
     python -m app.admin keys revoke key_0123456789abcdef
+    python -m app.admin keys rotate key_0123456789abcdef --grace-s 3600
     python -m app.admin tenants set acme --monthly-usd 500 --rpm 600
     python -m app.admin tenants list
 
@@ -12,6 +14,7 @@ never taken from the command line, where `ps` and shell history would keep
 it. The commands work on the key store the settings name (key_store,
 key_store_path): the one the gateway reads. A new key is printed once, on
 stdout; nothing stores it. Output is JSON, for people and scripts alike.
+Every change is audited with the actor "cli".
 """
 import argparse
 import asyncio
@@ -20,9 +23,10 @@ import json
 import sys
 from typing import Callable, TextIO
 
+from app.auth.audit import Actor
 from app.auth.authenticator import admin_token_matches, token_digest
 from app.auth.keys import Limits
-from app.auth.registry import KeyRegistry
+from app.auth.registry import KeyNotActive, KeyRegistry
 from app.auth.store import KeyStoreError
 from app.gateway.tenancy import tenant_id_for_name
 
@@ -34,6 +38,9 @@ _LIMIT_FLAGS = (
     ("--daily-usd", "daily_usd", float),
     ("--monthly-usd", "monthly_usd", float),
 )
+
+
+CLI = Actor("cli")
 
 
 class CommandFailed(Exception):
@@ -58,11 +65,16 @@ def build_parser() -> argparse.ArgumentParser:
     create.add_argument("--name", required=True, help="what the key is for, e.g. 'video-studio prod'")
     _add_limit_flags(create)
     create.add_argument("--models", help="comma-separated model names or globs the key may use (default: any)")
+    create.add_argument("--expires-at", help="ISO-8601 time with a zone when the key stops working (default: never)")
+    create.add_argument("--scopes", help="comma-separated: chat, embeddings, rag, mcp (default: all)")
     listing = keys.add_parser("list", help="list key records (never the keys)")
     listing.add_argument("--tenant")
     listing.add_argument("--include-revoked", action="store_true")
     revoke = keys.add_parser("revoke", help="revoke a key by its key_id")
     revoke.add_argument("key_id")
+    rotate = keys.add_parser("rotate", help="issue a replacement; the old key works for the grace period")
+    rotate.add_argument("key_id")
+    rotate.add_argument("--grace-s", type=float, help="seconds the old key keeps working (default: the setting)")
 
     tenants = groups.add_parser("tenants", help="tenant plans: limits all of a tenant's keys share")
     tenant_commands = tenants.add_subparsers(dest="command", required=True)
@@ -81,6 +93,10 @@ def _models(value: str | None) -> list[str]:
     return [part.strip() for part in (value or "").split(",") if part.strip()]
 
 
+def _scopes(value: str | None) -> list[str] | None:
+    return None if value is None else _models(value)
+
+
 def check_admin_token(configured: str, presented: str) -> None:
     if not configured:
         raise CommandFailed("INFERROUTE_ADMIN_TOKEN is not set: the admin commands are disabled")
@@ -89,19 +105,34 @@ def check_admin_token(configured: str, presented: str) -> None:
 
 
 async def run(args: argparse.Namespace, registry: KeyRegistry, out: TextIO, err: TextIO,
-              key_cache_ttl_s: float) -> None:
+              key_cache_ttl_s: float, rotation_grace_s: float = 24 * 3600) -> None:
     """Carry out one parsed command. Raises CommandFailed, ValueError or KeyStoreError."""
     command = (args.group, args.command)
     if command == ("keys", "create"):
         api_key, record = await registry.issue(args.tenant, args.name, limits=_limits(args),
-                                               allowed_models=_models(args.models))
+                                               allowed_models=_models(args.models), expires_at=args.expires_at,
+                                               scopes=_scopes(args.scopes), actor=CLI)
         _print(out, {"key": api_key, **record.to_dict(), "tenant_id": tenant_id_for_name(record.tenant)})
         err.write("Store this key now: it is not kept and cannot be shown again.\n")
     elif command == ("keys", "list"):
         records = await registry.keys(args.tenant)
         _print(out, [r.to_dict() for r in records if args.include_revoked or not r.is_revoked])
+    elif command == ("keys", "rotate"):
+        grace_s = rotation_grace_s if args.grace_s is None else args.grace_s
+        if not 0 <= grace_s <= rotation_grace_s:
+            raise CommandFailed(f"--grace-s is from 0 to {rotation_grace_s:g} seconds")
+        try:
+            rotated = await registry.rotate(args.key_id, grace_s, actor=CLI)
+        except KeyNotActive:
+            raise CommandFailed(f"key {args.key_id!r} is revoked or expired: issue a new key instead") from None
+        if rotated is None:
+            raise CommandFailed(f"no key {args.key_id!r}")
+        api_key, record, previous = rotated
+        _print(out, {"key": api_key, **record.to_dict(), "tenant_id": tenant_id_for_name(record.tenant),
+                     "replaces": previous.to_dict()})
+        err.write("Store this key now: it is not kept and cannot be shown again.\n")
     elif command == ("keys", "revoke"):
-        record = await registry.revoke(args.key_id)
+        record = await registry.revoke(args.key_id, actor=CLI)
         if record is None:
             raise CommandFailed(f"no key {args.key_id!r}")
         _print(out, record.to_dict())
@@ -109,7 +140,7 @@ async def run(args: argparse.Namespace, registry: KeyRegistry, out: TextIO, err:
         # their cached lookup expires.
         err.write(f"Running gateways refuse this key within {key_cache_ttl_s:g}s.\n")
     elif command == ("tenants", "set"):
-        policy = await registry.set_tenant_limits(args.tenant, _limits(args))
+        policy = await registry.set_tenant_limits(args.tenant, _limits(args), actor=CLI)
         _print(out, {**policy.to_dict(), "tenant_id": tenant_id_for_name(policy.tenant)})
     elif command == ("tenants", "list"):
         _print(out, [p.to_dict() for p in await registry.tenants()])
@@ -130,7 +161,7 @@ async def _run_with_store(args, settings, registry, out, err) -> None:
         from app.core.database import db
         registry = build_key_registry(settings, db)
     try:
-        await run(args, registry, out, err, settings.key_cache_ttl_s)
+        await run(args, registry, out, err, settings.key_cache_ttl_s, settings.key_rotation_grace_s)
     finally:
         if owns_database:
             from app.core.database import db

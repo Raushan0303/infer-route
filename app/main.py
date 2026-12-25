@@ -10,6 +10,7 @@ from app.budget.ledger import BudgetLedger
 from app.gateway.admin import admin_router
 from app.gateway.catalog import catalog_router
 from app.gateway.routes import router as gateway_router, start_usage_replay, stop_usage_replay
+from app.gateway.usage_retention import UsageRetention
 from app.gateway.usage import usage_router
 from app.gateway.errors import GatewayError, gateway_error_handler
 from app.gateway.middleware import (
@@ -362,6 +363,10 @@ async def lifespan(app: FastAPI):
         # Usage rows kept on disk while Postgres was away (by this process or
         # an earlier one), written in the background: startup does not wait.
         start_usage_replay()
+    # usage_log rows past their retention go in the background, every hour
+    # (Postgres may come up later, so this starts either way).
+    usage_retention = app.state.usage_retention = UsageRetention(db, settings.usage_retention_days)
+    usage_retention.start()
 
     # API keys: the registry (JSON file or Postgres) and the authenticator the
     # auth middleware uses. The registry exists in open mode too, so keys can
@@ -451,6 +456,7 @@ async def lifespan(app: FastAPI):
         ("Redis", redis and redis.aclose),
         ("semantic cache embeddings", embedding_service and embedding_service.close),
         ("usage outbox replay", stop_usage_replay),  # before the pool it writes through closes
+        ("usage retention", usage_retention.stop),
         ("Postgres", db.close),
     ])
 
