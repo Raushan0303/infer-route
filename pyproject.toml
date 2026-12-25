@@ -1,4 +1,4 @@
-# Tool settings only: the gateway is run from this checkout (python server.py), not installed
+# Tool settings only: the gateway is run from this checkout (python -m app.serve, or the image), not installed
 # as a package. Its dependencies are in requirements.txt and requirements-dev.txt, and their
 # locked versions in requirements.lock and requirements-dev.lock (make lock).
 

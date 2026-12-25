@@ -76,7 +76,8 @@ Postgres and Grafana read their password when their data is first created: a `po
 # Terminal 1: infrastructure
 make infra
 
-# Terminal 2: gateway (python server.py: checks the settings, then binds INFERROUTE_GATEWAY_HOST, 127.0.0.1 by default)
+# Terminal 2: gateway (python server.py, the development server: checks the settings, binds INFERROUTE_GATEWAY_HOST,
+# 127.0.0.1 by default, and reloads on every file change)
 make gateway
 ```
 
@@ -90,6 +91,20 @@ docker compose up -d
 source .venv/bin/activate
 python server.py
 ```
+
+### Production: the entrypoint and the image
+
+`server.py` is for development only: it reloads on every file change and, on shutdown, waits for open requests with no time limit. Production runs `python -m app.serve` (`make serve`), which is the `Dockerfile`'s command:
+
+- one uvicorn process with no reloader. Scale by running more containers: metrics, circuit breakers and caches live in one process, so `WEB_CONCURRENCY` other than 1 is refused at start;
+- on SIGTERM, `/v1/health` answers 503 `{"status": "shutting_down"}` at once while requests are still served for `INFERROUTE_SHUTDOWN_DRAIN_S` (5 s), so a load balancer moves away; then the listener closes and requests in flight get `INFERROUTE_GRACEFUL_SHUTDOWN_TIMEOUT_S` (30 s) before they are cancelled. Give the container a stop grace period longer than both together (`docker run --stop-timeout 45`, compose `stop_grace_period: 45s`, Kubernetes `terminationGracePeriodSeconds: 45`): Docker's default of 10 s ends the drain with SIGKILL.
+
+```bash
+docker build -t inferroute .
+docker run --stop-timeout 45 -p 8070:8070 --env-file <your settings> -v inferroute-data:/var/lib/inferroute inferroute
+```
+
+The image is `python:3.14.6-slim-trixie` (pass `--build-arg PYTHON_IMAGE=...@sha256:...` to pin its digest too). It installs `requirements.lock` alone with `--require-hashes` and wheels only (no test or lint tools), copies in `app/` and nothing else (`.dockerignore` keeps `.env`, key stores and virtualenvs out of the build), runs as user 10001, binds `0.0.0.0:8070` (so auth_mode `open` refuses to start in it), and keeps the usage outbox and the JSON key store in `/var/lib/inferroute`, which that user owns: mount a volume there. Its `HEALTHCHECK` runs `python -m app.serve --health`. The settings it needs are those of keys mode (`INFERROUTE_TENANT_ID_SECRET`, `INFERROUTE_ADMIN_TOKEN`, the stores and provider keys), passed in the environment.
 
 ### Send a request
 
@@ -316,6 +331,7 @@ graph TB
 infer-route/
 ├── app/
 │   ├── main.py                          # FastAPI app + lifespan (wires all components)
+│   ├── serve.py                         # The production entrypoint: python -m app.serve (the image's CMD)
 │   │
 │   ├── gateway/                         # ── HTTP Gateway ──
 │   │   ├── routes.py                    #   POST /v1/chat/completions, /v1/rag/*, /v1/mcp/*, /v1/health
@@ -433,7 +449,9 @@ infer-route/
 │   ├── core/                            #   25 tests — database backoff, migration, schema
 │   └── test_lifespan.py                 #   10 tests — app/main.py wiring with provider keys, shutdown
 │
-├── docker-compose.yml                   # Redis + Postgres + Prometheus + Grafana
+├── Dockerfile                           # The production image (python -m app.serve, non-root, hashed lock)
+├── docker-compose.yml                   # Redis + Postgres + Prometheus + Grafana (development)
+├── server.py                            # The development server (reloads on file changes)
 ├── Makefile                             # make infra, make gateway, make test, etc.
 └── requirements.txt
 ```
@@ -595,7 +613,7 @@ Base URL: `http://localhost:8070`. Every path except `/v1/health` needs `Authori
 | `GET` | `/v1/models/{model}` | One model's entry (404 `model_not_found` for any other name) |
 | `GET` | `/v1/usage` | A tenant's tokens and USD over a date range, grouped; its live budget and token quota |
 | `POST` | `/v1/embeddings` | Generate embeddings, metered like chat: token quota, USD budget, usage row |
-| `GET` | `/v1/health` | Liveness for anyone (`status`, `service`); with the admin token (or open mode's local callers) also provider health, breaker states, MCP replicas and `db.migration` |
+| `GET` | `/v1/health` | Liveness for anyone (`status`, `service`); with the admin token (or open mode's local callers) also provider health, breaker states, MCP replicas and `db.migration`. 503 `{"status": "shutting_down"}` once the production entrypoint has had SIGTERM |
 | `GET` | `/metrics` | Prometheus scrape. Keys mode: `INFERROUTE_METRICS_TOKEN` or the admin token as the bearer, never a tenant key (the metrics carry every tenant's spend). Open mode: local callers, anyone else (the Prometheus container too) the same tokens |
 
 ### Admin endpoints
@@ -965,7 +983,7 @@ Every setting is an environment variable with the `INFERROUTE_` prefix (or a lin
 
 | Area | Settings (default) |
 |---|---|
-| Serving | `GATEWAY_HOST` (`127.0.0.1`), `GATEWAY_PORT` (`8070`), `CORS_ALLOW_ORIGINS` (empty: no browser origin may call), `TENANT_ID_SECRET` (keys mode refuses the default; set it once, before issuing keys), `MAX_BODY_BYTES_CHAT` (32 MiB), `MAX_BODY_BYTES_EMBEDDINGS` (8 MiB), `MAX_BODY_BYTES_DEFAULT` (1 MiB) |
+| Serving | `GATEWAY_HOST` (`127.0.0.1`), `GATEWAY_PORT` (`8070`), `SHUTDOWN_DRAIN_S` (`5`: after SIGTERM, health is a 503 while requests are still served) and `GRACEFUL_SHUTDOWN_TIMEOUT_S` (`30`: then, for requests in flight), both for `python -m app.serve`, `CORS_ALLOW_ORIGINS` (empty: no browser origin may call), `TENANT_ID_SECRET` (keys mode refuses the default; set it once, before issuing keys), `MAX_BODY_BYTES_CHAT` (32 MiB), `MAX_BODY_BYTES_EMBEDDINGS` (8 MiB), `MAX_BODY_BYTES_DEFAULT` (1 MiB) |
 | Auth | `AUTH_MODE` (`keys`), `ADMIN_TOKEN` (empty: admin endpoints off; at least 32 characters), `METRICS_TOKEN` (empty: only the admin token may scrape), `AUTH_FAILURE_LIMIT` (`20`) per `AUTH_FAILURE_WINDOW_S` (`60`), `OPEN_MODE_ALLOWED_HOSTS` (`localhost,127.0.0.1,::1`), `KEY_STORE` (`json`; `postgres` in production), `KEY_STORE_PATH` (`.inferroute/keys.json`), `KEY_CACHE_TTL_S` (`30`) |
 | Providers | `ANTHROPIC_API_KEY`, `ANTHROPIC_MODEL` (`claude-sonnet-5-5`, the premium tier), `ANTHROPIC_CHEAP_MODEL` (empty: no cheap Claude tier), `OPENAI_API_KEY`, `GROQ_API_KEY`, `VLLM_BASE_URL`, `VLLM_REPLICA_URLS`. A hosted provider is registered only when its key is set; vLLM always is |
 | Models served | `OPENAI_DEFAULT_MODEL` (`gpt-4o-mini`) and `OPENAI_MODELS` (`gpt-*,chatgpt-*,o1*,o3*,o4*`), likewise `GROQ_*` and `VLLM_*`. Anthropic serves `claude-*` |
@@ -1057,7 +1075,7 @@ Pin a model for agents: with `"auto"`, each turn is routed on its own and may la
 | **lifespan** | 13 | `app/main.py` with provider keys set: each provider's catalog, aliases and options, where pinned models route, and a shutdown that runs every step |
 | **tooling** | 24 | The development compose file's rules, CI's tools (the mypy baseline, the lock check, ruff's settings), the flag that turns skips into failures, and the test Redis fixture |
 
-The tests that need Redis at `INFERROUTE_TEST_REDIS_URL` skip without it (there is no default: name a throwaway database). Those that need a throwaway Postgres server skip without one: `INFERROUTE_TEST_POSTGRES_DSN` (with pgvector) and `INFERROUTE_TEST_POSTGRES_PLAIN_DSN` (without), see `tests/postgres_server.py`. `tests/contract` needs meshloop installed and skips without it, except where `INFERROUTE_REQUIRE_MESHLOOP=1`: CI sets it and installs meshloop at a pinned commit (`.github/workflows/ci.yml`). No test reaches the network: `tests/conftest.py` lets only loopback connect. It also points the gateway's own `INFERROUTE_POSTGRES_DSN` and `INFERROUTE_REDIS_URL` at a closed port, so a test run never writes to a developer's own databases. The money suites (budget ledger, holds, quotas, the token bucket) run each Lua test twice: on fakeredis, and on the real Redis `INFERROUTE_TEST_REDIS_URL` names (tests/redis_server.py), whose budget, quota and rate-limit keys they delete; point it at a throwaway database. CI runs the whole suite on Python 3.11–3.14 with Redis and both Postgres servers, and with `INFERROUTE_TEST_REQUIRE_SERVICES=1`, so a test that skips fails; `make ci` runs the same steps on this machine.
+The tests that need Redis at `INFERROUTE_TEST_REDIS_URL` skip without it (there is no default: name a throwaway database). Those that need a throwaway Postgres server skip without one: `INFERROUTE_TEST_POSTGRES_DSN` (with pgvector) and `INFERROUTE_TEST_POSTGRES_PLAIN_DSN` (without), see `tests/postgres_server.py`. `tests/contract` needs meshloop installed and skips without it, except where `INFERROUTE_REQUIRE_MESHLOOP=1`: CI sets it and installs meshloop at a pinned commit (`.github/workflows/ci.yml`). No test reaches the network: `tests/conftest.py` lets only loopback connect. It also points the gateway's own `INFERROUTE_POSTGRES_DSN` and `INFERROUTE_REDIS_URL` at a closed port, so a test run never writes to a developer's own databases. `tests/test_entrypoint.py` starts the gateway as a child process, outside that guard, so it builds the child's environment from nothing: no provider key, and every store and endpoint at a closed loopback port. The money suites (budget ledger, holds, quotas, the token bucket) run each Lua test twice: on fakeredis, and on the real Redis `INFERROUTE_TEST_REDIS_URL` names (tests/redis_server.py), whose budget, quota and rate-limit keys they delete; point it at a throwaway database. CI runs the whole suite on Python 3.11–3.14 with Redis and both Postgres servers, and with `INFERROUTE_TEST_REQUIRE_SERVICES=1`, so a test that skips fails; `make ci` runs the same steps on this machine.
 
 ```bash
 $ make test
