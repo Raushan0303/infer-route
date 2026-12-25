@@ -640,6 +640,89 @@ Each item was reproduced first, with a test that failed on 5c5d585 (or a probe, 
 - `display: "summarized"` (readable thinking for a UI) and `reasoning_content` are not offered: no request field asks for them yet.
 - The live check against the real API (thinking round trip on Sonnet 5.5, `reasoning_effort` none on Sonnet 5.5 and Opus 5.5) is written for the lead to run through the paid-run ledger. Whether the API accepts an echoed `fallback` block on a request without the fallback beta header is not tested live; no fallback can be triggered on purpose.
 
+## Package 4 (CI-THAT-RUNS): what changed and why
+
+CI had never run, and as written it could not pass: its meshloop pin had never been shown to install, and with only a Redis service the migration, billing-row and RAG-keying tests would have skipped while the run went green. It now has all three services and fails on any skip, and `make ci` runs the same steps on a laptop, so it can be proved before anyone pushes.
+
+**CI (Q-02, OP-08)**
+
+- `.github/workflows/ci.yml` has two jobs. `lint` (Python 3.14): the dev and lint locks installed with `--require-hashes`, the lock check, then actionlint, ruff and mypy. `test` (Python 3.11, 3.12, 3.13 and 3.14): Redis, `pgvector/pgvector:pg16` and `postgres:16` as services, the dev lock installed with `--require-hashes`, meshloop at its pin, the lock check, then the whole suite. The test jobs install hashed wheels only: actionlint-py, which has no Linux wheel and whose build downloads the actionlint binary from GitHub, is in `requirements-lint.lock`, which only the lint job installs.
+- The meshloop pin moved from agent-mesh `ef5d1d6` to `dcddf4f`, a commit on agent-mesh's `m0/integration` branch, which is on GitHub. The contract suite passes against it (23 passed, 1 xfailed with meshloop imported from a `git archive` of that commit). It also passes against the agent-mesh checkout this repo's environment imports.
+- `INFERROUTE_TEST_REQUIRE_SERVICES=1` turns every skip into a failure (`tests/require_services.py`, loaded by `tests/conftest.py`). A skip in a test or its fixture fails with the skip's reason. A module that skips while it is collected is a collection error. xfails stay xfails. `make test-ci` and `make test-services` set the flag, so CI, `make ci` and `make test-services` run with it. Nothing else sets it: under `make test` or a plain `pytest`, a missing service is still a skip.
+- `make ci` runs `check-lock`, `lint` and `test-ci`: the workflow's steps after its installs, in its order. `TEST_ENV=<file>` names the services. `MESHLOOP_SRC=<agent-mesh>/src` tests a meshloop source tree in place of the installed one.
+
+**Developer setup (Q-09)**
+
+- The Makefile uses `.venv` (it expected `venv/`, which this checkout does not have) and bash, so `source` works under Ubuntu's `/bin/sh` too. Every recipe stops at its first failing command. `make venv` creates `.venv` from the lock. `make test-services TEST_ENV=<file>` runs the suite with the test services.
+
+**Lint, types, pytest settings (Q-10)**
+
+- `pyproject.toml` holds tool settings only (the gateway is still run from the checkout, not installed).
+- ruff checks pyflakes, pycodestyle's error rules (E4, E7, E9), bugbear and the asyncio rules. The 46 file-and-rule pairs the tree broke when ruff was switched on are listed as per-file ignores between `BASELINE-START` and `BASELINE-END`. New files get every rule, and so does every rule a listed file did not break.
+- mypy checks `app`, `server.py` and `ci`. Today's 141 errors are recorded in `ci/mypy-baseline.txt`, without line numbers, so code that moves still matches its entry. `ci/mypy_baseline.py` fails on any error the baseline lacks, and reports fixed ones (`--write` drops them).
+- pytest: `testpaths`, `--strict-markers`, the asyncio loop scope set explicitly, and a 120 s per-test timeout (pytest-timeout).
+- The service fixtures (`redis`, `fresh_dsn`, `plain_dsn`) reach every test module through `pytest_plugins` in `tests/conftest.py`, not an import in each module. An imported fixture reads to pyflakes as a name the test's parameter redefines (F811), and turning F811 off for `tests/` would also have let through a test defined twice in one module, whose first copy Python discards and pytest never runs. F811 is on everywhere, and `tests/test_ci_tools.py` checks that ruff fails such a module.
+
+**Dependencies (Q-11)**
+
+- `requirements.txt` lists what the gateway runs on: pytest, pytest-asyncio and fakeredis moved to `requirements-dev.txt`, with pytest-timeout, ruff and mypy. The workflow linter, actionlint-py, has a file of its own, `requirements-lint.txt`. All three stay hand-edited.
+- `make lock` compiles them with `uv pip compile --universal --python-version 3.11 --generate-hashes` into `requirements.lock` (64 packages), `requirements-dev.lock` (79, constrained by the first, so the two never disagree) and `requirements-lint.lock` (actionlint-py alone, constrained by the dev lock). The versions are the ones this repo's environment had tested.
+- `ci/check_lock.py` (`make check-lock`) fails when the running Python's packages differ from the pins of the locks it is given (`LOCKS=`, by default the dev and lint locks; CI's test job passes the dev lock alone), and reports every lock. That makes a `make ci` run on an existing environment comparable with CI's fresh install.
+
+**Tests that run for real (Q-05, Q-06, Q-12, Q-16)**
+
+- The budget ledger, hold and quota-scope suites, and the new token-bucket suite, take their `redis` from `tests/redis_server.py`. Each test runs twice: on fakeredis, and on the real Redis `INFERROUTE_TEST_REDIS_URL` names. Every money Lua script passes on a real Redis. Before each real-Redis test, and after it, the fixture deletes the keys under the budget, quota and rate-limit prefixes in that database, and nothing else.
+- `tests/ratelimit/test_token_bucket_lua.py` runs 1,000 checks (50 in flight at a time) against a 100-token bucket and expects exactly 100 through. It also checks that an idle bucket refills to its capacity and no further (mutant M24, which the suite let through).
+- `tests/auth/test_postgres_store_server.py` runs the Postgres key store on a real, migrated database: issue, verify, list, revoke, and tenant plans. The existing suite, with every service, passed with `api_keys.allowed_models` changed from `TEXT[]` to `TEXT` in the migration. This test fails on that change.
+- `tests/budget/test_hold_clamp.py` covers the clamp that keeps an unanswered attempt's charge within the reservation (mutant M04, which the suite let through).
+
+**What a caller will notice**
+
+- Nothing. No route, response or setting of the gateway changed.
+
+**Settings a deployer must add**
+
+- None. `INFERROUTE_TEST_REQUIRE_SERVICES` is for test runs only (CI). Developers install with `make venv`, or `pip install --require-hashes -r requirements-dev.lock -r requirements-lint.lock` (the second only for `make lint`). A deployment installs `requirements.lock`.
+
+**Tests changed on purpose**
+
+- `tests/ratelimit/test_token_bucket.py`: `test_rate_limit_atomicity_1000_concurrent` is gone. It scripted a mock to allow 100 calls and then asserted that 100 were allowed, so it passed with the script's `tokens = tokens - cost` removed. `test_token_bucket_lua.py` replaces it.
+- `tests/ratelimit/test_quota.py` is gone, and so is `QuotaEnforcer.check_and_consume` (`app/ratelimit/quota.py`). Nothing in `app/` called that method. One of its tests passed for the wrong reason: the mock's pipeline was never awaited, and the `AttributeError` was taken as Redis being down.
+- `tests/rag/test_rag_service.py::test_rag_query_returns_results` checks which documents come back, in which order, and from which retriever. Before, it only checked that the result was a list, and it passed with the rerank order reversed.
+- `tests/budget/test_ledger.py`, `test_hold.py` and `tests/ratelimit/test_quota_scopes.py` use the shared `redis` fixture. Their assertions are unchanged.
+- `tests/core/test_migration_postgres.py`, `tests/rag/test_store_postgres.py` and `tests/gateway/test_usage_log_postgres.py` no longer import `fresh_dsn` or `plain_dsn` (they come from `pytest_plugins`); each keeps its `migrated` import. Nothing else in them changed.
+- `tests/contract/test_meshloop_contract.py::test_a_refusal_ends_the_run_as_a_content_filter_stop_never_as_an_answer`: meshloop at the new pin ends a refused run with its own stop reason, `refused`, carrying the refusal text the gateway sent. Older meshloop ends it with `error`, naming the content filter. The test accepts each meshloop's own answer, and checks in both cases that no answer was returned and that `finish_reason` was `content_filter`.
+
+**Default taken 2026-12-25, owner to confirm:**
+
+- The lock: `uv pip compile` into `requirements.lock`, `requirements-dev.lock` and `requirements-lint.lock`, with hashes. `requirements.txt`, `requirements-dev.txt` and `requirements-lint.txt` stay the hand-edited inputs. Re-run `make lock` after changing any of them.
+- actionlint comes from actionlint-py, in a lock of its own that only the lint job installs. Its build downloads the binary from GitHub and checks it against the sha256 its sdist carries, so the hashed sdist covers the binary too; the test jobs, which never run actionlint, no longer make that download on every leg.
+- Python in CI: 3.11, 3.12, 3.13 and 3.14. 3.14 is the development version and runs the lint job.
+- In CI a missing service is a failure, not a skip (`INFERROUTE_TEST_REQUIRE_SERVICES=1`, set by `make test-ci`). The flag fails every skip, not only service skips. Today a full run with the services has none, and a skip added later then fails in CI, loudly.
+- Formatting is not enforced. `ruff format` would rewrite most files while other work edits them. ruff checks only rules that find bugs. Import order, line length and style are not checked.
+- mypy runs with its default strictness: the bodies of unannotated functions are not checked. Turning on `check_untyped_defs` is a later step, behind its own baseline.
+- actionlint runs without its shellcheck and pyflakes passes, so the GitHub runner, which has shellcheck, and a laptop, which may not, give the same verdict.
+- The CI Postgres services use `POSTGRES_HOST_AUTH_METHOD: trust`, so the workflow holds no password. They are throwaway containers reachable only from the job.
+
+**For the lead, after merging the other packages**
+
+- Run `make lock` if any package changed `requirements.txt`. CI installs only the lock, so a package missing from it fails CI's tests at import.
+- Package 3 adds `pyyaml` to `requirements.txt` right after the pytest lines this package removed, so that file conflicts. Only a test uses pyyaml: put it in `requirements-dev.txt`, then run `make lock`.
+- `tests/ratelimit/test_token_bucket.py` conflicts with package 2, which edits the mock inside `test_rate_limit_atomicity_1000_concurrent`. Keep this package's deletion of that test: `tests/ratelimit/test_token_bucket_lua.py` replaces it on real Lua.
+- Code in packages 2, 3, 8 and 15 breaks this package's ruff rules in 18 places, so CI's lint job fails after the merge until they are fixed. The list below is from running this package's ruff settings over every `.py` file those worktrees had changed or added since `5c5d585`, on 2026-12-25 (package 9 had none; line numbers are from that run). None of these files is in the baseline, and the baseline must not grow: fix each in the code, or hand it back to its lane before merging.
+  - F811, 5 hits, the Postgres fixture imported the old way, `from tests.postgres_server import fresh_dsn, migrated  # noqa: F401`: `tests/core/test_usage_id_postgres.py` (package 2, lines 30, 44, 60) and `tests/gateway/test_tenant_walls.py` (package 3, lines 222, 292). Change the import to `from tests.postgres_server import migrated`: `fresh_dsn` comes from `pytest_plugins`.
+  - ASYNC109 (an async function with a `timeout` parameter), 6 hits, package 2: `app/adapters/exchange.py` (lines 150, 159, 166, 179, 184) and `tests/adapters/test_exchange.py` (line 32). These methods implement httpcore's network stream and backend interface, which names the parameter `timeout`, so it cannot be renamed. Put `# noqa: ASYNC109` on each with that reason.
+  - ASYNC110 (a sleep in a `while` loop used to wait), 4 hits: `tests/gateway/test_cancelled_attempts.py` (package 2, lines 55, 139), `tests/gateway/test_reply_ids.py` (package 2, line 59) and `tests/gateway/test_tenant_walls.py` (package 3, line 170). Wait on an `asyncio.Event` the fake sets, or, where the loop polls state the test does not own, add `# noqa: ASYNC110` with that reason.
+  - B017 (`pytest.raises(Exception)`), 1 hit: `tests/resilience/test_breaker_verdicts.py` (package 2, line 105). Name the error the test expects: the one `FailoverChain.execute` raises for a request every provider refuses.
+  - B905 (`zip()` without `strict=`), 1 hit: `app/ratelimit/quota.py` (package 8, line 145, in `_fits_once_holds_settle`). Both arguments are pairs, so `strict=True` is safe. Packages 2 and 8 both edit this file, and this package deletes `check_and_consume` from it: keep the deletion.
+  - B007 (an unused loop variable), 1 hit: `tests/gateway/test_rag_tool_loop.py` (package 15, line 101). Rename `turn` to `_turn`.
+  - To list them again before merging, without writing to any worktree, pipe each file to ruff from this checkout: `git -C <worktree> diff --name-only 5c5d585 -- '*.py'`, plus `git -C <worktree> ls-files --others --exclude-standard -- '*.py'`, then for each file `.venv/bin/python -m ruff check --no-cache --stdin-filename <file> - < <worktree>/<file>`.
+- Run `make lint`. ruff names any new violation by file and line. For mypy, fix new errors, or record them deliberately with `python ci/mypy_baseline.py --write`.
+
+**Found while writing these tests, not fixed here (package 2's code)**
+
+- A burst of more than 100 concurrent requests turns the rate limit off. `app/main.py` builds the gateway's Redis client with `aioredis.from_url` and no pool settings. redis-py 8 then caps the pool at 100 connections and raises `MaxConnectionsError` for the 101st, at once. `TokenBucketRateLimiter.check` fails open on any error. A probe sent 1,000 concurrent checks at a 100-token bucket on a real Redis, through a client built that way: all 1,000 were let through, and 900 of those failed open. The quota check fails open the same way. The budget ledger fails closed, so its requests get a 503 instead. The fix is a `BlockingConnectionPool` with a size and a wait timeout, set from the settings. The new atomicity test holds 50 in flight so that it tests the script and not the pool.
+
 ## What an existing caller will notice (changed on purpose)
 
 1. A call without an `ir_` key gets a 401. For local use, `INFERROUTE_AUTH_MODE=open`.
@@ -678,7 +761,7 @@ Each item was reproduced first, with a test that failed on 5c5d585 (or a probe, 
 ## Found and left for later
 
 - **meshloop** (read-only from here): `src/meshloop/providers/openai_compat.py:151` retries a 429 even when its `Retry-After` is longer than the most it will wait (`max_retry_after_s`, 60 s). An exhausted daily quota then costs two 60-second waits before the run fails anyway. It should give up at once when `outcome.retry_after > self.max_retry_after_s`. The contract test for this is a strict xfail, so it will fail loudly the day meshloop is fixed, as a reminder to drop the marker.
-- **CI's meshloop pin**: `.github/workflows/ci.yml` installs agent-mesh commit `ef5d1d6`, which is not on GitHub yet (origin/master has no `src/meshloop`). Push agent-mesh first, or CI fails at the install step, on purpose.
+- **CI's meshloop pin**: `.github/workflows/ci.yml` installs agent-mesh `dcddf4f`, a commit on its `m0/integration` branch on GitHub (package 4). Move the pin when meshloop moves, and when that branch merges into agent-mesh's master.
 - **The classifier's own cost** now runs inside the hold but is still not added to the tenant's cost or usage row. Whether tenants pay for routing overhead is a product decision.
 - **Tenant ids are derived from the secret**: keys mode refuses the default, but changing a real secret still starts every tenant afresh. Section 15 (RO-3-rest) lists what a stable stored id takes.
 - **OpenAI's patch-based image models** are not in the catalog, so their images are bounded by the largest catalog figure, which their own cap (patches times a per-model multiplier, in OpenAI's vision guide) can exceed. They have no price either, so a capped tenant cannot reach them; a token quota's hold for them can be low, and the quota still counts the tokens billed.

@@ -535,8 +535,15 @@ async def test_a_refusal_ends_the_run_as_a_content_filter_stop_never_as_an_answe
     gateway.claude.answer(message(stop_reason="refusal"))
     result = await run(gateway.agent(SONNET), "Write the outreach email.")
 
-    assert result.stop_reason is StopReason.ERROR
-    assert "content filter" in result.error
+    if hasattr(StopReason, "REFUSED"):
+        # meshloop from agent-mesh dcddf4f on (CI's pin, ADR 0007 E): a stop of its own, which a
+        # caller can tell from a broken run, carrying the refusal text the gateway sent.
+        assert result.stop_reason is StopReason.REFUSED
+        assert result.error == "The model declined to answer."
+    else:  # earlier meshloop (agent-mesh master before that branch merges)
+        assert result.stop_reason is StopReason.ERROR
+        assert "content filter" in result.error
+    assert result.answer is None
     assert replies(result)[0].finish_reason == "content_filter"
 
 

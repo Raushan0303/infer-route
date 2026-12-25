@@ -1,11 +1,92 @@
-.PHONY: help dev infra gateway test eval lint clean stop
+.PHONY: help venv lock check-lock lint test test-services test-ci ci dev infra gateway stop clean \
+	test-routing test-cache test-resilience test-ratelimit test-rag test-mcp
 
-PYTHON := python
-VENV := venv
-ACTIVATE := source $(VENV)/bin/activate
+# bash, not /bin/sh (dash on Ubuntu has no `source`), and a recipe stops at its first failing command.
+SHELL := bash
+.SHELLFLAGS := -eu -o pipefail -c
+
+VENV ?= .venv
+PYTHON ?= $(VENV)/bin/python
+UV ?= uv
+# The actionlint binary the actionlint-py package (requirements-lint.lock) installs next to this
+# Python's scripts.
+ACTIONLINT ?= $(shell $(PYTHON) -c 'import sysconfig; print(sysconfig.get_path("scripts"))')/actionlint
+# An env file that names the test services (INFERROUTE_TEST_REDIS_URL, INFERROUTE_TEST_POSTGRES_DSN,
+# INFERROUTE_TEST_POSTGRES_PLAIN_DSN): throwaway servers only (tests/redis_server.py,
+# tests/postgres_server.py). It is read with `set -a; . file`, never printed.
+TEST_ENV ?=
+# A meshloop source folder (agent-mesh's src/) to test against instead of the installed meshloop.
+MESHLOOP_SRC ?=
+# The locks `make check-lock` holds this environment to. CI's test job installs only the dev lock
+# and passes LOCKS=requirements-dev.lock; the lint job and a developer's .venv have both.
+LOCKS ?= requirements-dev.lock requirements-lint.lock
+
+define load_test_env
+if [ -n "$(TEST_ENV)" ]; then set -a; . "$(TEST_ENV)"; set +a; fi
+endef
+
+define use_meshloop_src
+if [ -n "$(MESHLOOP_SRC)" ]; then export PYTHONPATH="$(MESHLOOP_SRC)$${PYTHONPATH:+:$$PYTHONPATH}"; fi
+endef
 
 help: ## Show this help
-	@grep -E '^[a-zA-Z_-]+:.*?## .*$$' $(MAKEFILE_LIST) | awk 'BEGIN {FS = ":.*?## "}; {printf "  \033[36m%-12s\033[0m %s\n", $$1, $$2}'
+	@grep -E '^[a-zA-Z_-]+:.*?## .*$$' $(MAKEFILE_LIST) | awk 'BEGIN {FS = ":.*?## "}; {printf "  \033[36m%-15s\033[0m %s\n", $$1, $$2}'
+
+venv: ## Create .venv and install the locked dependencies (requirements-dev.lock, requirements-lint.lock)
+	@if [ ! -x "$(PYTHON)" ]; then python3 -m venv "$(VENV)"; fi
+	@$(PYTHON) -m pip --version >/dev/null 2>&1 || $(PYTHON) -m ensurepip --upgrade  # a uv-made venv has no pip
+	$(PYTHON) -m pip install --require-hashes -r requirements-dev.lock -r requirements-lint.lock
+
+lock: ## Compile requirements*.txt into the lock files, with hashes, for Python 3.11 and later (needs uv)
+	$(UV) pip compile requirements.txt --universal --python-version 3.11 --generate-hashes \
+		--custom-compile-command "make lock" -o requirements.lock
+	$(UV) pip compile requirements-dev.txt --universal --python-version 3.11 --generate-hashes \
+		--constraint requirements.lock --custom-compile-command "make lock" -o requirements-dev.lock
+	$(UV) pip compile requirements-lint.txt --universal --python-version 3.11 --generate-hashes \
+		--constraint requirements-dev.lock --custom-compile-command "make lock" -o requirements-lint.lock
+
+check-lock: ## Fail unless this environment has exactly the versions the locks (LOCKS=) pin
+	$(PYTHON) ci/check_lock.py $(LOCKS)
+
+# actionlint's shellcheck and pyflakes passes are off: CI's runner has shellcheck and a laptop
+# may not, and the same workflow must get the same verdict in both places.
+lint: ## actionlint on the workflow, ruff, and mypy against its baseline (ci/mypy-baseline.txt)
+	$(ACTIONLINT) -shellcheck= -pyflakes= .github/workflows/ci.yml
+	$(PYTHON) -m ruff check --no-cache .
+	$(PYTHON) ci/mypy_baseline.py
+
+test: ## Run the test suite; the Redis, Postgres and meshloop tests skip when theirs is missing
+	$(PYTHON) -m pytest tests/ -q
+
+test-services: ## Run the test suite with the services TEST_ENV names; a missing one fails
+	@$(load_test_env); export INFERROUTE_TEST_REQUIRE_SERVICES=1; \
+	$(PYTHON) -m pytest tests/ -q -rs
+
+test-ci: ## CI's test step: every service and meshloop required (services from CI's job env, or TEST_ENV)
+	@$(load_test_env); $(use_meshloop_src); \
+	export INFERROUTE_TEST_REQUIRE_SERVICES=1 INFERROUTE_REQUIRE_MESHLOOP=1 INFERROUTE_TRACING_ENABLED=false; \
+	$(PYTHON) -c 'import meshloop; print("meshloop", meshloop.__version__, "imported from", meshloop.__file__)'; \
+	$(PYTHON) -m pytest tests/ -q -rs
+
+ci: check-lock lint test-ci ## The steps of .github/workflows/ci.yml after its installs, in its order, here
+
+test-routing: ## Run only routing tests
+	$(PYTHON) -m pytest tests/routing/ -v
+
+test-cache: ## Run only cache tests
+	$(PYTHON) -m pytest tests/cache/ -v
+
+test-resilience: ## Run only resilience tests (circuit breaker, failover)
+	$(PYTHON) -m pytest tests/resilience/ -v
+
+test-ratelimit: ## Run only rate limiting tests
+	$(PYTHON) -m pytest tests/ratelimit/ -v
+
+test-rag: ## Run only RAG tests
+	$(PYTHON) -m pytest tests/rag/ -v
+
+test-mcp: ## Run only MCP gateway tests
+	$(PYTHON) -m pytest tests/mcp/ -v
 
 infra: ## Start Redis + Postgres + Prometheus + Grafana via docker-compose
 	docker compose up -d
@@ -17,7 +98,7 @@ infra: ## Start Redis + Postgres + Prometheus + Grafana via docker-compose
 	@echo "  Grafana:      http://localhost:3000"
 
 gateway: ## Start the InferRoute gateway (INFERROUTE_GATEWAY_HOST:INFERROUTE_GATEWAY_PORT, default 127.0.0.1:8070)
-	$(ACTIVATE) && $(PYTHON) server.py
+	$(PYTHON) server.py
 
 dev: ## Start everything — infra + gateway
 	@echo "Run each in a separate terminal:"
@@ -25,27 +106,6 @@ dev: ## Start everything — infra + gateway
 	@echo "  Terminal 2: make gateway"
 	@echo ""
 	@echo "Then: curl http://localhost:8070/v1/health"
-
-test: ## Run the full test suite
-	$(ACTIVATE) && $(PYTHON) -m pytest tests/ -v
-
-test-routing: ## Run only routing tests
-	$(ACTIVATE) && $(PYTHON) -m pytest tests/routing/ -v
-
-test-cache: ## Run only cache tests
-	$(ACTIVATE) && $(PYTHON) -m pytest tests/cache/ -v
-
-test-resilience: ## Run only resilience tests (circuit breaker, failover)
-	$(ACTIVATE) && $(PYTHON) -m pytest tests/resilience/ -v
-
-test-ratelimit: ## Run only rate limiting tests
-	$(ACTIVATE) && $(PYTHON) -m pytest tests/ratelimit/ -v
-
-test-rag: ## Run only RAG tests
-	$(ACTIVATE) && $(PYTHON) -m pytest tests/rag/ -v
-
-test-mcp: ## Run only MCP gateway tests
-	$(ACTIVATE) && $(PYTHON) -m pytest tests/mcp/ -v
 
 stop: ## Stop docker infrastructure
 	docker compose down

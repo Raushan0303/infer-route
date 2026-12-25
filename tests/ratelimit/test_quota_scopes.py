@@ -1,15 +1,9 @@
-"""Token quotas per scope, against fakeredis: limits per call, counters that expire."""
-import fakeredis
+"""Token quotas per scope, on fakeredis and a real Redis: limits per call, counters that expire."""
 import pytest
 
 from app.core.constants import RATE_LIMIT_KEY_PREFIX
 from app.ratelimit.quota import UNLIMITED, QuotaEnforcer
 from app.ratelimit.token_bucket import BucketSize, TokenBucketRateLimiter
-
-
-@pytest.fixture
-def redis():
-    return fakeredis.FakeAsyncRedis(decode_responses=True)
 
 
 @pytest.mark.asyncio

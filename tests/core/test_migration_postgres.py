@@ -14,7 +14,7 @@ from app.core import database
 from app.core.database import Database
 from app.gateway import routes, usage
 from app.gateway.usage_row import UsageRow
-from tests.postgres_server import fresh_dsn, migrated as _migrated, plain_dsn  # noqa: F401
+from tests.postgres_server import migrated as _migrated
 
 # usage_log as the release before this one created it: cost_usd with six
 # decimals, none of the attribution columns.

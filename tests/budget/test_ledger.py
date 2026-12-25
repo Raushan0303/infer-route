@@ -1,4 +1,4 @@
-"""The budget ledger's Lua scripts, run for real (fakeredis with Lua).
+"""The budget ledger's Lua scripts, run for real: on fakeredis, and on a real Redis (tests/redis_server.py).
 
 What must hold: a reservation is all-or-nothing across every cap, two
 requests racing for the last dollars cannot both get in, a reservation that
@@ -8,7 +8,6 @@ late settle swaps that charge for the true cost exactly once.
 import asyncio
 from datetime import datetime, timezone
 
-import fakeredis
 import pytest
 
 from app.budget.ledger import (
@@ -21,11 +20,6 @@ from app.budget.ledger import (
 )
 
 NOW = datetime(2026, 12, 25, 12, 0, tzinfo=timezone.utc)
-
-
-@pytest.fixture
-def redis():
-    return fakeredis.FakeAsyncRedis(decode_responses=True)
 
 
 @pytest.fixture

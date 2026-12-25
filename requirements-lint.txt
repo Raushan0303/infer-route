@@ -1,0 +1,6 @@
+# The workflow linter: only CI's lint job and `make lint` use it, so it has a lock of its own
+# (requirements-lint.lock) and the test jobs never install it. actionlint-py publishes no Linux
+# wheel: pip builds it from the sdist, and that build downloads the actionlint binary from
+# GitHub's release page (checked against the sha256 the sdist carries). The test jobs install
+# requirements-dev.lock only, wheels whose hashes the lock checks, and fetch nothing else.
+actionlint-py>=1.7

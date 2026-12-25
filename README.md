@@ -41,7 +41,7 @@
 
 - Docker (for Redis + Postgres + Prometheus + Grafana)
 - Python 3.11+
-- `pip install -r requirements.txt`
+- `make venv` (creates `.venv` with the locked versions, `requirements-dev.lock` and `requirements-lint.lock`), or for a deployment `pip install --require-hashes -r requirements.lock`
 
 ### Two secrets first
 
@@ -87,7 +87,7 @@ make gateway
 docker compose up -d
 
 # Terminal 2: gateway
-source venv/bin/activate
+source .venv/bin/activate
 python server.py
 ```
 
@@ -121,7 +121,11 @@ For a quick local try without keys, start the gateway with `INFERROUTE_AUTH_MODE
 # Full suite (1062 tests; 4 need Redis on :6390 and 28 a throwaway Postgres,
 # and skip without them; tests/contract needs meshloop installed and skips without it)
 make test
-# or: python -m pytest tests/ -v
+# or: .venv/bin/python -m pytest tests/ -v
+# With the services (TEST_ENV names an env file that sets the INFERROUTE_TEST_* variables), a missing one fails:
+make test-services TEST_ENV=path/to/test-services.env
+# Everything CI runs (the lock check, actionlint, ruff, mypy, then the suite with every service and meshloop):
+make ci TEST_ENV=path/to/test-services.env
 
 # By category
 make test-routing     # 99 routing tests
@@ -1052,7 +1056,7 @@ Pin a model for agents: with `"auto"`, each turn is routed on its own and may la
 | **rag** | 29 | Vector store CRUD, documents keyed per tenant and namespace on a real Postgres (upserts that go in under the old key and the new; two batches of the same ids in opposite orders both go in), hybrid retrieval (BM25 + dense + RRF), RAG service caching and the embedding call each query made |
 | **lifespan** | 10 | `app/main.py` with provider keys set: each provider's catalog, aliases and options, where pinned models route, and a shutdown that runs every step |
 
-Four tests need Redis at `INFERROUTE_TEST_REDIS_URL` (default `redis://localhost:6390/0`) and skip without it. Twenty-eight need a throwaway Postgres server: `INFERROUTE_TEST_POSTGRES_DSN` (with pgvector) and `INFERROUTE_TEST_POSTGRES_PLAIN_DSN` (without), see `tests/postgres_server.py`. `tests/contract` needs meshloop installed and skips without it, except where `INFERROUTE_REQUIRE_MESHLOOP=1`: CI sets it and installs meshloop at a pinned commit (`.github/workflows/ci.yml`). No test reaches the network: `tests/conftest.py` lets only loopback connect. It also points the gateway's own `INFERROUTE_POSTGRES_DSN` and `INFERROUTE_REDIS_URL` at a closed port, so a test run never writes to a developer's own databases. CI runs the whole suite on Python 3.11–3.13 with a Redis service.
+Four tests need Redis at `INFERROUTE_TEST_REDIS_URL` (default `redis://localhost:6390/0`) and skip without it. Twenty-eight need a throwaway Postgres server: `INFERROUTE_TEST_POSTGRES_DSN` (with pgvector) and `INFERROUTE_TEST_POSTGRES_PLAIN_DSN` (without), see `tests/postgres_server.py`. `tests/contract` needs meshloop installed and skips without it, except where `INFERROUTE_REQUIRE_MESHLOOP=1`: CI sets it and installs meshloop at a pinned commit (`.github/workflows/ci.yml`). No test reaches the network: `tests/conftest.py` lets only loopback connect. It also points the gateway's own `INFERROUTE_POSTGRES_DSN` and `INFERROUTE_REDIS_URL` at a closed port, so a test run never writes to a developer's own databases. The money suites (budget ledger, holds, quotas, the token bucket) run each Lua test twice: on fakeredis, and on the real Redis `INFERROUTE_TEST_REDIS_URL` names (tests/redis_server.py), whose budget, quota and rate-limit keys they delete; point it at a throwaway database. CI runs the whole suite on Python 3.11–3.14 with Redis and both Postgres servers, and with `INFERROUTE_TEST_REQUIRE_SERVICES=1`, so a test that skips fails; `make ci` runs the same steps on this machine.
 
 ```bash
 $ make test

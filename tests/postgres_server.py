@@ -8,9 +8,9 @@ case where the extension is missing. For example:
     docker run -d --name pg-vector -e POSTGRES_PASSWORD=test -p 127.0.0.1:55433:5432 pgvector/pgvector:pg16
     INFERROUTE_TEST_POSTGRES_DSN=postgresql://postgres:test@127.0.0.1:55433/postgres pytest tests/core
 
-Use the fixtures by importing them into a test module:
-
-    from tests.postgres_server import fresh_dsn, migrated  # noqa: F401
+tests/conftest.py registers this module as a plugin (pytest_plugins), so any
+test module can ask for `fresh_dsn` or `plain_dsn` without importing them;
+`migrated` is a plain function, imported where it is used.
 """
 import os
 import uuid

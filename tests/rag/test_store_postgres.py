@@ -11,7 +11,7 @@ import pytest
 from app.core.database import ONLINE_INDEXES, RAG_KEY_COLUMNS, Database
 from app.rag import store as store_module
 from app.rag.store import Document, DocumentIdTaken, VectorStore, _write_document
-from tests.postgres_server import fresh_dsn, migrated  # noqa: F401
+from tests.postgres_server import migrated
 
 DIM = 1536
 
