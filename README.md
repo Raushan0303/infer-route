@@ -664,12 +664,12 @@ curl -X POST http://localhost:8070/v1/chat/completions \
 
 | Field | What InferRoute does with it |
 |---|---|
-| `model` (required) | `"auto"` (also `"default"` or `""`) lets the router choose by complexity tier. Any other name **pins** the request: exactly that model answers, failing over only among providers that serve it, else 404 `model_not_found`. `"provider/model"` picks the provider too (`"anthropic/claude-haiku-5-5"`; `"openai/auto"` means that provider's default model). |
-| `messages` (required) | Roles `system`, `developer`, `user`, `assistant`, `tool`. Content is a string or `text` / `image_url` parts. An assistant turn may carry `tool_calls` with `content: null`; a `tool` message needs the `tool_call_id` it answers. Tool-call ids round-trip unchanged. |
+| `model` (required) | `"auto"` (also `"default"` or `""`) lets the router choose by complexity tier. Any other name **pins** the request: exactly that model answers, failing over only among providers that serve it, else 404 `model_not_found`. `"provider/model"` picks the provider too (`"anthropic/claude-haiku-5-5"`; `"openai/auto"` means that provider's default model). With `"auto"`, a request with tools or a `json_schema` goes only to models known to support them (a model the catalog does not describe, such as a self-hosted one, only when none is). |
+| `messages` (required) | Roles `system`, `developer`, `user`, `assistant`, `tool`. Content is a string or `text` / `image_url` parts. An assistant turn may carry `tool_calls` with `content: null`, and the `reasoning_details` of the reply it replays (send them back as they came); a `tool` message needs the `tool_call_id` it answers. Tool-call ids round-trip unchanged. |
 | `max_tokens` or `max_completion_tokens` | The output cap (send one, or both with the same value). Unset on Claude: 16000 (`INFERROUTE_ANTHROPIC_DEFAULT_MAX_TOKENS`); on OpenAI and Groq: 16384 (`INFERROUTE_BUDGET_ASSUMED_OUTPUT_TOKENS`), the output the budget bound holds. |
 | `tools`, `tool_choice`, `parallel_tool_calls` | Function tools, translated for each provider. |
 | `response_format` | `text`, `json_object` or `json_schema` (Claude takes `json_schema` only). |
-| `reasoning_effort` | Passed to OpenAI; on Claude, `low` to `max` become its effort setting (`none` and `minimal` have no Claude equivalent). |
+| `reasoning_effort` | Passed to OpenAI; on Claude, `low` to `max` become its effort setting, and `none` or `minimal` turn thinking off where the model can (`thinking: between_tools` on Claude Sonnet 5.5, `disabled` on Claude Opus 5, Sonnet 5 and Haiku 5.5). Claude Opus 5.5, Fable and Mythos always think: they get effort `low`, and `x_routing.adjusted_params` says so. |
 | `temperature`, `top_p` | Forwarded where the model takes them. Current Claude models take neither: they are left out and named in `x_routing.dropped_params`. |
 | `stop`, `seed`, `frequency_penalty`, `presence_penalty`, `user` | Forwarded where supported (`stop` and `user` become Claude's `stop_sequences` and `metadata.user_id`). A provider that cannot take one is skipped; if none can, the answer is a 400 naming the field. |
 | `stream`, `stream_options` | See [Streaming](#streaming). |
@@ -728,7 +728,7 @@ Request headers InferRoute reads: `Authorization`; `Cache-Control` (`no-store`: 
 
 Response headers: `X-Request-Id` on every response, errors included (the same id is the usage row's `request_id`); `X-Trace-Id` and `X-Span-Id`; `X-RateLimit-Remaining`; `Retry-After` on a 429.
 
-- `choices[0].message`: `content` is a string, or `null` for a reply that is only tool calls; `tool_calls` as OpenAI sends them; `refusal` when the model declined.
+- `choices[0].message`: `content` is a string, or `null` for a reply that is only tool calls; `tool_calls` as OpenAI sends them; `refusal` when the model declined; `reasoning_details` when Claude thought (OpenRouter's shape: `reasoning.text` items with the thinking and its `signature`, `reasoning.encrypted` for redacted thinking). Send them back unchanged with the assistant turn: Claude checks them, and they keep its reasoning and its prompt cache across a tool loop. The gateway stores none of it.
 - `finish_reason`: `stop`, `length` (cut off by the output cap or the context window), `tool_calls`, or `content_filter` (a refusal). The provider's own value is `x_routing.stop_reason`.
 - `usage.prompt_tokens` counts every prompt token, cached or not, as OpenAI's does. `prompt_tokens_details.cached_tokens` are cache reads; `cache_write_tokens` (InferRoute's addition) are cache writes, which Claude bills. Above: 42 uncached + 1200 cached.
 - `cost_usd`: what the call cost, at the rates of the model that answered: 42 × $2.00 + 1200 × $0.10 (cache read) + 87 × $10.00 per 1M = $0.001074 on Claude Sonnet 5.5. `null` when InferRoute has no price for that model (`cost_status: "unknown"`); `0.0` for a reply served from the cache (`"not_billed"`).
@@ -737,7 +737,7 @@ Response headers: `X-Request-Id` on every response, errors included (the same id
   - `complexity`, `tier`: the classifier's verdict, for `"auto"` only.
   - `cache_status`: `upstream` (the cache missed and a provider answered), `exact`, `semantic`, `coalesced` (an identical call in flight was shared), `miss` (the response cache is off), `bypass` (streams skip the cache).
   - `cost_status`: `priced`, `unknown` or `not_billed`.
-  - `stop_reason` (the provider's own), `dropped_params`, and `refusal_category` when the model refused.
+  - `stop_reason` (the provider's own), `dropped_params`, `adjusted_params` when a field was sent as another value (`{"reasoning_effort": "low"}`), and `refusal_category` when the model refused.
 
 #### Errors
 
@@ -797,6 +797,8 @@ data: [DONE]
 ```
 
 - Tool calls stream as `delta.tool_calls` pieces: the first for each call carries its `index`, `id`, `type` and function `name`; the rest carry more `arguments`.
+- Claude's thinking arrives whole, as one `delta.reasoning_details` chunk before the tool calls, once the reply is finished.
+- Chunks name the model the reply started with; from the finish chunk on, they name the model that answered (they differ when a Claude server-side fallback took over part-way).
 - The usage chunk (`choices: []`, with `usage`, `cost_usd` and `x_routing`) is sent only with `"stream_options": {"include_usage": true}`, and then every other chunk has `"usage": null`, as OpenAI's do.
 - A failure before the first chunk gets its normal status and error body. After it, the status line has already said 200, so the error arrives as `data: {"error": {...}}` and the stream ends without `[DONE]`.
 - What a stream sends is the reply's text. If a Claude server-side fallback takes over part-way and its reply leaves out text already streamed (the declined block closes `incomplete`), the stream ends with an error event, code `streamed_text_withdrawn`, instead of finishing with text that is not the reply: discard what arrived, and retry, or send the request without `stream`.

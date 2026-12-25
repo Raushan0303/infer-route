@@ -17,6 +17,7 @@ comes from translate_reply(), exactly as complete() would return it.
 import asyncio
 import contextlib
 import copy
+import hashlib
 import json
 import re
 import time
@@ -36,6 +37,7 @@ from app.adapters.errors import ProviderError, ProviderUnreachable, parse_retry_
 from app.adapters.exchange import Exchange, note_resent, observe_answer_bytes
 from app.resilience.billable_attempts import report_cancelled_attempt
 from app.adapters.stream_events import (
+    ReasoningDelta,
     RefusalDelta,
     StreamEnd,
     StreamEvent,
@@ -44,6 +46,7 @@ from app.adapters.stream_events import (
     ToolCallDelta,
 )
 from app.gateway.models import (
+    CLAUDE_REASONING_FORMAT,
     FunctionCall,
     ImagePart,
     InferRouteMessage,
@@ -52,6 +55,7 @@ from app.gateway.models import (
     InferRouteUsage,
     ModelUsage,
     NamedToolChoice,
+    ReasoningDetail,
     TextPart,
     ToolCall,
 )
@@ -162,8 +166,33 @@ _FINISH_REASONS = {
 # Stop reasons that cut the reply off at a token limit, possibly inside its last block.
 _CUT_OFF = frozenset({"max_tokens", "model_context_window_exceeded"})
 
-# OpenAI reasoning_effort values Claude has an equivalent for.
-_EFFORTS = frozenset({"low", "medium", "high", "xhigh", "max"})
+# reasoning_effort "none" and "minimal" ask for no thinking; low to max go to
+# output_config.effort as they are. How each model is asked not to think
+# (claude-api reference, shared/error-codes.md and shared/model-migration.md):
+_THINKING_OFF_EFFORTS = frozenset({"none", "minimal"})
+# {"type": "between_tools"}: Claude Sonnet 5.5's lowest setting ("disabled" is a 400 there).
+_BETWEEN_TOOLS_FAMILIES = ("claude-sonnet-5-5",)
+# Thinking cannot be turned off ("disabled" is a 400 at every effort): the lowest effort stands in.
+_ALWAYS_THINKING_FAMILIES = ("claude-opus-5-5", "claude-fable-5", "claude-mythos-5")
+# Thinking on by default; {"type": "disabled"} is accepted at effort high or below, so no effort is sent.
+_THINKS_BY_DEFAULT_FAMILIES = ("claude-opus-5", "claude-sonnet-5", "claude-haiku-5-5")
+_LOWEST_EFFORT = "low"
+
+
+def thinking_off(model: str) -> tuple[dict | None, str | None]:
+    """The `thinking` parameter and the effort that ask `model` not to think, as far as it can.
+
+    The prefixes overlap ("claude-opus-5" and "claude-opus-5-5"), so the
+    order of the checks matters. A model none of them names (Claude 4.x and
+    older) thinks only when asked to: sending nothing turns it off.
+    """
+    if model.startswith(_BETWEEN_TOOLS_FAMILIES):
+        return {"type": "between_tools"}, None
+    if model.startswith(_ALWAYS_THINKING_FAMILIES):
+        return None, _LOWEST_EFFORT
+    if model.startswith(_THINKS_BY_DEFAULT_FAMILIES):
+        return {"type": "disabled"}, None
+    return None, None
 
 _DATA_URL = re.compile(r"data:(?P<media>[\w.+-]+/[\w.+-]+);base64,(?P<data>.+)", re.DOTALL)
 _IMAGE_TYPES = frozenset({"image/jpeg", "image/png", "image/gif", "image/webp"})
@@ -372,7 +401,10 @@ class AnthropicAdapter:
         if request.user:
             params["metadata"] = {"user_id": request.user}
         self._add_tools(params, request, model)
-        output_config = self._output_config(request)
+        thinking, effort = self._thinking_and_effort(request, model)
+        if thinking is not None:
+            params["thinking"] = thinking
+        output_config = self._output_config(request, effort)
         if output_config:
             params["output_config"] = output_config
         self._reject_unsupported(request)
@@ -393,6 +425,7 @@ class AnthropicAdapter:
         translated: list[dict] = []
         leading = True  # system/developer messages before the first turn become `system`
         tool_results: list[dict] | None = None  # the open user message of tool_result blocks
+        question: str | None = None  # the digest of the last user message so far
 
         for index, message in enumerate(messages):
             if message.role in ("system", "developer"):
@@ -421,11 +454,12 @@ class AnthropicAdapter:
             tool_results = None
 
             if message.role == "assistant":
-                blocks = self._assistant_blocks(message, index)
+                blocks = self._assistant_blocks(message, index, question)
                 if blocks:  # an empty assistant turn is a 400 upstream and carries nothing
                     translated.append({"role": "assistant", "content": blocks})
             else:
                 translated.append({"role": "user", "content": self._user_content(message, index)})
+                question = question_digest(message)
         turns = _place_system_messages(translated, native=accepts_mid_conversation_system(model))
         self._check_turns(turns, model)
         return "\n\n".join(p for p in system_parts if p), turns
@@ -477,11 +511,32 @@ class AnthropicAdapter:
         raise ProviderError.unsupported(self._provider_id, "image_url must be an http(s) URL or a base64 data URL",
                                    param=param)
 
-    def _assistant_blocks(self, message: InferRouteMessage, index: int) -> list[dict]:
+    def _assistant_blocks(self, message: InferRouteMessage, index: int, question: str | None) -> list[dict]:
+        """The turn's text and tool calls, with Claude's own blocks put back where they were.
+
+        Each of Claude's blocks the client carried (reasoning_details) says how
+        much of the text and how many tool calls came before it. Between two of
+        them the text goes first, then the tool calls, as Claude writes them.
+        `question` is the digest of the question the turn answers, as it is
+        sent now: thinking written for it as it was sent before goes back only
+        if it is sent the same way (_still_bound).
+        """
+        text, calls = message.text, message.tool_calls or []
         blocks: list[dict] = []
-        if message.text:
-            blocks.append({"type": "text", "text": message.text})
-        for call_index, call in enumerate(message.tool_calls or []):
+        text_at = call_at = 0
+        for detail in _still_bound(_claude_details(message.reasoning_details), question):
+            text_to = min(max(detail.text_offset or 0, text_at), len(text))
+            call_to = min(max(detail.tool_call_offset or 0, call_at), len(calls))
+            blocks += self._text_and_tool_use(text[text_at:text_to], calls, call_at, call_to, index)
+            blocks.append(_claude_block(detail))
+            text_at, call_at = text_to, call_to
+        blocks += self._text_and_tool_use(text[text_at:], calls, call_at, len(calls), index)
+        return blocks
+
+    def _text_and_tool_use(self, text: str, calls: list[ToolCall], first: int, end: int, index: int) -> list[dict]:
+        blocks: list[dict] = [{"type": "text", "text": text}] if text else []
+        for call_index in range(first, end):
+            call = calls[call_index]
             blocks.append({
                 "type": "tool_use",
                 "id": call.id,
@@ -546,7 +601,14 @@ class AnthropicAdapter:
         if choice is not None or request.parallel_tool_calls is False:
             params["tool_choice"] = tool_choice
 
-    def _output_config(self, request: InferRouteRequest) -> dict:
+    @staticmethod
+    def _thinking_and_effort(request: InferRouteRequest, model: str) -> tuple[dict | None, str | None]:
+        """The `thinking` parameter (None: the model's default) and output_config.effort for the request."""
+        if request.reasoning_effort in _THINKING_OFF_EFFORTS:
+            return thinking_off(model)
+        return None, request.reasoning_effort
+
+    def _output_config(self, request: InferRouteRequest, effort: str | None) -> dict:
         config: dict = {}
         response_format = request.response_format
         if response_format is not None and response_format.type == "json_object":
@@ -563,12 +625,8 @@ class AnthropicAdapter:
                                            code="missing_required_parameter")
             config["format"] = {"type": "json_schema",
                                 "schema": self._enforceable_schema(schema, "response_format.json_schema.schema")}
-        if request.reasoning_effort is not None:
-            if request.reasoning_effort not in _EFFORTS:
-                raise ProviderError.unsupported(
-                    self._provider_id, f"reasoning_effort {request.reasoning_effort!r} has no Claude equivalent; "
-                    "use low, medium, high, xhigh or max", param="reasoning_effort")
-            config["effort"] = request.reasoning_effort
+        if effort is not None:
+            config["effort"] = effort
         return config
 
     def _enforceable_schema(self, schema: dict, param: str) -> dict:
@@ -646,7 +704,8 @@ class AnthropicAdapter:
             raise self._provider_error(exc, params["model"]) from None
         latency_ms = (time.monotonic() - start) * 1000
         reply = translate_reply(message, self._provider_id, latency_ms, requested_model=params["model"],
-                                dropped_params=dropped)
+                                dropped_params=dropped, adjusted_params=_adjusted_params(request, params),
+                                question=_last_question(request))
         self.check_strict_reply(reply, request)
         return reply
 
@@ -677,7 +736,9 @@ class AnthropicAdapter:
         if message.stop_reason is None:
             raise ProviderError.unavailable(self._provider_id, "the stream ended before the reply finished")
         reply = translate_reply(message, self._provider_id, (time.monotonic() - start) * 1000,
-                                requested_model=params["model"], dropped_params=dropped)
+                                requested_model=params["model"], dropped_params=dropped,
+                                adjusted_params=_adjusted_params(request, params),
+                                question=_last_question(request))
         # Before the held tool calls go out: a reply that breaks a strict
         # schema ends the stream with an error instead.
         self.check_strict_reply(reply, request)
@@ -798,6 +859,101 @@ def _schema_violation(schema: dict, text: str) -> str | None:
     return f"it fails the schema's {rule}"
 
 
+def _adjusted_params(request: InferRouteRequest, params: dict) -> dict[str, str]:
+    """Request fields sent as another value: reasoning_effort "none" on a model that cannot stop thinking."""
+    sent = params.get("output_config", {}).get("effort")
+    if sent is not None and sent != request.reasoning_effort:
+        return {"reasoning_effort": sent}
+    return {}
+
+
+# Reasoning details <-> Claude's own content blocks. Every value goes back
+# exactly as it came: Claude checks a thinking block's text and signature.
+
+def question_digest(message: InferRouteMessage) -> str:
+    """A fingerprint of a user message's content, exactly as it goes to Claude."""
+    return hashlib.sha256(message.model_dump_json(include={"content"}).encode()).hexdigest()[:32]
+
+
+def _last_question(request: InferRouteRequest) -> str | None:
+    """The digest of the question a reply answers: the request's last user message."""
+    question = next((m for m in reversed(request.messages) if m.role == "user"), None)
+    return question_digest(question) if question is not None else None
+
+
+def _still_bound(details: list[ReasoningDetail], question: str | None) -> list[ReasoningDetail]:
+    """`details` less the thinking written for the question as it was sent before, if it is sent differently now.
+
+    Claude binds a thinking block to the conversation before it, and the
+    gateway may send a question differently from one turn to the next: RAG
+    context goes on the last question only, and what is retrieved for it can
+    change (a document added, the cache expired). Such a block would be
+    refused with a 400 that ends an agent's run; leaving it out is allowed.
+    The decision depends only on this request, so a block left out once is
+    left out on every later turn too, as the check requires, and the thinking
+    written since was written without it. A detail with no digest (one the
+    gateway did not stamp) is sent as it came. Fallback blocks are not
+    thinking, and stay in place.
+    """
+    return [detail for detail in details
+            if detail.type == "fallback" or detail.question_digest in (None, question)]
+
+
+def _claude_details(details: list[ReasoningDetail] | None) -> list[ReasoningDetail]:
+    """The details that hold one of Claude's blocks; another provider's reasoning cannot go to Claude."""
+    return [detail for detail in details or () if detail.format == CLAUDE_REASONING_FORMAT and (
+        (detail.type == "reasoning.text" and detail.signature is not None)
+        or (detail.type == "reasoning.encrypted" and detail.data is not None)
+        or (detail.type == "fallback" and detail.from_model and detail.to_model))]
+
+
+def _claude_block(detail: ReasoningDetail) -> dict:
+    if detail.type == "reasoning.text":
+        return {"type": "thinking", "thinking": detail.text or "", "signature": detail.signature}
+    if detail.type == "reasoning.encrypted":
+        return {"type": "redacted_thinking", "data": detail.data}
+    return {"type": "fallback", "from": {"model": detail.from_model}, "to": {"model": detail.to_model}}
+
+
+def _detail(block) -> ReasoningDetail | None:
+    """The reasoning detail for one of Claude's blocks that chat completions has no field for, else None."""
+    if block.type == "thinking":
+        return ReasoningDetail(type="reasoning.text", text=block.thinking, signature=block.signature,
+                               format=CLAUDE_REASONING_FORMAT)
+    if block.type == "redacted_thinking":
+        return ReasoningDetail(type="reasoning.encrypted", data=block.data, format=CLAUDE_REASONING_FORMAT)
+    if block.type == "fallback":
+        return ReasoningDetail(type="fallback", from_model=block.from_.model, to_model=block.to.model,
+                               format=CLAUDE_REASONING_FORMAT)
+    return None
+
+
+def _reasoning_details(blocks: list, last_fallback: int, question: str | None) -> list[ReasoningDetail] | None:
+    """The blocks the client must send back with the turn, each with where it sat among the text and tool calls.
+
+    After a fallback, the API asks for the thinking blocks before the last
+    fallback block to be left out (as the tool calls there are), and for each
+    fallback block to stay where it appeared (shared/model-migration.md,
+    "Echoing fallback turns back"). Each detail names the question it
+    answered (question_digest; see _still_bound).
+    """
+    details: list[ReasoningDetail] = []
+    text_offset = tool_call_offset = 0
+    for i, block in enumerate(blocks):
+        if block.type == "text":
+            text_offset += len(block.text)
+        elif block.type == "tool_use":
+            if i > last_fallback:  # only those calls reach the client
+                tool_call_offset += 1
+        elif block.type == "fallback" or i > last_fallback:
+            detail = _detail(block)
+            if detail is not None:
+                details.append(detail.model_copy(update={
+                    "index": len(details), "text_offset": text_offset, "tool_call_offset": tool_call_offset,
+                    "question_digest": question}))
+    return details or None
+
+
 def _usage(model: str, entry, inference_geo: str | None = None) -> ModelUsage:
     cache_read = getattr(entry, "cache_read_input_tokens", None) or 0
     cache_write = getattr(entry, "cache_creation_input_tokens", None) or 0
@@ -860,7 +1016,10 @@ def _without_cut_off_tool_call(blocks: list, stop_reason: str | None) -> list:
 
 
 def translate_reply(message, provider_id: str, latency_ms: float, *, requested_model: str,
-                    dropped_params: list[str] | None = None) -> InferRouteResponse:
+                    dropped_params: list[str] | None = None,
+                    adjusted_params: dict[str, str] | None = None,
+                    question: str | None = None) -> InferRouteResponse:
+    """The InferRoute reply for Claude's final message; `question` is the digest of the question it answers."""
     stop_reason = message.stop_reason
     billed = _billed_usage(message, requested_model)
     usage = _sum_usage(billed) if billed else InferRouteUsage(**_usage(message.model, message.usage).model_dump(
@@ -884,6 +1043,7 @@ def translate_reply(message, provider_id: str, latency_ms: float, *, requested_m
         ToolCall(id=b.id, function=FunctionCall(name=b.name, arguments=json.dumps(b.input)))
         for i, b in enumerate(blocks) if b.type == "tool_use" and i > last_fallback
     ]
+    reasoning = _reasoning_details(blocks, last_fallback, question)
 
     finish_reason = _FINISH_REASONS.get(stop_reason or "end_turn", "stop")
     refusal = refusal_category = None
@@ -892,7 +1052,7 @@ def translate_reply(message, provider_id: str, latency_ms: float, *, requested_m
         details = getattr(message, "stop_details", None)
         refusal = getattr(details, "explanation", None) or "The model declined to answer."
         refusal_category = getattr(details, "category", None)
-        text, tool_calls = "", []
+        text, tool_calls, reasoning = "", [], None
 
     fallback_from = next((b.from_.model for b in blocks if b.type == "fallback"), None)
     if billed and fallback_from is None:
@@ -913,6 +1073,8 @@ def translate_reply(message, provider_id: str, latency_ms: float, *, requested_m
         billed_usage=billed,
         fallback_from=fallback_from,
         dropped_params=dropped_params or [],
+        adjusted_params=adjusted_params or {},
+        reasoning_details=reasoning,
     )
 
 
@@ -997,7 +1159,8 @@ class StreamTranslator:
             tool_id = self._tool_at.get(event.index)
             if tool_id is not None and delta.partial_json:
                 self._pieces[tool_id].append(delta.partial_json)
-        # thinking, signature and citation deltas have no chat-completions field
+        # Thinking and signature deltas reach the client whole, from the reply
+        # (finish); citation deltas have no chat-completions field.
         return []
 
     def _text(self, text: str) -> list[StreamEvent]:
@@ -1022,13 +1185,16 @@ class StreamTranslator:
             code="streamed_text_withdrawn", billed=billed)
 
     def finish(self, reply: InferRouteResponse) -> list[StreamEvent]:
-        """The held tool calls that may run, the refusal if any, and the reply.
+        """The reasoning, the held tool calls that may run, the refusal if any, and the reply.
 
         Raises ProviderError instead when the text sent is not the reply's.
         """
         if reply.finish_reason != "content_filter" and "".join(self._sent) != (reply.content or ""):
             raise self._withdrawn(billed=reply)
         events: list[StreamEvent] = []
+        if reply.reasoning_details:
+            # Whole, from the reply: only the finished reply says which blocks the client may send back.
+            events.append(ReasoningDelta(reply.reasoning_details))
         for index, call in enumerate(reply.tool_calls or []):
             events.append(ToolCallDelta(index=index, id=call.id, name=call.function.name))
             events.extend(ToolCallDelta(index=index, arguments=piece)

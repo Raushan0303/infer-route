@@ -3,7 +3,8 @@
 Besides the OpenAI fields, every reply carries InferRoute's own:
   cost_usd   what the call cost, or null when the price is unknown
   x_routing  who answered and why: provider, the model that actually
-             answered, cache status, cost status, the raw stop reason
+             answered, cache status, cost status, the raw stop reason,
+             and adjusted_params when a field was sent as another value
 """
 import uuid
 
@@ -17,7 +18,14 @@ def assistant_message(response: InferRouteResponse) -> dict:
         message["tool_calls"] = [call.model_dump(mode="json") for call in response.tool_calls]
     if response.refusal:
         message["refusal"] = response.refusal
+    if response.reasoning_details:
+        message["reasoning_details"] = reasoning_details_block(response)
     return message
+
+
+def reasoning_details_block(response: InferRouteResponse) -> list[dict]:
+    """The reply's reasoning, as the client must send it back: only the fields set, every value as it came."""
+    return [detail.model_dump(mode="json", exclude_none=True) for detail in response.reasoning_details or ()]
 
 
 def usage_block(response: InferRouteResponse) -> dict:
@@ -63,6 +71,8 @@ def routing_block(
         block["refusal_category"] = response.refusal_category
     if response.fallback_from:
         block["fallback_from"] = response.fallback_from
+    if response.adjusted_params:
+        block["adjusted_params"] = response.adjusted_params
     return block
 
 

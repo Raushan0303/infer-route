@@ -10,6 +10,7 @@ from app.gateway.models import InferRouteRequest, InferRouteResponse
 from app.routing.provider_registry import ProviderRegistry
 from app.routing.config_registry import ConfigRegistry, RoutingConfig
 from app.routing.dynamic_router import DynamicRouter
+from app.routing.model_catalog import capabilities_of
 from app.observability.metrics import provider_in_flight
 from app.resilience.circuit_breaker import CircuitBreaker
 from app.resilience.retry_budget import RetryBudget
@@ -35,6 +36,25 @@ class RoutePlan:
     # A pinned model: every provider in the plan serves exactly that model.
     # Otherwise the gateway chose each provider's model (see FailoverChain).
     pinned: bool = False
+
+
+@dataclass(frozen=True)
+class _Need:
+    capability: str  # a Capabilities field
+    param: str  # the request field that needs it
+    what: str  # for the error message
+
+
+def _needed_capabilities(request: InferRouteRequest) -> list[_Need]:
+    """What the request needs a model to do, beyond plain text."""
+    if not isinstance(request, InferRouteRequest):
+        return []
+    needs = []
+    if request.tools or request.has_tool_turns:
+        needs.append(_Need("tools", "tools", "tool calls"))
+    if request.response_format is not None and request.response_format.type == "json_schema":
+        needs.append(_Need("json_schema", "response_format", "a JSON schema response_format"))
+    return needs
 
 
 def _charges_breaker(error: BaseException | None) -> bool:
@@ -143,19 +163,23 @@ class RoutingService:
         # Mode 1: Config-based routing (Portkey-style, dynamic scoring)
         config_ordered = await self._config_providers(extra_headers)
         if config_ordered:
-            return RoutePlan(providers=self._able_to_read(config_ordered, request), request=request)
+            capable = self._able_to_answer(self._able_to_read(config_ordered, request), request)
+            return RoutePlan(providers=capable, request=request)
 
         # Mode 2: Strategy-based routing (heuristic/auto)
         healthy = self._registry.get_healthy()
         if not healthy:
             raise NoProviderAvailable("No healthy providers available")
-        capable = self._able_to_read(healthy, request)
+        capable = self._able_to_answer(self._able_to_read(healthy, request), request)
 
         # A/B experiments pin the request to the variant's provider when it
         # is healthy; otherwise the strategy decides. Failover still applies.
         selected = next((p for p in capable if p.provider_id == preferred_provider), None)
         if selected is None:
-            selected = await self._registry.select(request=request)
+            # The strategy chooses among the capable providers only: its pick
+            # among all of them (a cheap model that cannot take the tools,
+            # say) would leave capable[0], whatever its tier.
+            selected = await self._registry.strategy_instance.select(capable, request=request)
         if selected is None or selected not in capable:
             selected = capable[0]
 
@@ -212,6 +236,31 @@ class RoutingService:
             raise UnsupportedInput("image input is not supported by the providers serving this model",
                                    param="messages")
         return capable
+
+    @staticmethod
+    def _able_to_answer(providers: list[ProviderHealth], request: InferRouteRequest) -> list[ProviderHealth]:
+        """For "auto": the providers whose model can do what the request asks for (tools, a JSON schema).
+
+        The gateway chooses the model here, so it must not choose one that
+        would ignore the tools or the schema. A model the catalog does not
+        describe (a self-hosted one) is tried only when no provider's model is
+        known to do it; a model known not to do it never is.
+        """
+        needs = _needed_capabilities(request)
+        if not needs:
+            return providers
+        known, maybe = [], []
+        for provider in providers:
+            capabilities = capabilities_of(provider.default_model)
+            can = [getattr(capabilities, need.capability) for need in needs]
+            if all(value is True for value in can):
+                known.append(provider)
+            elif False not in can:
+                maybe.append(provider)
+        if known or maybe:
+            return known or maybe
+        raise UnsupportedInput(f"no model the gateway can choose for this request supports {needs[0].what}; "
+                               "name a model that does", param=needs[0].param)
 
     def _enter(self, provider_id: str) -> None:
         self._registry.increment_in_flight(provider_id)

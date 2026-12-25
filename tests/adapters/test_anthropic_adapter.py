@@ -235,7 +235,6 @@ def test_structured_output_and_effort_go_to_output_config():
 
 @pytest.mark.parametrize("fields,param", [
     ({"response_format": {"type": "json_object"}}, "response_format"),
-    ({"reasoning_effort": "minimal"}, "reasoning_effort"),
     ({"seed": 7}, "seed"),
     ({"presence_penalty": 0.5}, "presence_penalty"),
 ])

@@ -79,6 +79,8 @@ def _message_bytes_and_images(message: InferRouteMessage) -> tuple[int, int]:
             images += 1  # priced by pixels, not by the bytes of its URL
     for call in message.tool_calls or ():
         size += _utf8(call.id) + _utf8(call.function.name) + _utf8(call.function.arguments)
+    for detail in message.reasoning_details or ():  # thinking sent back is billed as input
+        size += _utf8(detail.text) + _utf8(detail.signature) + _utf8(detail.data)
     return size, images
 
 

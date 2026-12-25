@@ -26,6 +26,8 @@ def canonical_json(request: InferRouteRequest) -> str:
     for message in fields["messages"]:
         message.pop("annotations", None)
         message.pop("refusal", None)
+        if message.get("reasoning_details") is None:
+            message.pop("reasoning_details", None)  # absent, as before the field existed: keys stay valid
     return json.dumps(fields, sort_keys=True, separators=(",", ":"))
 
 

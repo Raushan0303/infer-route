@@ -74,7 +74,8 @@ def build_payload(request: InferRouteRequest, model: str, output_cap_field: str 
         "model": model,
         "messages": [
             # annotations are reply metadata a client echoed back; they carry nothing for the model.
-            m.model_dump(mode="json", exclude_none=True, exclude={"annotations"})
+            # reasoning_details hold Claude's blocks, which only Claude reads.
+            m.model_dump(mode="json", exclude_none=True, exclude={"annotations", "reasoning_details"})
             for m in request.messages
         ],
     }
