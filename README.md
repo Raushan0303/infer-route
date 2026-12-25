@@ -205,7 +205,8 @@ Failover Chain ──────────────────── app/
     │       an account out of credit, does not trip the breaker)
     │
     └── All providers failed → 502 (all rate-limited → 429 with
-        Retry-After; none healthy → 503)
+        Retry-After; all overloaded, or overloaded and rate-limited →
+        503 with Retry-After; none healthy → 503)
     │
     ▼
 Provider Adapters ───────────────── app/adapters/
@@ -594,7 +595,7 @@ Base URL: `http://localhost:8070`. Every path except `/v1/health` needs `Authori
 | `GET` | `/v1/models` | Every model this gateway serves by name, with prices, limits and capabilities |
 | `GET` | `/v1/models/{model}` | One model's entry (404 `model_not_found` for any other name) |
 | `GET` | `/v1/usage` | A tenant's tokens and USD over a date range, grouped; its live budget and token quota |
-| `POST` | `/v1/embeddings` | Generate embeddings, metered like chat: token quota, USD budget, usage row |
+| `POST` | `/v1/embeddings` | Generate embeddings in OpenAI's shape, metered like chat: token quota, USD budget, usage row. The `model` named is the one used (`text-embedding-3-small`, `text-embedding-3-large`, `text-embedding-ada-002`, or the configured one; unset: the configured one; any other: 404 `model_not_found`); `dimensions` is forwarded where the model can shorten its vectors, else a 400; `encoding_format` `float` or `base64`; `user` is forwarded. The reply carries `usage` and `cost_usd`; the provider's 429 is a 429 with its `Retry-After` |
 | `GET` | `/v1/health` | Liveness for anyone (`status`, `service`); with the admin token (or open mode's local callers) also provider health, breaker states, MCP replicas and `db.migration` |
 | `GET` | `/metrics` | Prometheus scrape. Keys mode: `INFERROUTE_METRICS_TOKEN` or the admin token as the bearer, never a tenant key (the metrics carry every tenant's spend). Open mode: local callers, anyone else (the Prometheus container too) the same tokens |
 
@@ -679,7 +680,13 @@ curl -X POST http://localhost:8070/v1/chat/completions \
 | `stream`, `stream_options` | See [Streaming](#streaming). |
 | `metadata` | InferRoute's own: what the call was for, up to 16 string pairs (keys up to 64 characters, values up to 512). Stored with the call's usage row and groupable in `/v1/usage`; never sent to a provider. Also accepted as an `X-InferRoute-Metadata` header holding a JSON object; when both name a key, the body wins. |
 | `namespace` | InferRoute's own: put context retrieved from this RAG namespace in front of the last user message. 1-64 characters of `A-Z`, `a-z`, `0-9`, `.`, `_`, `:` or `-`, starting with a letter or digit (else a 400 `invalid_value`; the same on `/v1/rag/*`). Never sent to a provider. |
-| `store`, `service_tier`, `safety_identifier`, `prompt_cache_key` | Accepted so stock clients work; never forwarded. |
+| `service_tier` | `auto` or `default`, the tiers the price table prices: forwarded to OpenAI as sent; on Claude `auto` stays `auto` and `default` becomes `standard_only`. Any other tier (`flex`, `priority`, `scale`, ...) is a 400 `unsupported_value`. A reply served at a tier other than the standard one has `cost_status: "unknown"`. |
+| `safety_identifier`, `prompt_cache_key`, `prompt_cache_retention`, `prediction` | Forwarded when OpenAI serves the call. Elsewhere they do not change the answer, so they are left out and named in `x_routing.dropped_params` (on Claude, `safety_identifier` becomes `metadata.user_id`, ahead of `user`). |
+| `verbosity`, `logit_bias`, `web_search_options` | Forwarded when OpenAI serves the call; they change the answer, so another provider is skipped, and if none can take them the answer is a 400 naming the field. |
+| `modalities` | Only `["text"]`; anything else is a 400. |
+| `prompt_cache` | InferRoute's own, for Claude: the lifetime of the cache breakpoints the gateway places, `5m` (the default), `1h`, or `off`. By default one breakpoint goes after the system prompt (after the last tool when there is none) and Claude's automatic one on the conversation's end, both 5 minutes. 1-hour writes are billed at twice the input rate, 5-minute ones at 1.25x. Never sent to OpenAI. |
+| `cache_control` on a `text` part or a tool | Claude's own breakpoint (`{"type": "ephemeral"}`, optional `"ttl": "5m"` or `"1h"`), placed where the client puts it on a system, developer or user part, a tool result, or a tool; it replaces the gateway's system-prompt breakpoint. At most 4 in all, 1-hour ones before 5-minute ones, none on assistant turns or on a system message after the first turn (each a 400 naming it). Never sent to OpenAI. |
+| `store` | Accepted so stock clients work; never forwarded. |
 
 Any other field is a 400 naming it (`unsupported_parameter`), and so are `n` other than 1, `logprobs`, and a `tool_choice` naming a tool that is not in `tools`: a field dropped in silence would quietly change the answer.
 
@@ -730,11 +737,12 @@ Request headers InferRoute reads: `Authorization`; `Cache-Control` (`no-store`: 
 }
 ```
 
-Response headers: `X-Request-Id` on every response, errors included (the same id is the usage row's `request_id`); `X-Trace-Id` and `X-Span-Id`; `X-RateLimit-Remaining`; `Retry-After` on a 429.
+Response headers: `X-Request-Id` on every response, errors included (the same id is the usage row's `request_id`); `X-Trace-Id` and `X-Span-Id`; `X-RateLimit-Remaining`; `Retry-After` on a 429 and on a 503 `provider_overloaded`.
 
 - `choices[0].message`: `content` is a string, or `null` for a reply that is only tool calls; `tool_calls` as OpenAI sends them; `refusal` when the model declined; `reasoning_details` when Claude thought (OpenRouter's shape: `reasoning.text` items with the thinking and its `signature`, `reasoning.encrypted` for redacted thinking). Send them back unchanged with the assistant turn: Claude checks them, and they keep its reasoning and its prompt cache across a tool loop. The gateway stores none of it.
 - `finish_reason`: `stop`, `length` (cut off by the output cap or the context window), `tool_calls`, or `content_filter` (a refusal). The provider's own value is `x_routing.stop_reason`.
 - `usage.prompt_tokens` counts every prompt token, cached or not, as OpenAI's does. `prompt_tokens_details.cached_tokens` are cache reads; `cache_write_tokens` (InferRoute's addition) are cache writes, which Claude bills. Above: 42 uncached + 1200 cached.
+- When OpenAI answers: `system_fingerprint`, `service_tier` and `usage.completion_tokens_details` as OpenAI sent them (a stream carries `completion_tokens_details` in its usage chunk).
 - `cost_usd`: what the call cost, at the rates of the model that answered: 42 × $2.00 + 1200 × $0.10 (cache read) + 87 × $10.00 per 1M = $0.001074 on Claude Sonnet 5.5. `null` when InferRoute has no price for that model (`cost_status: "unknown"`); `0.0` for a reply served from the cache (`"not_billed"`).
 - `x_routing` (InferRoute's addition):
   - `model`: the model that actually answered. It can differ from `requested_model`: the dated snapshot a provider reports (`gpt-4o-mini-2024-07-18`), the router's pick for `"auto"`, or a Claude server-side fallback, when `fallback_from` names the model that declined.
@@ -745,7 +753,7 @@ Response headers: `X-Request-Id` on every response, errors included (the same id
 
 #### Errors
 
-OpenAI's error shape, with a top-level `detail` holding the same message:
+OpenAI's error shape on every endpoint (an unknown path or method included), with a top-level `detail` holding the same message:
 
 ```json
 {
@@ -765,6 +773,7 @@ The status says whose fault a failure was, so a client knows whether a retry can
 |---|---|---|
 | 400 | `invalid_json`, `unsupported_parameter`, `invalid_value`, `missing_required_parameter`, `unsupported_value` | The request is malformed, or asks for something InferRoute cannot honour; `param` names the field |
 | 400 | `unsupported_content` | No provider serving the model can read the input (an image for a text-only model) |
+| 400 | `context_length_exceeded` (`param` `messages`) | The provider said the prompt is longer than the model's context window: OpenAI's own code, and Claude's and vLLM's refusals read the same way |
 | 400 | `model_price_unknown` | The tenant has a USD cap and the model has no known price, so the cap cannot be enforced |
 | 400 | `request_exceeds_quota` | The call's token bound (input plus output cap, at most the model's context window, twice where a Claude server-side fallback may also answer) is larger than the tenant's or key's whole daily or monthly token quota, so no reset makes room; `requested_tokens` gives the bound. Lower `max_tokens` or send less input. Where the bound counts a fallback attempt the message says so: the input and the output cap then both count twice. A lower `max_tokens` helps where the output cap is most of the bound (a short prompt, or no `max_tokens`, when each attempt counts the adapter's default cap of 16,000), less input where the prompt is. At the shipped 1,000,000-token day a prompt above about 484 KB without `max_tokens`, or about 500 KB with a small one (about 120,000 real tokens of English), is refused. Send less, or have the operator raise `INFERROUTE_QUOTA_DAILY_TOKEN_LIMIT` or turn `INFERROUTE_ANTHROPIC_REFUSAL_FALLBACKS` off |
 | 400, 404, 413, 422 | the provider's | A provider refused the request itself: its status and message, with `error.provider`. A pinned request stops there; an `"auto"` request tries the next provider first, and gets this error only when every provider refused it |
@@ -780,7 +789,8 @@ The status says whose fault a failure was, so a client knows whether a retry can
 | 429 | `quota_exceeded` | The tenant's or key's daily or monthly token quota has no room left for the call's token bound; `Retry-After` is the seconds until the window short of room resets, or 15 when only the holds of calls still in flight are in the way (`held_by_calls_in_flight: true`: they settle to what they used within seconds). In the body, `retry_at` is that wait as a unix time (read it, or the header); `reset_at` is when the window resets |
 | 429 | `rate_limit_exceeded` | Every provider for the request is rate-limited; `Retry-After` is the soonest wait one of them gave |
 | 500 | `internal_error` | The gateway itself failed: a bug, or a component it depends on (the RAG store's Redis, say). The message is generic, since the exception's text can name internal hosts; its `X-Request-Id` finds the detail in the logs |
-| 502 | `upstream_error`, `schema_validation_failed`, `schema_enforcement_failed` | Every provider tried failed (5xx, timeouts, refused connections, an account out of credit, an answer that is not HTTP). Or a reply broke the caller's strict schema, or Claude's own enforcement: the provider billed that reply, so the caller is charged it, a usage row `attempt:unusable` records it, and it is not sent to another provider. The message names the broken rule by its place in the schema, never the value |
+| 502 | `upstream_error`, `schema_validation_failed`, `schema_enforcement_failed` | Every provider tried failed (5xx other than an overload, timeouts, refused connections, an account out of credit, an answer that is not HTTP). Or a reply broke the caller's strict schema, or Claude's own enforcement: the provider billed that reply, so the caller is charged it, a usage row `attempt:unusable` records it, and it is not sent to another provider. The message names the broken rule by its place in the schema, never the value |
+| 503 | `provider_overloaded` | Every provider tried is overloaded (Claude's 529, a 503), or overloaded or rate-limited: `Retry-After` is the soonest wait one of them gave, else 1 |
 | 503 | `no_provider_available`, `key_registry_unavailable`, `budget_store_unavailable` | Nothing could be tried: no healthy provider, or a store the request depends on is down. A capped tenant is refused rather than run unmetered |
 | 504 | `upstream_error` | The provider took the request and did not answer before its read timeout (a connection dropped while waiting is a 502). It may still run the call and bill it, so the request is not sent to another provider. A capped tenant is charged the attempt's cost bound, a token quota counts the tokens the attempt held, and the attempt leaves a usage row with `cost_status: "unknown"`. A kept connection that the server closed as the request arrived (before any byte of answer, head included, and within 0.25 s of the request going out) never had its request read, so the request is sent again, once (`inferroute_requests_resent_total`). A later close may follow a run: it is a 502, charged and recorded the same way |
 

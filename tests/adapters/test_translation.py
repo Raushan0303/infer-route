@@ -63,7 +63,8 @@ async def test_anthropic_adapter_extracts_system_prompt():
     resp = await adapter.complete(req)
 
     payload = fake.last_body
-    assert payload["system"] == "You are helpful."
+    # One block, with the gateway's default cache breakpoint after it (G5).
+    assert payload["system"] == [{"type": "text", "text": "You are helpful.", "cache_control": {"type": "ephemeral"}}]
     assert all(m["role"] != "system" for m in payload["messages"])
 
     assert resp.content == "Hello!"

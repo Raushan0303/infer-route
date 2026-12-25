@@ -67,8 +67,9 @@ def _block_events(index: int, block: dict) -> list[dict]:
 
 def sse_events(reply: dict) -> list[dict]:
     start_usage = {"input_tokens": reply["usage"].get("input_tokens", 0), "output_tokens": 1}
-    if "inference_geo" in reply["usage"]:
-        start_usage["inference_geo"] = reply["usage"]["inference_geo"]  # message_start alone carries it
+    for field in ("inference_geo", "cache_creation", "service_tier"):  # message_start alone carries these
+        if field in reply["usage"]:
+            start_usage[field] = reply["usage"][field]
     first = {**reply, "content": [], "stop_reason": None, "stop_sequence": None, "stop_details": None,
              "usage": start_usage}
     events = [{"type": "message_start", "message": first}]

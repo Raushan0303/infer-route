@@ -7,25 +7,37 @@ anything else, so the status must say whose fault it was:
   -> that 4xx, never a 502, so the client does not retry a request that
   cannot succeed;
 - every provider is rate-limited -> 429 with Retry-After in seconds;
+- every provider is overloaded (Claude's 529, a 503), or overloaded and
+  rate-limited -> 503 with Retry-After: Claude's 529 is a status clients
+  do not retry, and a 502 tells them nothing about waiting;
 - no provider could be tried -> 503; providers tried and failed -> 502;
 - the tenant's USD budget cannot fit the call -> 402 insufficient_quota,
   which clients do not retry: nothing changes before the period resets.
 
 The body is {"error": {"message", "type", "param", "code"}}, plus a top-level
 "detail" with the same message for callers written against FastAPI errors.
+Every endpoint answers in that shape: FastAPI's own errors (an HTTPException
+in a route, an unknown path or method) go through http_error_handler().
 """
 import logging
 import math
+import types
+from collections.abc import Sequence
 from datetime import datetime, timezone
+from typing import Annotated, Any, Literal, Union, get_args, get_origin
 
 from fastapi import Request
+from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
-from pydantic import ValidationError
+from pydantic import BaseModel, ValidationError
+from pydantic.fields import FieldInfo
+from starlette.exceptions import HTTPException as StarletteHTTPException
 
 from app.adapters.errors import FailureKind, ProviderError, redact
 from app.budget.estimate import UnpricedModel
 from app.budget.ledger import BudgetExceeded, BudgetStoreUnavailable
 from app.core.config import settings
+from app.gateway import models as gateway_models
 from app.gateway.models import UnsupportedValue
 from app.resilience.failover import NoProviderAvailable, ProvidersExhausted
 from app.routing.model_pinning import ModelNotServed, UnsupportedInput
@@ -65,6 +77,52 @@ async def gateway_error_handler(request: Request, exc: GatewayError) -> JSONResp
     return JSONResponse(status_code=exc.status, content=exc.body(), headers=exc.headers)
 
 
+# The OpenAI error type and code for an HTTP status FastAPI raised with only a text.
+_TYPE_AND_CODE = {
+    400: ("invalid_request_error", "invalid_value"),
+    401: ("authentication_error", "unauthorized"),
+    403: ("permission_error", "forbidden"),
+    404: ("invalid_request_error", "not_found"),
+    405: ("invalid_request_error", "method_not_allowed"),
+    409: ("invalid_request_error", "conflict"),
+    413: ("invalid_request_error", "request_too_large"),
+    422: ("invalid_request_error", "invalid_value"),
+    429: ("rate_limit_error", "rate_limit_exceeded"),
+    500: ("server_error", "internal_error"),
+    502: ("server_error", "upstream_error"),
+    503: ("server_error", "service_unavailable"),
+    504: ("server_error", "timeout"),
+}
+
+
+def from_http_exception(exc: StarletteHTTPException) -> GatewayError:
+    """An HTTPException (a route's, or Starlette's 404 and 405) as OpenAI's error, its status and headers kept."""
+    default = ("server_error", "internal_error") if exc.status_code >= 500 else ("invalid_request_error", None)
+    error_type, code = _TYPE_AND_CODE.get(exc.status_code, default)
+    message = exc.detail if isinstance(exc.detail, str) and exc.detail else f"HTTP {exc.status_code}"
+    return GatewayError(exc.status_code, message, error_type=error_type, code=code, headers=dict(exc.headers or {}))
+
+
+async def http_error_handler(request: Request, exc: StarletteHTTPException) -> JSONResponse:
+    return await gateway_error_handler(request, from_http_exception(exc))
+
+
+def add_framework_error_handlers(app) -> None:
+    """Answer FastAPI's and Starlette's own errors (HTTPException, 404, 405, parameter validation) in OpenAI's shape."""
+    app.add_exception_handler(StarletteHTTPException, http_error_handler)
+    app.add_exception_handler(RequestValidationError, request_validation_handler)
+
+
+async def request_validation_handler(request: Request, exc: RequestValidationError) -> JSONResponse:
+    """A route parameter FastAPI could not read: the caller's 400, named, as chat's own validation is."""
+    errors = exc.errors()
+    first = _deepest(errors) if errors else {}
+    loc = _format_loc(tuple(part for part in first.get("loc", ()) if part not in ("body", "query", "path")))
+    error = GatewayError(400, f"Invalid value for {loc or 'request'}: {first.get('msg', 'invalid')}",
+                         code="invalid_value", param=loc or None)
+    return await gateway_error_handler(request, error)
+
+
 def _configured_keys() -> tuple[str, ...]:
     return (settings.openai_api_key, settings.anthropic_api_key, settings.groq_api_key)
 
@@ -74,22 +132,134 @@ def _safe(text: str) -> str:
     return redact(text, *_configured_keys())
 
 
-def _format_loc(loc: tuple) -> str:
-    """("messages", 0, "content") -> "messages[0].content", without pydantic's union tags."""
+def _format_loc(loc: tuple, root: Any = None) -> str:
+    """("messages", 0, "content") -> "messages[0].content": the path the caller wrote, without pydantic's labels.
+
+    Where a union picks a member, pydantic adds a label to the location: a
+    model member's class name (tool_choice's "NamedToolChoice"), a type for
+    any other member ("str", "list[tagged-union[TextPart,ImagePart]]"), or a
+    discriminated union's tag (a content part's "text"). The same strings can
+    be keys the caller sent (logit_bias {"Message": 1}), so the walk follows
+    `root`'s annotations and drops a part only where the type is a union.
+    Without a root (a route parameter FastAPI read) only a part shaped like a
+    type label is dropped, and a key that spells a class name is always kept.
+    """
     out = ""
+    here = root  # the annotation of the value at this point of the path; None when not known
     for part in loc:
         if isinstance(part, int):
             out += f"[{part}]"
-        elif "[" in part or "(" in part or part in ("str", "int", "float", "bool", "dict"):
-            continue  # a union-member tag pydantic adds, not a field name
-        else:
-            out += f".{part}" if out else part
+            here = _item_type(here)
+            continue
+        is_label, member = _union_label(here, part)
+        if is_label or (here is None and _looks_like_type_label(part)):
+            here = member
+            continue
+        out += f".{part}" if out else part
+        here = _child_type(here, part)
     return out
 
 
+def _looks_like_type_label(part: str) -> bool:
+    # Wire names and the keys callers send are never these in practice.
+    return "[" in part or "(" in part or part in ("str", "int", "float", "bool", "dict")
+
+
+def _bare(annotation: Any) -> tuple[Any, str | None]:
+    """`annotation` without Annotated or Optional, and the discriminator an Annotated gave it."""
+    discriminator = None
+    while True:
+        origin = get_origin(annotation)
+        if origin is Annotated:
+            discriminator = next((item.discriminator for item in annotation.__metadata__
+                                  if isinstance(item, FieldInfo) and isinstance(item.discriminator, str)),
+                                 discriminator)
+            annotation = get_args(annotation)[0]
+        elif _is_union(origin) and len(members := _non_null(annotation)) == 1:
+            annotation = members[0]
+        else:
+            return annotation, discriminator
+
+
+def _is_union(origin: Any) -> bool:
+    # `A | B` (PEP 604) has its own origin, types.UnionType, before Python 3.14;
+    # only 3.14 makes it typing.Union. The models write their unions that way.
+    return origin is Union or origin is types.UnionType
+
+
+def _non_null(union: Any) -> tuple[Any, ...]:
+    return tuple(member for member in get_args(union) if member is not type(None))
+
+
+def _is_model(annotation: Any) -> bool:
+    return isinstance(annotation, type) and issubclass(annotation, BaseModel)
+
+
+def _union_label(here: Any, part: str) -> tuple[bool, Any]:
+    """Whether `part` is the label a union at `here` gives its member, and that member (None when not known)."""
+    union, discriminator = _bare(here)
+    if not _is_union(get_origin(union)):
+        return False, None
+    members = _non_null(union)
+    if discriminator:
+        return True, next((member for member in members if _has_tag(member, discriminator, part)), None)
+    member = next((member for member in members if _labels(member, part)), None)
+    return (True, member) if member is not None else (_looks_like_type_label(part), None)
+
+
+def _labels(member: Any, part: str) -> bool:
+    """Whether pydantic labels this union member `part`: a model by its class name, any other type by its kind."""
+    bare, _ = _bare(member)
+    if _is_model(bare):
+        return part == bare.__name__
+    origin = get_origin(bare) or bare
+    kind = "literal" if origin is Literal else getattr(origin, "__name__", "")
+    return bool(kind) and (part == kind or part.startswith(f"{kind}["))
+
+
+def _has_tag(member: Any, discriminator: str, tag: str) -> bool:
+    bare, _ = _bare(member)
+    field = bare.model_fields.get(discriminator) if _is_model(bare) else None
+    return field is not None and tag in get_args(field.annotation)
+
+
+def _child_type(here: Any, part: str) -> Any:
+    """The annotation of a model's field `part` (by name or alias); None under anything else, such as a dict's key."""
+    bare, _ = _bare(here)
+    if not _is_model(bare):
+        return None
+    for name, field in bare.model_fields.items():
+        if part in (name, field.alias):
+            # A discriminator on the field itself is kept on FieldInfo, not in the annotation.
+            return Annotated[field.annotation, field] if field.discriminator else field.annotation
+    return None
+
+
+def _item_type(here: Any) -> Any:
+    bare, _ = _bare(here)
+    return get_args(bare)[0] if get_origin(bare) is list and get_args(bare) else None
+
+
+def _validated_model(exc: ValidationError) -> type[BaseModel] | None:
+    """The request model that raised `exc`: pydantic titles the error after it."""
+    candidate = getattr(gateway_models, exc.title, None)
+    return candidate if _is_model(candidate) else None
+
+
+def _deepest(errors: Sequence[Any]) -> dict:
+    """The error to report: the one deepest in the body, the first among equals.
+
+    A value that fits no branch of a union gets one error per branch. For
+    content given as a list with a bad key in a part, the string branch's
+    error ("Input should be a valid string") comes first and names no key;
+    the list branch's names the very key, deeper in.
+    """
+    return max(errors, key=lambda error: len(error.get("loc", ())))
+
+
 def from_validation_error(exc: ValidationError) -> GatewayError:
-    first = exc.errors()[0]
-    loc = _format_loc(tuple(first.get("loc", ())))
+    first = _deepest(exc.errors())
+    loc = _format_loc(tuple(first.get("loc", ())), _validated_model(exc))
     original = (first.get("ctx") or {}).get("error")
     if isinstance(original, UnsupportedValue):
         param = f"{loc}.{original.param}" if loc and original.param else (loc or original.param)
@@ -138,6 +308,16 @@ def _from_unanswered(e: ProviderError) -> GatewayError:
                   "still run it and bill it, so it was not sent to another provider.",
         error_type="server_error", code="upstream_error", extra={"provider": e.provider_id},
     )
+
+
+def _only_busy(errors: list[Exception]) -> bool:
+    """True when at least one provider is overloaded and every other is overloaded or rate-limited.
+
+    Each will take requests again soon, so the caller should wait and retry:
+    a 503 with Retry-After, rather than a 502 that says nothing about waiting.
+    """
+    busy = [e for e in errors if isinstance(e, ProviderError) and (e.overloaded or e.kind == FailureKind.RATE_LIMITED)]
+    return len(busy) == len(errors) and any(e.overloaded for e in busy)
 
 
 def _describe(e: Exception) -> str:
@@ -223,6 +403,11 @@ def from_routing_failure(exc: Exception) -> GatewayError:
             seconds = _retry_after(made)
             return GatewayError(429, f"Every provider for this request is rate-limited. Last: {last}",
                                 error_type="rate_limit_error", code="rate_limit_exceeded",
+                                headers={"Retry-After": str(seconds)})
+        if _only_busy(made):
+            seconds = _retry_after(made)
+            return GatewayError(503, f"Every provider for this request is overloaded. Last: {last}",
+                                error_type="server_error", code="provider_overloaded",
                                 headers={"Retry-After": str(seconds)})
         return GatewayError(502, f"All providers failed. Last: {last}", error_type="server_error",
                             code="upstream_error")

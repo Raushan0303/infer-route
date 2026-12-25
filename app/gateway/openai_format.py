@@ -1,5 +1,7 @@
 """The chat.completion body a client reads, in OpenAI's wire names.
 
+OpenAI's own system_fingerprint, service_tier and
+usage.completion_tokens_details appear when the provider sent them (OpenAI).
 Besides the OpenAI fields, every reply carries InferRoute's own:
   cost_usd   what the call cost, or null when the price is unknown
   x_routing  who answered and why: provider, the model that actually
@@ -31,7 +33,7 @@ def reasoning_details_block(response: InferRouteResponse) -> list[dict]:
 
 def usage_block(response: InferRouteResponse) -> dict:
     usage = response.usage
-    return {
+    block: dict[str, Any] = {
         "prompt_tokens": usage.input_tokens,  # inclusive of cached tokens
         "completion_tokens": usage.output_tokens,
         "total_tokens": usage.input_tokens + usage.output_tokens,
@@ -40,6 +42,9 @@ def usage_block(response: InferRouteResponse) -> dict:
             "cache_write_tokens": usage.cache_write_tokens,
         },
     }
+    if response.completion_tokens_details is not None:
+        block["completion_tokens_details"] = response.completion_tokens_details
+    return block
 
 
 def routing_block(
@@ -89,6 +94,10 @@ def chat_completion(response: InferRouteResponse, *, cost: CallCost, routing: di
         }],
         usage=usage_block(response),
     ).model_dump()
+    for field in ("system_fingerprint", "service_tier"):  # OpenAI's, when it served the call
+        value = getattr(response, field)
+        if value is not None:
+            body[field] = value
     body["cost_usd"] = cost.usd
     body["x_routing"] = routing
     if rag:

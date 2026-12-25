@@ -810,6 +810,99 @@ A skeptic's review of this pass proved four problems. Each was reproduced first,
 - Default taken 2026-12-25, owner to confirm: a lone surrogate anywhere in a chat body is a 400 `invalid_value`, `user` and tool schemas included (`user` used to get a 200, and the fake adapter never encoded it; a real provider's body cannot carry it). `metadata` keeps its own check and message, and RAG and embeddings keep theirs.
 - Default taken 2026-12-25, owner to confirm: a chat body `json.loads` refuses with a `ValueError` or a `RecursionError` is a 400 `invalid_json`, as on the other JSON routes.
 
+## Package 16 (OPENAI-SURFACE): what changed and why
+
+A stock OpenAI client could not use four parts of the surface as OpenAI documents them. `/v1/embeddings` ignored the model and `dimensions` it was sent, answered without `usage` or a cost, and turned the provider's 429 into a 502. A Claude caller could not choose where the prompt cache breaks or for how long. An overloaded Claude came back as a 502 that says nothing about waiting, a prompt too long for the model came back with no code, and the framework's own errors (an unknown path, a wrong method) came back in FastAPI's shape. OpenAI's newer request fields were accepted and dropped, even when OpenAI served the call, and `service_tier` was accepted at any value while every call was priced at the standard rate.
+
+**`/v1/embeddings` uses what the request asks for (G3)**
+
+- `app/gateway/embeddings.py` (new) reads the request. `model` is the one used: `text-embedding-3-small`, `text-embedding-3-large`, `text-embedding-ada-002`, or the model the gateway is configured with. Any other model is a 404 `model_not_found`, and a request without a model gets the configured one. `dimensions` is forwarded where the model can shorten its vectors (the two `-3-` models, from 1 to the model's full size). On ada-002 it is a 400 `unsupported_value`, and out of range it is a 400 `invalid_value`. `encoding_format` may be `float` or `base64`. `user` is forwarded. Any other field is a 400 `unsupported_parameter`, as on chat.
+- A key's model allowlist governs the model, as on chat: a model the list does not name is a 403 `model_not_allowed`, before any call or charge. The configured model always passes, named or not, since every key embedded with it before the field was read (and RAG embeds with it for every key). Corrected in follow-up S1: as first built, a key limited to `claude-*` could embed with `text-embedding-3-large`, 6.5x the price of the configured model.
+- The reply is OpenAI's: `object: "list"`, `data[].object: "embedding"`, the model, and `usage.prompt_tokens` and `total_tokens`. Like chat, it adds InferRoute's `cost_usd` and `x_routing` (`provider`, `model`, `cost_status`). The usage and the cost are the ones the call was metered at. Where the provider reported no token count, they are the gateway's estimate (`cost_status: "estimated"`).
+- `app/rag/embeddings.py` turns the provider's error statuses into `ProviderError` through the OpenAI adapter's `status_error`. A 429 becomes a 429 with the provider's `Retry-After`, a 400 stays the caller's 400, and a 5xx becomes a 502. A refused connection, a timeout and a body that is not JSON are each a 502 `upstream_error`, which meshloop retries. A timeout is not the chat path's 504: that 504 says the attempt was charged at its bound, and an embedding that timed out is not charged (its hold is given back whole). An input too long for the model is a 400 `context_length_exceeded` with `param: "input"` (OpenAI sends neither the code nor the param for it). The key never reaches a message. Where embeddings are off, the 503 is OpenAI's shape with the code `embeddings_unavailable`.
+
+**Claude cache breakpoints a client can place (G5)**
+
+- By default the gateway puts one breakpoint after the system prompt, or after the last tool when there is no system prompt. Claude's automatic breakpoint goes on the end of the conversation, as before. Both last 5 minutes.
+- `prompt_cache` (InferRoute's own request field) sets the lifetime of those breakpoints: `5m`, `1h` or `off`. `off` and the operator's `INFERROUTE_ANTHROPIC_PROMPT_CACHING=false` remove only the gateway's own breakpoints. Breakpoints the client placed itself still go out.
+- `cache_control` (`{"type": "ephemeral"}`, optional `"ttl": "5m"` or `"1h"`) is accepted on a `text` part and on a tool. Claude gets it where the client put it: on a system, developer or user part, a tool result, or a tool. A breakpoint the client placed replaces the gateway's system-prompt one. When it sits on the conversation's last block, no automatic breakpoint is added: a second one there with another lifetime is a 400 from Claude.
+- Claude's rules are checked before the call, each as a 400 naming the field: at most 4 breakpoints in all, 1-hour ones before 5-minute ones, and none on assistant turns or on a system message after the first turn.
+- `cache_control` and `prompt_cache` never reach OpenAI or Groq. They are not part of the exact-cache key or the reasoning `question_digest`, so existing cache entries and digests stay valid.
+- 1-hour cache writes are read from Claude's usage (`cache_creation.ephemeral_1h_input_tokens`) and priced at twice the input rate (`Rates.cache_write_1h`), 5-minute ones at 1.25x as before. On a model with no 1-hour price, the cost is unknown. The budget bound uses the 1-hour rate when the request may write a 1-hour entry.
+
+**Errors a client can act on (G7)**
+
+- When every provider tried is overloaded (Claude's 529, or a 503), or overloaded or rate-limited, the answer is a 503 `provider_overloaded` (`type: server_error`). Its `Retry-After` is the soonest wait a provider gave, else 1. It was a 502 `upstream_error`. A stream that fails this way before its first byte gets the same 503. Claude's `retry-after` header is now read on a 529 and a 503 as well as on a 429.
+- A prompt longer than the model's context window is a 400 `context_length_exceeded` with `param: "messages"`. OpenAI sends that code itself. Claude's refusals ("prompt is too long", "exceed context limit") and vLLM's ("maximum context length") are matched by their text, since neither has a code for it.
+- FastAPI's and Starlette's own errors are in OpenAI's shape on every endpoint (`add_framework_error_handlers` in `app/main.py`): an `HTTPException` a route raises, an unknown path (404), a wrong method (405, its `Allow` header kept), and a route parameter that fails validation (400 `invalid_value`, named).
+- A bad key inside a content part is named in the error's `param` (`messages[0].content[0].foo`), where pydantic's first error named only the string branch of the union. A member of a plain union is named by its wire path, without the class name pydantic puts in the location (`tool_choice.function.name`, not `tool_choice.NamedToolChoice.function.name`; corrected in follow-up S7). Which parts are pydantic's labels is read from the request model's annotations, so only a union's own label is dropped: a key the caller sent is kept whatever it spells (`logit_bias.Message`, `logit_bias.a[b]`, an unknown top-level `TextPart`), and the answer no longer depends on which modules the process has loaded (follow-up N1; as first built, any class name of the 2,121 pydantic models loaded with the SDKs was dropped, so `logit_bias {"Message": "x"}` was named only `logit_bias`). A discriminated union's tag is dropped too: `response_format.json_schema.name`, where abdea11 said `response_format.json_schema.json_schema.name`. The walk takes both spellings of a union, `typing.Union` and `A | B` (`types.UnionType` before Python 3.14, which the models use), so 3.11 to 3.13 name the same path as 3.14; as first built only 3.14 did, and 3.11 said `messages[0].content.list[tagged-union[TextPart,ImagePart]][0].text.foo`. Tested on 3.11 and 3.14.
+
+**OpenAI's fields when OpenAI serves the call, and `service_tier` (G8)**
+
+- When OpenAI serves the call, `safety_identifier`, `prompt_cache_key`, `prompt_cache_retention`, `prediction`, `verbosity`, `logit_bias`, `web_search_options`, `service_tier` and `modalities` are sent to it. Only the adapter for OpenAI itself sends them (`openai_fields=True` in `app/main.py`).
+- Elsewhere, the fields that change the answer (`verbosity`, `logit_bias`, `web_search_options`) make that provider refuse the call: the next one is tried, or the answer is a 400 naming the field. The others do not change the answer, so they are left out and named in `x_routing.dropped_params`. On Claude, `safety_identifier` becomes `metadata.user_id`, ahead of `user`.
+- `service_tier` may be `auto` or `default`, the tiers the price table prices. On Claude, `auto` stays `auto` and `default` becomes `standard_only`. Any other tier is a 400 `unsupported_value`. A reply that says it was served at another tier has `cost_status: "unknown"`. `modalities` other than `["text"]` is a 400.
+- OpenAI's `system_fingerprint`, `service_tier` and `usage.completion_tokens_details` are passed on in a reply. A stream passes on `completion_tokens_details` in its usage chunk; it reads the tier the stream reports to price the call, and does not yet write `system_fingerprint` or `service_tier` on its chunks.
+- `verbosity`, `logit_bias` and `web_search_options` are part of the exact-cache key and the semantic-cache partition when they are set. When they are unset, the keys are what they were.
+
+**What a caller will notice**
+
+- `/v1/embeddings` answers with the model it was asked for, honours `dimensions`, and returns `usage` and `cost_usd`. An unknown model is a 404, a provider 429 is a 429, and unknown fields are a 400.
+- Claude requests carry the system prompt as a list block with `cache_control` (or a breakpoint on the last tool), so the system prompt is cached by default. Callers see no change in the reply except cheaper repeat calls and `cache_write_tokens` on the first call.
+- An overloaded provider gives a 503 with `Retry-After` in place of a 502. meshloop and the OpenAI SDKs retry both, and now wait the time given.
+- A context overflow has the code `context_length_exceeded`.
+- A key with a model allowlist may embed only with the models it lists and the configured embedding model; any other is a 403 `model_not_allowed`.
+- An unknown path or a wrong method answers in OpenAI's error shape, not `{"detail": ...}` alone (the `detail` is still there).
+- `service_tier` values other than `auto` and `default` are a 400. Before, they were accepted and ignored.
+- OpenAI replies carry `system_fingerprint`, `service_tier` and `completion_tokens_details`.
+
+**Settings a deployer must add**
+
+- None.
+
+**Tests changed on purpose**
+
+- `tests/adapters/test_anthropic_adapter.py`, `tests/adapters/test_translation.py`, `tests/gateway/test_chat_contract.py` and `tests/contract/test_meshloop_contract.py`: the system prompt Claude receives is now a list block with the default breakpoint, and the last tool carries one when there is no system prompt.
+- `tests/gateway/test_chat_contract.py::test_all_providers_down_is_502...`: the providers fail with a 500, since a 503 is now an overload, answered with a 503.
+- `tests/adapters/test_openai_adapter.py`: `service_tier="flex"` became `"auto"`, since flex has no price and is now refused.
+- `tests/adapters/anthropic_fake.py`: the stream's `message_start` carries `cache_creation` and `service_tier`, as Claude's does (the SDK reads them from there, not from `message_delta`).
+- `tests/gateway/test_embedding_metering.py` and `tests/gateway/test_route_access.py`: their fake embedders take the model, dimensions and user the route now passes.
+
+**New tests**
+
+- `tests/gateway/test_openai_embeddings.py` (29): the model, the 404, dimensions, fields, encodings, the reply shape read by the OpenAI SDK, usage and cost, upstream statuses (the overflow's `param: "input"`, a timeout's 502), and the key's model allowlist. They run on the real embedding service over a mock transport.
+- `tests/adapters/test_anthropic_cache_breakpoints.py` (24): the default breakpoint, `prompt_cache`, client breakpoints on every place they may go, Claude's rules, nothing reaching OpenAI, cache keys unchanged, and the 1-hour count, price and budget bound.
+- `tests/gateway/test_normalized_errors.py` (37): overloads, the context overflow, framework errors, named content-part keys, plain-union members named without their class, a dict's keys kept whatever they spell, a discriminated union's tag dropped, and both spellings of a union taken (one test hides `typing.Union` from the walk, so 3.14 catches a walk that knows only that spelling).
+- `tests/gateway/test_caller_chosen_names.py::test_rag_upsert_refuses_metadata_nested_past_what_json_dumps_can_write_with_a_400`: 90,000 levels expect `invalid_json` where this Python's json cannot parse them (3.11 stops near 1,000 levels; 3.14 parses them). It failed on 3.11 at abdea11 too; both answers are a 400.
+- `tests/gateway/test_openai_fields.py` (28): forwarding to OpenAI, refusals and drops elsewhere, `service_tier` pricing and refusal, reply fields, and cache keys.
+- `tests/test_lifespan.py::test_only_openai_is_sent_openais_own_fields`.
+- Each new behaviour was proved with the bite check: 60 reversions (11 of them for the follow-up fixes), each failing at least one of these tests, with every file restored byte for byte.
+
+**Defaults taken**
+
+- Default taken 2026-12-25, owner to confirm: one breakpoint after the system prompt (after the last tool when there is none) plus Claude's automatic one at the end, both 5 minutes, unless `prompt_cache` says `1h` or `off`. Why: the system prompt and tools are the part an agent repeats on every turn; 5 minutes costs 1.25x on the write and needs no opt-in.
+- Default taken 2026-12-25, owner to confirm: the extension field is called `prompt_cache` (`5m`, `1h`, `off`), and a part's or tool's `cache_control` takes Claude's own shape. Why: OpenAI has `prompt_cache_key` and `prompt_cache_retention`, which mean other things, and `cache_control` is the name Claude clients already write. OpenAI-served calls never see either.
+- Default taken 2026-12-25, owner to confirm: a breakpoint the client placed replaces the gateway's system-prompt one, and `off` (or the operator switch) removes only the gateway's own. Why: a client that places breakpoints has chosen where the cache breaks, and an extra one could take the 4-breakpoint limit.
+- Default taken 2026-12-25, owner to confirm: breakpoints on assistant turns, and on system messages after the first turn, are refused with a 400. Why: the gateway rewrites those turns (thinking blocks, merged system text), so it cannot promise the mark lands where it was written.
+- Default taken 2026-12-25, owner to confirm: a tool result with several marked parts gets one breakpoint on its block, the last part's. Why: Claude's tool result is one block; the last mark is the one that covers all of it.
+- Default taken 2026-12-25, owner to confirm: 1-hour writes are priced at 2x the input rate on every Claude model, and the cost is unknown where a model has no 1-hour price. Why: that is Claude's published multiplier; an unpriced write must not be charged as a 5-minute one.
+- Default taken 2026-12-25, owner to confirm: `service_tier` takes `auto` and `default` only; on Claude `default` is `standard_only`, and a reply served at a non-standard tier has an unknown cost. Why: the price table has standard rates only, and a tier priced at the standard rate would under-charge.
+- Default taken 2026-12-25, owner to confirm: `prompt_cache_retention` is forwarded to OpenAI though the price table has no separate rate for extended retention. Why: OpenAI bills cached reads the same; that is not verified against a live bill.
+- Default taken 2026-12-25, owner to confirm: an embedding request without a model gets the configured model, and `base64` vectors are encoded by the gateway (little-endian float32, as OpenAI's are). Why: the SDK always sends a model and asks for base64 by default; the provider call stays float, so metering does not change.
+- Default taken 2026-12-25, owner to confirm: a key with a model allowlist may always embed with the configured embedding model, and needs any other embedding model in its list. Why: keys with chat allowlists embedded with that model before, and RAG still does for every key; a dearer model is the tenant's choice the allowlist exists to govern.
+- Default taken 2026-12-25, owner to confirm: token-array inputs to `/v1/embeddings` are still a 400. Why: the gateway meters text it can count; token arrays would need their own metering.
+- Default taken 2026-12-25, owner to confirm: an overload without `Retry-After` waits 1 second, a provider's 503 counts as an overload, and overloaded plus rate-limited is a 503. Why: they all mean "try again soon", a 503 is what OpenAI clients retry with a wait, and a 429 there would blame the tenant's own rate.
+- Default taken 2026-12-25, owner to confirm: Claude's and vLLM's context overflows are matched by their message text. Why: neither sends a code for it; a text that changes falls back to the provider's plain 400, as before.
+- Default taken 2026-12-25, owner to confirm: an error after a stream's first byte keeps its `upstream_error` code. Why: the client already has a 200 and must read the error from the stream; changing that code would change the stream outcome label the breaker and metrics read.
+- Default taken 2026-12-25, owner to confirm: a route parameter FastAPI cannot read is a 400 `invalid_value`, and an `HTTPException` keeps its own status. Why: a caller's mistake is a 400 everywhere else on the gateway, and meshloop never retries a 4xx.
+
+**Left for later**
+
+- `system_fingerprint` and `service_tier` on a stream's chunks (the adapter reads them; the gateway's stream does not write them yet).
+- The 1-hour write price in `/v1/models`.
+- Token-array inputs to `/v1/embeddings`.
+- OpenAI's `flex` and `priority` prices, so those tiers can be priced rather than refused.
+
 ## What an existing caller will notice (changed on purpose)
 
 1. A call without an `ir_` key gets a 401. For local use, `INFERROUTE_AUTH_MODE=open`.

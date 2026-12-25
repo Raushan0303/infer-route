@@ -33,7 +33,7 @@ class FakeEmbeddings:
         self.calls: list[list[str]] = []
         self._tokens = tokens_per_text
 
-    async def embed_with_usage(self, texts):
+    async def embed_with_usage(self, texts, **options):  # options: /v1/embeddings' model, dimensions, user
         self.calls.append(texts)
         return [[0.1, 0.2] for _ in texts], self._tokens * len(texts)
 

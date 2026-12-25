@@ -131,7 +131,9 @@ def test_leading_system_and_developer_messages_become_system():
         {"role": "user", "content": "hi"},
         {"role": "system", "content": "Now be formal."},
     ))
-    assert params["system"] == "Be brief.\n\nAnswer in English."
+    # One block, with the gateway's default cache breakpoint after it (G5).
+    assert params["system"] == [{"type": "text", "text": "Be brief.\n\nAnswer in English.",
+                                 "cache_control": {"type": "ephemeral"}}]
     assert params["messages"] == [
         {"role": "user", "content": "hi"},
         {"role": "system", "content": "Now be formal."},  # a later one stays in place
@@ -204,8 +206,10 @@ def test_tools_and_tool_choice(fields, expected):
     # Claude Opus 5 accepts forced tool use; Sonnet 5.5 does not (next test).
     a = _adapter(FakeAnthropic())
     params, _ = a.build_params(_req(model="claude-opus-5", tools=TOOLS, **fields))
+    # With no system prompt, the gateway's default cache breakpoint follows the last tool (G5).
     assert params["tools"] == [{"name": "weather", "description": "Current weather",
-                                "input_schema": {"type": "object", "properties": {"city": {"type": "string"}}}}]
+                                "input_schema": {"type": "object", "properties": {"city": {"type": "string"}}},
+                                "cache_control": {"type": "ephemeral"}}]
     assert params.get("tool_choice") == expected
 
 

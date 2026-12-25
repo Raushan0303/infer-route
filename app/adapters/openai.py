@@ -51,6 +51,20 @@ FORWARDED_FIELDS = (
 )
 _FINISH_REASONS = frozenset({"stop", "length", "tool_calls", "content_filter"})
 
+# OpenAI's own request fields: forwarded unchanged when OpenAI serves the call
+# (openai_fields=True). Other servers that speak the API (Groq, vLLM) may
+# not take them, so there each gets what its kind calls for:
+#   answer-changing: refused (UNSUPPORTED), since without it the answer differs;
+#   answer-neutral:  left out and named in dropped_params;
+#   no-op:           left out, nothing to say: "auto" and "default" are the
+#                    only tiers taken (models.PRICED_SERVICE_TIERS), and both
+#                    are what such a server does anyway, as ["text"] is the
+#                    only modalities value.
+OPENAI_ANSWER_FIELDS = ("verbosity", "logit_bias", "web_search_options")
+OPENAI_NEUTRAL_FIELDS = ("safety_identifier", "prompt_cache_key", "prompt_cache_retention", "prediction")
+OPENAI_NOOP_FIELDS = ("service_tier", "modalities")
+OPENAI_FIELDS = OPENAI_ANSWER_FIELDS + OPENAI_NEUTRAL_FIELDS + OPENAI_NOOP_FIELDS
+
 # The two names of the output cap. OpenAI deprecated max_tokens and refuses it
 # on its reasoning models (o1, o3, o4-mini, ...): "Use 'max_completion_tokens'
 # instead". Self-hosted servers (vLLM, Ollama) and Groq read max_tokens.
@@ -68,8 +82,11 @@ _CLOSED = (httpx.ReadError, httpx.RemoteProtocolError)  # the connection closed 
 
 
 def build_payload(request: InferRouteRequest, model: str, output_cap_field: str = "max_tokens",
-                  default_output_cap: int | None = None) -> dict:
-    """The provider's request body. `default_output_cap` goes out when the caller sets no cap of its own."""
+                  default_output_cap: int | None = None, *, openai_fields: bool = False) -> dict:
+    """The provider's request body. `default_output_cap` goes out when the caller sets no cap of its own.
+
+    `openai_fields`: the provider is OpenAI, so its own fields go too.
+    """
     payload: dict = {
         "model": model,
         "messages": [
@@ -79,7 +96,7 @@ def build_payload(request: InferRouteRequest, model: str, output_cap_field: str 
             for m in request.messages
         ],
     }
-    for field in FORWARDED_FIELDS:
+    for field in FORWARDED_FIELDS + (OPENAI_FIELDS if openai_fields else ()):
         value = getattr(request, field)
         if value is None:
             continue
@@ -105,7 +122,8 @@ def _tool_call(call: dict) -> ToolCall:
     return ToolCall(id=call["id"], function=FunctionCall(name=function["name"], arguments=arguments))
 
 
-def _usage(data: dict) -> InferRouteUsage:
+def _usage(data: dict, service_tier: str | None = None) -> InferRouteUsage:
+    """The reply's usage; `service_tier` is the tier OpenAI says served it (None from other servers)."""
     usage = data.get("usage") or {}
     details = usage.get("prompt_tokens_details") or {}
     prompt = usage.get("prompt_tokens") or 0
@@ -120,6 +138,42 @@ def _usage(data: dict) -> InferRouteUsage:
         output_tokens=usage.get("completion_tokens") or 0,
         cache_read_tokens=cache_read,
         cache_write_tokens=cache_write,
+        service_tier=service_tier,
+    )
+
+
+def _completion_details(usage: object) -> dict | None:
+    details = usage.get("completion_tokens_details") if isinstance(usage, dict) else None
+    return details if isinstance(details, dict) else None
+
+
+def _string(value: object) -> str | None:
+    return value if isinstance(value, str) else None
+
+
+def status_error(provider_id: str, resp: httpx.Response, api_key: str, *,
+                 overflow_param: str = "messages") -> ProviderError:
+    """The ProviderError for an OpenAI-style error response: its status, type, code and Retry-After kept.
+
+    Shared with the embeddings client (app/rag/embeddings.py), so a 429 there
+    is a 429 to the caller too, not a crash. A too-long request that names no
+    param is blamed on `overflow_param`, the field that held the text.
+    """
+    try:
+        error = (resp.json() or {}).get("error") or {}
+    except (json.JSONDecodeError, ValueError, AttributeError):
+        error = {}
+    if not isinstance(error, dict):
+        error = {"message": str(error)}
+    message = redact(str(error.get("message") or f"HTTP {resp.status_code}"), api_key)
+    code = error.get("code")
+    return ProviderError.from_status(
+        provider_id, resp.status_code, message,
+        error_type=error.get("type"),
+        code=str(code) if code is not None else None,
+        param=error.get("param"),
+        retry_after_s=parse_retry_after(resp.headers.get("retry-after")),
+        overflow_param=overflow_param,
     )
 
 
@@ -139,6 +193,7 @@ class OpenAIAdapter:
         stream_usage: bool = True,
         output_cap_field: str = "max_tokens",
         default_max_tokens: int | None = None,
+        openai_fields: bool = False,
     ):
         if output_cap_field not in OUTPUT_CAP_FIELDS:
             raise ValueError(f"output_cap_field must be one of {OUTPUT_CAP_FIELDS}")
@@ -156,6 +211,8 @@ class OpenAIAdapter:
         # Ask for the usage chunk on streams. Off only for a server that
         # rejects stream_options; its streams then have an unknown cost.
         self._stream_usage = stream_usage
+        # OpenAI itself: its own fields go out, and its reply's are read (OPENAI_FIELDS).
+        self._openai_fields = openai_fields
         headers = {"content-type": "application/json"}
         if api_key:
             headers["Authorization"] = f"Bearer {api_key}"
@@ -177,9 +234,24 @@ class OpenAIAdapter:
         return self._default_max_tokens
 
     def payload_for(self, request: InferRouteRequest) -> dict:
-        """The body sent for `request`: its model resolved, its output cap under this provider's name."""
+        """The body sent for `request`: its model resolved, its output cap under this provider's name.
+
+        Raises ProviderError (UNSUPPORTED) for an OpenAI field that would
+        change the answer, on a provider that is not OpenAI.
+        """
+        if not self._openai_fields:
+            for field in OPENAI_ANSWER_FIELDS:
+                if getattr(request, field) is not None:
+                    raise ProviderError.unsupported(self._provider_id, f"{field} is OpenAI's own field, and "
+                                                    f"{self._provider_id} does not take it", param=field)
         return build_payload(request, self.resolve_model(request.model), self._output_cap_field,
-                             self._default_max_tokens)
+                             self._default_max_tokens, openai_fields=self._openai_fields)
+
+    def _dropped_params(self, request: InferRouteRequest) -> list[str]:
+        """OpenAI's answer-neutral fields this provider was not sent, for x_routing.dropped_params."""
+        if self._openai_fields:
+            return []
+        return [field for field in OPENAI_NEUTRAL_FIELDS if getattr(request, field) is not None]
 
     def resolve_model(self, requested: str) -> str:
         """Aliases map to this provider's model; every other name passes through unchanged."""
@@ -193,7 +265,9 @@ class OpenAIAdapter:
         if resp.status_code >= 400:
             raise self._status_error(resp)
         data = self._read_json(resp)
-        return self._translate_reply(data, model, (time.monotonic() - start) * 1000)
+        reply = self._translate_reply(data, model, (time.monotonic() - start) * 1000)
+        reply.dropped_params = self._dropped_params(request)
+        return reply
 
     async def _send(self, payload: dict, extra_headers: dict | None, model: str, *, stream: bool) -> httpx.Response:
         """The provider's response to POST /chat/completions; a failure to get one, as a ProviderError.
@@ -260,21 +334,7 @@ class OpenAIAdapter:
         return data
 
     def _status_error(self, resp) -> ProviderError:
-        try:
-            error = (resp.json() or {}).get("error") or {}
-        except (json.JSONDecodeError, ValueError, AttributeError):
-            error = {}
-        if not isinstance(error, dict):
-            error = {"message": str(error)}
-        message = redact(str(error.get("message") or f"HTTP {resp.status_code}"), self._api_key)
-        code = error.get("code")
-        return ProviderError.from_status(
-            self._provider_id, resp.status_code, message,
-            error_type=error.get("type"),
-            code=str(code) if code is not None else None,
-            param=error.get("param"),
-            retry_after_s=parse_retry_after(resp.headers.get("retry-after")),
-        )
+        return status_error(self._provider_id, resp, self._api_key)
 
     def _translate_reply(self, data: dict, model: str, latency_ms: float) -> InferRouteResponse:
         choice = data["choices"][0]
@@ -284,17 +344,21 @@ class OpenAIAdapter:
             tool_calls = [_tool_call(call) for call in message.get("tool_calls") or []]
         except (KeyError, TypeError, ValueError):
             raise ProviderError.unavailable(self._provider_id, "reply has malformed tool_calls") from None
+        service_tier = _string(data.get("service_tier")) if self._openai_fields else None
         return InferRouteResponse(
             id=data.get("id", ""),
             content=message.get("content"),
             model=data.get("model") or model,
-            usage=_usage(data),
+            usage=_usage(data, service_tier),
             provider=self._provider_id,
             latency_ms=latency_ms,
             tool_calls=tool_calls or None,
             finish_reason=raw_finish if raw_finish in _FINISH_REASONS else "stop",
             stop_reason=raw_finish,
             refusal=message.get("refusal"),
+            system_fingerprint=_string(data.get("system_fingerprint")) if self._openai_fields else None,
+            service_tier=service_tier,
+            completion_tokens_details=_completion_details(data.get("usage")) if self._openai_fields else None,
         )
 
     async def stream(self, request: InferRouteRequest, extra_headers: dict = None) -> AsyncIterator[StreamEvent]:
@@ -309,7 +373,7 @@ class OpenAIAdapter:
         payload = {**self.payload_for(request), "stream": True}
         if self._stream_usage:
             payload["stream_options"] = {"include_usage": True}
-        reader = ChunkReader(self._provider_id, model, self._api_key)
+        reader = ChunkReader(self._provider_id, model, self._api_key, openai_fields=self._openai_fields)
         resp = await self._send(payload, extra_headers, model, stream=True)
         # The headers are in, so a failure from here on is an answer
         # breaking off, never a request the server left unread.
@@ -334,7 +398,9 @@ class OpenAIAdapter:
             raise
         finally:
             await resp.aclose()
-        yield reader.end((time.monotonic() - start) * 1000)
+        end = reader.end((time.monotonic() - start) * 1000)
+        end.reply.dropped_params = self._dropped_params(request)
+        yield end
 
     def _broke_off(self, error: Exception) -> ProviderError:
         if isinstance(error, httpx.TimeoutException):
@@ -376,10 +442,14 @@ class ChunkReader:
     calls are passed on as they arrive.
     """
 
-    def __init__(self, provider_id: str, model: str, api_key: str = ""):
+    def __init__(self, provider_id: str, model: str, api_key: str = "", *, openai_fields: bool = False):
         self._provider_id = provider_id
         self._model = model
         self._api_key = api_key
+        # OpenAI's own reply fields, read only from OpenAI (see OpenAIAdapter).
+        self._openai_fields = openai_fields
+        self._system_fingerprint: str | None = None
+        self._service_tier: str | None = None
         self._id = ""
         self._started = False
         self._text: list[str] = []
@@ -406,6 +476,9 @@ class ChunkReader:
             return []
         chunk = self._parse(data)
         events = self._start(chunk)
+        if self._openai_fields:  # every chunk repeats them; keep the first
+            self._system_fingerprint = self._system_fingerprint or _string(chunk.get("system_fingerprint"))
+            self._service_tier = self._service_tier or _string(chunk.get("service_tier"))
         usage = chunk.get("usage") or (chunk.get("x_groq") or {}).get("usage")
         if isinstance(usage, dict):
             self._usage = usage
@@ -425,7 +498,7 @@ class ChunkReader:
             id=self._id,
             content="".join(self._text) or None,
             model=self._model,
-            usage=_usage({"usage": self._usage}),
+            usage=_usage({"usage": self._usage}, self._service_tier),
             provider=self._provider_id,
             latency_ms=latency_ms,
             tool_calls=[ToolCall(id=c.id, function=FunctionCall(name=c.name, arguments="".join(c.arguments)))
@@ -433,6 +506,9 @@ class ChunkReader:
             finish_reason=raw_finish if raw_finish in _FINISH_REASONS else "stop",
             stop_reason=raw_finish,
             refusal="".join(self._refusal) or None,
+            system_fingerprint=self._system_fingerprint,
+            service_tier=self._service_tier,
+            completion_tokens_details=_completion_details(self._usage) if self._openai_fields else None,
         )
         return StreamEnd(reply, usage_reported=self._usage is not None)
 

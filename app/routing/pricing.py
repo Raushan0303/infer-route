@@ -7,9 +7,9 @@ at another model's rate: the cost is reported as null and the caller decides
 (meshloop stops a budgeted run on a null cost rather than guess). A dated
 snapshot is priced only when SNAPSHOTS lists it.
 
-Each row carries four rates: uncached input, output, cache reads and
-5-minute cache writes. None means the rate is not published here, and a call
-that used it has an unknown cost.
+Each row carries five rates: uncached input, output, cache reads, 5-minute
+cache writes and 1-hour cache writes. None means the rate is not published
+here, and a call that used it has an unknown cost.
 
 Sources (USD per 1M tokens):
   Claude: the claude-api skill reference, shared/models.md (model list and
@@ -18,6 +18,10 @@ Sources (USD per 1M tokens):
     Haiku 4.5 line 2257, Fable 5.1 cache rates line 1711, Fable 5.2 line 2421).
     Cache reads are 0.1x input and 5-minute writes 1.25x input unless a
     row says otherwise (model-migration.md line 1711: "on every other model").
+    1-hour writes are 2x input on every Claude row (shared/prompt-caching.md
+    line 144, "2x for 1-hour TTL"; the dollar figures agree: Fable 5.2 $16,
+    Fable 5.1 $20, Opus 5.5 $8, Sonnet 5.5 and Sonnet 5 $4, Haiku 5.5 2x).
+    No OpenAI or Groq row has one: those providers write no 1-hour entries.
   OpenAI: https://platform.openai.com/docs/pricing (checked 8 Oct 2026);
     cached input is half the input rate on the gpt-4o family. Rechecked on
     https://developers.openai.com/api/docs/pricing (25 Dec 2026): gpt-4o
@@ -42,6 +46,10 @@ Sources (USD per 1M tokens):
     Groq shut both down (https://console.groq.com/docs/deprecations, read 25 Dec
     2026) and publishes no price for them, so none is guessed: a capped tenant is
     refused them, an uncapped one gets cost_usd null.
+  Service tiers: every rate here is the standard tier's. A call another tier
+    served (OpenAI's flex, priority or scale, Claude's priority: the reply's
+    service_tier says) has an unknown cost, never the standard one; a request
+    may ask only for a tier priced here (models.PRICED_SERVICE_TIERS).
   Inference geography: US-only inference (usage.inference_geo "us") bills
     1.1x every rate on the Claude API (shared/google-cloud-anthropic-managed.md
     line 72: "the same 1.1x multiplier as on the Claude API"); "global" is the
@@ -59,6 +67,7 @@ class Rates:
     output: float
     cache_read: float | None = None
     cache_write: float | None = None  # 5-minute TTL writes
+    cache_write_1h: float | None = None  # 1-hour TTL writes (Claude)
 
 
 @dataclass(frozen=True)
@@ -90,18 +99,23 @@ class ModelPrice:
         return max(self.geo_multipliers.values()) if self.geo_multipliers else 1.0
 
 
+# The tiers the rates here are for: OpenAI calls the standard tier "default",
+# Claude "standard". A call with no tier reported is billed as standard.
+STANDARD_SERVICE_TIERS = frozenset({"default", "standard"})
+
 # The Claude API's regional premium (sources above).
 _CLAUDE_GEO_MULTIPLIERS = {"global": 1.0, "us": 1.1}
 
 
 def _claude(input_rate: float, output_rate: float, cache_read: float | None = None,
             cache_write: float | None = None) -> ModelPrice:
-    """A Claude row; cache rates default to the standard 0.1x / 1.25x of input."""
+    """A Claude row; cache rates default to the standard 0.1x / 1.25x of input, and 1-hour writes are 2x."""
     return ModelPrice(Rates(
         input=input_rate,
         output=output_rate,
         cache_read=round(input_rate * 0.1, 6) if cache_read is None else cache_read,
         cache_write=round(input_rate * 1.25, 6) if cache_write is None else cache_write,
+        cache_write_1h=round(input_rate * 2, 6),
     ), geo_multipliers=_CLAUDE_GEO_MULTIPLIERS)
 
 
@@ -119,8 +133,8 @@ MODEL_PRICES: dict[str, ModelPrice] = {
     "claude-sonnet-5-5": _claude(2.00, 10.00, cache_read=0.10, cache_write=2.50),
     "claude-sonnet-5": _claude(2.00, 10.00, cache_read=0.20, cache_write=2.50),
     "claude-haiku-5-5": ModelPrice(
-        base=Rates(input=0.10, output=0.50, cache_read=0.01, cache_write=0.125),
-        long_context=Rates(input=0.50, output=2.50, cache_read=0.05, cache_write=0.625),
+        base=Rates(input=0.10, output=0.50, cache_read=0.01, cache_write=0.125, cache_write_1h=0.20),
+        long_context=Rates(input=0.50, output=2.50, cache_read=0.05, cache_write=0.625, cache_write_1h=1.00),
         long_context_threshold=100_000,
         geo_multipliers=_CLAUDE_GEO_MULTIPLIERS,
     ),
@@ -227,7 +241,8 @@ def price_for(model: str, provider=None) -> ModelPrice | None:
         return snapshot.price or MODEL_PRICES[snapshot.family]
     if provider is not None and getattr(provider, "flat_price", False):
         rate_in, rate_out = provider.cost_per_1m_input, provider.cost_per_1m_output
-        return ModelPrice(Rates(input=rate_in, output=rate_out, cache_read=rate_in, cache_write=rate_in))
+        return ModelPrice(Rates(input=rate_in, output=rate_out, cache_read=rate_in, cache_write=rate_in,
+                                cache_write_1h=rate_in))
     return None
 
 
@@ -257,18 +272,25 @@ class CallCost:
 
 def _usage_cost_usd(price: ModelPrice, usage: InferRouteUsage) -> float | None:
     rates = price.rates_for(usage.input_tokens)
+    one_hour_writes = min(usage.cache_write_1h_tokens, usage.cache_write_tokens)
+    five_minute_writes = usage.cache_write_tokens - one_hour_writes
     if usage.cache_read_tokens and rates.cache_read is None:
         return None
-    if usage.cache_write_tokens and rates.cache_write is None:
+    if five_minute_writes and rates.cache_write is None:
+        return None
+    if one_hour_writes and rates.cache_write_1h is None:
         return None
     multiplier = price.geo_multiplier(usage.inference_geo)
     if multiplier is None:
+        return None
+    if usage.service_tier is not None and usage.service_tier not in STANDARD_SERVICE_TIERS:
         return None
     uncached = max(0, usage.input_tokens - usage.cache_read_tokens - usage.cache_write_tokens)
     total = (
         uncached * rates.input
         + usage.cache_read_tokens * (rates.cache_read or 0.0)
-        + usage.cache_write_tokens * (rates.cache_write or 0.0)
+        + five_minute_writes * (rates.cache_write or 0.0)
+        + one_hour_writes * (rates.cache_write_1h or 0.0)
         + usage.output_tokens * rates.output
     )
     return total * multiplier / 1_000_000

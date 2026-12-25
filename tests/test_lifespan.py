@@ -89,6 +89,15 @@ def test_openai_gets_the_output_cap_its_reasoning_models_accept(client):
     assert providers["groq"].adapter._output_cap_field == "max_tokens"
 
 
+def test_only_openai_is_sent_openais_own_fields(client):
+    # G8: OpenAI gets service_tier and safety_identifier; Groq, which speaks the API but is not OpenAI, does not.
+    for provider_id, forwarded in (("openai", True), ("groq", False)):
+        request = request_for(registered()[provider_id].default_model).model_copy(
+            update={"service_tier": "default", "safety_identifier": "user-1"})
+        payload = registered()[provider_id].adapter.payload_for(request)
+        assert ("service_tier" in payload, "safety_identifier" in payload) == (forwarded, forwarded), provider_id
+
+
 def test_openai_and_groq_enforce_the_output_cap_the_budget_bound_assumes(client):
     # MON-10: the bound holds budget_assumed_output_tokens of output for a
     # request without max_tokens; the provider must be told the same cap.

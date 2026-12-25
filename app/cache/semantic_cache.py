@@ -59,8 +59,12 @@ def semantic_partition(request: InferRouteRequest) -> str:
     settings_part = request.model_dump(
         mode="json", by_alias=True,
         include={"model", "max_tokens", "max_completion_tokens", "temperature", "top_p", "stop", "seed",
-                 "frequency_penalty", "presence_penalty", "reasoning_effort", "n"},
+                 "frequency_penalty", "presence_penalty", "reasoning_effort", "n",
+                 "verbosity", "logit_bias", "web_search_options"},
     )
+    for name in ("verbosity", "logit_bias", "web_search_options"):  # OpenAI's (G8): only when set,
+        if settings_part.get(name) is None:  # so partitions made before they existed stay valid
+            settings_part.pop(name, None)
     encoded = json.dumps(settings_part, sort_keys=True, separators=(",", ":")).encode()
     return hashlib.sha256(encoded).hexdigest()[:16]
 
