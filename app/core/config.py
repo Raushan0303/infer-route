@@ -195,6 +195,11 @@ class Settings(BaseSettings):
     drift_threshold: float = 0.1
 
     eval_sample_rate: float = 0.1
+    # Feedback (POST /v1/feedback): Postgres keeps every entry; this process
+    # keeps only the newest ones in memory, for stats while Postgres is away.
+    # A comment is a sentence or two, not a document.
+    feedback_memory_max_entries: int = 1000
+    feedback_max_comment_chars: int = 2000
 
     rag_enabled: bool = True
     rag_embedding_model: str = "text-embedding-3-small"
@@ -210,6 +215,13 @@ class Settings(BaseSettings):
     # and 8192 tokens per input; 32 KiB is about that many tokens.
     embedding_max_inputs: int = 2048
     embedding_max_input_bytes: int = 32 * 1024
+    # What one tenant's documents may hold of this process's memory (the
+    # keyword index, and dense search while Postgres is away). Past either
+    # cap the tenant's oldest documents leave memory; Postgres keeps them.
+    # Bytes are what each document's objects hold, sized one by one: its id,
+    # text, keyword-index tokens, embedding and metadata (app/rag/store.py).
+    rag_memory_max_documents_per_tenant: int = 2000
+    rag_memory_max_bytes_per_tenant: int = 64 * 1024 * 1024
 
     mcp_enabled: bool = True
     mcp_health_check_interval: int = 30
@@ -219,6 +231,12 @@ class Settings(BaseSettings):
     tracing_enabled: bool = True
     tracing_service: str = "langfuse"
     otlp_exporter_endpoint: str = "http://localhost:4318/v1/traces"  # empty = no OTLP export
+    # Tenants (registry names, comma-separated) whose prompt and answer text
+    # go onto their traces, OpenTelemetry and Langfuse alike; "*" = every
+    # caller, open mode included. Empty = none: a trace store has its own
+    # access rules and retention, and every tenant's traces share it, so
+    # message text is opt-in (as the OpenTelemetry GenAI conventions advise).
+    trace_content_tenants: str = ""
 
     # Langfuse settings
     langfuse_public_key: str = ""

@@ -35,6 +35,10 @@ class MCPRegistry:
             del self._replicas[tool_name][replica_id]
             logger.info("MCP replica deregistered: tool=%s replica=%s", tool_name, replica_id)
 
+    def knows(self, tool_name: str) -> bool:
+        """True when a replica of the tool was registered (healthy or not)."""
+        return tool_name in self._replicas
+
     def get_healthy(self, tool_name: str) -> list[MCPReplica]:
         if tool_name not in self._replicas:
             return []

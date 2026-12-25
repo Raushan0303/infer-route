@@ -9,7 +9,7 @@ import pytest
 from mcp import Client
 from mcp.server.lowlevel import Server
 
-from app.mcp.gateway import MCPGateway, MCPToolError
+from app.mcp.gateway import MCPGateway, MCPToolError, MCPToolNotFound
 from app.mcp.registry import MCPRegistry
 
 
@@ -39,10 +39,19 @@ def factory(servers: dict, calls: list):
 
 
 @pytest.mark.asyncio
-async def test_invoke_no_replicas():
+async def test_invoke_an_unregistered_tool_is_not_found():
     gateway = MCPGateway(MCPRegistry())
-    with pytest.raises(RuntimeError, match="No healthy replicas"):
+    with pytest.raises(MCPToolNotFound):
         await gateway.invoke("nonexistent", {})
+
+
+@pytest.mark.asyncio
+async def test_invoke_no_healthy_replicas():
+    registry = MCPRegistry()
+    registry.register("search", "replica_1", "mcp://a")
+    registry.mark_unhealthy("search", "replica_1")
+    with pytest.raises(RuntimeError, match="No healthy replicas"):
+        await MCPGateway(registry).invoke("search", {})
 
 
 @pytest.mark.asyncio

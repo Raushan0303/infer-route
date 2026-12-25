@@ -166,10 +166,12 @@ feedback_total = Counter(
     ["thumbs"],
 )
 
+# No namespace label on the RAG metrics: the caller names the namespace, and
+# each new label value would be a series kept until restart (SEC-G3).
 rag_query_total = Counter(
     METRIC_RAG_QUERY_TOTAL,
     "RAG queries",
-    ["tenant_id", "namespace"],
+    ["tenant_id"],
 )
 
 rag_query_duration = Histogram(
@@ -180,15 +182,23 @@ rag_query_duration = Histogram(
 rag_augmented_total = Counter(
     METRIC_RAG_AUGMENTED_TOTAL,
     "RAG-augmented chat completions",
-    ["tenant_id", "namespace"],
+    ["tenant_id"],
+)
+
+rag_documents_forgotten_total = Counter(
+    "inferroute_rag_documents_forgotten_total",
+    "RAG documents that left this process's memory because their tenant passed its memory cap "
+    "(Postgres keeps them; keyword search here no longer finds them)",
+    ["tenant_id"],
 )
 
 rag_context_tokens = Histogram(
     METRIC_RAG_CONTEXT_TOKENS,
     "Context tokens injected by RAG",
-    ["namespace"],
 )
 
+# tool_name is a registered tool's (the operator's list), or "unknown" for a
+# name no replica serves: the caller writes it in the URL (SEC-G3).
 mcp_tool_invoke_total = Counter(
     METRIC_MCP_TOOL_INVOKE_TOTAL,
     "MCP tool invocations",

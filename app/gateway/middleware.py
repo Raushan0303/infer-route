@@ -413,7 +413,8 @@ async def tracing_middleware(request: Request, call_next):
         parent_id=trace.parent_id,
         attributes={
             "http.method": request.method,
-            "http.url": str(request.url),
+            # Without the query string: it is the caller's text, and the trace store is shared.
+            "http.url": str(request.url.replace(query="")),
             "tenant_id": getattr(request.state, "tenant_id", "anonymous"),
         },
     )

@@ -1,6 +1,8 @@
 import logging
+from collections import deque
 from dataclasses import dataclass, field
 from app.observability.metrics import feedback_total
+from app.core.config import settings
 from app.core.database import db
 
 logger = logging.getLogger("inferroute")
@@ -24,8 +26,10 @@ class FeedbackStore:
     tenant's (the admin token's view, GET /v1/feedback/stats).
     """
 
-    def __init__(self):
-        self._entries: list[FeedbackEntry] = []
+    def __init__(self, max_entries: int | None = None):
+        # The newest entries only: Postgres is the record, and an unbounded
+        # list let any caller grow the gateway's memory until it was killed.
+        self._entries: deque[FeedbackEntry] = deque(maxlen=max_entries or settings.feedback_memory_max_entries)
         self._db = db
 
     async def record(

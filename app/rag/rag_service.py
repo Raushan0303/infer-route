@@ -58,7 +58,7 @@ class RAGService:
         (app/gateway/routes.py _metered_rag_query).
         """
         start = time.monotonic()
-        rag_query_total.labels(tenant_id=tenant_id, namespace=namespace).inc()
+        rag_query_total.labels(tenant_id=tenant_id).inc()
 
         cache_key = self._cache_key(tenant_id, namespace, query)
         if self._redis:

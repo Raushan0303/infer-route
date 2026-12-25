@@ -13,6 +13,7 @@ through the gateway. Two rules decide what happens to a field:
 InferRoute's own fields (metadata, namespace) stay in the gateway; adapters
 build upstream payloads from an allow-list, never from a dump of the request.
 """
+import re
 import time
 import unicodedata
 from typing import Annotated, Any, Literal
@@ -188,6 +189,9 @@ MAX_METADATA_KEY_CHARS = 64
 MAX_METADATA_VALUE_CHARS = 512
 # usage_log.requested_model is VARCHAR(256).
 MAX_MODEL_CHARS = 256
+# A RAG namespace: a short name, not free text. It keys the RAG store and its
+# cache, and an unchecked one let a caller send megabytes of it per request.
+NAMESPACE_SHAPE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:-]{0,63}")
 
 
 def first_control_character(text: str) -> str | None:
@@ -229,6 +233,14 @@ def check_metadata(value: dict, param: str = "metadata") -> dict[str, str]:
             raise UnsupportedValue(param, f"metadata value for {key!r} is longer than "
                                           f"{MAX_METADATA_VALUE_CHARS} characters", code="invalid_value")
         _refuse_control_characters(item, f"metadata value for {key!r}", param)
+    return value
+
+
+def check_namespace(value: Any, param: str = "namespace") -> str:
+    """A RAG namespace: 1-64 of A-Z, a-z, 0-9, '.', '_', ':' or '-', starting with a letter or digit."""
+    if not isinstance(value, str) or not NAMESPACE_SHAPE.fullmatch(value):
+        raise UnsupportedValue(param, "namespace must be 1-64 characters of A-Z, a-z, 0-9, '.', '_', ':' or '-', "
+                                      "starting with a letter or digit", code="invalid_value")
     return value
 
 
@@ -295,6 +307,12 @@ class InferRouteRequest(_Strict):
     def _stop_as_list(cls, value: Any) -> Any:
         # OpenAI accepts one string or a list; everything downstream sees a list.
         return [value] if isinstance(value, str) else value
+
+    @field_validator("namespace")
+    @classmethod
+    def _check_namespace(cls, value: str | None) -> str | None:
+        # An empty namespace means no retrieval, as before.
+        return value if not value else check_namespace(value, param="")
 
     @field_validator("metadata")
     @classmethod
