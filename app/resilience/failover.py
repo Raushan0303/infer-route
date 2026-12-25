@@ -77,12 +77,15 @@ class FailoverChain:
             provider_id = provider.provider_id
             breaker = self._breakers.get(provider_id)
 
-            if breaker and not await breaker.can_execute():
+            admission = await breaker.admit() if breaker else None
+            if breaker and admission is None:
                 logger.debug("Skipping %s — circuit breaker OPEN", provider_id)
                 continue
 
             if not await self._retry_budget.acquire():
                 logger.warning("Retry budget exhausted — cannot try %s", provider_id)
+                if breaker:
+                    await breaker.record_no_verdict(admission)  # admitted, never made
                 break
             tried.append(provider_id)
 
@@ -91,6 +94,13 @@ class FailoverChain:
                 failure = None
             except Exception as e:
                 failure = e
+            except BaseException:
+                # Cancelled (shutdown, a caller's deadline): the attempt says
+                # nothing about the provider, and a half-open breaker's test
+                # slot must not go with it (RR-1).
+                if breaker:
+                    await breaker.record_no_verdict(admission)
+                raise
             finally:
                 # Also on cancellation (a caller's timeout): a slot that is
                 # never released shrinks the budget until routing stops.
@@ -103,7 +113,8 @@ class FailoverChain:
 
             kind = _kind(failure)
             if kind == FailureKind.UNSUPPORTED:
-                pass  # nothing was sent: the breaker has nothing to learn
+                if breaker:  # nothing was sent: the breaker has nothing to learn, and gets its test slot back
+                    await breaker.record_no_verdict(admission)
             elif kind != FailureKind.PROVIDER or getattr(failure, "provider_answered", False):
                 # The provider answered: a 4xx about the request, a 429 or a
                 # reply it must not hand over proves it is up, so its breaker

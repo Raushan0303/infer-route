@@ -14,6 +14,7 @@ chunks its client gets. Usage is asked for upstream
 is billed by it; only a server that rejects stream_options is registered
 with stream_usage=False, and its streams have an unknown cost.
 """
+import asyncio
 import json
 import time
 from collections.abc import AsyncIterator
@@ -22,7 +23,8 @@ import httpx
 
 from app.adapters.base import upstream_headers
 from app.adapters.errors import ProviderError, ProviderUnreachable, parse_retry_after, redact
-from app.adapters.exchange import Exchange, note_resent
+from app.adapters.exchange import Exchange, note_resent, observe_answer_bytes
+from app.resilience.billable_attempts import report_cancelled_attempt
 from app.adapters.stream_events import (
     RefusalDelta,
     StreamEnd,
@@ -145,13 +147,13 @@ class OpenAIAdapter:
         headers = {"content-type": "application/json"}
         if api_key:
             headers["Authorization"] = f"Bearer {api_key}"
-        self._client = httpx.AsyncClient(
+        self._client = observe_answer_bytes(httpx.AsyncClient(
             base_url=base_url,
             headers=headers,
             timeout=httpx.Timeout(connect=connect_timeout, read=read_timeout, write=30, pool=5),
             limits=httpx.Limits(max_connections=max_connections),
             transport=transport,
-        )
+        ))
 
     @property
     def default_model(self) -> str:
@@ -208,6 +210,10 @@ class OpenAIAdapter:
                                                 status=504) from None
             except httpx.TransportError:
                 raise ProviderError.unavailable(self._provider_id, "could not reach the provider") from None
+            except asyncio.CancelledError:
+                if exchange.sent_at is not None:  # it went out: the provider may run it, and bill it
+                    report_cancelled_attempt(self._provider_id, model)
+                raise
 
     def _unanswered(self, error: Exception, model: str, exchange: Exchange) -> ProviderError:
         if exchange.unreadable:
@@ -300,6 +306,10 @@ class OpenAIAdapter:
             raise self._broke_off(e) from None
         except httpx.TransportError as e:
             raise self._broke_off(e) from None
+        except asyncio.CancelledError:
+            if not reader.started:  # the headers are in, so the provider has the request
+                report_cancelled_attempt(self._provider_id, model)
+            raise
         finally:
             await resp.aclose()
         yield reader.end((time.monotonic() - start) * 1000)

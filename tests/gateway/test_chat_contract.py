@@ -309,7 +309,7 @@ class FakeQuota:
         self.count += tokens
         return result, QuotaHold(self, tenant_id, tokens)
 
-    async def adjust(self, tenant_id, delta):
+    async def adjust(self, tenant_id, delta, *, period=None):
         if self.consume_error:
             raise self.consume_error
         self.count += delta

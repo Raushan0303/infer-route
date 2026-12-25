@@ -88,9 +88,6 @@ class SemanticCache:
             return None
         try:
             partition = semantic_partition(request)
-            prompt_text = extract_prompt_text(request)
-            query_embedding = await self._embedding.embed(prompt_text)
-
             namespace = request.namespace
             index_key = self._index_key(tenant_id, namespace, partition)
             entry_ids = list(await self._redis.smembers(index_key))
@@ -104,7 +101,13 @@ class SemanticCache:
             stale = [eid for eid, raw in zip(entry_ids, raws) if raw is None]
             if stale:
                 await self._redis.srem(index_key, *stale)
+            if len(stale) == len(entry_ids):
+                return None
 
+            # Embedded only now, with something stored to compare it with: an
+            # embedding call (up to its timeout when the endpoint is slow) used
+            # to come first, for every eligible request (X-SEMEMBED).
+            query_embedding = await self._embedding.embed(extract_prompt_text(request))
             query_norm = math.sqrt(_dot(query_embedding, query_embedding))
             if query_norm == 0:
                 return None

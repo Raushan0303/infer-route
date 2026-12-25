@@ -1,14 +1,21 @@
 import pytest
 import asyncio
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, MagicMock
 from app.ratelimit.token_bucket import TokenBucketRateLimiter, RateLimitResult
+
+
+def _redis_running_script(answer):
+    """A Redis stand-in whose registered script answers `answer` (a value, an exception, or a side effect)."""
+    redis = MagicMock()
+    script = AsyncMock(side_effect=answer) if callable(answer) or isinstance(answer, Exception) \
+        else AsyncMock(return_value=answer)
+    redis.register_script.return_value = script
+    return redis
 
 
 @pytest.mark.asyncio
 async def test_rate_limit_allows_under_capacity():
-    mock_redis = AsyncMock()
-    mock_redis.script_load.return_value = "sha123"
-    mock_redis.evalsha.return_value = [1, 99, 0]
+    mock_redis = _redis_running_script([1, 99, 0])
 
     limiter = TokenBucketRateLimiter(mock_redis)
     result = await limiter.check("tenant_a")
@@ -18,9 +25,7 @@ async def test_rate_limit_allows_under_capacity():
 
 @pytest.mark.asyncio
 async def test_rate_limit_rejects_over_capacity():
-    mock_redis = AsyncMock()
-    mock_redis.script_load.return_value = "sha123"
-    mock_redis.evalsha.return_value = [0, 0, 5]
+    mock_redis = _redis_running_script([0, 0, 5])
 
     limiter = TokenBucketRateLimiter(mock_redis)
     result = await limiter.check("tenant_a")
@@ -30,8 +35,7 @@ async def test_rate_limit_rejects_over_capacity():
 
 @pytest.mark.asyncio
 async def test_rate_limit_fails_open_on_redis_error():
-    mock_redis = AsyncMock()
-    mock_redis.script_load.side_effect = Exception("Redis down")
+    mock_redis = _redis_running_script(Exception("Redis down"))
 
     limiter = TokenBucketRateLimiter(mock_redis)
     result = await limiter.check("tenant_a")
@@ -43,9 +47,6 @@ async def test_rate_limit_atomicity_1000_concurrent():
     """Simulate 1000 concurrent requests against a limit of 100.
     With a real Redis + Lua script, exactly 100 would pass.
     Here we simulate the Lua atomic behavior."""
-    mock_redis = AsyncMock()
-    mock_redis.script_load.return_value = "sha123"
-
     # Simulate atomic counter: first 100 allowed, rest rejected
     call_count = 0
 
@@ -56,7 +57,7 @@ async def test_rate_limit_atomicity_1000_concurrent():
             return [1, 100 - call_count, 0]
         return [0, 0, 10]
 
-    mock_redis.evalsha.side_effect = evalsha_side_effect
+    mock_redis = _redis_running_script(evalsha_side_effect)
 
     limiter = TokenBucketRateLimiter(mock_redis)
 
@@ -73,11 +74,8 @@ async def test_rate_limit_atomicity_1000_concurrent():
 
 @pytest.mark.asyncio
 async def test_a_fail_open_result_says_its_remaining_count_is_unknown():
-    mock_redis = AsyncMock()
-    mock_redis.script_load.side_effect = Exception("Redis down")
+    mock_redis = _redis_running_script(Exception("Redis down"))
     result = await TokenBucketRateLimiter(mock_redis).check("tenant_a")
     assert result.failed_open is True
-    ok = AsyncMock()
-    ok.script_load.return_value = "sha123"
-    ok.evalsha.return_value = [1, 99, 0]
+    ok = _redis_running_script([1, 99, 0])
     assert (await TokenBucketRateLimiter(ok).check("tenant_a")).failed_open is False

@@ -14,6 +14,12 @@ again, and reports it here. The request that made it accounts for it
 (app/gateway/routes.py): its budget hold and token quota are charged, and
 usage_log gets its row.
 
+A third case is reported by the adapters themselves, since a cancel is not a
+failure FailoverChain sees: a request cancelled (at shutdown, say) after it
+went out and before its reply was handed over. The provider has it and may
+run it and bill it, exactly as for no answer (report_cancelled_attempt). It
+used to give its whole hold back and leave no row (MON-14).
+
 The collector is a ContextVar, so an attempt reaches only the request whose
 task made it. A coalesced follower (app/cache/coalescer.py) is handed the
 leader's error too, but never ran the call, and must not pay for it.
@@ -43,3 +49,13 @@ def report_billable_attempt(attempt: ProviderError) -> None:
     attempts = _collected.get()
     if attempts is not None:
         attempts.append(attempt)
+
+
+def report_cancelled_attempt(provider_id: str, model: str | None) -> None:
+    """Hand on a request cancelled while the provider had it: booked as an attempt that got no answer.
+
+    Call it only when the request is known to have gone out. One cancelled
+    before (waiting for a pooled connection) cannot have run, and is free.
+    """
+    report_billable_attempt(ProviderError.no_answer(
+        provider_id, "the request was cancelled while the provider had it", model=model))

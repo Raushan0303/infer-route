@@ -7,9 +7,9 @@ A call that cannot have run is sent again for free. The exception alone
 cannot tell the two apart, but the connection's history can:
 
 - The connection was kept from an earlier call, and the server closed it
-  before a byte of answer, either before the request had all gone out (the
-  write failed) or within IDLE_CLOSE_WINDOW_S of the request starting to go
-  out. That is a server closing an idle connection just as the request
+  before a byte of answer came back, either before the request had all gone
+  out (the write failed) or within IDLE_CLOSE_WINDOW_S of the request
+  starting to go out. That is a server closing an idle connection just as the request
   arrived: its keep-alive timer fired (5 s in uvicorn and vLLM, the same as
   httpx's keepalive_expiry), or it is restarting. Its close crossed the
   request on the wire, so it arrives within one round trip. It did not read
@@ -25,17 +25,25 @@ cannot tell the two apart, but the connection's history can:
   server may still be running: an unreadable reply like any other
   (ProviderError.unavailable).
 - Anything else may have run: a timeout, a new connection that closed, or
-  an answer cut off after its head.
+  an answer cut off part way, in its head or after it. A server that wrote
+  even the first byte of an answer had read the request (R2C2-01: one that
+  wrote a status line and closed used to get the request a second time).
 
 httpcore reports each step of a request to the request's "trace" extension
 (https://www.encode.io/httpcore/extensions/), and an Exchange records the
 steps. A transport that reports nothing, such as httpx.MockTransport, leaves
 every step unrecorded. That keeps the cautious reading: the request may
 have run.
+
+Whether a byte of the answer arrived is not a trace event: the network
+backend under the client's connection pool reports it (observe_answer_bytes),
+to the Exchange reading an answer head on that task. A client whose reads are
+not observed never counts a close as unread, the cautious reading again.
 """
 import logging
 import time
 from collections.abc import Callable
+from contextvars import ContextVar
 from typing import Any
 
 import h11
@@ -60,6 +68,10 @@ logger = logging.getLogger("inferroute")
 # later: the charged side.
 IDLE_CLOSE_WINDOW_S = 0.25
 
+# The Exchange whose answer head is being read on this task: set and cleared by
+# its own trace events, which httpcore awaits on the task that sends the request.
+_READING_HEAD: ContextVar["Exchange | None"] = ContextVar("inferroute_exchange_reading_head", default=None)
+
 
 class Exchange:
     """One request's steps over its connection, as httpcore reports them."""
@@ -70,6 +82,8 @@ class Exchange:
         self.sent_at: float | None = None  # when the request started going out; None until it did
         self.written = False  # the whole request went out
         self.answered = False  # the answer's status line and headers arrived
+        self.head_read = False  # the network backend reported a read of the answer's head (observe_answer_bytes)
+        self.answer_began = False  # a byte of the answer arrived, a whole head or not
         self.unreadable = False  # the answer's head arrived, and it was not HTTP
         self.closed_at: float | None = None  # when reading the answer's head failed
 
@@ -87,9 +101,13 @@ class Exchange:
             self.sent_at = self._clock()  # the first bytes go out next, with no wait on the loop
         elif event.endswith(".send_request_body.complete"):
             self.written = True
+        elif event.endswith(".receive_response_headers.started"):
+            _READING_HEAD.set(self)
         elif event.endswith(".receive_response_headers.complete"):
             self.answered = True
+            _READING_HEAD.set(None)
         elif event.endswith(".receive_response_headers.failed"):
+            _READING_HEAD.set(None)
             self.closed_at = self._clock()
             # Read the cause now: the connection pool raises the error again
             # "from None", which erases it before the caller sees the error.
@@ -100,16 +118,20 @@ class Exchange:
         """The server closed a connection kept from an earlier call without reading the request.
 
         Ask this only about a connection that closed (a read error or a
-        disconnect) before any answer. Two such closes leave the request
-        unread: one before the request had all gone out, and one within
-        IDLE_CLOSE_WINDOW_S of the request starting to go out. A later close,
+        disconnect). Two such closes leave the request unread: one before the
+        request had all gone out, and one within IDLE_CLOSE_WINDOW_S of the
+        request starting to go out with no byte of answer back. A later close,
         like a timeout on the same connection, means the server was holding
-        the request, and it may have been running it.
+        the request, and it may have been running it; so does any byte of an
+        answer. When the reads were not observed, nobody knows whether a byte
+        came, and the request may have run.
         """
         if self.sent_at is None or self.new_connection or self.answered or self.unreadable:
             return False
         if not self.written:
             return True  # the write failed part way: the server never had the whole request
+        if not self.head_read or self.answer_began:
+            return False
         return self.closed_at is not None and self.closed_at - self.sent_at <= IDLE_CLOSE_WINDOW_S
 
 
@@ -117,3 +139,84 @@ def note_resent(provider_id: str) -> None:
     """Log and count a request sent once more because the server closed a kept connection without reading it."""
     logger.info("%s closed a kept connection before reading the request; sending it again", provider_id)
     requests_resent_total.labels(provider=provider_id).inc()
+
+
+class _ObservedStream:
+    """A connection's network stream that tells the Exchange reading an answer head what each read brought."""
+
+    def __init__(self, stream: Any) -> None:
+        self._stream = stream
+
+    async def read(self, max_bytes: int, timeout: float | None = None) -> bytes:
+        exchange = _READING_HEAD.get()
+        if exchange is not None:
+            exchange.head_read = True
+        data = await self._stream.read(max_bytes, timeout)
+        if data and exchange is not None:
+            exchange.answer_began = True
+        return data
+
+    async def write(self, buffer: bytes, timeout: float | None = None) -> None:
+        await self._stream.write(buffer, timeout)
+
+    async def aclose(self) -> None:
+        await self._stream.aclose()
+
+    async def start_tls(self, ssl_context: Any, server_hostname: str | None = None,
+                        timeout: float | None = None) -> "_ObservedStream":
+        return _ObservedStream(await self._stream.start_tls(ssl_context, server_hostname, timeout))
+
+    def get_extra_info(self, info: str) -> Any:
+        return self._stream.get_extra_info(info)
+
+
+class _ObservedBackend:
+    """httpcore's network backend (httpcore or httpcore2: the same interface), its streams observed."""
+
+    def __init__(self, backend: Any) -> None:
+        self._backend = backend
+
+    async def connect_tcp(self, host: str, port: int, timeout: float | None = None,
+                          local_address: str | None = None, socket_options: Any = None) -> _ObservedStream:
+        return _ObservedStream(await self._backend.connect_tcp(
+            host, port, timeout=timeout, local_address=local_address, socket_options=socket_options))
+
+    async def connect_unix_socket(self, path: str, timeout: float | None = None,
+                                  socket_options: Any = None) -> _ObservedStream:
+        return _ObservedStream(await self._backend.connect_unix_socket(
+            path, timeout=timeout, socket_options=socket_options))
+
+    async def sleep(self, seconds: float) -> None:
+        await self._backend.sleep(seconds)
+
+
+def observe_answer_bytes(client: Any) -> Any:
+    """`client` (an httpx or httpx2 AsyncClient), each byte of an answer head it reads reported to its Exchange.
+
+    httpx takes no network backend of its own, so this reaches each of its
+    transports' httpcore pool, whose network backend it wraps in place: the
+    default transport, and every mounted one (the proxy httpx mounts for
+    HTTPS_PROXY, which carries every request when it is set). A transport
+    without a pool (a test's MockTransport) is left as it is; a pool laid out
+    otherwise (a new httpx) is left too, with a warning, and then no close
+    on it counts as unread (Exchange.closed_unread).
+    """
+    for transport in _transports(client):
+        if hasattr(transport, "_pool"):  # else not a network transport: no connections to observe
+            _observe_pool(transport._pool)
+    return client
+
+
+def _transports(client: Any) -> list[Any]:
+    """Every transport a request of `client` may go through: the default one, and each mounted one."""
+    mounted = getattr(client, "_mounts", None) or {}
+    return [getattr(client, "_transport", None), *mounted.values()]  # a mount of None (NO_PROXY) has no pool
+
+
+def _observe_pool(pool: Any) -> None:
+    backend = getattr(pool, "_network_backend", None)
+    if backend is None:
+        logger.warning("Cannot observe the answer bytes of %s: a kept connection the server closes is never "
+                       "sent again, and is charged as an attempt that may have run", type(pool).__name__)
+    elif not isinstance(backend, _ObservedBackend):
+        pool._network_backend = _ObservedBackend(backend)

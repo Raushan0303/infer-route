@@ -90,6 +90,13 @@ unanswered_attempts_total = Counter(
     ["provider"],
 )
 
+limit_checks_failed_open_total = Counter(
+    "inferroute_limit_checks_failed_open_total",
+    "Rate-limit and token-quota checks let through uncounted because Redis could not be asked "
+    "(down, hung, or refused the check): alert on any rise",
+    ["limit"],  # "rate" (requests per minute) or "quota" (tokens per day and month)
+)
+
 requests_resent_total = Counter(
     "inferroute_requests_resent_total",
     "Requests sent once more because the provider closed a kept connection without reading them (an idle "

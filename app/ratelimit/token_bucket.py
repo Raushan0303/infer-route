@@ -3,6 +3,7 @@ import logging
 from dataclasses import dataclass
 from app.core.config import settings
 from app.core.constants import RATE_LIMIT_KEY_PREFIX
+from app.observability.metrics import limit_checks_failed_open_total
 
 logger = logging.getLogger("inferroute")
 
@@ -68,33 +69,26 @@ class TokenBucketRateLimiter:
         self._capacity = settings.rate_limit_capacity
         self._refill_rate = settings.rate_limit_refill_rate
         self._cost = settings.rate_limit_cost_per_request
-        self._script_sha = None
-
-    async def _ensure_script(self):
-        if self._script_sha is None:
-            self._script_sha = await self._redis.script_load(LUA_SCRIPT)
+        # register_script runs the script by its hash and loads it again when
+        # Redis answers NOSCRIPT. Redis forgets loaded scripts on a restart (a
+        # promoted replica may never have had them): a hash loaded once and
+        # kept made every check after that fail open, for every tenant, until
+        # the gateway restarted (X-NOSCRIPT). Quotas and budgets already work so.
+        self._bucket = redis.register_script(LUA_SCRIPT)
 
     async def check(self, tenant_id: str, cost: int = None, *, size: BucketSize | None = None) -> RateLimitResult:
         """Take `cost` from the bucket. `size` sizes it per tenant; None = the gateway-wide default."""
         capacity = size.capacity if size else self._capacity
         refill_rate = size.refill_per_s if size else self._refill_rate
         try:
-            await self._ensure_script()
             key = f"{RATE_LIMIT_KEY_PREFIX}:{tenant_id}"
             now = time.time()
-            result = await self._redis.evalsha(
-                self._script_sha,
-                1,
-                key,
-                capacity,
-                refill_rate,
-                cost or self._cost,
-                now,
-            )
+            result = await self._bucket(keys=[key], args=[capacity, refill_rate, cost or self._cost, now])
             allowed = bool(result[0])
             remaining = int(result[1])
             retry_after = int(result[2])
             return RateLimitResult(allowed=allowed, remaining=remaining, retry_after=retry_after)
         except Exception as e:
+            limit_checks_failed_open_total.labels(limit="rate").inc()
             logger.warning("Rate limiter Redis error (fail-open): %s", e)
             return RateLimitResult(allowed=True, remaining=0, retry_after=0, failed_open=True)

@@ -29,6 +29,11 @@ def production_keys(monkeypatch):
 @pytest.fixture
 def client(production_keys):
     with TestClient(app, base_url="http://127.0.0.1") as client:
+        # The guard refused each startup probe, and a provider no probe has
+        # passed is out of routing (RR-12). These tests check the wiring, so
+        # each provider is taken as up, as a passing probe would leave it.
+        for provider in app.state.registry.get_all():
+            app.state.registry.mark_healthy(provider.provider_id)
         yield client
 
 
@@ -108,3 +113,27 @@ async def test_a_failing_shutdown_step_does_not_skip_the_ones_after_it(caplog):
                          ("tracing flush", lambda: ran.append("flush")), ("Postgres", close_pool)])
     assert ran == ["flush", "postgres"]
     assert "'Redis' failed" in caplog.text and "redis went away" in caplog.text
+
+
+def test_a_passing_health_probe_leaves_a_cooled_breaker_to_its_one_test_call(client, monkeypatch):
+    # A models-list probe passes while chat calls fail or hang (overload).
+    # When it closed a breaker whose cooldown had just ended, every call went
+    # to such a provider, where the breaker lets one test call through.
+    checker = app.state.health_checker
+    breaker = app.state.routing_service._circuit_breakers["openai"]
+    now = [1_000.0]
+    monkeypatch.setattr(breaker, "_clock", lambda: now[0])
+
+    async def passing(provider) -> bool:
+        return True
+
+    monkeypatch.setattr(checker, "_probe", passing)
+
+    async def opened_cooled_and_probed() -> list[bool]:
+        for _ in range(settings.circuit_breaker_failure_threshold):
+            await breaker.record_failure()
+        now[0] += settings.circuit_breaker_cooldown_seconds
+        await checker.check_once()
+        return [await breaker.can_execute() for _ in range(5)]
+
+    assert client.portal.call(opened_cooled_and_probed) == [True, False, False, False, False]
