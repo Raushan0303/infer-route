@@ -72,6 +72,47 @@ class ToolCall(_Strict):
     function: FunctionCall
 
 
+# The `format` of a reasoning detail that holds one of Claude's own content
+# blocks (OpenRouter's name for it): the only kind sent back to Claude.
+CLAUDE_REASONING_FORMAT = "anthropic-claude-v1"
+
+
+class ReasoningDetail(_Strict):
+    """One piece of a reply's reasoning, in OpenRouter's reasoning_details shape.
+
+    The client carries these between turns; the gateway keeps nothing. A
+    Claude turn's thinking must come back unmodified and in its original
+    place among the turn's text and tool calls (preserved thinking), so each
+    of Claude's blocks carries where it sat: text_offset, the characters of
+    the message's content before it, and tool_call_offset, the tool calls
+    before it. Kinds:
+      reasoning.text       a thinking block: its text (empty when Claude omits
+                           it) and the signature that lets Claude check it
+      reasoning.encrypted  a redacted_thinking block: opaque data
+      fallback             where a server-side fallback model took over
+      reasoning.summary    another provider's summary: accepted, never sent to Claude
+
+    question_digest names the question the reasoning answered, as Claude saw
+    it (with any RAG context the gateway put on it). Claude binds thinking to
+    the conversation before it, so once that question is sent differently
+    (new context, or none) the block would be refused, and is left out.
+    """
+
+    type: Literal["reasoning.text", "reasoning.encrypted", "reasoning.summary", "fallback"]
+    format: str | None = None
+    index: int | None = None  # its position in reasoning_details
+    id: str | None = None
+    text: str | None = None
+    signature: str | None = None
+    data: str | None = None
+    summary: str | None = None
+    from_model: str | None = None  # fallback: the model that declined
+    to_model: str | None = None  # fallback: the model that took over
+    text_offset: int | None = Field(default=None, ge=0)
+    tool_call_offset: int | None = Field(default=None, ge=0)
+    question_digest: str | None = None
+
+
 Role = Literal["system", "developer", "user", "assistant", "tool"]
 
 
@@ -86,11 +127,15 @@ class InferRouteMessage(_Strict):
     annotations: list[Any] | None = None  # citations metadata; never forwarded
     audio: None = None  # audio replies are not supported; a non-null value is a 400
     function_call: None = None  # the legacy function-calling API is not supported
+    # The reasoning of the reply this message replays, exactly as the gateway returned it.
+    reasoning_details: list[ReasoningDetail] | None = None
 
     @model_validator(mode="after")
     def _check_role_rules(self) -> "InferRouteMessage":
         if self.tool_calls and self.role != "assistant":
             raise UnsupportedValue("tool_calls", "only assistant messages may carry tool_calls")
+        if self.reasoning_details and self.role != "assistant":
+            raise UnsupportedValue("reasoning_details", "only assistant messages may carry reasoning_details")
         if self.role == "tool":
             if not self.tool_call_id:
                 raise UnsupportedValue("tool_call_id", "a tool message needs the tool_call_id it answers",
@@ -391,6 +436,11 @@ class InferRouteResponse(BaseModel):
     fallback_from: str | None = None  # the model that declined, when a fallback answered
     # Request fields the provider could not take and the adapter left out.
     dropped_params: list[str] = Field(default_factory=list)
+    # Request fields sent as another value, by name, with the value sent
+    # (reasoning_effort "none" on a model that always thinks went as "low").
+    adjusted_params: dict[str, str] = Field(default_factory=dict)
+    # The reply's reasoning (Claude's thinking blocks), for the client to send back.
+    reasoning_details: list[ReasoningDetail] | None = None
 
 
 class OpenAIChatCompletionResponse(BaseModel):

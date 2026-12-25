@@ -293,6 +293,84 @@ Each finding was reproduced first with its probe. Each fix has a regression test
 - `tests/adapters/test_kept_connections.py`: the module docstring says which closes are sent again. Nothing it checked before was loosened.
 - `RAGEmbeddingService` takes an optional httpx `transport`, so a test can run the real service on a `MockTransport`.
 
+## Package 15 (AGENT-FIDELITY): what changed and why
+
+Each item was reproduced first, with a test that failed on 5c5d585 (or a probe, for the shapes that did not exist yet). Each fix keeps that test as its regression test, and each was taken out again to watch its tests fail, then put back byte for byte.
+
+**RAG context stays with its question through a tool loop (G4)**
+
+- Retrieved context was put in front of the last message only when that message was a user turn. On turn 2 of a tool loop the last message is a tool result, so the question that carried context on turn 1 was sent bare: the model lost the documents it based its tool call on, and the changed history restarted Claude's prompt cache. Retrieval still ran, and `x_rag` reported the context it had thrown away.
+- Now the context goes on the last user message wherever it sits. The same message retrieves the same documents (from the RAG cache when it is warm, with no embedding call), so every turn sends it byte for byte the same while the RAG cache is warm and the namespace is unchanged. When it is not (no Redis, an expired cache, a document added or deleted in between), the context can differ between turns; the G1 bullets below say how `question_digest` keeps Claude's thinking from failing then. `x_rag` is filled in only once the context is in the request sent.
+- The gateway keeps no conversation state for this. Asking a new question in the same conversation moves the context to the new question, as before.
+
+**Claude's thinking reaches the client and comes back unchanged (G1)**
+
+- Claude 5.x models think by default, and their replies carry thinking blocks with signatures. The gateway dropped them both ways: a reply had no field for them, and a client that sent `reasoning_details` back got a 400. Claude's guide says to pass thinking blocks back unmodified in tool loops; stripping them every turn loses the reasoning and restarts the prompt cache.
+- A reply now carries `choices[0].message.reasoning_details`, in OpenRouter's shape: `{"type": "reasoning.text", "text", "signature", "format": "anthropic-claude-v1", "index", "text_offset", "tool_call_offset", "question_digest"}` for a thinking block (its text is empty when Claude omits it), `reasoning.encrypted` with `data` for a redacted one, and `fallback` with `from_model` and `to_model` where a server-side fallback took over. `text_offset` (characters of `content` before the block) and `tool_call_offset` (tool calls before it) say where it sat, so the gateway puts it back in its place: Claude checks the blocks and their order. `question_digest` names the question the reasoning answered, as Claude saw it (see below).
+- An assistant message may carry `reasoning_details` again; it is a 400 on any other role. Claude gets every block back as it came, byte for byte (tested through the real SDK). Items of another format (another provider's reasoning) are never sent to Claude, and OpenAI and vLLM never get `reasoning_details`.
+- After a fallback, the thinking before the last fallback block is left out (its tool calls already were) and the fallback block keeps its place, as the API asks ("Echoing fallback turns back"). A declined reply carries no reasoning.
+- A stream sends the reasoning whole, as one `delta.reasoning_details` chunk before the tool calls, once the reply is finished: only then is it known which blocks the client may send back.
+- A semantic cache hit never carries reasoning: it is another conversation's reply, and Claude binds thinking to the conversation that produced it. Exact hits and coalesced calls are the same conversation and keep it.
+- RAG context can change a question between turns: what is retrieved for it can change (a document added or deleted, no Redis or an expired RAG cache, so a fresh embedding), and once a new question is asked the earlier one goes out bare. Claude binds thinking to the conversation before it, so a block written for the question as it went out before is refused with a 400 ("bound to a different conversation"), which meshloop does not retry: the run ends. Each reasoning item therefore carries `question_digest`, a SHA-256 fingerprint (32 hex characters) of the question it answered as Claude got it, context included. On the way back, the Claude adapter leaves out the thinking and redacted-thinking items whose question now goes out differently, and sends the rest as they came. The decision depends only on the request, so a block left out once stays out on every later turn, and the thinking written since (without it) goes back. Fallback items are not thinking, and stay in place. An item with no `question_digest` (not stamped by this gateway) is sent as it came. With no context ever added, the history is append-only and every earlier turn keeps its reasoning.
+- Thinking sent back is billed as input, so it counts toward the budget hold's input bound. A request without `reasoning_details` keeps the exact-cache key it had before.
+
+**`reasoning_effort` "none" and "minimal" turn Claude's thinking off where the model can (G1)**
+
+- Both were a 400 on every Claude model, so a cheap call could not switch thinking off. Now: `thinking: {"type": "between_tools"}` on Claude Sonnet 5.5 (its "off"; `disabled` is a 400 there), `{"type": "disabled"}` on Claude Opus 5, Sonnet 5 and Haiku 5.5 (no effort is sent, so they stay at or below `high`, where `disabled` is accepted), nothing on Claude 4.x and older (they think only when asked). Claude Opus 5.5, Fable and Mythos cannot turn thinking off: they get effort `low`, and `x_routing.adjusted_params` is `{"reasoning_effort": "low"}`.
+
+**A stream names the model that answered (G9)**
+
+- Every chunk named the model the reply started with. When a Claude server-side fallback took over part-way, the reply was the fallback model's, yet the finish chunk still named the model that declined. From the finish chunk on (and the usage chunk), chunks now name the model that answered, as `x_routing.model` does. The first chunks keep the starting model: it is all that is known when they go out.
+
+**"auto" picks only models that can do what the request asks (G10)**
+
+- `"auto"` filtered providers by image support only, so a request with tools or a `json_schema` could go to a self-hosted vLLM model with no tool parser: it answered in text, or failed and cost a round trip. Now, for `"auto"` (strategy routing and tenant routing configs alike), a request with tools (or tool turns) goes only to providers whose model the catalog says takes tools, and a `json_schema` only to models that enforce one. A model the catalog does not describe is tried only when no provider's model is known to; one known not to is never tried, and when nothing is left the answer is a 400 naming `tools` or `response_format`. A named model is the caller's choice and is not filtered.
+- The strategy (the complexity tiers of `intelligence_aware`, or round robin and the rest) now chooses among those capable providers. It chose among all of them, and when its pick was filtered out (the cost-0 vLLM model, for a simple request), the first capable provider in registration order took the request: the premium Claude model, not the cheap one, on every simple tool turn.
+
+**What a caller will notice**
+
+- `choices[0].message.reasoning_details` on Claude replies that thought, and a `delta.reasoning_details` chunk on streams. Clients that ignore unknown fields are unaffected; sending them back keeps Claude's reasoning across a tool loop.
+- `reasoning_details` on an assistant message is accepted (it was a 400), and a 400 `unsupported_value` (param `messages[i].reasoning_details`) on any other role.
+- `reasoning_effort` `"none"` and `"minimal"` are accepted on Claude models (they were a 400). `x_routing.adjusted_params` appears when a field was sent as another value.
+- With a `namespace`, a tool loop's later turns send the question with its context (they sent it bare), and `x_rag` appears only when context was sent.
+- Each `reasoning_details` item carries `question_digest`; send it back unchanged with the rest. When RAG context changed between turns, Claude gets the turn without the thinking written for the old context instead of refusing the request.
+- With `"auto"`, a simple request with tools goes to the cheap capable model (it went to the first registered one, the premium model).
+- A stream's finish and usage chunks name the model that answered.
+- With `"auto"`, requests with tools or a `json_schema` no longer go to the self-hosted vLLM model (or to Groq for a `json_schema`) while a provider known to support them is healthy. With none left, the answer is a 400.
+
+**Settings a deployer must add**
+
+- None.
+
+**Tests changed on purpose**
+
+- `tests/adapters/test_anthropic_adapter.py`: `test_fields_claude_cannot_honour_are_a_400` no longer lists `reasoning_effort: "minimal"`, which now turns thinking off.
+- `tests/adapters/test_anthropic_thinking.py::test_a_reply_with_reasoning_reaches_the_client_as_reasoning_details` expects `question_digest` on each item.
+- `tests/gateway/test_rag_keeps_agent_fields.py`: `test_a_new_question_leaves_out_the_thinking_bound_to_the_earlier_one_with_its_context` became `test_a_new_question_leaves_the_earlier_thinking_to_the_adapter`: the RAG transform no longer strips reasoning; the adapter decides from `question_digest`.
+
+**New tests**
+
+- `tests/adapters/test_anthropic_thinking.py`: the round trip through the SDK, byte for byte (interleaved, redacted and omitted thinking, text split around thinking, a fallback turn), refusals, the stream's reasoning chunk, other providers' reasoning, and the `reasoning_effort` mapping per model.
+- `tests/gateway/test_thinking_round_trip.py`: a tool loop through the real app, plain and streamed; `adjusted_params`; semantic hits; cache keys; the budget bound.
+- `tests/gateway/test_rag_tool_loop.py` and four tests in `tests/gateway/test_rag_keeps_agent_fields.py`: context on every turn of a tool loop, `x_rag` only for context sent, reasoning before a new question.
+- `tests/gateway/test_stream_answering_model.py` and `tests/gateway/test_auto_capabilities.py` (including the tier pick among capable providers).
+- Six tests in `tests/adapters/test_anthropic_thinking.py` and two in `tests/gateway/test_rag_tool_loop.py` for `question_digest`: thinking goes back only while its question goes out the same way, a block left out stays out while the later thinking goes back (three turns with changing retrieval, through the real app), an earlier question that was never augmented keeps its thinking, fallback items stay, unstamped items go as they came.
+
+**Defaults taken**
+
+- Default taken 2026-12-25, owner to confirm: thinking blocks are carried by the client. The gateway returns them as `reasoning_details`, accepts them back unchanged, and stores nothing. Why: no tenant's reasoning is kept in the gateway, nothing expires, and a block only ever goes back to the conversation that produced it. meshloop has to carry them (see the lead's queue).
+- Default taken 2026-12-25, owner to confirm: retrieved RAG context in a tool loop is derived again for the same user message on each turn (from the RAG cache when it is warm), with no conversation state in the gateway; `x_rag` reports only context actually sent. Why: no tenant documents are stored per conversation; a cold RAG cache costs one embedding per turn, metered as before.
+- Default taken 2026-12-25, owner to confirm: `reasoning_effort` `"none"` and `"minimal"` turn thinking off where the model can (`between_tools` on Claude Sonnet 5.5, `disabled` on Opus 5, Sonnet 5 and Haiku 5.5); where it cannot (Claude Opus 5.5, and Fable and Mythos by the same rule), the lowest effort, `low`, is sent and named in `x_routing.adjusted_params`. Why: a 400 would end a meshloop run over a cost hint, and the reply says what was sent.
+- Default taken 2026-12-25, owner to confirm: with `"auto"`, a model the catalog does not describe (the self-hosted vLLM model) gets tool and `json_schema` requests only when no provider's model is known to take them. Why: the catalog cannot say whether vLLM runs a tool parser; an operator who wants it chosen can list its model in `MODEL_SPECS` or name it.
+- Default taken 2026-12-25, owner to confirm: when RAG context makes a question go out differently from when its thinking was written, the gateway leaves that thinking out, deciding from a `question_digest` each reasoning item carries; it does not store each turn's context per conversation, and it does not wait for Claude's 400 to strip and retry. Why: the RAG cache cannot promise the same documents (no Redis, a 30-minute TTL, upserts in between), storing context per conversation would keep tenant documents in the gateway, and a strip-and-retry costs a failed call on every later turn. The price is the reasoning (and the prompt cache from that point) of turns whose context changed, which Claude allows to be left out. With no context ever added, nothing is left out.
+- Default taken 2026-12-25, owner to confirm: a `fallback` block is echoed back as a `reasoning_details` item of type `fallback`, in its original place, and is kept when the thinking around it is left out. Why: the API's echo rules ("Echoing fallback turns back") say to keep it where it appeared, and the SDK's param doc says it is accepted and not checked against the fallbacks chain. Not tested live: a fallback cannot be triggered on purpose.
+- Default taken 2026-12-25, owner to confirm: streams send the reasoning whole at the end, not as Claude writes it. Why: under Claude's default `display: "omitted"` there is no text to show anyway, and only the finished reply says which blocks the client may send back.
+
+**Left for later**
+
+- `display: "summarized"` (readable thinking for a UI) and `reasoning_content` are not offered: no request field asks for them yet.
+- The live check against the real API (thinking round trip on Sonnet 5.5, `reasoning_effort` none on Sonnet 5.5 and Opus 5.5) is written for the lead to run through the paid-run ledger. Whether the API accepts an echoed `fallback` block on a request without the fallback beta header is not tested live; no fallback can be triggered on purpose.
+
 ## What an existing caller will notice (changed on purpose)
 
 1. A call without an `ir_` key gets a 401. For local use, `INFERROUTE_AUTH_MODE=open`.

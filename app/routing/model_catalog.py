@@ -98,6 +98,11 @@ UNKNOWN_SPEC = ModelSpec(None, None, Capabilities(tools=None, json_schema=None, 
 LARGEST_IMAGE_TOKENS = max(spec.max_image_tokens or 0 for spec in MODEL_SPECS.values())
 
 
+def capabilities_of(model: str) -> Capabilities:
+    """What `model` can do; every value None (not known) for a model the catalog does not list."""
+    return MODEL_SPECS.get(family_of(model), UNKNOWN_SPEC).capabilities
+
+
 def max_image_tokens(model: str) -> int:
     """The most input tokens one image can bill on `model`; for a model the catalog lacks, the largest it lists."""
     spec = MODEL_SPECS.get(family_of(model))  # a listed snapshot bills images as its family

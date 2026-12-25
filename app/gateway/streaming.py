@@ -2,6 +2,7 @@
 
     data: {"object": "chat.completion.chunk", ... "delta": {"role": "assistant", "content": ""}}
     data: {... "delta": {"content": "Hel"}}                     text, as it arrives
+    data: {... "delta": {"reasoning_details": [...]}}           Claude's thinking, whole, before any tool call
     data: {... "delta": {"tool_calls": [{"index": 0, "id", "type", "function": {"name", "arguments": ""}}]}}
     data: {... "delta": {"tool_calls": [{"index": 0, "function": {"arguments": "{\\"ci"}}]}}
     data: {... "delta": {}, "finish_reason": "tool_calls"}      stop | length | tool_calls | content_filter
@@ -34,6 +35,7 @@ from starlette.types import Receive, Scope, Send
 
 from app.adapters.errors import ProviderError
 from app.adapters.stream_events import (
+    ReasoningDelta,
     RefusalDelta,
     StreamEnd,
     StreamEvent,
@@ -119,15 +121,15 @@ class StreamAccounting(Protocol):
 
 
 class ChunkFormatter:
-    """chat.completion.chunk objects for one reply: one id, one created time, one model throughout."""
+    """chat.completion.chunk objects for one reply: one id and one created time throughout."""
 
     def __init__(self, start: StreamStart, *, include_usage: bool):
         self._base = {
             "id": start.response_id or f"chatcmpl-{uuid.uuid4().hex}",
             "object": "chat.completion.chunk",
             "created": int(time.time()),
-            # The model the reply started with. A mid-reply fallback's answering
-            # model is in the usage chunk's x_routing.model.
+            # The model the reply started with, until the reply is finished
+            # (answered_by): a mid-reply fallback hands the rest to another model.
             "model": start.model,
         }
         # With include_usage, OpenAI puts "usage": null on every chunk but the last.
@@ -135,6 +137,11 @@ class ChunkFormatter:
 
     def role(self) -> str:
         return self._delta({"role": "assistant", "content": ""})
+
+    def answered_by(self, model: str) -> None:
+        """The model that answered, named by every chunk from here on (the finish and usage chunks)."""
+        if model:
+            self._base["model"] = model
 
     def event(self, event: StreamEvent) -> str | None:
         """The chunk for one content event; None for an event that has none."""
@@ -144,6 +151,9 @@ class ChunkFormatter:
             return self._delta({"tool_calls": [self._tool_call(event)]})
         if isinstance(event, RefusalDelta):
             return self._delta({"refusal": event.text})
+        if isinstance(event, ReasoningDelta):
+            return self._delta({"reasoning_details": [d.model_dump(mode="json", exclude_none=True)
+                                                      for d in event.details]})
         return None
 
     def finish(self, finish_reason: FinishReason) -> str:
@@ -240,6 +250,7 @@ class ChatCompletionStream:
         reply = self.result.reply
         if reply is None:
             raise ProviderError.unavailable(self.result.provider_id, "the stream ended without a reply")
+        self._chunks.answered_by(reply.model)
         closing = self._chunks.finish(reply.finish_reason)
         if self._include_usage:
             cost, routing = self._accounting.summary(self.result)

@@ -6,6 +6,8 @@
     TextDelta       answer text, as it arrives
     ToolCallDelta   a tool call: its id and name first, then its arguments in pieces
     RefusalDelta    the provider declined; the text says why
+    ReasoningDelta  the reply's reasoning, whole, once it is known which of it
+                    the client may send back (before the tool calls)
     StreamEnd       exactly once, last: the whole reply, as complete() returns it
 
 The gateway turns these into OpenAI chat.completion.chunk objects
@@ -14,7 +16,7 @@ An adapter raises ProviderError for every failure, before StreamStart or after.
 """
 from dataclasses import dataclass
 
-from app.gateway.models import InferRouteResponse, InferRouteUsage
+from app.gateway.models import InferRouteResponse, InferRouteUsage, ReasoningDetail
 
 
 @dataclass(frozen=True)
@@ -47,6 +49,11 @@ class RefusalDelta:
 
 
 @dataclass(frozen=True)
+class ReasoningDelta:
+    details: list[ReasoningDetail]
+
+
+@dataclass(frozen=True)
 class StreamEnd:
     reply: InferRouteResponse
     # False when the provider sent no usage (an OpenAI-compatible server that
@@ -54,4 +61,4 @@ class StreamEnd:
     usage_reported: bool = True
 
 
-StreamEvent = StreamStart | TextDelta | ToolCallDelta | RefusalDelta | StreamEnd
+StreamEvent = StreamStart | TextDelta | ToolCallDelta | RefusalDelta | ReasoningDelta | StreamEnd

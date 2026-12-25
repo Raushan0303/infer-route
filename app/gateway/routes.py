@@ -452,6 +452,11 @@ def _within_bytes(text: str, limit: int) -> str:
     return encoded[:limit].decode(errors="ignore")
 
 
+def _last_user_message(messages) -> int | None:
+    """The index of the last user message, or None when there is none."""
+    return next((i for i in range(len(messages) - 1, -1, -1) if messages[i].role == "user"), None)
+
+
 def _build_rag_transform(rag_service, tenant_id: str, namespace: str, top_k: int = 3):
     """Build a transform callback that augments the prompt with RAG context.
 
@@ -463,12 +468,18 @@ def _build_rag_transform(rag_service, tenant_id: str, namespace: str, top_k: int
     rag_metadata = {"namespace": namespace, "retrieved": 0, "sources": [], "context_tokens": 0, "cache_hit": False}
 
     async def transform(original_request: InferRouteRequest) -> InferRouteRequest:
-        # Extract the last user message for RAG query
-        user_message = ""
-        for msg in reversed(original_request.messages):
-            if msg.role == "user":
-                user_message = message_text(msg)
-                break
+        # The question is the last user message, wherever it sits: in a tool
+        # loop, turns after the first end with tool results. The same message
+        # retrieves the same documents (from the RAG cache when it is warm),
+        # so every turn sends it with the same context, byte for byte. When
+        # it does not (the documents changed, the cache expired), or an
+        # earlier question now goes bare, the Claude adapter leaves out the
+        # thinking written for the question as it was sent before
+        # (anthropic._still_bound): Claude would refuse it.
+        question = _last_user_message(original_request.messages)
+        if question is None:
+            return original_request
+        user_message = message_text(original_request.messages[question])
         if not user_message:
             return original_request
 
@@ -491,21 +502,17 @@ def _build_rag_transform(rag_service, tenant_id: str, namespace: str, top_k: int
         context = _within_bytes("\n\n".join(context_parts), settings.rag_max_context_bytes)
         context_tokens = len(context) // 4  # rough estimate
 
-        # Update metadata
-        rag_metadata["retrieved"] = len(results)
-        rag_metadata["sources"] = sources
-        rag_metadata["context_tokens"] = context_tokens
-
-        # Track metrics
-        rag_augmented_total.labels(tenant_id=tenant_id, namespace=namespace).inc()
-        rag_context_tokens.labels(namespace=namespace).observe(context_tokens)
-
         # A copy, not a mutation: the original keys the cache. Every other
         # message and field (tool turns, tools, sampling) is kept as it was.
         messages = list(original_request.messages)
-        last = len(messages) - 1
-        if messages[last].role == "user":
-            messages[last] = _augment(messages[last], context)
+        messages[question] = _augment(messages[question], context)
+
+        # Reported (x_rag) only now that the context is in the request sent.
+        rag_metadata["retrieved"] = len(results)
+        rag_metadata["sources"] = sources
+        rag_metadata["context_tokens"] = context_tokens
+        rag_augmented_total.labels(tenant_id=tenant_id, namespace=namespace).inc()
+        rag_context_tokens.labels(namespace=namespace).observe(context_tokens)
         return original_request.model_copy(update={"messages": messages})
 
     return transform, rag_metadata
@@ -952,6 +959,10 @@ async def chat_completions(request: Request):
 
     if rag_used:
         rag_metadata["cache_hit"] = not billed
+    if source == "semantic":
+        # Another conversation's reply: Claude binds thinking to the conversation that
+        # produced it, and may refuse it in this one. A history may leave the last turn's out.
+        response = response.model_copy(update={"reasoning_details": None})
     routing = routing_block(
         internal_request, response, cost=cost, cache_status=source,
         strategy=getattr(request.app.state, "strategy_name", "intelligence_aware"),
