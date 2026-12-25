@@ -156,7 +156,7 @@ async def _target(request: Request, principal: Principal) -> tuple[str, str | No
     """(tenant_id, tenant name, its effective limits) for the usage being asked about."""
     tenant, tenant_id = request.query_params.get("tenant"), request.query_params.get("tenant_id")
     target_id = readable_tenant_id(principal, tenant, tenant_id)
-    if not principal.is_admin:
+    if not principal.reads_every_tenant:
         return target_id, principal.tenant, principal.tenant_limits.over(default_tenant_limits())
     return target_id, tenant, (await _plan(request, tenant)).over(default_tenant_limits())
 

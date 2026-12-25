@@ -8,7 +8,8 @@ import logging
 from dataclasses import dataclass, field
 from typing import Any
 
-from app.core.database import db
+from app.auth.tenant_data import delete_keys_matching
+from app.core.database import POOL_ACQUIRE_TIMEOUT_S, db
 
 logger = logging.getLogger("inferroute")
 
@@ -78,6 +79,16 @@ class ConfigRegistry:
     def _cache_key(self, tenant_id: str, config_id: str) -> str:
         return f"{CACHE_PREFIX}:{tenant_id}:{config_id}"
 
+    async def forget_tenant(self, tenant_id: str) -> int:
+        """Drop a deleted tenant's cached configs, here and in Redis: how many Redis keys went.
+
+        Its rows in Postgres go with the tenant's keys (app/auth/tenant_data.py).
+        """
+        prefix = self._cache_key(tenant_id, "")
+        for key in [key for key in self._local_cache if key.startswith(prefix)]:
+            del self._local_cache[key]
+        return await delete_keys_matching(self._redis, prefix + "*") if self._redis else 0
+
     async def get(self, tenant_id: str, config_id: str) -> RoutingConfig | None:
         """Look up a routing config. Returns None if not found."""
         cache_key = self._cache_key(tenant_id, config_id)
@@ -136,10 +147,15 @@ class ConfigRegistry:
             return None
 
     async def create(self, config: RoutingConfig) -> bool:
-        """Create or update a routing config."""
+        """Create or update a routing config.
+
+        In a transaction, though it is one statement: a write cancelled by its
+        request's deadline (app/gateway/write_deadline.py) then never sends
+        its COMMIT, where a cancelled autocommit statement could still complete.
+        """
         try:
             pool = await db.get_pool()
-            async with pool.acquire() as conn:
+            async with pool.acquire(timeout=POOL_ACQUIRE_TIMEOUT_S) as conn, conn.transaction():
                 await conn.execute(
                     """INSERT INTO routing_configs (config_id, tenant_id, name, targets, fallback_targets, latency_budget_ms, cost_ceiling, retry_attempts)
                        VALUES ($1, $2, $3, $4, $5, $6, $7, $8)

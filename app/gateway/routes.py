@@ -23,7 +23,10 @@ from app.gateway.access import (
     current_principal,
     readable_tenant_id,
     require_admin,
+    require_admin_reader,
+    require_key_scope,
     require_tenant,
+    tenant_with_scope,
 )
 from app.gateway.attribution import METADATA_HEADER, merged_metadata
 from app.gateway.embeddings import check_embedding_model_allowed, embeddings_reply, read_embedding_request
@@ -51,6 +54,7 @@ from app.gateway.usage_outbox import UsageOutbox
 from app.gateway.usage_row import UsageRow
 from app.observability.access_log import note, noted
 from app.observability.logs import start_outside_request
+from app.gateway.write_deadline import WriteDeadline
 from app.observability.metrics import (
     quota_exceeded_total,
     request_total,
@@ -1019,7 +1023,7 @@ def _shadow_target(request: Request):
 
 @router.post("/v1/chat/completions")
 async def chat_completions(request: Request, response_headers: Response):
-    principal = require_tenant(request)
+    principal = require_tenant(request, "chat")
     internal_request = await _parse_chat_request(request)
     request.state.internal_request = internal_request
     metadata = _call_metadata(request, internal_request)
@@ -1032,6 +1036,7 @@ async def chat_completions(request: Request, response_headers: Response):
     rag_metadata = None
     namespace = internal_request.namespace
     if namespace:
+        require_key_scope(principal, "rag")  # retrieval reads the tenant's documents
         rag_service = getattr(request.app.state, "rag_service", None)
         if rag_service is not None:
             retrieval = _MeteredRetrieval(request, principal, rag_service)
@@ -1147,7 +1152,8 @@ async def chat_completions(request: Request, response_headers: Response):
 async def submit_feedback(request: Request):
     """Feedback on a trace, kept with the caller's tenant: it counts in that tenant's stats only."""
     principal = require_tenant(request)
-    body = await _json_body(request)
+    deadline = WriteDeadline.of(request)  # the body and the write, within one deadline (write_deadline.py)
+    body = await deadline.read_body(lambda: _json_body(request))
 
     trace_id = body.get("trace_id")
     thumbs = body.get("thumbs")
@@ -1161,14 +1167,15 @@ async def submit_feedback(request: Request):
     if feedback_store is None:
         raise HTTPException(status_code=503, detail="Feedback storage not available")
 
-    await feedback_store.record(trace_id=trace_id, thumbs=thumbs, comment=comment, tenant_id=principal.tenant_id)
+    await deadline.run(lambda: feedback_store.record(trace_id=trace_id, thumbs=thumbs, comment=comment,
+                                                     tenant_id=principal.tenant_id))
     return {"status": "recorded", "trace_id": trace_id, "thumbs": thumbs}
 
 
 def _feedback_reader_tenant_id(request: Request) -> str | None:
     """The caller's own tenant. The admin token reads every tenant's (None), or the one it names (?tenant=)."""
     principal, params = current_principal(request), request.query_params
-    if principal.is_admin and not (params.get("tenant") or params.get("tenant_id")):
+    if principal.reads_every_tenant and not (params.get("tenant") or params.get("tenant_id")):
         return None
     return readable_tenant_id(principal, params.get("tenant"), params.get("tenant_id"))
 
@@ -1228,7 +1235,7 @@ async def promote_challenger(request: Request):
 
 # The A/B experiment pools every tenant's calls (its stats and swaps name no
 # tenant), so a tenant has no share of it to read: admin only.
-@router.get("/v1/experiments/swaps", dependencies=[Depends(require_admin)])
+@router.get("/v1/experiments/swaps", dependencies=[Depends(require_admin_reader)])
 async def experiment_swaps(request: Request):
     ab_router = getattr(request.app.state, "ab_router", None)
     if ab_router is None:
@@ -1236,7 +1243,7 @@ async def experiment_swaps(request: Request):
     return {"swaps": await ab_router.list_swaps(redis=getattr(request.app.state, "redis", None))}
 
 
-@router.get("/v1/experiments/stats", dependencies=[Depends(require_admin)])
+@router.get("/v1/experiments/stats", dependencies=[Depends(require_admin_reader)])
 async def experiment_stats(request: Request):
     ab_router = getattr(request.app.state, "ab_router", None)
     if ab_router is None:
@@ -1523,7 +1530,7 @@ async def _json_body(request: Request) -> dict:
 
 @router.post("/v1/embeddings")
 async def create_embeddings(request: Request):
-    principal = require_tenant(request)
+    principal = require_tenant(request, "embeddings")
     body = await _json_body(request)
     rag_embedding = getattr(request.app.state, "rag_embedding", None)
     configured_model = settings.rag_embedding_model if rag_embedding is None else rag_embedding.model
@@ -1553,7 +1560,7 @@ def _body_namespace(body: dict) -> str:
 
 @router.post("/v1/rag/query")
 async def rag_query(request: Request):
-    principal = require_tenant(request)
+    principal = require_tenant(request, "rag")
     body = await _json_body(request)
     tenant_id = principal.tenant_id
     namespace = _body_namespace(body)
@@ -1576,8 +1583,12 @@ async def rag_query(request: Request):
 
 @router.post("/v1/rag/upsert")
 async def rag_upsert(request: Request):
-    principal = require_tenant(request)
-    body = await _json_body(request)
+    principal = require_tenant(request, "rag")
+    # The body, the embedding call and the store write, within one deadline
+    # (app/gateway/write_deadline.py): a deleted tenant's repeated DELETE
+    # relies on every upsert a cached key let in having ended by then.
+    deadline = WriteDeadline.of(request)
+    body = await deadline.read_body(lambda: _json_body(request))
     tenant_id = principal.tenant_id
     namespace = _body_namespace(body)
     documents = body.get("documents", [])
@@ -1598,10 +1609,11 @@ async def rag_upsert(request: Request):
     embeddings = None
     if rag_embedding:
         embeddings = await _metered_embedding(request, principal, rag_embedding.model, texts,
-                                              purpose="rag:upsert", embed=lambda: _embed_texts(rag_embedding, texts))
+                                              purpose="rag:upsert",
+                                              embed=lambda: deadline.run(lambda: _embed_texts(rag_embedding, texts)))
 
     try:
-        result = await rag_service.upsert(tenant_id, namespace, documents, embeddings)
+        result = await deadline.run(lambda: rag_service.upsert(tenant_id, namespace, documents, embeddings))
     except DocumentIdTaken as e:
         # The gateway's own state, not the caller's mistake: ids are per tenant
         # and namespace once the RAG table's key has moved, and a retry then
@@ -1617,7 +1629,7 @@ async def rag_upsert(request: Request):
 
 # --- MCP Endpoints ---
 
-@router.post("/v1/mcp/tools/{tool_name}/invoke", dependencies=[Depends(require_tenant)])
+@router.post("/v1/mcp/tools/{tool_name}/invoke", dependencies=[Depends(tenant_with_scope("mcp"))])
 async def mcp_invoke(tool_name: str, request: Request):
     body = await request.json()
     payload = body.get("payload", body)
@@ -1795,7 +1807,8 @@ async def create_routing_config(request: Request):
     "tenant_id" instead of "tenant" names an open-mode tenant by its ID.
     """
     config_registry = _config_registry(request)
-    body = await request.json()
+    deadline = WriteDeadline.of(request)  # the body and the write, within one deadline (write_deadline.py)
+    body = await deadline.read_body(request.json)
     if not isinstance(body, dict) or not body.get("config_id"):
         raise HTTPException(status_code=400, detail="A JSON object with a config_id is required")
     tenant_id = admin_named_tenant_id(body.get("tenant"), body.get("tenant_id"))
@@ -1813,7 +1826,7 @@ async def create_routing_config(request: Request):
         retry_attempts=body.get("retry_attempts", 3),
     )
 
-    success = await config_registry.create(config)
+    success = await deadline.run(lambda: config_registry.create(config))
     if not success:
         raise HTTPException(status_code=500, detail="Failed to save config")
 

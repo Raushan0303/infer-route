@@ -3,7 +3,7 @@ from collections import deque
 from dataclasses import dataclass, field
 from app.observability.metrics import feedback_total
 from app.core.config import settings
-from app.core.database import db
+from app.core.database import POOL_ACQUIRE_TIMEOUT_S, db
 
 logger = logging.getLogger("inferroute")
 
@@ -51,13 +51,14 @@ class FeedbackStore:
             variant=variant,
             tenant_id=tenant_id,
         )
-        self._entries.append(entry)
-        feedback_total.labels(thumbs=thumbs).inc()
-        logger.info("Feedback recorded: trace_id=%s thumbs=%s", trace_id, thumbs)
-
+        # In a transaction, though it is one statement: a write cancelled by
+        # its request's deadline (app/gateway/write_deadline.py) then never
+        # sends its COMMIT, where a cancelled autocommit INSERT could still
+        # complete on the server. Memory is written after Postgres, so a
+        # cancelled write leaves no entry here either.
         try:
             pool = await self._db.get_pool()
-            async with pool.acquire() as conn:
+            async with pool.acquire(timeout=POOL_ACQUIRE_TIMEOUT_S) as conn, conn.transaction():
                 await conn.execute(
                     """INSERT INTO feedback (trace_id, thumbs, comment, model, provider, variant, tenant_id)
                     VALUES ($1, $2, $3, $4, $5, $6, $7)""",
@@ -65,6 +66,9 @@ class FeedbackStore:
                 )
         except Exception as e:
             logger.warning("Failed to persist feedback to Postgres (in-memory only): %s", e)
+        self._entries.append(entry)
+        feedback_total.labels(thumbs=thumbs).inc()
+        logger.info("Feedback recorded: trace_id=%s thumbs=%s", trace_id, thumbs)
 
     async def get_stats(self, model: str | None = None, tenant_id: str | None = None) -> dict:
         """Counts of the feedback on `model` (any model when None) given by `tenant_id` (every tenant when None)."""
@@ -106,6 +110,13 @@ class FeedbackStore:
                 "thumbs_down": down,
                 "up_rate": up / total,
             }
+
+    def forget_tenant(self, tenant_id: str) -> int:
+        """Drop a deleted tenant's feedback from memory: how many entries went. Its rows go from Postgres with its keys."""
+        kept = [entry for entry in self._entries if entry.tenant_id != tenant_id]
+        forgotten = len(self._entries) - len(kept)
+        self._entries = deque(kept, maxlen=self._entries.maxlen)
+        return forgotten
 
     def get_entries(self) -> list[FeedbackEntry]:
         return list(self._entries)

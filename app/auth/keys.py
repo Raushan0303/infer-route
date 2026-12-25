@@ -18,20 +18,48 @@ import re
 import secrets
 import string
 from dataclasses import dataclass, field, fields
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from fnmatch import fnmatchcase
 
 KEY_PREFIX = "ir_"
+# A provisioning token (an operator's, never a tenant's) looks different, so
+# neither can be mistaken for the other, by the gateway or by a secret scanner.
+PROVISIONING_TOKEN_PREFIX = "irp_"
 _KEY_ALPHABET = string.ascii_letters + string.digits
 _KEY_BODY_CHARS = 43  # 43 * log2(62) ~ 256 bits
 _KEY_SHAPE = re.compile(rf"{KEY_PREFIX}[A-Za-z0-9]{{{_KEY_BODY_CHARS}}}")
+_PROVISIONING_TOKEN_SHAPE = re.compile(rf"{PROVISIONING_TOKEN_PREFIX}[A-Za-z0-9]{{{_KEY_BODY_CHARS}}}")
 _TENANT_SHAPE = re.compile(r"[a-z0-9][a-z0-9._-]{0,63}")
 _MAX_NAME_CHARS = 128
+_CONTROL_OR_SURROGATE = re.compile(r"[\x00-\x1f\x7f\ud800-\udfff]")
 _MAX_MODEL_PATTERN_CHARS = 128
 
 
+# What a tenant key may be used for, checked by the route that spends it
+# (app/gateway/access.py require_tenant). A key with no scopes (None) may do
+# all of them: every key issued before scopes existed is one.
+KEY_SCOPES = ("chat", "embeddings", "rag", "mcp")
+
+# What a provisioning token may do on the admin API, and only for tenants
+# whose names start with its tenant_prefix. None of them reads a tenant's
+# data or changes a tenant's caps: those stay with the admin token.
+PROVISIONING_SCOPES = ("tenants:create", "keys:create", "keys:revoke", "read")
+
+
+def _random_body() -> str:
+    return "".join(secrets.choice(_KEY_ALPHABET) for _ in range(_KEY_BODY_CHARS))
+
+
 def new_api_key() -> str:
-    return KEY_PREFIX + "".join(secrets.choice(_KEY_ALPHABET) for _ in range(_KEY_BODY_CHARS))
+    return KEY_PREFIX + _random_body()
+
+
+def new_provisioning_token() -> str:
+    return PROVISIONING_TOKEN_PREFIX + _random_body()
+
+
+def looks_like_provisioning_token(value: str) -> bool:
+    return bool(_PROVISIONING_TOKEN_SHAPE.fullmatch(value))
 
 
 def looks_like_api_key(value: str) -> bool:
@@ -52,6 +80,11 @@ def new_key_id() -> str:
     return "key_" + secrets.token_hex(8)
 
 
+def new_token_id() -> str:
+    """A provisioning token's public handle, as key_id is a key's."""
+    return "ptk_" + secrets.token_hex(8)
+
+
 def utc_now() -> datetime:
     return datetime.now(timezone.utc)
 
@@ -66,6 +99,10 @@ def check_tenant_name(tenant: str) -> str:
 def check_key_name(name: str) -> str:
     if not isinstance(name, str) or not name.strip() or len(name) > _MAX_NAME_CHARS:
         raise ValueError(f"a key name is 1-{_MAX_NAME_CHARS} characters")
+    # Neither can be stored or sent back: Postgres refuses NUL in text, and a
+    # lone surrogate fails the reply's UTF-8 encoding after the key was stored.
+    if _CONTROL_OR_SURROGATE.search(name):
+        raise ValueError("a key name holds no control characters and no lone surrogates")
     return name.strip()
 
 
@@ -77,7 +114,54 @@ def check_model_patterns(patterns) -> tuple[str, ...]:
     cleaned = tuple(p.strip() for p in patterns if p.strip())
     if any(len(p) > _MAX_MODEL_PATTERN_CHARS for p in cleaned):
         raise ValueError(f"a model pattern is at most {_MAX_MODEL_PATTERN_CHARS} characters")
+    # Stored with the key and listed with it: the same rule as a key name.
+    if any(_CONTROL_OR_SURROGATE.search(p) for p in cleaned):
+        raise ValueError("a model pattern holds no control characters and no lone surrogates")
     return cleaned
+
+
+def check_scopes(scopes, allowed: tuple[str, ...], *, what: str) -> tuple[str, ...]:
+    """`scopes` as a sorted tuple of known scope names; an unknown one, or none at all, is a ValueError."""
+    if isinstance(scopes, str) or not isinstance(scopes, (list, tuple)) or not all(
+            isinstance(s, str) for s in scopes):
+        raise ValueError(f"{what} is a list of scope names: {', '.join(allowed)}")
+    unknown = sorted(set(scopes) - set(allowed))
+    if unknown:
+        raise ValueError(f"unknown {what}: {', '.join(unknown)} (known: {', '.join(allowed)})")
+    if not scopes:
+        raise ValueError(f"{what} must name at least one scope (leave it out for every scope)")
+    return tuple(sorted(set(scopes)))
+
+
+def check_tenant_prefix(prefix: str) -> str:
+    """A provisioning token's tenant prefix: the start of a tenant name, such as "dos-"."""
+    if not isinstance(prefix, str) or not prefix or not _TENANT_SHAPE.fullmatch(prefix):
+        raise ValueError("tenant_prefix is the start of a tenant name (1-64 characters of a-z, 0-9, '.', '_' "
+                         "or '-', starting with a letter or digit), such as \"dos-\"")
+    return prefix
+
+
+def parse_expiry(value, now: datetime) -> datetime | None:
+    """An ISO-8601 time with a zone, in the future, or None for "never expires"."""
+    if value is None:
+        return None
+    expires_at = value if isinstance(value, datetime) else None
+    if isinstance(value, str):
+        try:
+            expires_at = datetime.fromisoformat(value)
+        except ValueError:
+            pass
+    if expires_at is None or expires_at.tzinfo is None:
+        raise ValueError("expires_at is an ISO-8601 time with a zone, such as 2027-01-31T00:00:00+00:00")
+    if expires_at <= now:
+        raise ValueError("expires_at must be in the future")
+    return expires_at
+
+
+def rotation_deadline(now: datetime, grace_s: float, current: datetime | None) -> datetime:
+    """When a rotated key stops working: after the grace period, or sooner if it was to expire sooner."""
+    deadline = now + timedelta(seconds=grace_s)
+    return min(deadline, current) if current is not None else deadline
 
 
 def _parse_time(value: str | None) -> datetime | None:
@@ -171,10 +255,21 @@ class KeyRecord:
     limits: Limits = field(default_factory=Limits)
     # Model names or globs this key may request. Empty = any model.
     allowed_models: tuple[str, ...] = ()
+    # When the key stops working: set when it is issued, or by a rotation
+    # (the old key's grace period). None = never.
+    expires_at: datetime | None = None
+    # KEY_SCOPES this key may use. None = all of them.
+    scopes: tuple[str, ...] | None = None
 
     @property
     def is_revoked(self) -> bool:
         return self.revoked_at is not None
+
+    def is_expired(self, now: datetime) -> bool:
+        return self.expires_at is not None and self.expires_at <= now
+
+    def is_active(self, now: datetime) -> bool:
+        return not self.is_revoked and not self.is_expired(now)
 
     def to_dict(self, *, include_hash: bool = False) -> dict:
         data = {
@@ -183,8 +278,10 @@ class KeyRecord:
             "name": self.name,
             "created_at": _format_time(self.created_at),
             "revoked_at": _format_time(self.revoked_at),
+            "expires_at": _format_time(self.expires_at),
             "limits": self.limits.to_dict(),
             "allowed_models": list(self.allowed_models),
+            "scopes": list(self.scopes) if self.scopes is not None else None,
         }
         if include_hash:
             data["key_hash"] = self.key_hash
@@ -201,6 +298,56 @@ class KeyRecord:
             revoked_at=_parse_time(data.get("revoked_at")),
             limits=Limits.from_dict(data.get("limits")),
             allowed_models=tuple(data.get("allowed_models") or ()),
+            expires_at=_parse_time(data.get("expires_at")),
+            scopes=tuple(data["scopes"]) if data.get("scopes") is not None else None,
+        )
+
+
+@dataclass(frozen=True)
+class ProvisioningToken:
+    """An operator's token for the admin API: what distribution-os holds instead of the admin token.
+
+    It may do what its scopes allow, for tenants whose names start with
+    tenant_prefix only, so one product's provisioning token cannot reach
+    another product's tenants. Only its hash is stored, as for a key.
+    """
+
+    token_id: str
+    name: str
+    token_hash: str
+    tenant_prefix: str
+    scopes: tuple[str, ...]
+    created_at: datetime
+    expires_at: datetime | None = None
+    revoked_at: datetime | None = None
+
+    def is_active(self, now: datetime) -> bool:
+        return self.revoked_at is None and (self.expires_at is None or self.expires_at > now)
+
+    def covers(self, tenant: str) -> bool:
+        return tenant.startswith(self.tenant_prefix)
+
+    def to_dict(self, *, include_hash: bool = False) -> dict:
+        data = {
+            "token_id": self.token_id,
+            "name": self.name,
+            "tenant_prefix": self.tenant_prefix,
+            "scopes": list(self.scopes),
+            "created_at": _format_time(self.created_at),
+            "expires_at": _format_time(self.expires_at),
+            "revoked_at": _format_time(self.revoked_at),
+        }
+        if include_hash:
+            data["token_hash"] = self.token_hash
+        return data
+
+    @classmethod
+    def from_dict(cls, data: dict) -> "ProvisioningToken":
+        return cls(
+            token_id=data["token_id"], name=data["name"], token_hash=data["token_hash"],
+            tenant_prefix=data["tenant_prefix"], scopes=tuple(data["scopes"]),
+            created_at=datetime.fromisoformat(data["created_at"]), expires_at=_parse_time(data.get("expires_at")),
+            revoked_at=_parse_time(data.get("revoked_at")),
         )
 
 

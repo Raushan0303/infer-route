@@ -59,7 +59,8 @@ def test_a_start_with_nothing_to_add_asks_for_no_lock_on_a_table():
     # they add, so each runs only once the catalog says it is missing.
     statements = [line for script in (SCHEMA_SQL, RAG_SCHEMA_SQL) for line in script.splitlines()
                   if ("ADD COLUMN" in line or "INDEX IF NOT EXISTS" in line) and not line.startswith("--")]
-    assert len(statements) == len(NEW_USAGE_COLUMNS) + len(NEW_FEEDBACK_COLUMNS) + 8
+    # 9 indexes (the audit log's is the ninth) and api_keys' expires_at and scopes.
+    assert len(statements) == len(NEW_USAGE_COLUMNS) + len(NEW_FEEDBACK_COLUMNS) + 9 + 2
     for line in statements:
         assert line.startswith("DO $$ BEGIN IF ") and line.endswith(" END IF; END $$;"), line
         assert ("NOT EXISTS (SELECT FROM pg_attribute" in line) != ("to_regclass(" in line), line

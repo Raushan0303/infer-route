@@ -6,8 +6,14 @@
   developer's browser, and these endpoints change routing for everyone or
   make the gateway connect to an address of the caller's choosing.
 - require_tenant: endpoints that spend money on a tenant's behalf. The admin
-  token administers the gateway; it is not a tenant and makes no model calls.
+  token administers the gateway; it is not a tenant and makes no model calls,
+  and neither do the read-only admin and provisioning tokens. A tenant key
+  with scopes may call only the routes of its scopes.
+- require_admin_reader: reads of every tenant's data: the admin token or the
+  read-only admin.
 """
+from typing import Callable
+
 from fastapi import Request
 
 from app.auth.authenticator import Principal
@@ -34,12 +40,40 @@ def require_admin(request: Request) -> Principal:
     return principal
 
 
-def require_tenant(request: Request) -> Principal:
+def require_admin_reader(request: Request) -> Principal:
+    if not get_authenticator(request.app).admin_enabled:
+        raise GatewayError(403, "Admin endpoints are disabled: set INFERROUTE_ADMIN_TOKEN to enable them",
+                           error_type="permission_error", code="admin_disabled")
     principal = current_principal(request)
-    if principal.is_admin:
-        raise GatewayError(403, "The admin token administers the gateway and cannot make model calls; "
-                                "use a tenant's API key", error_type="permission_error", code="admin_not_a_tenant")
+    if not principal.reads_every_tenant:
+        raise GatewayError(403, "This endpoint needs the admin token or the read-only admin token",
+                           error_type="permission_error", code="admin_required")
     return principal
+
+
+def require_tenant(request: Request, scope: str | None = None) -> Principal:
+    """The calling tenant, whose key may use `scope` (one of KEY_SCOPES; None: any key)."""
+    principal = current_principal(request)
+    if not principal.is_tenant:
+        raise GatewayError(403, "The admin and operator tokens administer the gateway and cannot make model calls; "
+                                "use a tenant's API key", error_type="permission_error", code="admin_not_a_tenant")
+    if scope is not None:
+        require_key_scope(principal, scope)
+    return principal
+
+
+def require_key_scope(principal: Principal, scope: str) -> None:
+    if not principal.may_use_scope(scope):
+        raise GatewayError(403, f"This API key may not be used for {scope!r}: its scopes are "
+                                f"{', '.join(sorted(principal.scopes or ()))}", error_type="permission_error",
+                           code="insufficient_scope", param="scopes")
+
+
+def tenant_with_scope(scope: str) -> Callable[[Request], Principal]:
+    """require_tenant for `scope`, as a route dependency."""
+    def dependency(request: Request) -> Principal:
+        return require_tenant(request, scope)
+    return dependency
 
 
 def admin_named_tenant_id(tenant: str | None, tenant_id: str | None) -> str:
@@ -60,7 +94,7 @@ def readable_tenant_id(principal: Principal, tenant: str | None, tenant_id: str 
 
     A tenant may name itself (harmless) but never another tenant.
     """
-    if principal.is_admin:
+    if principal.reads_every_tenant:
         return admin_named_tenant_id(tenant, tenant_id)
     if (tenant and tenant != principal.tenant) or (tenant_id and tenant_id != principal.tenant_id):
         raise GatewayError(403, "A tenant can read only its own data", error_type="permission_error",

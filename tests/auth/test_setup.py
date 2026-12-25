@@ -1,4 +1,5 @@
 """Safe defaults, and the configurations the gateway refuses to start with."""
+import asyncio
 import logging
 import runpy
 from pathlib import Path
@@ -15,7 +16,7 @@ SERVER_PY = Path(__file__).resolve().parents[2] / "server.py"
 
 def config(**overrides):
     values = dict(auth_mode="keys", gateway_host="127.0.0.1", tenant_id_secret="a-real-secret",
-                  admin_token="x" * 40, metrics_token="", key_store="json", key_store_path="/nonexistent/keys.json",
+                  admin_token="x" * 40, metrics_token="", admin_readonly_token="", key_store="json", key_store_path="/nonexistent/keys.json",
                   key_cache_ttl_s=30.0, cors_allow_origins="", auth_failure_limit=20, auth_failure_window_s=60.0)
     return SimpleNamespace(**{**values, **overrides})
 
@@ -81,6 +82,10 @@ async def test_the_app_refuses_however_it_is_launched(open_on_a_public_host):
     ({"admin_token": "short"}, "shorter than 32"),
     ({"auth_mode": "open", "admin_token": "hunter22"}, "shorter than 32"),
     ({"auth_mode": "open", "cors_allow_origins": "https://app.example, *"}, "any web page"),
+    ({"admin_readonly_token": "short"}, "INFERROUTE_ADMIN_READONLY_TOKEN is shorter than 32"),
+    ({"admin_readonly_token": "x" * 40}, "INFERROUTE_ADMIN_READONLY_TOKEN is the admin token"),
+    # It read every /v1/admin route while /v1/experiments said admin_disabled and startup said both were off.
+    ({"admin_token": "", "admin_readonly_token": "r" * 40}, "without INFERROUTE_ADMIN_TOKEN"),
 ])
 def test_unsafe_secrets_and_origins_are_refused(overrides, message):
     with pytest.raises(UnsafeAuthConfig, match=message):
@@ -96,3 +101,9 @@ def test_the_authenticator_follows_the_settings(tmp_path):
     assert auth.mode == "keys" and auth.registry is not None and auth.admin_enabled
     open_auth = build_authenticator(config(auth_mode="open", admin_token=""))
     assert open_auth.mode == "open" and not open_auth.admin_enabled
+
+
+def test_the_read_only_admin_token_reaches_the_authenticator(tmp_path):
+    readonly = "r" * 40
+    auth = build_authenticator(config(key_store_path=str(tmp_path / "keys.json"), admin_readonly_token=readonly))
+    assert asyncio.run(auth.authenticate(f"Bearer {readonly}")).role == "admin_readonly"

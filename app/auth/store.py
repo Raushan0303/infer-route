@@ -4,11 +4,25 @@
   admin CLI and a running gateway can share it: writes are atomic (temp file
   plus rename, under a lock file) and readers pick up a changed file on their
   next lookup.
-- PostgresKeyStore: the api_keys and tenant_limits tables, for production.
+- PostgresKeyStore: the api_keys, tenant_limits, provisioning_tokens and
+  audit_log tables, for production.
 
 Both hold hashes only. Any failure to read or write is a KeyStoreError, which
 the gateway turns into a 503: an unreadable registry must refuse callers, not
 wave them through.
+
+Every change is written with its AuditEntry in one transaction: one atomic
+file replace for the JSON file, one Postgres transaction for Postgres. So a
+change that cannot be audited is not made, and the audit log names exactly
+the changes that were.
+
+A deleted tenant's name is retired: no key, plan or tenant is made under it
+again (TenantDeleted). A tenant's id is derived from its name, and its
+usage_log rows and spend counters outlive it, so a new tenant under the same
+name would read the old one's billing history and inherit its spend. A name
+that held nothing (no key, plan, row or usage_log row: a typo, or a DELETE
+sent before the tenant was made) is not retired, since there is nothing to
+inherit and a retirement cannot be undone.
 """
 import asyncio
 import fcntl
@@ -16,11 +30,14 @@ import json
 import logging
 import os
 import secrets
+from dataclasses import dataclass, field, replace
 from datetime import datetime
 from pathlib import Path
 from typing import Callable, Protocol
 
-from app.auth.keys import KeyRecord, Limits, TenantPolicy
+from app.auth.audit import AuditEntry
+from app.auth.keys import KeyRecord, Limits, ProvisioningToken, TenantPolicy
+from app.auth.tenant_data import delete_tenant_rows, has_usage_rows
 
 logger = logging.getLogger("inferroute")
 
@@ -31,22 +48,86 @@ class KeyStoreError(RuntimeError):
     """The key registry could not be read or written."""
 
 
+class TenantDeleted(ValueError):
+    """A change under the name of a deleted tenant, which is never reused. Nothing was changed."""
+
+    def __init__(self, tenant: str):
+        super().__init__(f"the tenant {tenant!r} was deleted, and its name is not reused: choose another name")
+        self.tenant = tenant
+
+
+@dataclass(frozen=True)
+class TenantDeletion:
+    """What deleting a tenant removed from the store."""
+
+    key_hashes: tuple[str, ...]  # for the authenticator to forget its cached lookups
+    had_plan: bool
+    rows: dict[str, int] = field(default_factory=dict)  # table -> rows deleted, when the store holds them
+    retired: bool = False  # the name is retired (now or by an earlier deletion): never used again
+
+    @property
+    def removed_anything(self) -> bool:
+        return bool(self.key_hashes or self.had_plan or any(self.rows.values()))
+
+
 class KeyStore(Protocol):
-    async def add_key(self, record: KeyRecord) -> None: ...
+    # True when the store deletes a tenant's documents, routing configs and
+    # feedback (in Postgres) in the same transaction as its keys.
+    deletes_tenant_rows: bool
+
+    async def add_key(self, record: KeyRecord, audit: AuditEntry) -> None: ...
 
     async def find_by_hash(self, key_hash: str) -> KeyRecord | None: ...
 
+    async def find_key(self, key_id: str) -> KeyRecord | None: ...
+
     async def list_keys(self, tenant: str | None = None) -> list[KeyRecord]: ...
 
-    async def revoke_key(self, key_id: str, revoked_at: datetime) -> KeyRecord | None:
+    async def revoke_key(self, key_id: str, revoked_at: datetime, audit: AuditEntry) -> KeyRecord | None:
         """The key, revoked (an earlier revocation time is kept), or None if no such key."""
+        ...
+
+    async def rotate_key(self, key_id: str, replacement: KeyRecord, old_expires_at: datetime, now: datetime,
+                         audit: AuditEntry) -> KeyRecord | None:
+        """Add `replacement` and make the old key expire at `old_expires_at` (or sooner, if it already would).
+
+        Returns the old key as changed, or None (and changes nothing) when it
+        is missing, revoked or expired at `now`.
+        """
         ...
 
     async def get_tenant(self, tenant: str) -> TenantPolicy | None: ...
 
-    async def set_tenant(self, policy: TenantPolicy) -> None: ...
+    async def set_tenant(self, policy: TenantPolicy, audit: AuditEntry) -> None: ...
+
+    async def create_tenant(self, policy: TenantPolicy, audit: AuditEntry) -> bool:
+        """Store a new tenant's policy. False, and nothing changed, if the tenant has one."""
+        ...
 
     async def list_tenants(self) -> list[TenantPolicy]: ...
+
+    async def delete_tenant(self, tenant: str, tenant_id: str, audit: AuditEntry, *,
+                            left_records: bool = False) -> TenantDeletion:
+        """Remove the tenant's keys and plan (and, with deletes_tenant_rows, its rows) with the audit entry.
+
+        The name is retired if the tenant left anything: something removed
+        here, or `left_records` (rows deleted before this call, or usage_log
+        rows, as the caller found them).
+        """
+        ...
+
+    async def add_provisioning_token(self, token: ProvisioningToken, audit: AuditEntry) -> None: ...
+
+    async def find_provisioning_token(self, token_hash: str) -> ProvisioningToken | None: ...
+
+    async def list_provisioning_tokens(self) -> list[ProvisioningToken]: ...
+
+    async def revoke_provisioning_token(self, token_id: str, revoked_at: datetime,
+                                        audit: AuditEntry) -> ProvisioningToken | None: ...
+
+    async def list_audit(self, tenant: str | None = None, limit: int = 100) -> list[AuditEntry]:
+        """The newest `limit` entries, newest first; only `tenant`'s when it is given."""
+        ...
 
 
 # --------------------------------------------------------------------------
@@ -55,6 +136,9 @@ class KeyStore(Protocol):
 
 
 class JsonFileKeyStore:
+    """The audit log is a list in the same file, written in the same atomic replace as the change it records."""
+
+    deletes_tenant_rows = False
 
     def __init__(self, path: str | os.PathLike):
         self._path = Path(path)
@@ -62,12 +146,16 @@ class JsonFileKeyStore:
         self._signature: tuple | None = None
         self._by_hash: dict[str, KeyRecord] = {}
         self._tenants: dict[str, TenantPolicy] = {}
+        self._tokens_by_hash: dict[str, ProvisioningToken] = {}
+        self._audit: list[AuditEntry] = []
 
-    async def add_key(self, record: KeyRecord) -> None:
+    async def add_key(self, record: KeyRecord, audit: AuditEntry) -> None:
         def add(data: dict) -> None:
+            _refuse_deleted(data, record.tenant)
             if any(k["key_id"] == record.key_id or k["key_hash"] == record.key_hash for k in data["keys"]):
                 raise KeyStoreError("a key with this id or hash already exists")
             data["keys"].append(record.to_dict(include_hash=True))
+            _append_audit(data, audit)
 
         await self._update(add)
 
@@ -75,12 +163,16 @@ class JsonFileKeyStore:
         self._refresh()
         return self._by_hash.get(key_hash)
 
+    async def find_key(self, key_id: str) -> KeyRecord | None:
+        self._refresh()
+        return next((r for r in self._by_hash.values() if r.key_id == key_id), None)
+
     async def list_keys(self, tenant: str | None = None) -> list[KeyRecord]:
         self._refresh()
         records = sorted(self._by_hash.values(), key=lambda r: r.created_at)
         return [r for r in records if tenant is None or r.tenant == tenant]
 
-    async def revoke_key(self, key_id: str, revoked_at: datetime) -> KeyRecord | None:
+    async def revoke_key(self, key_id: str, revoked_at: datetime, audit: AuditEntry) -> KeyRecord | None:
         found: list[KeyRecord] = []
 
         def revoke(data: dict) -> None:
@@ -88,24 +180,116 @@ class JsonFileKeyStore:
                 if entry["key_id"] == key_id:
                     entry["revoked_at"] = entry.get("revoked_at") or revoked_at.isoformat()
                     found.append(KeyRecord.from_dict(entry))
+                    _append_audit(data, audit.for_tenant(entry["tenant"]))
 
         await self._update(revoke)
+        return found[0] if found else None
+
+    async def rotate_key(self, key_id: str, replacement: KeyRecord, old_expires_at: datetime, now: datetime,
+                         audit: AuditEntry) -> KeyRecord | None:
+        found: list[KeyRecord] = []
+
+        def rotate(data: dict) -> None:
+            entry = next((e for e in data["keys"] if e["key_id"] == key_id), None)
+            if entry is None or not KeyRecord.from_dict(entry).is_active(now):
+                return
+            current = _parse_iso(entry.get("expires_at"))
+            entry["expires_at"] = min(old_expires_at, current).isoformat() if current else old_expires_at.isoformat()
+            data["keys"].append(replacement.to_dict(include_hash=True))
+            found.append(KeyRecord.from_dict(entry))
+            _append_audit(data, audit)
+
+        await self._update(rotate)
         return found[0] if found else None
 
     async def get_tenant(self, tenant: str) -> TenantPolicy | None:
         self._refresh()
         return self._tenants.get(tenant)
 
-    async def set_tenant(self, policy: TenantPolicy) -> None:
+    async def set_tenant(self, policy: TenantPolicy, audit: AuditEntry) -> None:
         def set_policy(data: dict) -> None:
+            _refuse_deleted(data, policy.tenant)
             data["tenants"] = [t for t in data["tenants"] if t["tenant"] != policy.tenant]
             data["tenants"].append(policy.to_dict())
+            _append_audit(data, audit)
 
         await self._update(set_policy)
+
+    async def create_tenant(self, policy: TenantPolicy, audit: AuditEntry) -> bool:
+        created: list[bool] = []
+
+        def create(data: dict) -> None:
+            _refuse_deleted(data, policy.tenant)
+            if any(t["tenant"] == policy.tenant for t in data["tenants"]):
+                return
+            data["tenants"].append(policy.to_dict())
+            _append_audit(data, audit)
+            created.append(True)
+
+        await self._update(create)
+        return bool(created)
 
     async def list_tenants(self) -> list[TenantPolicy]:
         self._refresh()
         return sorted(self._tenants.values(), key=lambda p: p.tenant)
+
+    async def delete_tenant(self, tenant: str, tenant_id: str, audit: AuditEntry, *,
+                            left_records: bool = False) -> TenantDeletion:
+        removed: list[TenantDeletion] = []
+
+        def delete(data: dict) -> None:
+            hashes = tuple(k["key_hash"] for k in data["keys"] if k["tenant"] == tenant)
+            had_plan = any(t["tenant"] == tenant for t in data["tenants"])
+            data["keys"] = [k for k in data["keys"] if k["tenant"] != tenant]
+            data["tenants"] = [t for t in data["tenants"] if t["tenant"] != tenant]
+            deleted = data.setdefault("deleted_tenants", [])
+            retired = any(t["tenant"] == tenant for t in deleted)
+            if not retired and (hashes or had_plan or left_records):
+                deleted.append({"tenant": tenant, "deleted_at": audit.at.isoformat()})
+                retired = True
+            deletion = TenantDeletion(hashes, had_plan, retired=retired)
+            _append_audit(data, _deletion_audit(audit, deletion))
+            removed.append(deletion)
+
+        await self._update(delete)
+        return removed[0]
+
+    async def add_provisioning_token(self, token: ProvisioningToken, audit: AuditEntry) -> None:
+        def add(data: dict) -> None:
+            tokens = data.setdefault("provisioning_tokens", [])
+            if any(t["token_id"] == token.token_id or t["token_hash"] == token.token_hash for t in tokens):
+                raise KeyStoreError("a provisioning token with this id or hash already exists")
+            tokens.append(token.to_dict(include_hash=True))
+            _append_audit(data, audit)
+
+        await self._update(add)
+
+    async def find_provisioning_token(self, token_hash: str) -> ProvisioningToken | None:
+        self._refresh()
+        return self._tokens_by_hash.get(token_hash)
+
+    async def list_provisioning_tokens(self) -> list[ProvisioningToken]:
+        self._refresh()
+        return sorted(self._tokens_by_hash.values(), key=lambda t: t.created_at)
+
+    async def revoke_provisioning_token(self, token_id: str, revoked_at: datetime,
+                                        audit: AuditEntry) -> ProvisioningToken | None:
+        found: list[ProvisioningToken] = []
+
+        def revoke(data: dict) -> None:
+            for entry in data.setdefault("provisioning_tokens", []):
+                if entry["token_id"] == token_id:
+                    entry["revoked_at"] = entry.get("revoked_at") or revoked_at.isoformat()
+                    found.append(ProvisioningToken.from_dict(entry))
+                    _append_audit(data, audit)
+
+        await self._update(revoke)
+        return found[0] if found else None
+
+    async def list_audit(self, tenant: str | None = None, limit: int = 100) -> list[AuditEntry]:
+        self._refresh()
+        entries = [e for e in reversed(self._audit) if tenant is None or e.tenant == tenant]
+        return entries[:limit]
 
     # -- reading ------------------------------------------------------------
 
@@ -139,10 +323,15 @@ class JsonFileKeyStore:
         try:
             records = [KeyRecord.from_dict(entry) for entry in data["keys"]]
             tenants = [TenantPolicy.from_dict(entry) for entry in data["tenants"]]
+            # A file written before provisioning tokens and the audit log has neither list.
+            tokens = [ProvisioningToken.from_dict(entry) for entry in data.get("provisioning_tokens", [])]
+            audit = [AuditEntry.from_dict(entry) for entry in data.get("audit", [])]
         except (KeyError, TypeError, ValueError) as e:
             raise KeyStoreError(f"the key file is malformed: {e}") from None
         self._by_hash = {r.key_hash: r for r in records}
         self._tenants = {t.tenant: t for t in tenants}
+        self._tokens_by_hash = {t.token_hash: t for t in tokens}
+        self._audit = audit
         self._signature = signature
 
     # -- writing ------------------------------------------------------------
@@ -181,31 +370,99 @@ class JsonFileKeyStore:
 
 
 def _empty() -> dict:
-    return {"version": _FILE_VERSION, "keys": [], "tenants": []}
+    return {"version": _FILE_VERSION, "keys": [], "tenants": [], "provisioning_tokens": [], "audit": [],
+            "deleted_tenants": []}
+
+
+def _refuse_deleted(data: dict, tenant: str) -> None:
+    # A file written before deletions existed has no list: nothing was deleted.
+    if any(t["tenant"] == tenant for t in data.get("deleted_tenants", [])):
+        raise TenantDeleted(tenant)
+
+
+def _append_audit(data: dict, audit: AuditEntry) -> None:
+    data.setdefault("audit", []).append(audit.to_dict())
+
+
+def _parse_iso(value: str | None) -> datetime | None:
+    return datetime.fromisoformat(value) if value else None
+
+
+def _deletion_audit(audit: AuditEntry, deletion: TenantDeletion) -> AuditEntry:
+    """The tenant.delete entry, with what was removed: counts only, never a hash."""
+    detail = {**audit.detail, "keys": len(deletion.key_hashes), "plan": deletion.had_plan, **deletion.rows,
+              "retired": deletion.retired}
+    return AuditEntry(audit.at, audit.actor, audit.action, audit.tenant, audit.subject, audit.request_id, detail)
 
 
 # --------------------------------------------------------------------------
 # Postgres
 # --------------------------------------------------------------------------
 
-_KEY_COLUMNS = "key_id, key_hash, tenant, name, created_at, revoked_at, limits, allowed_models"
+_KEY_COLUMNS = "key_id, key_hash, tenant, name, created_at, revoked_at, limits, allowed_models, expires_at, scopes"
+_INSERT_KEY = f"INSERT INTO api_keys ({_KEY_COLUMNS}) VALUES ($1, $2, $3, $4, $5, $6, $7::jsonb, $8, $9, $10)"
+_TOKEN_COLUMNS = "token_id, token_hash, name, tenant_prefix, scopes, created_at, expires_at, revoked_at"
+_AUDIT_COLUMNS = "at, actor, action, tenant, subject, request_id, detail"
+_INSERT_AUDIT = f"INSERT INTO audit_log ({_AUDIT_COLUMNS}) VALUES ($1, $2, $3, $4, $5, $6, $7::jsonb)"
+
+
+# Changes under one tenant name and its deletion take this transaction lock
+# first, so each sees the other's result: a key issued while the tenant is
+# being deleted is either deleted with it or refused. The two-key form has
+# its own lock space, apart from the migration's and the purge's one-key locks.
+_TENANT_LOCK_CLASS = 7349004
+
+
+async def _lock_live_tenant(conn, tenant: str) -> None:
+    """Hold `tenant`'s lock to the end of the transaction; TenantDeleted if its name is retired."""
+    await conn.execute("SELECT pg_advisory_xact_lock($1, hashtext($2))", _TENANT_LOCK_CLASS, tenant)
+    # A statement of its own, after the lock: under READ COMMITTED it sees a deletion committed meanwhile.
+    if await conn.fetchrow("SELECT 1 FROM deleted_tenants WHERE tenant = $1", tenant):
+        raise TenantDeleted(tenant)
+
+
+async def _retire_if_used(conn, tenant: str, tenant_id: str, at: datetime, *, used: bool) -> bool:
+    """Retire `tenant`'s name if it was used (`used`, or a usage_log row); whether it is retired now."""
+    if used or await has_usage_rows(conn, tenant_id):
+        await conn.execute("INSERT INTO deleted_tenants (tenant, deleted_at) VALUES ($1, $2) "
+                           "ON CONFLICT (tenant) DO NOTHING", tenant, at)
+        return True
+    return bool(await conn.fetchrow("SELECT 1 FROM deleted_tenants WHERE tenant = $1", tenant))
+
+
+def _key_args(record: KeyRecord) -> tuple:
+    return (record.key_id, record.key_hash, record.tenant, record.name, record.created_at, record.revoked_at,
+            json.dumps(record.limits.to_dict()), list(record.allowed_models), record.expires_at,
+            list(record.scopes) if record.scopes is not None else None)
+
+
+def _audit_args(audit: AuditEntry) -> tuple:
+    return (audit.at, audit.actor, audit.action, audit.tenant, audit.subject, audit.request_id,
+            json.dumps(audit.detail))
 
 
 class PostgresKeyStore:
-    """The api_keys and tenant_limits tables (created by app/core/database.py)."""
+    """The api_keys, tenant_limits, provisioning_tokens and audit_log tables (created by app/core/database.py)."""
+
+    deletes_tenant_rows = True
 
     def __init__(self, database):
         self._db = database
 
-    async def add_key(self, record: KeyRecord) -> None:
-        await self._execute(
-            f"INSERT INTO api_keys ({_KEY_COLUMNS}) VALUES ($1, $2, $3, $4, $5, $6, $7::jsonb, $8)",
-            record.key_id, record.key_hash, record.tenant, record.name, record.created_at,
-            record.revoked_at, json.dumps(record.limits.to_dict()), list(record.allowed_models),
-        )
+    async def add_key(self, record: KeyRecord, audit: AuditEntry) -> None:
+        async def add(conn) -> None:
+            await _lock_live_tenant(conn, record.tenant)
+            await conn.execute(_INSERT_KEY, *_key_args(record))
+            await conn.execute(_INSERT_AUDIT, *_audit_args(audit))
+
+        await self._transaction(add)
 
     async def find_by_hash(self, key_hash: str) -> KeyRecord | None:
         row = await self._fetchrow(f"SELECT {_KEY_COLUMNS} FROM api_keys WHERE key_hash = $1", key_hash)
+        return _key_from_row(row) if row else None
+
+    async def find_key(self, key_id: str) -> KeyRecord | None:
+        row = await self._fetchrow(f"SELECT {_KEY_COLUMNS} FROM api_keys WHERE key_id = $1", key_id)
         return _key_from_row(row) if row else None
 
     async def list_keys(self, tenant: str | None = None) -> list[KeyRecord]:
@@ -216,30 +473,135 @@ class PostgresKeyStore:
                 f"SELECT {_KEY_COLUMNS} FROM api_keys WHERE tenant = $1 ORDER BY created_at", tenant)
         return [_key_from_row(row) for row in rows]
 
-    async def revoke_key(self, key_id: str, revoked_at: datetime) -> KeyRecord | None:
-        row = await self._fetchrow(
-            f"UPDATE api_keys SET revoked_at = COALESCE(revoked_at, $2) WHERE key_id = $1 RETURNING {_KEY_COLUMNS}",
-            key_id, revoked_at,
-        )
-        return _key_from_row(row) if row else None
+    async def revoke_key(self, key_id: str, revoked_at: datetime, audit: AuditEntry) -> KeyRecord | None:
+        async def revoke(conn) -> KeyRecord | None:
+            row = await conn.fetchrow(
+                f"UPDATE api_keys SET revoked_at = COALESCE(revoked_at, $2) WHERE key_id = $1 "
+                f"RETURNING {_KEY_COLUMNS}", key_id, revoked_at)
+            if row is None:
+                return None
+            await conn.execute(_INSERT_AUDIT, *_audit_args(audit.for_tenant(row["tenant"])))
+            return _key_from_row(row)
+
+        return await self._transaction(revoke)
+
+    async def rotate_key(self, key_id: str, replacement: KeyRecord, old_expires_at: datetime, now: datetime,
+                         audit: AuditEntry) -> KeyRecord | None:
+        async def rotate(conn) -> KeyRecord | None:
+            await _lock_live_tenant(conn, replacement.tenant)
+            # The conditions are checked under the row's lock: a revoke that
+            # lands first leaves nothing to rotate, and no replacement is made.
+            row = await conn.fetchrow(
+                f"UPDATE api_keys SET expires_at = LEAST(COALESCE(expires_at, $2), $2) WHERE key_id = $1 "
+                f"AND revoked_at IS NULL AND (expires_at IS NULL OR expires_at > $3) RETURNING {_KEY_COLUMNS}",
+                key_id, old_expires_at, now)
+            if row is None:
+                return None
+            await conn.execute(_INSERT_KEY, *_key_args(replacement))
+            await conn.execute(_INSERT_AUDIT, *_audit_args(audit))
+            return _key_from_row(row)
+
+        return await self._transaction(rotate)
 
     async def get_tenant(self, tenant: str) -> TenantPolicy | None:
         row = await self._fetchrow("SELECT tenant, limits, updated_at FROM tenant_limits WHERE tenant = $1", tenant)
         return _tenant_from_row(row) if row else None
 
-    async def set_tenant(self, policy: TenantPolicy) -> None:
-        await self._execute(
-            """INSERT INTO tenant_limits (tenant, limits, updated_at) VALUES ($1, $2::jsonb, $3)
-               ON CONFLICT (tenant) DO UPDATE SET limits = EXCLUDED.limits, updated_at = EXCLUDED.updated_at""",
-            policy.tenant, json.dumps(policy.limits.to_dict()), policy.updated_at,
-        )
+    async def set_tenant(self, policy: TenantPolicy, audit: AuditEntry) -> None:
+        async def set_policy(conn) -> None:
+            await _lock_live_tenant(conn, policy.tenant)
+            await conn.execute(
+                """INSERT INTO tenant_limits (tenant, limits, updated_at) VALUES ($1, $2::jsonb, $3)
+                   ON CONFLICT (tenant) DO UPDATE SET limits = EXCLUDED.limits, updated_at = EXCLUDED.updated_at""",
+                policy.tenant, json.dumps(policy.limits.to_dict()), policy.updated_at,
+            )
+            await conn.execute(_INSERT_AUDIT, *_audit_args(audit))
+
+        await self._transaction(set_policy)
+
+    async def create_tenant(self, policy: TenantPolicy, audit: AuditEntry) -> bool:
+        async def create(conn) -> bool:
+            await _lock_live_tenant(conn, policy.tenant)
+            created = await conn.fetchrow(
+                """INSERT INTO tenant_limits (tenant, limits, updated_at) VALUES ($1, $2::jsonb, $3)
+                   ON CONFLICT (tenant) DO NOTHING RETURNING tenant""",
+                policy.tenant, json.dumps(policy.limits.to_dict()), policy.updated_at)
+            if created is None:
+                return False
+            await conn.execute(_INSERT_AUDIT, *_audit_args(audit))
+            return True
+
+        return await self._transaction(create)
 
     async def list_tenants(self) -> list[TenantPolicy]:
         rows = await self._fetch("SELECT tenant, limits, updated_at FROM tenant_limits ORDER BY tenant")
         return [_tenant_from_row(row) for row in rows]
 
-    async def _execute(self, sql: str, *args) -> None:
-        await self._run("execute", sql, *args)
+    async def delete_tenant(self, tenant: str, tenant_id: str, audit: AuditEntry, *,
+                            left_records: bool = False) -> TenantDeletion:
+        async def delete(conn) -> TenantDeletion:
+            await conn.execute("SELECT pg_advisory_xact_lock($1, hashtext($2))", _TENANT_LOCK_CLASS, tenant)
+            keys = await conn.fetch("DELETE FROM api_keys WHERE tenant = $1 RETURNING key_hash", tenant)
+            plan = await conn.fetch("DELETE FROM tenant_limits WHERE tenant = $1 RETURNING tenant", tenant)
+            rows = await delete_tenant_rows(conn, tenant_id)
+            removed = TenantDeletion(tuple(row["key_hash"].strip() for row in keys), bool(plan), rows)
+            retired = await _retire_if_used(conn, tenant, tenant_id, audit.at,
+                                            used=removed.removed_anything or left_records)
+            deletion = replace(removed, retired=retired)
+            await conn.execute(_INSERT_AUDIT, *_audit_args(_deletion_audit(audit, deletion)))
+            return deletion
+
+        return await self._transaction(delete)
+
+    async def add_provisioning_token(self, token: ProvisioningToken, audit: AuditEntry) -> None:
+        async def add(conn) -> None:
+            await conn.execute(
+                f"INSERT INTO provisioning_tokens ({_TOKEN_COLUMNS}) VALUES ($1, $2, $3, $4, $5, $6, $7, $8)",
+                token.token_id, token.token_hash, token.name, token.tenant_prefix, list(token.scopes),
+                token.created_at, token.expires_at, token.revoked_at)
+            await conn.execute(_INSERT_AUDIT, *_audit_args(audit))
+
+        await self._transaction(add)
+
+    async def find_provisioning_token(self, token_hash: str) -> ProvisioningToken | None:
+        row = await self._fetchrow(f"SELECT {_TOKEN_COLUMNS} FROM provisioning_tokens WHERE token_hash = $1",
+                                   token_hash)
+        return _token_from_row(row) if row else None
+
+    async def list_provisioning_tokens(self) -> list[ProvisioningToken]:
+        rows = await self._fetch(f"SELECT {_TOKEN_COLUMNS} FROM provisioning_tokens ORDER BY created_at")
+        return [_token_from_row(row) for row in rows]
+
+    async def revoke_provisioning_token(self, token_id: str, revoked_at: datetime,
+                                        audit: AuditEntry) -> ProvisioningToken | None:
+        async def revoke(conn) -> ProvisioningToken | None:
+            row = await conn.fetchrow(
+                f"UPDATE provisioning_tokens SET revoked_at = COALESCE(revoked_at, $2) WHERE token_id = $1 "
+                f"RETURNING {_TOKEN_COLUMNS}", token_id, revoked_at)
+            if row is None:
+                return None
+            await conn.execute(_INSERT_AUDIT, *_audit_args(audit))
+            return _token_from_row(row)
+
+        return await self._transaction(revoke)
+
+    async def list_audit(self, tenant: str | None = None, limit: int = 100) -> list[AuditEntry]:
+        rows = await self._fetch(
+            f"SELECT {_AUDIT_COLUMNS} FROM audit_log WHERE ($1::text IS NULL OR tenant = $1) "
+            f"ORDER BY id DESC LIMIT $2", tenant, limit)
+        return [_audit_from_row(row) for row in rows]
+
+    async def _transaction(self, work: Callable):
+        """`work(conn)` inside one transaction: the change and its audit entry are kept together or not at all."""
+        try:
+            pool = await self._db.get_pool()
+            async with pool.acquire() as conn:
+                async with conn.transaction():
+                    return await work(conn)
+        except TenantDeleted:  # the caller's mistake, refused with nothing changed
+            raise
+        except Exception as e:  # asyncpg, connection and backoff errors alike
+            raise KeyStoreError(f"key registry change failed: {type(e).__name__}: {e}") from None
 
     async def _fetch(self, sql: str, *args) -> list:
         return await self._run("fetch", sql, *args)
@@ -267,7 +629,22 @@ def _key_from_row(row) -> KeyRecord:
         created_at=row["created_at"], revoked_at=row["revoked_at"],
         limits=Limits.from_dict(_json_column(row["limits"])),
         allowed_models=tuple(row["allowed_models"] or ()),
+        expires_at=row["expires_at"],
+        scopes=tuple(row["scopes"]) if row["scopes"] is not None else None,
     )
+
+
+def _token_from_row(row) -> ProvisioningToken:
+    return ProvisioningToken(
+        token_id=row["token_id"], token_hash=row["token_hash"].strip(), name=row["name"],
+        tenant_prefix=row["tenant_prefix"], scopes=tuple(row["scopes"]), created_at=row["created_at"],
+        expires_at=row["expires_at"], revoked_at=row["revoked_at"],
+    )
+
+
+def _audit_from_row(row) -> AuditEntry:
+    return AuditEntry(at=row["at"], actor=row["actor"], action=row["action"], tenant=row["tenant"],
+                      subject=row["subject"], request_id=row["request_id"], detail=_json_column(row["detail"]))
 
 
 def _tenant_from_row(row) -> TenantPolicy:

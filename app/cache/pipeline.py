@@ -37,6 +37,17 @@ class CachePipeline:
         """Until the semantic writes in flight are done. For shutdown and tests."""
         await asyncio.gather(*self._semantic_writes, return_exceptions=True)
 
+    async def forget_tenant(self, tenant_id: str) -> int:
+        """Delete every reply cached for `tenant_id`, exact and semantic: how many keys went.
+
+        The semantic writes in flight finish first, so none lands after the purge.
+        """
+        await self.drain()
+        deleted = await self._exact.forget_tenant(tenant_id)
+        if self._semantic is not None:
+            deleted += await self._semantic.forget_tenant(tenant_id)
+        return deleted
+
     def _store_semantic(self, tenant_id: str, request: InferRouteRequest, response: InferRouteResponse) -> None:
         if self._semantic is None:
             return

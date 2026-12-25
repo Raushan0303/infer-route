@@ -130,7 +130,7 @@ class _EarlierKeyTable:
         return self
 
     @contextlib.asynccontextmanager
-    async def acquire(self):
+    async def acquire(self, timeout=None):  # noqa: ASYNC109 - asyncpg's Pool.acquire names it
         yield self
 
     @contextlib.asynccontextmanager

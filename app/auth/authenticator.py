@@ -9,8 +9,13 @@ whatever bearer arrives, as before keys existed. It is for local development,
 so it serves loopback connections only.
 
 In both modes the admin token, when configured, authenticates the operator.
-The raw key never leaves this module: a Principal carries the opaque tenant
-ID and the key's public key_id, nothing that could be replayed.
+Two more operator tokens never reach a tenant's data: the read-only admin
+token (INFERROUTE_ADMIN_READONLY_TOKEN), which reads what the admin reads,
+and provisioning tokens (irp_, issued by the admin), which create tenants and
+keys within their tenant prefix (app/gateway/admin.py). Neither is a tenant,
+so neither can make a model call. The raw key never leaves this module: a
+Principal carries the opaque tenant ID and the key's public key_id, nothing
+that could be replayed.
 
 Failed authentications are counted per client address (FailedAuthThrottle),
 so the admin and metrics tokens cannot be guessed at the gateway's speed.
@@ -22,9 +27,20 @@ import logging
 import math
 import time
 from dataclasses import dataclass, field
+from datetime import datetime
 from typing import Callable
 
-from app.auth.keys import KeyRecord, Limits, TenantPolicy, hash_api_key, looks_like_api_key, model_allowed
+from app.auth.keys import (
+    KeyRecord,
+    Limits,
+    ProvisioningToken,
+    TenantPolicy,
+    hash_api_key,
+    looks_like_api_key,
+    looks_like_provisioning_token,
+    model_allowed,
+    utc_now,
+)
 from app.auth.registry import KeyRegistry
 from app.auth.store import KeyStoreError
 from app.core.config import settings
@@ -35,6 +51,20 @@ from app.observability.metrics import auth_failures_total
 logger = logging.getLogger("inferroute")
 
 ADMIN_TENANT_ID = "admin"
+READONLY_ADMIN_TENANT_ID = "admin_readonly"
+
+# Who a Principal is. Only a tenant makes model calls and owns data.
+ROLE_TENANT = "tenant"
+ROLE_ADMIN = "admin"  # the break-glass admin token: every surface
+ROLE_READONLY_ADMIN = "admin_readonly"  # reads what the admin reads, changes nothing
+ROLE_PROVISIONER = "provisioner"  # a provisioning token: the admin API, within its scopes and tenant prefix
+
+ADMIN_API_PREFIX = "/v1/admin/"
+# Beyond the admin API's GETs, the reads the read-only admin shares with the
+# admin: every tenant's usage, feedback and routing configs, and the A/B stats.
+_READONLY_ADMIN_READS = ("/v1/usage", "/v1/feedback/stats", "/v1/experiments/stats", "/v1/experiments/swaps")
+_READONLY_ADMIN_READ_PREFIXES = ("/v1/routing/configs",)
+_READ_METHODS = ("GET", "HEAD")
 
 
 @dataclass(frozen=True)
@@ -48,12 +78,49 @@ class Principal:
     key_limits: Limits = field(default_factory=Limits)  # this key's own extra limits
     allowed_models: tuple[str, ...] = ()  # empty = any model
     is_admin: bool = False
+    role: str = ROLE_TENANT
+    # A tenant key's KEY_SCOPES, or a provisioning token's PROVISIONING_SCOPES. None = every scope.
+    scopes: frozenset[str] | None = None
+    tenant_prefix: str | None = None  # a provisioning token's: the tenants it may act on
 
     def may_use_model(self, model: str) -> bool:
         return model_allowed(self.allowed_models, model)
 
+    @property
+    def is_tenant(self) -> bool:
+        return self.role == ROLE_TENANT and not self.is_admin
 
-ADMIN = Principal(tenant_id=ADMIN_TENANT_ID, is_admin=True)
+    @property
+    def reads_every_tenant(self) -> bool:
+        """The admin token and the read-only admin read any tenant's usage, feedback and configs."""
+        return self.is_admin or self.role == ROLE_READONLY_ADMIN
+
+    def may_use_scope(self, scope: str) -> bool:
+        return self.scopes is None or scope in self.scopes
+
+    def may_reach(self, method: str, path: str) -> bool:
+        """Whether this caller may reach `path` at all; the route's own guard then decides the rest.
+
+        The fence for the operator tokens that are not the admin: whatever a
+        route forgets to check, they never reach a tenant's surfaces.
+        """
+        if self.role == ROLE_PROVISIONER:
+            return path.startswith(ADMIN_API_PREFIX)
+        if self.role == ROLE_READONLY_ADMIN:
+            return method in _READ_METHODS and (
+                path.startswith(ADMIN_API_PREFIX) or path in _READONLY_ADMIN_READS
+                or path.startswith(_READONLY_ADMIN_READ_PREFIXES))
+        return True
+
+
+ADMIN = Principal(tenant_id=ADMIN_TENANT_ID, is_admin=True, role=ROLE_ADMIN)
+READONLY_ADMIN = Principal(tenant_id=READONLY_ADMIN_TENANT_ID, role=ROLE_READONLY_ADMIN)
+
+
+def provisioner_principal(token: ProvisioningToken) -> Principal:
+    # Its own tenant_id, so its requests have a rate-limit bucket of their own.
+    return Principal(tenant_id=f"provisioner:{token.token_id}", key_id=token.token_id, role=ROLE_PROVISIONER,
+                     scopes=frozenset(token.scopes), tenant_prefix=token.tenant_prefix)
 
 
 def default_tenant_limits() -> Limits:
@@ -167,10 +234,12 @@ class Authenticator:
         registry: KeyRegistry | None,
         admin_token: str = "",
         metrics_token: str = "",
+        readonly_admin_token: str = "",
         cache_ttl_s: float = 30.0,
         max_cached: int = 10_000,
         throttle: FailedAuthThrottle | None = None,
         clock: Callable[[], float] = time.monotonic,
+        now: Callable[[], datetime] = utc_now,
     ):
         if mode not in ("keys", "open"):
             raise ValueError(f"unknown auth_mode {mode!r}")
@@ -180,12 +249,16 @@ class Authenticator:
         self.registry = registry
         self._admin_digest = token_digest(admin_token) if admin_token else None
         self._metrics_digest = token_digest(metrics_token) if metrics_token else None
+        self._readonly_admin_digest = token_digest(readonly_admin_token) if readonly_admin_token else None
         self._throttle = throttle or FailedAuthThrottle(clock=clock)
         self._cache_ttl_s = cache_ttl_s
         self._max_cached = max_cached
         self._clock = clock
+        self._now = now  # wall time, for key and token expiry
         # key hash -> (expires_at, record or None for "unknown", the tenant's policy)
         self._cache: dict[str, tuple[float, KeyRecord | None, TenantPolicy | None]] = {}
+        # provisioning token hash -> (expires_at, record or None for "unknown")
+        self._token_cache: dict[str, tuple[float, ProvisioningToken | None]] = {}
 
     @property
     def admin_enabled(self) -> bool:
@@ -202,6 +275,15 @@ class Authenticator:
         self._refuse_while_throttled(token, address)
         if self.is_admin_token(token):
             return ADMIN
+        if admin_token_matches(self._readonly_admin_digest, token):
+            return READONLY_ADMIN
+        if self.registry is not None and looks_like_provisioning_token(token):
+            try:
+                return await self._principal_for_provisioning_token(self.registry, token)
+            except GatewayError as e:
+                if e.status == 401:
+                    self._failed(address, e.code)
+                raise
         if self.mode == "open":
             if not on_loopback:
                 raise GatewayError(
@@ -257,11 +339,13 @@ class Authenticator:
         self._throttle.failed(address)
 
     def forget(self, key_hash: str | None = None) -> None:
-        """Drop cached lookups (one key, or all) so a revocation or policy change applies at once here."""
+        """Drop cached lookups (one key or token, or all) so a revocation or policy change applies at once here."""
         if key_hash is None:
             self._cache.clear()
+            self._token_cache.clear()
         else:
             self._cache.pop(key_hash, None)
+            self._token_cache.pop(key_hash, None)
 
     async def _principal_for_key(self, token: str) -> Principal:
         if not token:
@@ -273,6 +357,10 @@ class Authenticator:
             raise _unauthorized("Invalid API key", "invalid_api_key")
         if record.is_revoked:
             raise _unauthorized("This API key has been revoked", "invalid_api_key")
+        # Checked on every request, not when the lookup was cached: a key
+        # expires on the second, whatever the cache holds.
+        if record.is_expired(self._now()):
+            raise _unauthorized("This API key has expired", "invalid_api_key")
         return Principal(
             tenant_id=tenant_id_for_name(record.tenant),
             tenant=record.tenant,
@@ -280,7 +368,28 @@ class Authenticator:
             tenant_limits=policy.limits if policy else Limits(),
             key_limits=record.limits,
             allowed_models=record.allowed_models,
+            scopes=frozenset(record.scopes) if record.scopes is not None else None,
         )
+
+    async def _principal_for_provisioning_token(self, registry: KeyRegistry, token: str) -> Principal:
+        token_hash = hash_api_key(token)
+        now = self._clock()
+        cached = self._token_cache.get(token_hash)
+        if cached and cached[0] > now:
+            record = cached[1]
+        else:
+            try:
+                record = await registry.lookup_provisioning_token(token_hash)
+            except KeyStoreError as e:
+                logger.error("Key registry unavailable, refusing the request: %s", e)
+                raise GatewayError(503, "The key registry is unavailable; try again shortly",
+                                   error_type="server_error", code="key_registry_unavailable") from None
+            if len(self._token_cache) >= self._max_cached:
+                self._token_cache.pop(next(iter(self._token_cache)))
+            self._token_cache[token_hash] = (now + self._cache_ttl_s, record)
+        if record is None or not record.is_active(self._now()):
+            raise _unauthorized("Invalid, revoked or expired provisioning token", "invalid_api_key")
+        return provisioner_principal(record)
 
     async def _lookup(self, key_hash: str) -> tuple[KeyRecord | None, TenantPolicy | None]:
         now = self._clock()

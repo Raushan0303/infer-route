@@ -5,7 +5,7 @@ from collections import OrderedDict
 from dataclasses import dataclass, field
 
 from app.core.config import settings
-from app.core.database import Database, db
+from app.core.database import POOL_ACQUIRE_TIMEOUT_S, Database, db
 from app.observability.metrics import rag_documents_forgotten_total
 
 logger = logging.getLogger("inferroute")
@@ -193,10 +193,16 @@ class VectorStore:
         return UpsertResult(count=len(documents), persisted=persisted)
 
     async def _persist(self, tenant_id: str, namespace: str, documents: list[Document]) -> bool:
-        """Write the batch to Postgres in one transaction. False when Postgres was not reached or refused it."""
+        """Write the batch to Postgres in one transaction. False when Postgres was not reached or refused it.
+
+        One transaction, so a write cancelled part way (its request's deadline,
+        app/gateway/write_deadline.py) never sends its COMMIT and leaves nothing.
+        A cancellation is not caught here: it is no Postgres failure, and the
+        batch must not then be kept in memory either.
+        """
         try:
             pool = await self._db.get_pool()
-            async with pool.acquire() as conn, conn.transaction():
+            async with pool.acquire(timeout=POOL_ACQUIRE_TIMEOUT_S) as conn, conn.transaction():
                 for doc in _in_id_order(documents):
                     if not await _write_document(conn, tenant_id, namespace, doc):
                         raise DocumentIdTaken(doc.id)  # rolls the whole batch back
@@ -244,6 +250,18 @@ class VectorStore:
             rag_documents_forgotten_total.labels(tenant_id=tenant_id).inc(forgotten)
             logger.warning("RAG memory cap: %d of tenant %s's oldest documents left this process's memory "
                            "(Postgres keeps those it has)", forgotten, tenant_id)
+
+    def forget_tenant(self, tenant_id: str) -> int:
+        """Drop every document `tenant_id` has in this process's memory (a deleted tenant): how many went."""
+        prefix = self._ns_key(tenant_id, "")
+        namespaces = [ns_key for ns_key in self._store if ns_key.startswith(prefix)]
+        forgotten = sum(len(self._store[ns_key]) for ns_key in namespaces)
+        for ns_key in set(namespaces) | {k for k in self._bm25_index if k.startswith(prefix)}:
+            self._store.pop(ns_key, None)
+            self._bm25_index.pop(ns_key, None)
+        self._remembered.pop(tenant_id, None)
+        self._remembered_bytes.pop(tenant_id, None)
+        return forgotten
 
     def _forget(self, ns_key: str, doc_id: str) -> None:
         for documents in (self._store, self._bm25_index):

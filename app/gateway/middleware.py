@@ -12,6 +12,7 @@ from app.gateway.attribution import REQUEST_ID_HEADER, new_request_id
 from app.gateway.errors import GatewayError, limits_unavailable
 from app.observability import genai
 from app.observability.access_log import error_cause, noted, route_template
+from app.gateway.write_deadline import mark_admitted
 from app.observability.metrics import rate_limit_rejected_total
 from app.observability.trace_context import TraceContext
 from app.ratelimit.outage import LimitsUnavailable, outage_mode
@@ -326,6 +327,9 @@ async def _authorize(request: Request) -> Principal | None:
     if authenticator.mode == "keys" and not principal.is_admin and route_path(request) in _api_doc_paths(request.app):
         raise GatewayError(403, "The API schema and docs need the admin token", error_type="permission_error",
                            code="admin_required")
+    if not principal.may_reach(request.method, route_path(request)):
+        raise GatewayError(403, f"A {principal.role} token may not call this endpoint", error_type="permission_error",
+                           code="insufficient_scope")
     return principal
 
 
@@ -345,6 +349,7 @@ async def auth_middleware(request: Request, call_next):
     """Set request.state.principal and request.state.tenant_id, or answer 401/403/429/503 here."""
     if request.method == "OPTIONS" or route_path(request) in PUBLIC_PATHS:
         return await call_next(request)
+    mark_admitted(request)  # before the key is checked: a write's deadline counts from here
     try:
         principal = await _authorize(request)
     except GatewayError as e:

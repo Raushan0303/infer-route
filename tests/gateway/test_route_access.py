@@ -1,4 +1,5 @@
-"""Every route, walked as no key, tenant A, tenant B and the admin token (auth_mode "keys").
+"""Every route, walked as no key, tenant A, tenant B, the admin token, the read-only admin token and a
+provisioning token (auth_mode "keys").
 
 The routes come from the app itself (app.routes), so a route added without a
 rule in RULES fails test_every_route_has_an_access_rule, and its author has to
@@ -7,12 +8,14 @@ and the status and code that refuse the others. Then the wall between tenants:
 tenant B reads everything it may, tenant A calls every route a tenant may, and
 B reads again. B's answers must not change: nothing A does may show through.
 """
+from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
 
 import pytest
 import pytest_asyncio
 
 from app.auth.authenticator import Authenticator, FailedAuthThrottle
+from app.auth.keys import PROVISIONING_SCOPES
 from app.core.config import settings
 from app.evals.feedback import FeedbackStore
 from app.experiments.ab_router import ABRouter
@@ -22,7 +25,7 @@ from app.rag.rag_service import RAGService
 from app.rag.retriever import HybridRetriever
 from app.rag.store import VectorStore
 from app.routing.config_registry import RoutingConfig
-from tests.gateway.app_harness import ADMIN_TOKEN
+from tests.gateway.app_harness import ADMIN_TOKEN, READONLY_ADMIN_TOKEN
 
 try:  # FastAPI 0.120+ keeps an included router as one entry of app.routes
     from fastapi.routing import iter_route_contexts
@@ -36,11 +39,13 @@ KEYED = "keyed"        # a tenant's key (its own data) or the admin token (any t
 ADMIN = "admin"        # the admin token only (403 admin_required for a tenant)
 SCRAPER = "scraper"    # the metrics or admin token (401 for a tenant's key)
 
-CALLERS = ("no key", "tenant A", "tenant B", "admin")
+CALLERS = ("no key", "tenant A", "tenant B", "admin", "readonly admin", "provisioner")
+OPERATORS = ("readonly admin", "provisioner")  # tokens that are neither a tenant nor the admin
 # Served at the root, and behind a proxy prefix (uvicorn --root-path /api): the
 # rules hold for the path the router matches, whatever prefix the request carries.
 ROOT_PATHS = ("", "/api")
 TENANT_A, TENANT_B = "acme", "globex"
+PROVISIONED_PREFIX = "initech"  # the walk's provisioning token acts on tenants named initech*
 # What tenant A puts in, so a leak of it is easy to see in B's answers.
 A_SECRET = "acme-private-refund-policy"
 
@@ -61,9 +66,29 @@ class Rule:
     reads: bool = False
     # Takes ?tenant=: a tenant naming another is refused (403 other_tenant).
     names_tenant: bool = False
+    # The read-only admin and the provisioning token: True = let in, else the
+    # (status, code) that refuses them (None: the default, operator_refusal()).
+    readonly: bool | tuple | None = None
+    provisioner: bool | tuple | None = None
 
     def call_for(self, caller: str) -> Call:
-        return self.admin_call if caller == "admin" and self.admin_call else self.call
+        reads_as_admin = caller in ("admin", "readonly admin")
+        return self.admin_call if reads_as_admin and self.admin_call else self.call
+
+    def operator_outcome(self, caller: str) -> bool | tuple:
+        if self.who == ANYONE:
+            return True
+        outcome = self.readonly if caller == "readonly admin" else self.provisioner
+        return operator_refusal(self) if outcome is None else outcome
+
+
+def operator_refusal(rule: "Rule") -> tuple[int, str]:
+    """How a route refuses an operator token it does not serve."""
+    if rule.who == SCRAPER:
+        return 401, "invalid_api_key"  # the scrape takes the metrics or the admin token only
+    if rule.call.path in ("/openapi.json", "/docs", "/docs/oauth2-redirect", "/redoc"):
+        return 403, "admin_required"  # the docs guard, before the operator fence
+    return 403, "insufficient_scope"
 
 
 def _chat(content: str) -> dict:
@@ -80,10 +105,11 @@ RULES: dict[tuple[str, str], Rule] = {
     ("GET", "/v1/health"): Rule(ANYONE, Call("/v1/health"), reads=True),
     ("POST", "/v1/chat/completions"): Rule(TENANTS, Call("/v1/chat/completions", _chat(A_SECRET))),
     ("POST", "/v1/feedback"): Rule(TENANTS, Call("/v1/feedback", {"trace_id": A_SECRET, "thumbs": "down"})),
-    ("GET", "/v1/feedback/stats"): Rule(KEYED, Call("/v1/feedback/stats"), reads=True, names_tenant=True),
+    ("GET", "/v1/feedback/stats"): Rule(KEYED, Call("/v1/feedback/stats"), reads=True, names_tenant=True,
+                                        readonly=True),
     ("POST", "/v1/experiments/promote"): Rule(ADMIN, Call("/v1/experiments/promote", {"min_samples": 0})),
-    ("GET", "/v1/experiments/swaps"): Rule(ADMIN, Call("/v1/experiments/swaps")),
-    ("GET", "/v1/experiments/stats"): Rule(ADMIN, Call("/v1/experiments/stats")),
+    ("GET", "/v1/experiments/swaps"): Rule(ADMIN, Call("/v1/experiments/swaps"), readonly=True),
+    ("GET", "/v1/experiments/stats"): Rule(ADMIN, Call("/v1/experiments/stats"), readonly=True),
     ("POST", "/v1/embeddings"): Rule(TENANTS, Call("/v1/embeddings", {"input": A_SECRET})),
     ("POST", "/v1/rag/query"): Rule(TENANTS, Call("/v1/rag/query", {"namespace": "faq", "query": "refund policy"}),
                                     reads=True),
@@ -97,24 +123,39 @@ RULES: dict[tuple[str, str], Rule] = {
         "/v1/mcp/tools/search/register", {"replica_id": "r2", "endpoint": "http://127.0.0.1:9/"})),
     ("GET", "/v1/mcp/tools"): Rule(KEYED, Call("/v1/mcp/tools"), reads=True),
     ("GET", "/v1/routing/configs"): Rule(KEYED, Call("/v1/routing/configs"),
-                                         Call("/v1/routing/configs?tenant=acme"), reads=True, names_tenant=True),
+                                         Call("/v1/routing/configs?tenant=acme"), reads=True, names_tenant=True,
+                                         readonly=True),
     ("POST", "/v1/routing/configs"): Rule(ADMIN, Call("/v1/routing/configs",
                                                       {"tenant": TENANT_A, "config_id": "cfg", "targets": []})),
     ("GET", "/v1/routing/configs/{config_id}"): Rule(KEYED, Call("/v1/routing/configs/cfg"),
                                                      Call("/v1/routing/configs/cfg?tenant=acme"), reads=True,
-                                                     names_tenant=True),
+                                                     names_tenant=True, readonly=True),
     ("DELETE", "/v1/routing/configs/{config_id}"): Rule(ADMIN, Call("/v1/routing/configs/cfg?tenant=acme")),
     ("GET", "/v1/models"): Rule(KEYED, Call("/v1/models"), reads=True),
     ("GET", "/v1/models/{model:path}"): Rule(KEYED, Call("/v1/models/claude-sonnet-5-5"), reads=True),
     ("GET", "/v1/usage"): Rule(KEYED, Call("/v1/usage"), Call("/v1/usage?tenant=acme"), reads=True,
-                               names_tenant=True),
-    ("POST", "/v1/admin/keys"): Rule(ADMIN, Call("/v1/admin/keys", {"tenant": "initech", "name": "walk"})),
-    ("GET", "/v1/admin/keys"): Rule(ADMIN, Call("/v1/admin/keys")),
-    ("POST", "/v1/admin/keys/{key_id}/revoke"): Rule(ADMIN, Call("/v1/admin/keys/key_unknown/revoke")),
-    ("GET", "/v1/admin/tenants"): Rule(ADMIN, Call("/v1/admin/tenants")),
-    ("GET", "/v1/admin/tenants/{tenant}"): Rule(ADMIN, Call("/v1/admin/tenants/acme")),
+                               names_tenant=True, readonly=True),
+    ("POST", "/v1/admin/keys"): Rule(ADMIN, Call("/v1/admin/keys", {"tenant": "initech", "name": "walk"}),
+                                     provisioner=True),
+    ("GET", "/v1/admin/keys"): Rule(ADMIN, Call("/v1/admin/keys"), readonly=True, provisioner=True),
+    ("POST", "/v1/admin/keys/{key_id}/revoke"): Rule(ADMIN, Call("/v1/admin/keys/key_unknown/revoke"),
+                                                     provisioner=True),
+    ("POST", "/v1/admin/keys/{key_id}/rotate"): Rule(ADMIN, Call("/v1/admin/keys/key_unknown/rotate"),
+                                                     provisioner=True),
+    ("POST", "/v1/admin/tenants"): Rule(ADMIN, Call("/v1/admin/tenants", {"tenant": "initech-walk"}),
+                                        provisioner=True),
+    ("GET", "/v1/admin/tenants"): Rule(ADMIN, Call("/v1/admin/tenants"), readonly=True, provisioner=True),
+    ("GET", "/v1/admin/tenants/{tenant}"): Rule(ADMIN, Call("/v1/admin/tenants/acme"), readonly=True,
+                                                provisioner=(403, "other_tenant")),
     ("PUT", "/v1/admin/tenants/{tenant}"): Rule(ADMIN, Call("/v1/admin/tenants/initech",
                                                             {"limits": {"requests_per_minute": 60}})),
+    ("DELETE", "/v1/admin/tenants/{tenant}"): Rule(ADMIN, Call("/v1/admin/tenants/initech-gone")),
+    ("POST", "/v1/admin/provisioning-tokens"): Rule(ADMIN, Call("/v1/admin/provisioning-tokens", {
+        "name": "walk", "tenant_prefix": "walk-", "scopes": ["read"]})),
+    ("GET", "/v1/admin/provisioning-tokens"): Rule(ADMIN, Call("/v1/admin/provisioning-tokens"), readonly=True),
+    ("POST", "/v1/admin/provisioning-tokens/{token_id}/revoke"): Rule(ADMIN, Call(
+        "/v1/admin/provisioning-tokens/ptk_unknown/revoke")),
+    ("GET", "/v1/admin/audit"): Rule(ADMIN, Call("/v1/admin/audit"), readonly=True),
 }
 
 # (who, caller) -> the (status, error code) that refuses the caller; absent: let in.
@@ -170,6 +211,30 @@ class InMemoryConfigs:
     async def delete(self, tenant_id: str, config_id: str) -> bool:
         return self._configs.pop((tenant_id, config_id), None) is not None
 
+    async def forget_tenant(self, tenant_id: str) -> int:
+        return 0  # nothing cached: every read is from the dict
+
+
+class TenantRowsDatabase:
+    """Postgres as a tenant deletion sees it, with every table empty (the JSON key store deletes rows here)."""
+
+    async def get_pool(self):
+        return self
+
+    @asynccontextmanager
+    async def acquire(self):
+        yield self
+
+    @asynccontextmanager
+    async def transaction(self):
+        yield
+
+    async def fetchval(self, sql, *args):
+        return True
+
+    async def execute(self, sql, *args):
+        return "DELETE 0"
+
 
 class FakeEmbedder:
     model = settings.rag_embedding_model
@@ -201,15 +266,18 @@ async def walk(harness, request):
     embedder = FakeEmbedder()
     harness.set_state(
         feedback_store=FeedbackStore(), ab_router=ABRouter(), config_registry=InMemoryConfigs(),
-        mcp_registry=MCPRegistry(), mcp_gateway=FakeMCPGateway(), rag_embedding=embedder,
+        mcp_registry=MCPRegistry(), mcp_gateway=FakeMCPGateway(), rag_embedding=embedder, db=TenantRowsDatabase(),
         # No RAG query cache: an upsert does not clear it, so A's own read after A's upsert
         # would be its cached read from before. The cache's wall: tests/gateway/test_tenant_walls.py.
         rag_service=RAGService(store, HybridRetriever(store, embedder)))
     # The walk sends ~30 unkeyed requests from one address: more failures than the throttle allows.
     harness.set_state(auth=Authenticator(mode="keys", registry=harness.keys, admin_token=ADMIN_TOKEN,
+                                         readonly_admin_token=READONLY_ADMIN_TOKEN,
                                          throttle=FailedAuthThrottle(limit=1_000_000)))
+    provisioner, _ = await harness.keys.issue_provisioning_token("walk", PROVISIONED_PREFIX, PROVISIONING_SCOPES)
     walk = Walk(harness, {"tenant A": await harness.issue(TENANT_A), "tenant B": await harness.issue(TENANT_B),
-                          "admin": ADMIN_TOKEN}, root_path=getattr(request, "param", ""))
+                          "admin": ADMIN_TOKEN, "readonly admin": READONLY_ADMIN_TOKEN, "provisioner": provisioner},
+                root_path=getattr(request, "param", ""))
     return walk
 
 
@@ -226,7 +294,11 @@ def _refusal(response) -> tuple[int, str | None]:
 async def test_each_caller_is_let_in_or_refused_as_the_routes_rule_says(walk, method, path, caller):
     rule = RULES[(method, path)]
     r = await walk.send(method, rule, caller)
-    refusal = REFUSALS.get((rule.who, caller))
+    if caller in OPERATORS:
+        outcome = rule.operator_outcome(caller)
+        refusal = None if outcome is True else outcome
+    else:
+        refusal = REFUSALS.get((rule.who, caller))
     if refusal is None:
         assert r.status_code not in (401, 403) and r.status_code < 500, (r.status_code, r.text[:300])
     else:

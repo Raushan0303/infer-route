@@ -1,7 +1,13 @@
 from typing import Literal
 
 from pydantic_settings import BaseSettings
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator
+
+# The shortest usage_log retention: this month's rows and all of last month's.
+# The budget ledger's rebuild and nightly reconcile sum this month's rows to
+# know a tenant's month-to-date spend, and a closed month is billed from its
+# own. The start of last month is at most 61 days back (from Aug 31 to Jul 1).
+MIN_USAGE_RETENTION_DAYS = 62
 
 
 class ProviderConfig(BaseModel):
@@ -49,6 +55,27 @@ class Settings(BaseSettings):
     # routing-config writes. Empty = those surfaces refuse every request.
     # At least 32 characters: a shorter one is refused at startup.
     admin_token: str = ""
+    # The read-only admin: reads every admin surface and every tenant's usage,
+    # feedback and routing configs, and changes nothing (app/auth/authenticator.py).
+    # Empty = no read-only admin. At least 32 characters, and not the admin token.
+    admin_readonly_token: str = ""
+    # After a key rotation (POST /v1/admin/keys/{key_id}/rotate) the old key
+    # keeps working this long, so its client can move to the new one.
+    key_rotation_grace_s: float = Field(default=24 * 3600, ge=0)
+    # usage_log is the billing record: a row older than this many days is
+    # purged (app/gateway/usage_retention.py), a deleted tenant's rows too.
+    # 0 = keep every row; otherwise at least MIN_USAGE_RETENTION_DAYS.
+    usage_retention_days: int = Field(default=400, ge=0)
+
+    @field_validator("usage_retention_days")
+    @classmethod
+    def _keeps_the_months_spend_is_counted_from(cls, days: int) -> int:
+        # A shorter window purges rows a monthly cap's spend is rebuilt from,
+        # so after a Redis loss the tenant could spend past its cap.
+        if 0 < days < MIN_USAGE_RETENTION_DAYS:
+            raise ValueError(f"usage_retention_days is 0 (keep every row) or at least {MIN_USAGE_RETENTION_DAYS}: "
+                             "this month's and last month's usage rows are what spend is counted and billed from")
+        return days
     # The bearer a Prometheus scrape of GET /metrics sends in keys mode (the
     # admin token works too): the metrics carry every tenant's spend. Empty =
     # only the admin token. Open mode serves /metrics to its local callers.
@@ -72,6 +99,12 @@ class Settings(BaseSettings):
     # How long one instance reuses a key lookup. A key revoked through another
     # instance keeps working here for up to this long.
     key_cache_ttl_s: float = 30.0
+    # The most time a write that a tenant's key let in may take, counted from
+    # the moment the key was checked: reading its body, its embedding call and
+    # its store write together (app/gateway/write_deadline.py). Past it the
+    # write is abandoned, nothing of it is committed, and the caller gets a
+    # 408 or 504 to retry. A tenant deletion's repeat_after_s is built on it.
+    tenant_write_deadline_s: float = Field(default=90.0, gt=0)
     # Browser origins allowed to call the gateway, comma-separated. "*" is
     # honoured only without credentials (a browser rejects the pair anyway).
     cors_allow_origins: str = ""
