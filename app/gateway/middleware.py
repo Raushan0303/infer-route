@@ -5,6 +5,7 @@ from collections.abc import Callable
 from fastapi import Request
 from starlette.datastructures import Headers, MutableHeaders
 from starlette.responses import JSONResponse
+from starlette.routing import get_route_path
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
 from app.auth.authenticator import Authenticator, Principal, bearer_token, is_loopback_host
 from app.core.config import settings
@@ -130,7 +131,7 @@ class BodySizeLimitMiddleware:
         if scope["type"] != "http":
             await self.app(scope, receive, send)
             return
-        limit = self._limit_for(scope["path"])
+        limit = self._limit_for(get_route_path(scope))
         declared = Headers(scope=scope).get("content-length", "")
         if declared.isdigit() and int(declared) > limit:
             await _too_large(limit)(scope, receive, send)
@@ -294,24 +295,51 @@ def _refuse_untrusted_open_mode_caller(request: Request) -> None:
             error_type="permission_error", code="open_mode_loopback_only")
 
 
+def route_path(request: Request) -> str:
+    """The path the router matches: the request's path without the prefix of uvicorn --root-path.
+
+    Behind --root-path /api, uvicorn hands the app "/api/metrics" (request.url.path)
+    with root_path "/api", and the router strips the prefix to serve /metrics.
+    Every access check compares this path, so the route served and the rule
+    applied are always the same one.
+    """
+    return get_route_path(request.scope)
+
+
 async def _authorize(request: Request) -> Principal | None:
     """The caller of a keyed route, or None for the metrics scrape. Raises GatewayError (401/403/429/503)."""
     authenticator = get_authenticator(request.app)
     authorization = request.headers.get("authorization")
     address = client_address(request)
-    if request.url.path == METRICS_PATH:
+    if route_path(request) == METRICS_PATH:
         if not (authenticator.mode == "open" and open_mode_refusal(request) is None):
             authenticator.authorize_scrape(authorization, address=address)
         return None
     if authenticator.mode == "open" and not authenticator.is_admin_token(bearer_token(authorization)):
         _refuse_untrusted_open_mode_caller(request)
-    return await authenticator.authenticate(authorization, on_loopback=_arrived_on_loopback(request),
-                                            address=address)
+    principal = await authenticator.authenticate(authorization, on_loopback=_arrived_on_loopback(request),
+                                                 address=address)
+    if authenticator.mode == "keys" and not principal.is_admin and route_path(request) in _api_doc_paths(request.app):
+        raise GatewayError(403, "The API schema and docs need the admin token", error_type="permission_error",
+                           code="admin_required")
+    return principal
+
+
+def _api_doc_paths(app) -> set[str]:
+    """FastAPI's schema and its viewers (/openapi.json, /docs, /redoc): a map of every route, the admin ones too.
+
+    In keys mode they are the operator's; in open mode every caller is the
+    developer on this machine, so they stay open.
+    """
+    paths = {app.openapi_url, app.docs_url, app.redoc_url}
+    if app.docs_url:
+        paths.add(app.swagger_ui_oauth2_redirect_url)
+    return paths - {None}
 
 
 async def auth_middleware(request: Request, call_next):
     """Set request.state.principal and request.state.tenant_id, or answer 401/403/429/503 here."""
-    if request.method == "OPTIONS" or request.url.path in PUBLIC_PATHS:
+    if request.method == "OPTIONS" or route_path(request) in PUBLIC_PATHS:
         return await call_next(request)
     try:
         principal = await _authorize(request)

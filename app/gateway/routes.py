@@ -986,7 +986,9 @@ async def chat_completions(request: Request):
 
 @router.post("/v1/feedback")
 async def submit_feedback(request: Request):
-    body = await request.json()
+    """Feedback on a trace, kept with the caller's tenant: it counts in that tenant's stats only."""
+    principal = require_tenant(request)
+    body = await _json_body(request)
 
     trace_id = body.get("trace_id")
     thumbs = body.get("thumbs")
@@ -999,16 +1001,25 @@ async def submit_feedback(request: Request):
     if feedback_store is None:
         raise HTTPException(status_code=503, detail="Feedback storage not available")
 
-    await feedback_store.record(trace_id=trace_id, thumbs=thumbs, comment=comment)
+    await feedback_store.record(trace_id=trace_id, thumbs=thumbs, comment=comment, tenant_id=principal.tenant_id)
     return {"status": "recorded", "trace_id": trace_id, "thumbs": thumbs}
+
+
+def _feedback_reader_tenant_id(request: Request) -> str | None:
+    """The caller's own tenant. The admin token reads every tenant's (None), or the one it names (?tenant=)."""
+    principal, params = current_principal(request), request.query_params
+    if principal.is_admin and not (params.get("tenant") or params.get("tenant_id")):
+        return None
+    return readable_tenant_id(principal, params.get("tenant"), params.get("tenant_id"))
 
 
 @router.get("/v1/feedback/stats")
 async def feedback_stats(request: Request):
+    tenant_id = _feedback_reader_tenant_id(request)
     feedback_store = getattr(request.app.state, "feedback_store", None)
     if feedback_store is None:
         return {"total": 0}
-    return await feedback_store.get_stats()
+    return await feedback_store.get_stats(tenant_id=tenant_id)
 
 
 @router.post("/v1/experiments/promote", dependencies=[Depends(require_admin)])
@@ -1035,7 +1046,9 @@ async def promote_challenger(request: Request):
     return swap
 
 
-@router.get("/v1/experiments/swaps")
+# The A/B experiment pools every tenant's calls (its stats and swaps name no
+# tenant), so a tenant has no share of it to read: admin only.
+@router.get("/v1/experiments/swaps", dependencies=[Depends(require_admin)])
 async def experiment_swaps(request: Request):
     ab_router = getattr(request.app.state, "ab_router", None)
     if ab_router is None:
@@ -1043,7 +1056,7 @@ async def experiment_swaps(request: Request):
     return {"swaps": await ab_router.list_swaps(redis=getattr(request.app.state, "redis", None))}
 
 
-@router.get("/v1/experiments/stats")
+@router.get("/v1/experiments/stats", dependencies=[Depends(require_admin)])
 async def experiment_stats(request: Request):
     ab_router = getattr(request.app.state, "ab_router", None)
     if ab_router is None:

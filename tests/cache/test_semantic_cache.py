@@ -101,26 +101,6 @@ async def test_semantic_cache_miss_below_threshold():
 
 
 @pytest.mark.asyncio
-async def test_semantic_cache_tenant_isolation():
-    """Tenant B should not see tenant A's cached entries."""
-    mock_redis = AsyncMock()
-    mock_embedding = AsyncMock()
-
-    mock_embedding.embed.return_value = [1.0, 0.0, 0.0]
-
-    # Tenant B's index is empty
-    mock_redis.smembers.return_value = set()
-
-    cache = SemanticCache(mock_redis, mock_embedding)
-    req = InferRouteRequest(
-        messages=[InferRouteMessage(role="user", content="hello world")],
-        model="gpt-4o-mini",
-    )
-    result = await cache.get("tenant_b", req)
-    assert result is None  # tenant B gets no hits from tenant A's cache
-
-
-@pytest.mark.asyncio
 async def test_semantic_cache_redis_error_returns_none():
     mock_redis = AsyncMock()
     mock_embedding = AsyncMock()

@@ -41,6 +41,17 @@ async def test_a_body_within_its_limit_is_served(harness, small_limits):
 
 
 @pytest.mark.asyncio
+async def test_behind_a_root_path_each_endpoint_keeps_its_own_limit(harness, small_limits):
+    # uvicorn --root-path /api hands the app "/api/v1/chat/completions": the limit is the chat one, not the default.
+    harness.sonnet(reply())
+    harness.keys_mode()
+    key = await harness.issue("acme")
+    body = {"model": "claude-sonnet-5-5", "max_tokens": 10, "messages": [{"role": "user", "content": "a" * 3000}]}
+    r = await harness.request("POST", "/v1/chat/completions", key=key, json=body, root_path="/api")
+    assert r.status_code == 200, r.text[:300]
+
+
+@pytest.mark.asyncio
 async def test_a_body_sent_without_a_length_is_counted_as_it_arrives(harness, small_limits):
     adapter = harness.sonnet(reply())
     harness.keys_mode()

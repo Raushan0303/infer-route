@@ -6,6 +6,7 @@ from app.gateway.routes import _USAGE_INSERT
 
 NEW_USAGE_COLUMNS = ("request_id", "key_id", "requested_model", "cache_read_tokens", "cache_write_tokens",
                      "finish_reason", "metadata", "cost_usd_exact", "sanitized", "row_id", "cost_status")
+NEW_FEEDBACK_COLUMNS = ("tenant_id",)
 
 
 def test_instances_starting_together_migrate_one_at_a_time():
@@ -20,6 +21,11 @@ def test_new_usage_columns_are_added_in_place():
     for line in SCHEMA_SQL.splitlines():
         if "ADD COLUMN" in line and "NOT NULL" in line:
             assert "DEFAULT" in line, line
+
+
+def test_new_feedback_columns_are_added_in_place():
+    for column in NEW_FEEDBACK_COLUMNS:
+        assert re.search(rf"ALTER TABLE feedback ADD COLUMN IF NOT EXISTS {column} ", SCHEMA_SQL), column
 
 
 def test_every_inserted_column_exists_and_every_value_has_a_placeholder():
@@ -53,7 +59,7 @@ def test_a_start_with_nothing_to_add_asks_for_no_lock_on_a_table():
     # they add, so each runs only once the catalog says it is missing.
     statements = [line for script in (SCHEMA_SQL, RAG_SCHEMA_SQL) for line in script.splitlines()
                   if ("ADD COLUMN" in line or "INDEX IF NOT EXISTS" in line) and not line.startswith("--")]
-    assert len(statements) == len(NEW_USAGE_COLUMNS) + 8
+    assert len(statements) == len(NEW_USAGE_COLUMNS) + len(NEW_FEEDBACK_COLUMNS) + 8
     for line in statements:
         assert line.startswith("DO $$ BEGIN IF ") and line.endswith(" END IF; END $$;"), line
         assert ("NOT EXISTS (SELECT FROM pg_attribute" in line) != ("to_regclass(" in line), line

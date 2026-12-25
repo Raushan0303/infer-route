@@ -1,21 +1,32 @@
 version: "3.8"
 
+# For development on one machine only: every port is published on 127.0.0.1,
+# never on the network, and every password comes from the environment (or a
+# .env file next to this one) with no default, so `docker compose up` stops
+# and names the one that is unset. Redis and Postgres hold every tenant's
+# cached replies, documents, usage and budget counters. README "Quick Start"
+# says how to set the passwords and point the gateway at them.
+
 services:
   redis:
     image: redis/redis-stack:latest
     ports:
-      - "6379:6379"
-      - "8001:8001"
+      - "127.0.0.1:6379:6379"
+      - "127.0.0.1:8001:8001"
+    environment:
+      # redis-stack passes REDIS_ARGS on to redis-server.
+      - REDIS_ARGS=--requirepass ${REDIS_PASSWORD:?set REDIS_PASSWORD (README, Quick Start)}
     volumes:
       - redis_data:/data
 
   postgres:
     image: pgvector/pgvector:pg15
     ports:
-      - "5432:5432"
+      - "127.0.0.1:5432:5432"
     environment:
       - POSTGRES_USER=postgres
-      - POSTGRES_PASSWORD=postgres
+      # Read when the volume is first created: an existing postgres_data keeps its old password.
+      - POSTGRES_PASSWORD=${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD (README, Quick Start)}
       - POSTGRES_DB=inferroute
     volumes:
       - postgres_data:/var/lib/postgresql/data
@@ -23,7 +34,7 @@ services:
   prometheus:
     image: prom/prometheus:latest
     ports:
-      - "9090:9090"
+      - "127.0.0.1:9090:9090"
     volumes:
       - ./prometheus.yml:/etc/prometheus/prometheus.yml
       # The /metrics bearer token: see prometheus.yml.
@@ -32,7 +43,10 @@ services:
   grafana:
     image: grafana/grafana:latest
     ports:
-      - "3000:3000"
+      - "127.0.0.1:3000:3000"
+    environment:
+      # Grafana's login: admin, and this password.
+      - GF_SECURITY_ADMIN_PASSWORD=${GRAFANA_ADMIN_PASSWORD:?set GRAFANA_ADMIN_PASSWORD (README, Quick Start)}
     depends_on:
       - prometheus
 

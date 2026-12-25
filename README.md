@@ -56,6 +56,20 @@ export INFERROUTE_TENANT_ID_SECRET="$(python -c 'import secrets; print(secrets.t
 export INFERROUTE_ADMIN_TOKEN="$(python -c 'import secrets; print(secrets.token_urlsafe(48))')"
 ```
 
+### Passwords for the development stores
+
+`docker-compose.yml` is for one machine: it publishes Redis, Postgres, Prometheus and Grafana on 127.0.0.1 only, and takes their passwords from the environment, with no default. `docker compose up` (and `make infra`) stops, naming the variable, until each is set. Put them in `.env` (compose reads it too) or the environment, and point the gateway at the stores with the same passwords:
+
+```bash
+export REDIS_PASSWORD="$(python -c 'import secrets; print(secrets.token_urlsafe(24))')"
+export POSTGRES_PASSWORD="$(python -c 'import secrets; print(secrets.token_urlsafe(24))')"
+export GRAFANA_ADMIN_PASSWORD="$(python -c 'import secrets; print(secrets.token_urlsafe(24))')"
+export INFERROUTE_REDIS_URL="redis://:${REDIS_PASSWORD}@localhost:6379/0"
+export INFERROUTE_POSTGRES_DSN="postgresql://postgres:${POSTGRES_PASSWORD}@localhost:5432/inferroute"
+```
+
+Postgres and Grafana read their password when their data is first created: a `postgres_data` volume made by an earlier compose file keeps the password `postgres` until you change it (`ALTER USER postgres PASSWORD '...'`) or drop the volume (`make clean`, which deletes its data). This file is not a production deployment.
+
 ### One-command setup (using Makefile)
 
 ```bash
@@ -566,7 +580,7 @@ A replica that refuses a connection is marked down for a cooldown and the reques
 
 ## API Reference
 
-Base URL: `http://localhost:8070`. Every path except `/v1/health` needs `Authorization: Bearer <key>` (see [Auth and keys](#auth-and-keys)); `/metrics` takes the metrics token or the admin token. Request bodies are capped per endpoint (chat 32 MiB, embeddings and RAG 8 MiB, everything else 1 MiB): a larger one is a 413 `request_too_large` before it is read.
+Base URL: `http://localhost:8070`. Every path except `/v1/health` needs `Authorization: Bearer <key>` (see [Auth and keys](#auth-and-keys)); `/metrics` takes the metrics token or the admin token. In keys mode the API schema and its viewers (`/openapi.json`, `/docs`, `/redoc`) need the admin token, since they list the admin routes; in open mode they stay open to local callers. Request bodies are capped per endpoint (chat 32 MiB, embeddings and RAG 8 MiB, everything else 1 MiB): a larger one is a 413 `request_too_large` before it is read.
 
 ### Core endpoints
 
@@ -624,11 +638,11 @@ A request uses a config by naming it in the `X-Config-Id` header.
 
 | Method | Path | Description |
 |---|---|---|
-| `GET` | `/v1/experiments/stats` | A/B experiment stats + drift detection |
-| `GET` | `/v1/experiments/swaps` | Every provider swap, with the stats behind it |
+| `GET` | `/v1/experiments/stats` | A/B experiment stats + drift detection (admin token: the experiment pools every tenant's calls) |
+| `GET` | `/v1/experiments/swaps` | Every provider swap, with the stats behind it (admin token) |
 | `POST` | `/v1/experiments/promote` | Promote the challenger (admin token) |
-| `POST` | `/v1/feedback` | Submit thumbs up/down feedback |
-| `GET` | `/v1/feedback/stats` | Feedback aggregate stats |
+| `POST` | `/v1/feedback` | Submit thumbs up/down feedback, kept with the caller's tenant (a tenant key) |
+| `GET` | `/v1/feedback/stats` | Feedback aggregate stats: the caller's own tenant's; the admin token gets every tenant's, or one it names with `?tenant=` |
 
 ### POST /v1/chat/completions
 

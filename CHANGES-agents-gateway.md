@@ -355,6 +355,73 @@ Defaults:
 - Default taken 2026-12-25, owner to confirm: when the gateway cannot watch a pool's bytes, no close counts as unread, so the request is charged and not sent again.
 - Default taken 2026-12-25, owner to confirm: a RAG document id may be at most 128 characters, the width of the Postgres column.
 
+## Package 3 (PROVE-TENANT-WALLS): what changed and why
+
+The tenant boundary was right in the code, but no test could fail if it broke: five mutants that share a store across tenants (the exact cache, the semantic cache, the coalescer, the RAG query cache, and the `/v1/usage` SQL) all passed the 161 tests around them. Each item below was reproduced first (the mutants against the old tests, a failing test for the rest). Each fix, and each mutant, was then checked with the bite check: taken out, its tests failed, put back byte for byte.
+
+**Tests that can fail when a tenant wall breaks (Q-01)**
+
+- `tests/gateway/test_tenant_walls.py` writes as tenant A and reads as tenant B on stores that keep what they are given: fakeredis always, and the real Redis named by `INFERROUTE_TEST_REDIS_URL` as well (skipped without it). Each wall has a control, the same read as tenant A, which is served, so B's miss means the wall held rather than an empty store. It covers the exact cache, the semantic cache, the coalescer (two tenants in flight at once get two upstream calls; one tenant twice gets one), and the RAG query cache.
+- `/v1/usage` is read through the app on a real Postgres holding two tenants' rows: each tenant's totals are its own, the admin token names either, and a tenant naming the other gets a 403 `other_tenant`.
+- Deleted, because they could not fail: `tests/cache/test_semantic_cache.py::test_semantic_cache_tenant_isolation` and `tests/cache/test_pipeline.py::test_pipeline_tenant_isolation`. Both scripted their mock Redis to miss whatever the key, and the second sent its two requests one after the other, so the coalescer never ran.
+
+**Every route has an access rule, and a test walks them all**
+
+- `tests/gateway/test_route_access.py` reads the routes from the app itself (`app.routes`, through FastAPI's `iter_route_contexts` where the release has it). A route without a rule in its `RULES` fails `test_every_route_has_an_access_rule`, so whoever adds one has to say who may call it. Each route is then called as no key, tenant A, tenant B and the admin token in keys mode: who is let in, and the status and code that refuse the others. Then the wall: tenant B reads everything it may, tenant A calls every route a tenant may, and B reads again. B's answers must not change, and A's own reads must (the control).
+- The walk found the two gaps below. It runs without the RAG query cache: an upsert does not clear that cache, so a tenant's read after its own upsert is its cached read from before (left for later, below).
+
+**Feedback belongs to a tenant; experiments are the operator's (SEC-G14)**
+
+- `POST /v1/feedback` stored no tenant, and `GET /v1/feedback/stats` counted every tenant's feedback, so tenant B read tenant A's thumbs-down count, and could post against A's traces into the one pool. Each feedback row now keeps the caller's tenant (`feedback.tenant_id`, a new column added in place), and a tenant's stats count its own rows only. The admin token sees every tenant's, or one it names with `?tenant=`. A tenant naming another gets a 403 `other_tenant`. Posting feedback takes a tenant's key: the admin token gets a 403 `admin_not_a_tenant`.
+- While there: a feedback body that was not a JSON object (`[1]`, or not JSON at all) was a 500, which meshloop retries. It is now the caller's 400 `invalid_json`, through the helper the RAG and embeddings routes already use.
+- `GET /v1/experiments/stats` and `GET /v1/experiments/swaps` answered every tenant. The A/B experiment pools every tenant's calls, and neither answer names a tenant, so there is no tenant's share to show: both are admin-only now, like `promote`.
+
+**The API docs are the operator's in keys mode (SEC-G17)**
+
+- `/openapi.json`, `/docs`, `/docs/oauth2-redirect` and `/redoc` answered any tenant key, and the schema lists the admin, MCP register and promote routes. In keys mode they now need the admin token (403 `admin_required` for a tenant). In open mode every caller is the developer on this machine, so they stay open there. The check is in the auth middleware (`app/gateway/middleware.py`, `_api_doc_paths`), which reads the paths from the app, so moving the docs keeps them guarded.
+- Behind a proxy prefix (uvicorn `--root-path /api`) the guard never matched: uvicorn hands the app `/api/openapi.json`, the router strips the prefix and serves the schema, but the check compared the unstripped path, so a tenant key got the schema and Swagger. The `/metrics` scrape check had the same flaw before this package: behind the prefix any tenant key read every tenant's spend, and `/v1/health` asked for a key. The body-size limit did too (a chat body got the 1 MiB default, not its 32 MiB). Every path check in `app/gateway/middleware.py` now compares the path the router matches (`route_path()`, Starlette's `get_route_path`), so the rule applied is always the rule of the route served. The route walk runs every caller and every route both at the root and under `root_path="/api"`.
+
+**The development compose file stays on this machine (SEC-G4, OP-02)**
+
+- `docker-compose.yml` published Redis (with no password), its web UI, Postgres (`postgres`/`postgres`), Prometheus and Grafana (`admin`/`admin`) on every network interface. On a VPS, anyone who reached 6379 or 5432 could read every tenant's cached replies and documents, or set a budget back to zero. Every port is now published on 127.0.0.1 only. Redis runs with `--requirepass`, and the Redis, Postgres and Grafana passwords come from `REDIS_PASSWORD`, `POSTGRES_PASSWORD` and `GRAFANA_ADMIN_PASSWORD` with no default: `docker compose up` stops and names the unset one. `tests/test_compose_file.py` checks both rules. The README's Quick Start says how to set them and point the gateway at them. A production compose is package 12's.
+
+**What a caller will notice**
+
+- A tenant's `GET /v1/feedback/stats` counts its own feedback only (it counted every tenant's). Feedback stored before this release has no tenant, so only the admin token's count includes it.
+- `POST /v1/feedback` with the admin token is a 403 `admin_not_a_tenant`, and a body that is not a JSON object is a 400 `invalid_json` (was a 500).
+- `GET /v1/experiments/stats` and `/v1/experiments/swaps` need the admin token: a tenant key gets a 403 `admin_required`, and an open-mode gateway without an admin token answers 403 `admin_disabled`, as `promote` already did.
+- In keys mode, `/openapi.json`, `/docs`, `/docs/oauth2-redirect` and `/redoc` need the admin token (403 `admin_required` for a tenant, 401 without a key). A browser cannot send a bearer to `/docs`, so read the schema with `curl -H "Authorization: Bearer $INFERROUTE_ADMIN_TOKEN" .../openapi.json`, or use open mode locally.
+- `make infra` and `docker compose up` stop until the three passwords are set, and the stores answer on 127.0.0.1 only.
+- Behind uvicorn `--root-path`, `/metrics` needs the metrics or admin token (a tenant key read it), `/v1/health` answers without a key (it asked for one), and each endpoint has its own body limit (all had the 1 MiB default).
+
+**For deployers**
+
+- New schema: `feedback.tenant_id VARCHAR(128)`, added in place at startup (an instant `ADD COLUMN`, no default, no rewrite). No new index: the feedback table is small, and its stats already scan it.
+- New settings for the development compose file only (the lead copies them into `.env.example`): `REDIS_PASSWORD`, `POSTGRES_PASSWORD`, `GRAFANA_ADMIN_PASSWORD`. The gateway then needs `INFERROUTE_REDIS_URL=redis://:<REDIS_PASSWORD>@localhost:6379/0` and `INFERROUTE_POSTGRES_DSN=postgresql://postgres:<POSTGRES_PASSWORD>@localhost:5432/inferroute`. Postgres reads its password when its volume is first created, so a `postgres_data` volume from the earlier file keeps `postgres` until it is changed with `ALTER USER` or the volume is dropped.
+- No new gateway setting.
+
+**Tests changed on purpose**
+
+- Deleted: the two scripted tenant-isolation tests named above.
+- `tests/core/test_schema.py`: the count of guarded `ADD COLUMN` and `CREATE INDEX` statements includes the new feedback column, and a new test checks that it is added in place.
+- New: `tests/gateway/test_tenant_walls.py`, `tests/gateway/test_route_access.py`, `tests/test_compose_file.py`, and `tests/gateway/test_body_limit.py::test_behind_a_root_path_each_endpoint_keeps_its_own_limit`.
+- `tests/gateway/app_harness.py`: `Harness.request()` takes `root_path=`, and serves as uvicorn `--root-path` does (prefix on the path, and `scope["root_path"]`). The default is unchanged.
+- `requirements.txt` lists `pyyaml`, which `tests/test_compose_file.py` imports; it was installed only as part of `uvicorn[standard]`.
+
+**Defaults taken**
+
+- Default taken 2026-12-25, owner to confirm: feedback and experiments are scoped to the caller's tenant, and only the admin token sees every tenant's. The experiments hold no per-tenant record, so the tenant's scope is empty and both read endpoints are admin-only.
+- Default taken 2026-12-25, owner to confirm: feedback is kept under the caller's tenant, but its `trace_id` is not checked against the caller's own usage rows. A tenant can still post against another tenant's trace id, but that feedback counts in its own stats, not the other tenant's. Checking would cost a Postgres lookup per post, and a choice of what to do while Postgres is down.
+- Default taken 2026-12-25, owner to confirm: in keys mode, `/docs`, `/redoc` and `/openapi.json` need the admin token; in open (development) mode they stay open.
+- Default taken 2026-12-25, owner to confirm: the development compose file publishes every port on 127.0.0.1 and takes its passwords from the environment with no default, so it fails fast when one is unset; Grafana's admin password is one of them. The gateway's own defaults (`INFERROUTE_REDIS_URL`, `INFERROUTE_POSTGRES_DSN`) are unchanged; refusing the well-known DSN password in keys mode, as SEC-G4 suggests, is left to package 12.
+- Default taken 2026-12-25, owner to confirm: feedback rows written before `feedback.tenant_id` existed keep a NULL tenant and count only in the admin token's every-tenant view. There is no backfill, since no owner can be inferred for them.
+
+**Found and left for later**
+
+- `/v1/rag/upsert` does not clear the tenant's cached `/v1/rag/query` results, so for `INFERROUTE_RAG_CACHE_TTL` (30 minutes) a query can miss the documents just upserted. Its own tenant only: the cache key names the tenant.
+- `POST /v1/routing/configs` with Postgres down is a 500 `Failed to save config`; a store outage should be a 503. Admin-only, so no meshloop run sees it.
+- `trace_id` and `comment` in feedback have no length limit, and a `trace_id` over 64 characters is kept in memory only (Postgres refuses the row). Strict bodies for every JSON endpoint are SEC-G15, package 18.
+
 ## What an existing caller will notice (changed on purpose)
 
 1. A call without an `ir_` key gets a 401. For local use, `INFERROUTE_AUTH_MODE=open`.

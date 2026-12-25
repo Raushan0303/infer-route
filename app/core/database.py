@@ -79,6 +79,11 @@ CREATE TABLE IF NOT EXISTS feedback (
     created_at TIMESTAMPTZ DEFAULT NOW()
 );
 
+-- The tenant that gave the feedback: a tenant's stats count only its own
+-- rows (GET /v1/feedback/stats). NULL on rows written before it, which only
+-- the admin token's every-tenant count includes.
+ALTER TABLE feedback ADD COLUMN IF NOT EXISTS tenant_id VARCHAR(128);
+
 -- Usage tracking table. `model` is the model that served the call. A 64-bit
 -- id: a 32-bit one runs out at 2,147,483,647 rows, and every row after that
 -- is refused. A table made before keeps its id until it is converted by hand
