@@ -55,3 +55,38 @@ async def test_1000_unthrottled_checks_through_the_gateway_s_client_let_exactly_
         await delete_money_keys(probe)
         await probe.aclose()
 
+
+
+@pytest.mark.asyncio
+async def test_1000_budget_and_quota_holds_at_once_through_the_ledger_client_keep_both_caps(monkeypatch):
+    # The money users' own client (app/main.py, _limits_redis_client): 1,000
+    # holds at once, ten times its pool, each $0.01 against a $1 cap and 10
+    # tokens against a 1,000-token day. Exactly 100 of each fit, and none is
+    # refused for want of a connection (a 503) or let in unheld.
+    from app.budget.ledger import BudgetExceeded, BudgetLedger, budget_scopes
+    from app.ratelimit.quota import QuotaEnforcer
+
+    probe = await real_redis()
+    monkeypatch.setattr(settings, "ledger_redis_url", os.environ[REDIS_URL_VARIABLE])
+    await delete_money_keys(probe)
+    client = main._limits_redis_client()
+    try:
+        ledger, quota = BudgetLedger(client), QuotaEnforcer(client)
+        scopes = budget_scopes("t_pool_money", None, tenant_monthly_usd=1.0, tenant_daily_usd=None)
+
+        async def hold() -> str:
+            try:
+                await ledger.reserve(scopes, 0.01)
+                return "held"
+            except BudgetExceeded:
+                return "402"
+
+        budget = await asyncio.gather(*(hold() for _ in range(1000)), return_exceptions=True)
+        assert (budget.count("held"), budget.count("402")) == (100, 900)
+        quotas = await asyncio.gather(*(quota.reserve("t_pool_money", 10, daily_limit=1000, monthly_limit=10**9)
+                                        for _ in range(1000)))
+        assert sum(hold is not None for _, hold in quotas) == sum(result.allowed for result, _ in quotas) == 100
+    finally:
+        await client.aclose()
+        await delete_money_keys(probe)
+        await probe.aclose()

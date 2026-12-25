@@ -4,7 +4,9 @@ from dataclasses import dataclass
 from datetime import datetime, timezone
 from app.core.config import settings
 from app.core.constants import QUOTA_DAILY_KEY_PREFIX, QUOTA_MONTHLY_KEY_PREFIX
-from app.observability.metrics import limit_checks_failed_open_total
+from app.core.redis_store import retry_after_s
+from app.observability.metrics import limit_checks_failed_open_total, limit_checks_without_store_total
+from app.ratelimit.outage import LimitsUnavailable, LocalQuotaCounters, OutageMode
 
 logger = logging.getLogger("inferroute")
 
@@ -131,12 +133,17 @@ class QuotaHold:
     # The keys that count this hold as in flight, fixed when it was taken, so
     # that a hold settled after midnight gives back the day it was taken in.
     held_keys: tuple[str, ...] = ()
+    # Taken in this process's own counters while Redis could not be asked.
+    local: bool = False
 
     async def settle(self, used_tokens: int) -> None:
         """Replace the held tokens with the ones used. Never raises: the reply is already paid for."""
         if self._done:
             return
         self._done = True
+        if self.local and self.period is not None:
+            self.enforcer.settle_locally(self.scope, self.period, self.tokens, used_tokens)
+            return
         await self.enforcer.adjust(self.scope, used_tokens - self.tokens, period=self.period)
         if self.held_keys:
             await self.enforcer.unhold(self.held_keys, self.tokens)
@@ -169,6 +176,7 @@ class QuotaEnforcer:
         self._monthly_limit = settings.quota_monthly_token_limit
         self._reserve = redis.register_script(RESERVE_SCRIPT)
         self._unhold = redis.register_script(UNHOLD_SCRIPT)
+        self._local = LocalQuotaCounters()  # while Redis cannot be asked (app/ratelimit/outage.py)
 
     def _daily_key(self, tenant_id: str) -> str:
         today = datetime.now(timezone.utc).strftime("%Y%m%d")
@@ -231,13 +239,16 @@ class QuotaEnforcer:
         )
 
     async def reserve(self, tenant_id: str, tokens: int, *, daily_limit: int | None = None,
-                      monthly_limit: int | None = None) -> tuple[QuotaResult, QuotaHold | None]:
+                      monthly_limit: int | None = None,
+                      on_outage: OutageMode | None = None) -> tuple[QuotaResult, QuotaHold | None]:
         """Let a call in and hold its upper bound of `tokens`, in one step. Run BEFORE the provider is called.
 
         Returns the result and, when allowed, the hold to settle once the
         call's usage is known. check() then consume() left a gap between the
-        two in which any number of concurrent calls saw the same room. Fails
-        open (allowed, nothing held) when Redis does, like check().
+        two in which any number of concurrent calls saw the same room. While
+        Redis cannot be asked, `on_outage` (None: the gateway-wide setting)
+        decides: "local" holds in this process's counters, "closed" raises
+        LimitsUnavailable.
         """
         daily_limit = self._daily_limit if daily_limit is None else daily_limit
         monthly_limit = self._monthly_limit if monthly_limit is None else monthly_limit
@@ -245,13 +256,15 @@ class QuotaEnforcer:
         period = self._period(tenant_id)
         held_keys = (_held_key(period.daily_key), _held_key(period.monthly_key))
         try:
+            await self._sync_local(tenant_id)
             allowed, daily_used, monthly_used, daily_held, monthly_held = await self._reserve(
                 keys=[period.daily_key, period.monthly_key, *held_keys],
                 args=[tokens, daily_limit, monthly_limit, _DAILY_TTL_S, _MONTHLY_TTL_S])
         except Exception as e:
-            limit_checks_failed_open_total.labels(limit="quota").inc()
-            logger.warning("Quota enforcer Redis error (fail-open): %s", e)
-            return QuotaResult(allowed=True, daily_remaining=0, monthly_remaining=0, reset_at=0), None
+            return self._without_store(tenant_id, period, tokens, (daily_limit, monthly_limit),
+                                       on_outage or settings.quota_on_store_outage, e)
+        self._local.observe(period.daily_key, int(daily_used))
+        self._local.observe(period.monthly_key, int(monthly_used))
         held = int(allowed) == 1
         before_daily = int(daily_used) - (tokens if held else 0)
         before_monthly = int(monthly_used) - (tokens if held else 0)
@@ -263,6 +276,46 @@ class QuotaEnforcer:
             tokens, used=(before_daily - int(daily_held), before_monthly - int(monthly_held)),
             limits=(daily_limit, monthly_limit))
         return refusal, None
+
+    def _without_store(self, tenant_id: str, period: QuotaPeriod, tokens: int, limits: tuple[int, int],
+                       mode: OutageMode, error: Exception) -> tuple[QuotaResult, QuotaHold | None]:
+        """Redis could not be asked: refuse, or hold in this process's counters, as the plan chose."""
+        if mode == "closed":
+            limit_checks_without_store_total.labels(limit="quota", outcome="refused").inc()
+            logger.warning("Quota enforcer Redis error, refusing (the plan's choice): %s", error)
+            raise LimitsUnavailable("token quota", retry_after_s(error)) from None
+        limit_checks_without_store_total.labels(limit="quota", outcome="counted_locally").inc()
+        logger.warning("Quota enforcer Redis error, counting in this process: %s", error)
+        fit = self._local.reserve((period.daily_key, period.monthly_key), tokens, limits)
+        daily_limit, monthly_limit = limits
+        result = self._result(daily_limit - fit.used[0], monthly_limit - fit.used[1])
+        if fit.allowed:
+            return result, QuotaHold(self, tenant_id, tokens, period=period, local=True)
+        return self._refusal(result, tokens, fit.used[1], daily_limit, monthly_limit), None
+
+    def settle_locally(self, scope: str, period: QuotaPeriod, held: int, used: int) -> None:
+        """A hold taken in this process's counters: count what it used there, and keep it for Redis."""
+        self._local.settle(scope, (period.daily_key, period.monthly_key), held, used)
+
+    async def _sync_local(self, scope: str) -> None:
+        """Add to Redis what the scope's calls held in this process used while it could not be asked.
+
+        Every counter it used is synced, the past day's (or month's) of an
+        outage across midnight included. Raises when Redis does, keeping the
+        use for the next try.
+        """
+        pending = self._local.take_unsynced(scope)
+        if not pending:
+            return
+        try:
+            pipe = self._redis.pipeline()
+            for key, used in pending.items():
+                pipe.incrby(key, used)
+                pipe.expire(key, _DAILY_TTL_S if key.startswith(f"{QUOTA_DAILY_KEY_PREFIX}:") else _MONTHLY_TTL_S)
+            await pipe.execute()
+        except Exception:
+            self._local.restore_unsynced(scope, pending)
+            raise
 
     def _refusal(self, room: QuotaResult, tokens: int, monthly_used: int, daily_limit: int,
                  monthly_limit: int) -> QuotaResult:

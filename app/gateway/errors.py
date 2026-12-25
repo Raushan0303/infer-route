@@ -27,6 +27,7 @@ from app.budget.estimate import UnpricedModel
 from app.budget.ledger import BudgetExceeded, BudgetStoreUnavailable
 from app.core.config import settings
 from app.gateway.models import UnsupportedValue
+from app.ratelimit.outage import LimitsUnavailable
 from app.resilience.failover import NoProviderAvailable, ProvidersExhausted
 from app.routing.model_pinning import ModelNotServed, UnsupportedInput
 
@@ -178,14 +179,20 @@ def budget_exceeded(exc: BudgetExceeded) -> GatewayError:
     )
 
 
+def limits_unavailable(exc: LimitsUnavailable) -> GatewayError:
+    """A 503 for a limit that could not be checked, with when to ask again (meshloop retries a 503 after it)."""
+    return GatewayError(503, f"The {exc.limit} for this request could not be checked (its store is unavailable), "
+                             "so the request is refused rather than run unmetered. Retry after the Retry-After "
+                             "seconds.", error_type="server_error", code="limits_unavailable",
+                        headers={"Retry-After": str(exc.retry_after_s)})
+
+
 def _from_budget_failure(exc: Exception) -> GatewayError | None:
     if isinstance(exc, BudgetExceeded):
         return budget_exceeded(exc)
     if isinstance(exc, BudgetStoreUnavailable):
         # Only capped tenants reach this: an uncapped one never waits on the store.
-        return GatewayError(503, "The budget store is unavailable and this tenant has a USD cap, so the "
-                                 "request is refused rather than run unmetered", error_type="server_error",
-                            code="budget_store_unavailable")
+        return limits_unavailable(LimitsUnavailable("USD budget", exc.retry_after_s))
     if isinstance(exc, UnpricedModel):
         return GatewayError(400, f"This tenant has a USD budget, and {exc}, so the budget cannot be enforced. "
                                  "Request a model with a known price.", code="model_price_unknown", param="model")

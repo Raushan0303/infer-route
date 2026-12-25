@@ -24,7 +24,13 @@ from app.gateway.access import (
     require_tenant,
 )
 from app.gateway.attribution import METADATA_HEADER, merged_metadata
-from app.gateway.errors import GatewayError, from_routing_failure, from_stream_failure, from_validation_error
+from app.gateway.errors import (
+    GatewayError,
+    from_routing_failure,
+    from_stream_failure,
+    from_validation_error,
+    limits_unavailable,
+)
 from app.gateway.middleware import client_address, get_authenticator, open_mode_refusal
 from app.gateway.models import (
     InferRouteRequest,
@@ -62,11 +68,12 @@ from app.core.database import USAGE_ROW_ID_INDEX, db
 from app.core.config import settings
 from app.rag.embeddings import EmbeddingCall
 from app.rag.store import DocumentIdTaken
+from app.ratelimit.outage import LimitsUnavailable, outage_mode
 from app.ratelimit.quota import UNLIMITED, QuotaHold, QuotaResult
 from app.resilience.billable_attempts import collect_billable_attempts
 from app.resilience.in_flight import default_requests_per_minute
 from app.resilience.upstream_share import WEIGHT_HEADER, plan_weight
-from app.routing.model_pinning import is_auto_model, parse_model
+from app.routing.model_pinning import is_auto_model, parse_model, serving_providers
 from app.routing.pricing import CallCost, PricedPart, embedding_cost, price_for, priced_parts, total_cost
 
 logger = logging.getLogger("inferroute")
@@ -195,20 +202,31 @@ class QuotaHolds:
 
 
 async def _reserve_quota(request: Request, principal: Principal, tokens: int, *,
-                         fallback_counted: bool = False) -> QuotaHolds:
+                         fallback_counted: bool = False, served: bool = True) -> QuotaHolds:
     """The quota's hard stop, BEFORE any provider is called: let the call in and hold `tokens`.
 
     Checking after the call (as before) threw away replies that were already
     billed; checking without holding let concurrent calls all see the same
-    room. Raises the 429 when a scope is used up. `fallback_counted`: `tokens`
-    includes a refusal fallback's attempt (the 400 for a call too large says so).
+    room. Raises the 429 when a scope is used up, and the 503 when Redis
+    cannot be asked and the plan refuses then. `fallback_counted`: `tokens`
+    includes a refusal fallback's attempt (the 400 for a call too large says
+    so). `served` False: no provider serves the model, so nothing can run and
+    an outage is no reason to refuse: the router's 404 tells the caller its mistake.
     """
     quota_enforcer = getattr(request.app.state, "quota_enforcer", None)
     if quota_enforcer is None:
         return QuotaHolds([])
     held: list[QuotaHold] = []
+    # The plan's choice for a Redis outage, if it made one; None leaves it to the setting.
+    on_outage = outage_mode("quota_on_outage", None, principal.key_limits, principal.tenant_limits)
     for label, scope, limits in _quota_scopes(principal):
-        result, hold = await quota_enforcer.reserve(scope, tokens, **limits)
+        try:
+            result, hold = await quota_enforcer.reserve(scope, tokens, **limits, on_outage=on_outage)
+        except LimitsUnavailable as e:
+            await QuotaHolds(held).release()
+            if not served:
+                return QuotaHolds([])
+            raise limits_unavailable(e) from None
         if hold is not None:
             held.append(hold)
         if not result.allowed:
@@ -263,6 +281,12 @@ def _larger_than_quota(label: str, tokens: int, *, fallback_counted: bool = Fals
 def _chat_bound_counts_a_fallback(request: Request, internal_request: InferRouteRequest) -> bool:
     registry = getattr(request.app.state, "registry", None)
     return bound_counts_a_fallback(internal_request, registry.get_all() if registry else [])
+
+
+def _chat_model_served(request: Request, internal_request: InferRouteRequest) -> bool:
+    registry = getattr(request.app.state, "registry", None)
+    providers = registry.get_all() if registry else []
+    return bool(serving_providers(parse_model(internal_request.model, providers), providers))
 
 
 def _chat_token_bound(request: Request, internal_request: InferRouteRequest) -> int:
@@ -1011,7 +1035,8 @@ async def chat_completions(request: Request, response_headers: Response):
             rag_transform, rag_metadata = _build_rag_transform(retrieval, tenant_id, namespace)
 
     quota = await _reserve_quota(request, principal, _chat_token_bound(request, internal_request),
-                                 fallback_counted=_chat_bound_counts_a_fallback(request, internal_request))
+                                 fallback_counted=_chat_bound_counts_a_fallback(request, internal_request),
+                                 served=_chat_model_served(request, internal_request))
     if internal_request.stream:
         return await _stream_chat(request, principal, internal_request, extra_headers, metadata, rag_transform,
                                   quota)

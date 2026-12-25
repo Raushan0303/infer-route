@@ -47,7 +47,7 @@ _CAUSE_BY_CODE = {
     "request_exceeds_quota": "quota",
     "budget_exceeded": "budget",
     "model_price_unknown": "budget",
-    "budget_store_unavailable": "budget_store_unavailable",
+    "limits_unavailable": "limits_unavailable",  # package 7: a limit Redis could not check
     "key_registry_unavailable": "key_store_unavailable",
     "no_provider_available": "no_provider",
     "schema_validation_failed": "unusable_reply",

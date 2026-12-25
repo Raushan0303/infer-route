@@ -19,6 +19,7 @@ import pytest
 import redis.asyncio as aioredis
 from prometheus_client import REGISTRY
 
+from app.ratelimit.outage import LimitsUnavailable
 from app.ratelimit.quota import QuotaEnforcer
 from app.ratelimit.token_bucket import BucketSize, TokenBucketRateLimiter
 
@@ -73,28 +74,39 @@ class _RedisAway:
         raise ConnectionError("Redis is away")
 
 
+def _without_store(limit: str, outcome: str) -> float:
+    return REGISTRY.get_sample_value("inferroute_limit_checks_without_store_total",
+                                     {"limit": limit, "outcome": outcome}) or 0.0
+
+
+# Changed on purpose (package 7): a check Redis cannot answer is no longer let
+# through uncounted. The rate limit counts in this process, the quota refuses
+# (the defaults), and each is counted in inferroute_limit_checks_without_store_total.
 @pytest.mark.asyncio
-async def test_a_rate_limit_check_let_through_uncounted_is_counted():
-    before = _failed_open("rate")
+async def test_a_rate_limit_check_redis_cannot_answer_is_counted_locally_and_in_the_metric():
+    before = _without_store("rate", "counted_locally")
     result = await TokenBucketRateLimiter(_RedisAway()).check("tenant-away")
-    assert result.allowed and result.failed_open
-    assert _failed_open("rate") == before + 1
+    assert result.allowed and result.counted_locally and not result.failed_open
+    assert _without_store("rate", "counted_locally") == before + 1
 
 
 @pytest.mark.asyncio
-async def test_a_quota_check_let_through_uncounted_is_counted():
+async def test_a_quota_check_redis_cannot_answer_is_refused_and_counted():
     quota = QuotaEnforcer(_RedisAway())
-    before = _failed_open("quota")
-    result, hold = await quota.reserve("tenant-away", 100)
-    assert result.allowed and hold is None
-    assert (await quota.check("tenant-away")).allowed
-    assert _failed_open("quota") == before + 2
+    before, failed_open = _without_store("quota", "refused"), _failed_open("quota")
+    with pytest.raises(LimitsUnavailable):
+        await quota.reserve("tenant-away", 100)
+    assert _without_store("quota", "refused") == before + 1
+    assert (await quota.check("tenant-away")).allowed  # the read-only check still fails open, counted
+    assert _failed_open("quota") == failed_open + 1
 
 
 @pytest.mark.asyncio
 async def test_a_check_redis_answered_is_not_counted_as_failed_open():
     redis = fakeredis.FakeAsyncRedis(decode_responses=True)
-    before = (_failed_open("rate"), _failed_open("quota"))
+    before = (_failed_open("rate"), _failed_open("quota"), _without_store("rate", "counted_locally"),
+              _without_store("quota", "refused"))
     assert (await TokenBucketRateLimiter(redis).check("tenant-up")).allowed
     assert (await QuotaEnforcer(redis).reserve("tenant-up", 10))[0].allowed
-    assert (_failed_open("rate"), _failed_open("quota")) == before
+    assert (_failed_open("rate"), _failed_open("quota"), _without_store("rate", "counted_locally"),
+            _without_store("quota", "refused")) == before

@@ -155,6 +155,39 @@ limit_checks_failed_open_total = Counter(
     ["limit"],  # "rate" (requests per minute) or "quota" (tokens per day and month)
 )
 
+limit_checks_without_store_total = Counter(
+    "inferroute_limit_checks_without_store_total",
+    "Limit checks Redis could not answer, by what the plan chose for an outage: counted in this process, "
+    "or refused with a 503 limits_unavailable",
+    ["limit", "outcome"],  # limit: rate, quota or budget; outcome: counted_locally or refused
+)
+
+redis_breaker_open = Gauge(
+    "inferroute_redis_breaker_open",
+    "1 while a Redis client's breaker is open (Redis failed several times in a row and is not asked), else 0",
+    ["client"],  # ledger, cache or classifier
+)
+
+budget_ledger_drift_usd = Gauge(
+    "inferroute_budget_ledger_drift_usd",
+    "At the last reconcile, the ledger's spend against usage_log's over every scope: ledger_below_log is "
+    "what the ledger missed (raised to the log), ledger_above_log what it holds beyond the log (charged "
+    "bounds of unknown costs, rows still in the outbox)",
+    ["direction"],
+)
+
+budget_ledger_rebuilds_total = Counter(
+    "inferroute_budget_ledger_rebuilds_total",
+    "Ledger scopes whose spend was rebuilt from usage_log, by why: missing (Redis lost it) or reconcile "
+    "(the nightly check found the ledger below the log)",
+    ["reason"],
+)
+
+budget_reconcile_last_success = Gauge(
+    "inferroute_budget_reconcile_last_success_timestamp_seconds",
+    "When the nightly ledger reconcile last finished (unix seconds): alert when it is more than a day old",
+)
+
 requests_resent_total = Counter(
     "inferroute_requests_resent_total",
     "Requests sent once more because the provider closed a kept connection without reading them (an idle "
