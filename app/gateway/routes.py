@@ -24,7 +24,7 @@ from app.gateway.access import (
     require_tenant,
 )
 from app.gateway.attribution import METADATA_HEADER, merged_metadata
-from app.gateway.errors import GatewayError, from_routing_failure, from_validation_error
+from app.gateway.errors import GatewayError, from_routing_failure, from_stream_failure, from_validation_error
 from app.gateway.middleware import client_address, get_authenticator, open_mode_refusal
 from app.gateway.models import (
     InferRouteRequest,
@@ -39,7 +39,10 @@ from app.gateway.openai_format import chat_completion, routing_block
 from app.gateway.streaming import ChatCompletionStream, EventStreamResponse, StreamResult
 from app.gateway.usage_outbox import UsageOutbox
 from app.gateway.usage_row import UsageRow
+from app.observability.access_log import note, noted
+from app.observability.logs import start_outside_request
 from app.observability.metrics import (
+    quota_exceeded_total,
     request_total,
     request_duration,
     rag_augmented_total,
@@ -92,6 +95,7 @@ def _record_llm_trace(request: Request, response, provider: str, cache_hit: bool
     attributes = dict(
         model=getattr(response, "model", "") or "",
         provider=provider,
+        finish_reason=getattr(response, "finish_reason", None) or "",
         input_tokens=usage.input_tokens,
         output_tokens=usage.output_tokens,
         cache_read_tokens=usage.cache_read_tokens,
@@ -206,6 +210,7 @@ async def _reserve_quota(request: Request, principal: Principal, tokens: int, *,
             held.append(hold)
         if not result.allowed:
             await QuotaHolds(held).release()
+            quota_exceeded_total.labels(tenant_id=principal.tenant_id).inc()
             if result.exceeds_limit:
                 raise _larger_than_quota(label, tokens, fallback_counted=fallback_counted)
             raise GatewayError(
@@ -429,7 +434,8 @@ def start_usage_replay() -> None:
     global _replay_task
     if not _outbox.pending() or (_replay_task is not None and not _replay_task.done()):
         return
-    _replay_task = asyncio.get_running_loop().create_task(replay_usage_outbox())
+    # Outside the request that started it, which it outlives: its lines carry no request's ids.
+    _replay_task = start_outside_request(replay_usage_outbox())
 
 
 async def stop_usage_replay() -> None:
@@ -783,6 +789,15 @@ class _StreamAccounting:
                                                     usage=result.usage, provider=result.provider_id)
         _record_llm_trace(self._request, reply, provider=result.provider_id, routing_decision=routing_decision,
                           cost=cost, usage=result.usage)
+        # The status line said 200; the error event the client got says what failed.
+        failed = result.error if result.outcome == "upstream_error" else None
+        error = from_stream_failure(failed) if failed is not None else None
+        note(provider=result.provider_id, model=reply.model, cost_usd=cost.usd, cost_status=cost.status,
+             stream_outcome=result.outcome, error_code=error.code if error else None,
+             error_status=error.status if error else None)
+        tracing_ctx, span = _get_tracing_ctx(self._request), _get_trace_span(self._request)
+        if error is not None and tracing_ctx is not None and span is not None:
+            tracing_ctx.set_llm_attributes(span, error_type=error.code or str(error.status))
         end_span = getattr(self._request.state, "end_trace_span", None)
         if end_span is not None:
             end_span()
@@ -825,6 +840,7 @@ async def _account_unusable(request: Request, principal: Principal, internal_req
     await hold.settle(cost.usd)  # first: the money; never raises
     await quota.settle(reply.usage)
     record_billed_usage(principal.tenant_id, parts)
+    _note_attempt_cost(cost)
     unusable_replies_total.labels(provider=reply.provider, code=attempt.code or "").inc()
     await _log_usage(
         principal.tenant_id, reply.provider, reply.model, reply.usage.input_tokens, reply.usage.output_tokens,
@@ -846,6 +862,7 @@ async def _account_unanswered(request: Request, principal: Principal, internal_r
     model = attempt.model or internal_request.model
     await hold.settle_unanswered(attempt.provider_id, model)  # first: the money; never raises
     await quota.settle_held()
+    _note_attempt_cost(CallCost(usd=None, status="unknown"))  # as its usage row: billed, amount unknown
     unanswered_attempts_total.labels(provider=attempt.provider_id).inc()
     await _log_usage(
         principal.tenant_id, attempt.provider_id, model, 0, 0,
@@ -853,6 +870,22 @@ async def _account_unanswered(request: Request, principal: Principal, internal_r
         request_id=getattr(request.state, "request_id", None), key_id=principal.key_id,
         requested_model=internal_request.model, metadata=metadata, cost_status="unknown",
     )
+
+
+def _note_attempt_cost(cost: CallCost) -> None:
+    """Add a billed attempt's cost to what the access line says the request came to.
+
+    The tenant pays for an attempt the caller got only an error from, so an
+    operator reconciling spend from access lines must see it. Combined as
+    total_cost combines parts: unknown if any part is, never a partial sum.
+    """
+    so_far = noted()
+    if so_far.get("cost_status") is None:
+        note(cost_usd=cost.usd, cost_status=cost.status)
+    elif so_far.get("cost_usd") is None or cost.usd is None:
+        note(cost_usd=None, cost_status="unknown")
+    else:
+        note(cost_usd=round(so_far["cost_usd"] + cost.usd, 8), cost_status="priced")
 
 
 def _covered(transform, hold: BudgetHold):
@@ -897,7 +930,7 @@ async def _stream_chat(request: Request, principal: Principal, internal_request:
         await hold.release()
         await quota.release()
         if isinstance(e, Exception):
-            request_total.labels(provider="unknown", status="error", tenant_id=tenant_id).inc()
+            request_total.labels(provider=noted().get("provider", "unknown"), status="error", tenant_id=tenant_id).inc()
             raise from_routing_failure(e) from None
         raise
     accounting = _StreamAccounting(request, principal, internal_request, hold, metadata, quota)
@@ -1007,7 +1040,7 @@ async def chat_completions(request: Request, response_headers: Response):
     except BaseException as e:
         await quota.release()
         if isinstance(e, Exception):
-            request_total.labels(provider="unknown", status="error", tenant_id=tenant_id).inc()
+            request_total.labels(provider=noted().get("provider", "unknown"), status="error", tenant_id=tenant_id).inc()
             raise from_routing_failure(e) from None
         raise
     duration = time.monotonic() - start
@@ -1024,6 +1057,7 @@ async def chat_completions(request: Request, response_headers: Response):
     routing_decision = f"cache:{source}" if source != "miss" else "direct"
     _record_llm_trace(request, response, provider=response.provider, cache_hit=not billed,
                       routing_decision=routing_decision, complexity=complexity, rag_metadata=rag_used, cost=cost)
+    note(provider=response.provider, model=response.model, cost_usd=cost.usd, cost_status=cost.status, cache=source)
 
     # The reply is already paid for: from here on nothing may lose it.
     if billed:

@@ -18,7 +18,6 @@ from app.gateway.middleware import (
     TraceContextMiddleware,
     auth_middleware,
     cors_options,
-    metrics_middleware,
     rate_limit_middleware,
     tracing_middleware,
 )
@@ -50,6 +49,8 @@ from app.rag.retriever import HybridRetriever
 from app.rag.rag_service import RAGService
 from app.mcp.registry import MCPRegistry
 from app.mcp.gateway import MCPGateway
+from app.observability.access_log import AccessLogMiddleware
+from app.observability.logs import configure_logging
 from app.observability.tracing import TracingContext
 from app.core.database import db
 
@@ -118,6 +119,9 @@ def _redis_client():
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
+    # First, so every line from here on goes out as the settings say, uvicorn's
+    # too (a startup refusal's included).
+    configure_logging(settings.log_level, settings.log_format)
     # Before anything else: refuse unsafe settings (app/auth/setup.py). The
     # address this checks is INFERROUTE_GATEWAY_HOST, the one server.py binds
     # (and checks itself, before binding). A process started as
@@ -483,21 +487,23 @@ app = FastAPI(
 app.add_exception_handler(GatewayError, gateway_error_handler)
 
 # Starlette runs the LAST registered middleware FIRST (outermost). Register
-# innermost → outermost so a request flows request-id → CORS → trace-context
-# → body-size → metrics → auth → rate_limit → tracing → route. auth must run before
+# innermost → outermost so a request flows access-log → request-id → CORS → trace-context
+# → body-size → auth → rate_limit → tracing → route. auth must run before
 # rate_limit and tracing because both read request.state.tenant_id
 # (tests/gateway/test_tenant_isolation.py). CORS sits outside auth so a
-# browser can read a 401 or 429. request-id is outermost so every response,
+# browser can read a 401 or 429. request-id is outermost but for the access log, so every response,
 # a crash's 500 included, carries X-Request-Id; trace-context sits outside
 # auth and rate limiting so their 401s and 429s carry X-Trace-Id too.
 app.middleware("http")(tracing_middleware)
 app.middleware("http")(rate_limit_middleware)
 app.middleware("http")(auth_middleware)
-app.middleware("http")(metrics_middleware)
 app.add_middleware(BodySizeLimitMiddleware)
 app.add_middleware(TraceContextMiddleware)
 app.add_middleware(CORSMiddleware, **cors_options(settings.cors_allow_origins))
 app.add_middleware(RequestIdMiddleware)
+# Outside even request-id: it sees every response (a crash's 500 included), and
+# binds the request's state for every log line written while it is served.
+app.add_middleware(AccessLogMiddleware)
 app.include_router(gateway_router)
 app.include_router(catalog_router)
 app.include_router(usage_router)

@@ -62,6 +62,7 @@ class GatewayError(Exception):
 
 
 async def gateway_error_handler(request: Request, exc: GatewayError) -> JSONResponse:
+    request.state.error_code = exc.code  # the span's error.type (app/gateway/middleware.py tracing_middleware)
     return JSONResponse(status_code=exc.status, content=exc.body(), headers=exc.headers)
 
 

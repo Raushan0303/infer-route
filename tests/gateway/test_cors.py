@@ -4,6 +4,7 @@ from fastapi.middleware.cors import CORSMiddleware
 
 from app.gateway.middleware import RequestIdMiddleware, auth_middleware, cors_options
 from app.main import app
+from app.observability.access_log import AccessLogMiddleware
 
 
 def test_no_origins_by_default():
@@ -26,8 +27,10 @@ def test_listed_origins_may_send_credentials_and_read_our_headers():
 def test_cors_wraps_auth_and_the_request_id_wraps_everything():
     # user_middleware lists the outermost first. CORS outside auth lets a
     # browser read a 401 or 429; the request id outside all of it marks every response.
+    # Changed on purpose (package 10): the access log wraps even the request id, to see every response.
     stack = [m.kwargs.get("dispatch", m.cls) for m in app.user_middleware]
-    assert stack[0] is RequestIdMiddleware and stack[1] is CORSMiddleware
+    assert stack[0] is AccessLogMiddleware
+    assert stack[1] is RequestIdMiddleware and stack[2] is CORSMiddleware
     assert stack.index(CORSMiddleware) < stack.index(auth_middleware)
 
 

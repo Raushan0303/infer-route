@@ -8,6 +8,7 @@ from urllib.parse import urlsplit, urlunsplit
 
 import asyncpg
 from app.core.config import settings
+from app.observability.logs import start_outside_request
 
 logger = logging.getLogger("inferroute")
 
@@ -402,7 +403,7 @@ class Database:
         if self._background is not None and not self._background.done():
             work.close()  # one at a time; the next start retries what this one skips
             return
-        self._background = asyncio.get_running_loop().create_task(work)
+        self._background = start_outside_request(work)  # get_pool() can start it from a request's path
 
     async def _migrate_late(self, delay_s: float = 0.0) -> None:
         """The migration startup could not finish, retried off the request path until it is in place.

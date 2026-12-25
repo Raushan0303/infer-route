@@ -1,8 +1,16 @@
 """What the Langfuse backend sends when an LLM span ends: the gateway's own cost, and token types that do not overlap.
 
 The backend is built without its client (object.__new__), and a fake
-observation records the update, so nothing is sent anywhere.
+observation records the update, so nothing is sent anywhere. The last tests
+use the real Langfuse client, with an in-memory exporter, to see what it keeps.
 """
+import json
+import uuid
+
+import pytest
+from opentelemetry.sdk.trace import TracerProvider
+from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
+
 from app.observability.tracing_backend import LangfuseBackend, LLMTraceSpan
 
 
@@ -76,3 +84,90 @@ def test_the_langfuse_record_gets_the_cost_when_the_tracing_context_ends_the_spa
     assert observation.ended
     assert observation.update_fields["cost_details"] == {"total": 0.5}
     assert backend._observations == {}
+
+
+# -- the real SDK, offline (OBS-06) ------------------------------------------
+# FakeObservation above takes any field, so it cannot see what Langfuse keeps.
+# These tests give the real client an in-memory exporter and a loopback host:
+# nothing leaves the process, and the exported span shows what Langfuse stores.
+
+
+@pytest.fixture
+def real_langfuse():
+    from langfuse import Langfuse
+
+    exporter = InMemorySpanExporter()
+    client = Langfuse(public_key=f"pk-lf-test-{uuid.uuid4().hex}", secret_key="sk-lf-test", host="http://127.0.0.1:1",
+                      tracer_provider=TracerProvider(), span_exporter=exporter)
+    backend = object.__new__(LangfuseBackend)
+    backend._langfuse, backend._observations = client, {}
+    yield backend, exporter
+    client.shutdown()
+
+
+def _recorded(backend, exporter, observation_type: str, **fields) -> dict:
+    from app.observability.tracing import TracingContext
+
+    tracing = TracingContext(backend=backend)
+    span = tracing.start_span(name="POST /v1/chat/completions", trace_id="4bf92f3577b34da6a3ce929d0e0e4736",
+                              observation_type=observation_type)
+    tracing.set_llm_attributes(span, **fields)
+    tracing.end_span(span)
+    backend.flush()
+    [recorded] = [s for s in exporter.get_finished_spans() if s.name == "POST /v1/chat/completions"]
+    return dict(recorded.attributes)
+
+
+def test_a_chat_call_is_a_langfuse_generation_with_its_model_usage_and_cost(real_langfuse):
+    backend, exporter = real_langfuse
+    attributes = _recorded(backend, exporter, "generation", model="claude-sonnet-5-5", provider="anthropic",
+                           input_tokens=1000, output_tokens=100, cache_read_tokens=600, cost=0.0123,
+                           cost_status="priced")
+    assert attributes["langfuse.observation.type"] == "generation"
+    assert attributes["langfuse.observation.model.name"] == "claude-sonnet-5-5"
+    assert json.loads(attributes["langfuse.observation.cost_details"]) == {"total": 0.0123}
+    assert json.loads(attributes["langfuse.observation.usage_details"]) == \
+        {"input": 400, "input_cache_read": 600, "output": 100, "total": 1100}
+
+
+def test_a_failed_call_is_an_error_observation(real_langfuse):
+    backend, exporter = real_langfuse
+    attributes = _recorded(backend, exporter, "generation", provider="anthropic", status_code=502,
+                           error_type="upstream_error")
+    assert attributes["langfuse.observation.level"] == "ERROR"
+    assert attributes["langfuse.observation.status_message"] == "upstream_error"
+
+
+def test_a_caller_s_own_4xx_is_a_warning_observation_not_an_error(real_langfuse):
+    backend, exporter = real_langfuse
+    attributes = _recorded(backend, exporter, "generation", status_code=402, error_type="budget_exceeded")
+    assert attributes["langfuse.observation.level"] == "WARNING"
+    assert attributes["langfuse.observation.status_message"] == "budget_exceeded"
+
+
+def test_a_provider_failure_under_a_stream_s_200_is_an_error_observation(real_langfuse):
+    backend, exporter = real_langfuse
+    attributes = _recorded(backend, exporter, "generation", status_code=200, error_type="upstream_error")
+    assert attributes["langfuse.observation.level"] == "ERROR"
+
+
+def test_every_provider_rate_limited_is_an_error_observation_though_its_status_is_a_429(real_langfuse):
+    # Langfuse records no attempts, so the request's level is the only place this outage shows.
+    backend, exporter = real_langfuse
+    attributes = _recorded(backend, exporter, "generation", provider="anthropic", status_code=429,
+                           error_type="rate_limit_exceeded", error_cause="provider_rate_limited")
+    assert attributes["langfuse.observation.level"] == "ERROR"
+    assert attributes["langfuse.observation.status_message"] == "rate_limit_exceeded"
+
+
+def test_the_gateway_s_own_rate_limit_stays_a_warning_observation(real_langfuse):
+    backend, exporter = real_langfuse
+    attributes = _recorded(backend, exporter, "generation", status_code=429, error_type="rate_limit_exceeded",
+                           error_cause="rate_limited")
+    assert attributes["langfuse.observation.level"] == "WARNING"
+
+
+def test_a_request_that_is_not_a_model_call_stays_a_span(real_langfuse):
+    backend, exporter = real_langfuse
+    attributes = _recorded(backend, exporter, "span", status_code=200)
+    assert attributes["langfuse.observation.type"] == "span"

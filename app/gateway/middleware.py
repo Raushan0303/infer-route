@@ -1,5 +1,4 @@
 import ipaddress
-import time
 import logging
 from collections.abc import Callable
 from fastapi import Request
@@ -11,6 +10,8 @@ from app.auth.authenticator import Authenticator, Principal, bearer_token, is_lo
 from app.core.config import settings
 from app.gateway.attribution import REQUEST_ID_HEADER, new_request_id
 from app.gateway.errors import GatewayError
+from app.observability import genai
+from app.observability.access_log import error_cause, noted, route_template
 from app.observability.metrics import rate_limit_rejected_total
 from app.observability.trace_context import TraceContext
 from app.ratelimit.token_bucket import BucketSize
@@ -23,6 +24,8 @@ PUBLIC_PATHS = frozenset({"/v1/health"})
 # The Prometheus scrape: every tenant's spend, so in keys mode it needs the
 # metrics token or the admin token, never a tenant's key.
 METRICS_PATH = "/metrics"
+# A model call: its span is a Langfuse "generation" (tracing_middleware).
+CHAT_PATH = "/v1/chat/completions"
 # Headers a reverse proxy or a tunnel (nginx, ngrok, cloudflared) adds: a
 # request carrying one did not start on this machine.
 _PROXY_HEADERS = ("forwarded", "x-forwarded-for", "x-forwarded-host", "x-real-ip", "cf-connecting-ip",
@@ -412,11 +415,15 @@ async def tracing_middleware(request: Request, call_next):
         trace_id=trace.trace_id,
         parent_id=trace.parent_id,
         attributes={
-            "http.method": request.method,
-            # Without the query string: it is the caller's text, and the trace store is shared.
-            "http.url": str(request.url.replace(query="")),
-            "tenant_id": getattr(request.state, "tenant_id", "anonymous"),
+            genai.HTTP_REQUEST_METHOD: request.method,
+            # The path, without the query string: it is the caller's text, and the trace store is shared.
+            genai.URL_PATH: request.url.path,
+            genai.URL_SCHEME: request.url.scheme,
+            genai.TENANT_ID: getattr(request.state, "tenant_id", "anonymous"),
+            genai.REQUEST_ID: getattr(request.state, "request_id", None) or "",
         },
+        # A model call is a Langfuse "generation", the one type that keeps a model, usage and cost.
+        observation_type="generation" if route_path(request) == CHAT_PATH else "span",
     )
     # Upstream calls are children of this span, and X-Span-Id names it.
     trace.span_id = span.span_id
@@ -432,22 +439,36 @@ async def tracing_middleware(request: Request, call_next):
 
     request.state.end_trace_span = end_span
     try:
-        response = await call_next(request)
-        tracing_ctx.set_llm_attributes(span, attributes={**span.attributes, "http.status_code": response.status_code})
+        with tracing_ctx.active(span):  # each provider attempt is a child span of this one
+            response = await call_next(request)
+        _record_response(tracing_ctx, span, request, response.status_code)
         return response
+    except Exception:
+        tracing_ctx.set_llm_attributes(span, status_code=500, error_type="internal_error", error_cause="internal")
+        raise
     finally:
         if not getattr(request.state, "stream_ends_trace_span", False):
             end_span()
 
 
-async def metrics_middleware(request: Request, call_next):
-    start = time.monotonic()
-    response = await call_next(request)
-    duration = time.monotonic() - start
+def _record_response(tracing_ctx, span, request: Request, status: int) -> None:
+    """The status the caller got, and for a failure what failed (OBS-03).
 
-    logger.info(
-        "request method=%s path=%s status=%d duration=%.3fs",
-        request.method, request.url.path, response.status_code, duration,
-    )
-
-    return response
+    A failed request carries error.type, the gateway's error code
+    (gateway_error_handler notes it) or else the status, and error_cause,
+    the access line's cause. Whether that makes the span an ERROR is
+    is_failure's call: a 4xx is not (app/observability/tracing_backend.py).
+    The provider and model last tried, which the route records only for a
+    reply, come from the attempts' notes (app/observability/attempts.py).
+    """
+    fields: dict = {"status_code": status, "http_route": route_template(request.scope)}
+    tried = noted()
+    if status >= 400:
+        code = getattr(request.state, "error_code", None)
+        fields["error_type"] = code or str(status)
+        fields["error_cause"] = error_cause(status, code, provider_tried=bool(tried.get("provider")))
+    if not span.provider and tried.get("provider"):
+        fields["provider"] = tried["provider"]
+    if not span.request_model and tried.get("model"):
+        fields["request_model"] = tried["model"]
+    tracing_ctx.set_llm_attributes(span, **fields)

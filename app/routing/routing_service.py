@@ -11,6 +11,7 @@ from app.routing.provider_registry import ProviderRegistry
 from app.routing.config_registry import ConfigRegistry, RoutingConfig
 from app.routing.dynamic_router import DynamicRouter
 from app.routing.model_catalog import capabilities_of
+from app.observability.attempts import observed
 from app.observability.metrics import provider_in_flight
 from app.resilience.circuit_breaker import CircuitBreaker
 from app.resilience.retry_budget import RetryBudget
@@ -36,6 +37,10 @@ class RoutePlan:
     # A pinned model: every provider in the plan serves exactly that model.
     # Otherwise the gateway chose each provider's model (see FailoverChain).
     pinned: bool = False
+
+    def model_for(self, provider: ProviderHealth) -> str:
+        """The model a call to `provider` asks for: the pinned one, else the provider's default."""
+        return self.request.model if self.pinned else provider.default_model
 
 
 @dataclass(frozen=True)
@@ -281,7 +286,8 @@ class RoutingService:
             finally:
                 self._leave(provider.provider_id)
 
-        return await self._failover_chain.execute(plan.providers, action, caller_errors_fail_over=not plan.pinned)
+        return await self._failover_chain.execute(plan.providers, observed(action, model_for=plan.model_for),
+                                                  caller_errors_fail_over=not plan.pinned)
 
     async def open_stream(self, request: InferRouteRequest, extra_headers: dict = None) -> OpenedStream:
         """Start the reply on the first provider in the plan that can start it.
@@ -296,7 +302,8 @@ class RoutingService:
         async def start(provider: ProviderHealth) -> OpenedStream:
             return await self._start_stream(provider, plan.request, extra_headers)
 
-        return await self._failover_chain.execute(plan.providers, start, caller_errors_fail_over=not plan.pinned)
+        return await self._failover_chain.execute(plan.providers, observed(start, model_for=plan.model_for),
+                                                  caller_errors_fail_over=not plan.pinned)
 
     async def _start_stream(self, provider: ProviderHealth, request: InferRouteRequest,
                             extra_headers: dict | None) -> OpenedStream:

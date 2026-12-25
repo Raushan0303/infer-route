@@ -107,6 +107,22 @@ def _usage_outbox_per_test(monkeypatch, tmp_path):
     monkeypatch.setattr(routes, "_replay_task", None)
 
 
+@pytest.fixture(autouse=True)
+def _logging_as_it_was():
+    """The real lifespan configures logging for the process (app/observability/logs.py): put it back after each
+    test, so a test that ran it does not change which lines the tests after it see."""
+    import logging
+    names = ("", "inferroute", "uvicorn", "uvicorn.error", "uvicorn.access")
+    saved = {name: (lambda lg: (list(lg.handlers), lg.level, lg.propagate, lg.disabled))(logging.getLogger(name))
+             for name in names}
+    yield
+    for name, (handlers, level, propagate, disabled) in saved.items():
+        logger = logging.getLogger(name)
+        logger.handlers[:] = handlers
+        logger.setLevel(level)
+        logger.propagate, logger.disabled = propagate, disabled
+
+
 @pytest.fixture
 def mock_adapter():
     adapter = AsyncMock()

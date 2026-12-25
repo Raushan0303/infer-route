@@ -1,6 +1,8 @@
 import uuid
 import logging
 import re
+from collections.abc import Iterator
+from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass, field
 from typing import Any
@@ -14,12 +16,14 @@ from opentelemetry.trace import SpanKind, Status, StatusCode
 from opentelemetry.trace.propagation.tracecontext import TraceContextTextMapPropagator
 
 from app.core.config import settings
+from app.observability import genai
 from app.observability.trace_context import parse_traceparent
 from app.observability.tracing_backend import (
     TracingBackend,
     LLMTraceSpan,
     backend_key,
     create_tracing_backend,
+    is_failure,
 )
 
 logger = logging.getLogger("inferroute")
@@ -129,13 +133,16 @@ class TracingContext:
         trace_id: str = None,
         parent_id: str = "",
         attributes: dict = None,
+        observation_type: str = "span",
     ) -> LLMTraceSpan:
+        """observation_type: "generation" for a model call, so Langfuse records its model, usage and cost."""
         # Create the LLM backend span (Langfuse/LangSmith)
         span = self._backend.start_span(
             name=name,
             trace_id=trace_id,
             parent_id=parent_id,
             attributes=attributes,
+            observation_type=observation_type,
         )
 
         # Create a real OpenTelemetry span for Jaeger export
@@ -201,20 +208,11 @@ class TracingContext:
         otel_span = self._otel_spans.pop(span.span_id, None)
         if otel_span:
             try:
-                otel_span.set_attribute("latency_ms", span.latency_ms)
-                otel_span.set_attribute("provider", span.provider or "")
-                otel_span.set_attribute("model", span.model or "")
-                otel_span.set_attribute("input_tokens", span.input_tokens)
-                otel_span.set_attribute("output_tokens", span.output_tokens)
-                otel_span.set_attribute("cache_read_tokens", span.cache_read_tokens)
-                otel_span.set_attribute("cache_write_tokens", span.cache_write_tokens)
-                if span.cost is not None:  # an unknown cost is left off, never reported as 0
-                    otel_span.set_attribute("cost_usd", span.cost)
-                otel_span.set_attribute("cost_status", span.cost_status or "")
-                otel_span.set_attribute("cache_hit", span.cache_hit)
-                otel_span.set_attribute("routing_decision", span.routing_decision or "")
-                otel_span.set_attribute("complexity", span.complexity or "")
-                otel_span.set_status(Status(StatusCode.OK))
+                otel_span.set_attributes(_exported_attributes(span))
+                if is_failure(span):
+                    otel_span.set_status(Status(StatusCode.ERROR, span.error_type))
+                elif not span.error_type:  # a caller's 4xx leaves the status unset
+                    otel_span.set_status(Status(StatusCode.OK))
                 otel_span.end()
             except Exception as e:
                 logger.debug("OTel span end failed (non-fatal): %s", e)
@@ -235,15 +233,42 @@ class TracingContext:
                 pass
 
     def set_llm_attributes(self, span: LLMTraceSpan, **kwargs):
+        """Fields for the span, exported under their standard names when it ends (_exported_attributes).
+
+        Each also goes on the LLMTraceSpan itself, whatever the backend keeps.
+        Prompt and answer text, which only a tenant that opted in sends, goes
+        on the OpenTelemetry span as it is given, as llm.prompt and llm.completion.
+        """
         self._backend.set_llm_attributes(span, **kwargs)
+        for key, value in kwargs.items():
+            if hasattr(span, key):
+                setattr(span, key, value)
+            else:
+                span.attributes[key] = value
         otel_span = self._otel_spans.get(span.span_id)
         if otel_span:
             try:
-                for key, value in kwargs.items():
-                    if value is not None:
-                        otel_span.set_attribute(f"llm.{key}", str(value))
+                for key in _CONTENT_FIELDS:
+                    if kwargs.get(key) is not None:
+                        otel_span.set_attribute(f"llm.{key}", str(kwargs[key]))
             except Exception:
                 pass
+
+    @contextmanager
+    def active(self, span: LLMTraceSpan) -> Iterator[None]:
+        """Inside, `span` is the current OpenTelemetry span: the spans started there are its children.
+
+        The provider attempts (app/observability/attempts.py) find their parent this way.
+        """
+        otel_span = self._otel_spans.get(span.span_id)
+        if otel_span is None:
+            yield
+            return
+        token = otel_context.attach(trace.set_span_in_context(otel_span))
+        try:
+            yield
+        finally:
+            otel_context.detach(token)
 
     def get_backend(self) -> TracingBackend:
         return self._backend
@@ -254,3 +279,46 @@ class TracingContext:
     def clear(self):
         self._active_spans.clear()
         self._otel_spans.clear()
+
+
+# Message text: on the span only for a tenant that opted in (routes.py _traces_content).
+_CONTENT_FIELDS = ("prompt", "completion")
+# The route, and the retrieval details a chat call records.
+_ROUTING_ATTRIBUTES = {"http_route": genai.HTTP_ROUTE, "rag_namespace": "inferroute.rag.namespace",
+                       "rag_retrieved": "inferroute.rag.retrieved",
+                       "rag_context_tokens": "inferroute.rag.context_tokens"}
+
+
+def _exported_attributes(span: LLMTraceSpan) -> dict:
+    """The span's fields under the OpenTelemetry names (app/observability/genai.py), once each.
+
+    A span that called no provider (a models list, a refusal before routing)
+    carries no gen_ai.* names. A failed call names the provider and model
+    it tried. An unknown cost is left off, never reported as 0.
+    """
+    attributes: dict[str, Any] = {}
+    if span.provider:
+        attributes.update(genai.call_attributes(span.provider, span.request_model or None))
+        if span.model:
+            attributes[genai.RESPONSE_MODEL] = span.model
+        if span.finish_reason:
+            attributes[genai.RESPONSE_FINISH_REASONS] = [span.finish_reason]
+        if span.input_tokens or span.output_tokens:
+            attributes[genai.USAGE_INPUT_TOKENS] = span.input_tokens
+            attributes[genai.USAGE_OUTPUT_TOKENS] = span.output_tokens
+            attributes[genai.USAGE_CACHE_READ_INPUT_TOKENS] = span.cache_read_tokens
+            attributes[genai.USAGE_CACHE_CREATION_INPUT_TOKENS] = span.cache_write_tokens
+        attributes[genai.CACHE_HIT] = span.cache_hit
+    if span.cost is not None:
+        attributes[genai.COST_USD] = span.cost
+    for name, value in ((genai.COST_STATUS, span.cost_status), (genai.ROUTING_DECISION, span.routing_decision),
+                        (genai.COMPLEXITY, span.complexity), (genai.TENANT_ID, span.tenant_id),
+                        (genai.ERROR_TYPE, span.error_type), (genai.ERROR_CAUSE, span.error_cause)):
+        if value:
+            attributes[name] = value
+    if span.status_code is not None:
+        attributes[genai.HTTP_STATUS_CODE] = span.status_code
+    for field_name, name in _ROUTING_ATTRIBUTES.items():
+        if span.attributes.get(field_name) not in (None, ""):
+            attributes[name] = span.attributes[field_name]
+    return attributes
