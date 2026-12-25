@@ -9,7 +9,7 @@ import h11
 import httpcore
 import pytest
 
-from app.adapters.exchange import IDLE_CLOSE_WINDOW_S, Exchange
+from app.adapters.exchange import IDLE_CLOSE_WINDOW_S, Exchange, _ObservedStream
 
 # What httpcore raises when the server closes before any byte of answer.
 DISCONNECTED = httpcore.RemoteProtocolError("Server disconnected without sending a response.")
@@ -23,13 +23,26 @@ class Clock:
         return self.now
 
 
+class ClosedStream:
+    """A connection's stream the server closed: `head` (maybe nothing) is all it gives before the end."""
+
+    def __init__(self, head: bytes) -> None:
+        self._left = [head] if head else []
+
+    async def read(self, max_bytes: int, timeout: float | None = None) -> bytes:
+        return self._left.pop(0) if self._left else b""
+
+
 async def _closed_before_its_answer(after_s: float, *, kept: bool = True, written: bool = True,
-                                    reported_after_s: float = 0.0, error: Exception = DISCONNECTED) -> Exchange:
-    """One request whose answer's head never came: the read failed `after_s` after the request started going out.
+                                    reported_after_s: float = 0.0, error: Exception = DISCONNECTED,
+                                    head: bytes = b"", reads_observed: bool = True) -> Exchange:
+    """One request whose answer's head never came whole: the read failed `after_s` after the request went out.
 
     httpcore reports the request written `reported_after_s` after it started
     going out: anyio yields to the event loop after each write, and a loop
-    busy just then holds the report back.
+    busy just then holds the report back. The connection's stream reads
+    `head` and then the end, as the network backend reports it
+    (observe_answer_bytes); reads_observed=False leaves it unreported.
     """
     clock = Clock()
     exchange = Exchange(clock)
@@ -46,6 +59,10 @@ async def _closed_before_its_answer(after_s: float, *, kept: bool = True, writte
     else:  # httpcore swallows a write error and reads on: a server may answer early
         await record("http11.send_request_body.failed", {"exception": httpcore.WriteError("broken pipe")})
     await record("http11.receive_response_headers.started", {})
+    if reads_observed:
+        stream = _ObservedStream(ClosedStream(head))
+        while await stream.read(4096):
+            pass
     clock.now += after_s - reported_after_s
     await record("http11.receive_response_headers.failed", {"exception": error})
     return exchange
@@ -96,3 +113,16 @@ async def test_an_answer_whose_head_is_not_http_is_unreadable_not_unread():
 @pytest.mark.asyncio
 async def test_a_transport_that_reports_no_steps_keeps_the_cautious_reading():
     assert not Exchange().closed_unread  # httpx.MockTransport: the request may have run
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("head", [b"H", b"HTTP/1.1 200 OK\r\n"], ids=["one byte", "a status line"])
+async def test_a_close_after_part_of_the_answer_came_back_may_have_run_the_request(head):
+    # R2C2-01: the server wrote part of its answer, so it had read the request.
+    assert not (await _closed_before_its_answer(0.0001, head=head)).closed_unread
+
+
+@pytest.mark.asyncio
+async def test_a_close_whose_reads_were_not_observed_may_have_run_the_request():
+    # Nobody can say whether a byte came back: the cautious reading.
+    assert not (await _closed_before_its_answer(0.0001, reads_observed=False)).closed_unread

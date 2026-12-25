@@ -293,6 +293,68 @@ Each finding was reproduced first with its probe. Each fix has a regression test
 - `tests/adapters/test_kept_connections.py`: the module docstring says which closes are sent again. Nothing it checked before was loosened.
 - `RAGEmbeddingService` takes an optional httpx `transport`, so a test can run the real service on a `MockTransport`.
 
+## Package 2 (STOP-SILENT-LOSSES): what changed and why
+
+Each fix closes a place where a request, a charge, a usage row or a limit was lost without a sign. Every case was reproduced first, and each has a regression test that fails with the fix taken out.
+
+- **A breaker no longer sticks half-open (RR-1).** The one test call a half-open breaker lets through could end with no verdict: cancelled, an `unsupported` refusal, or the retry budget spent. Then the breaker stayed HALF_OPEN with its one slot taken, and every request to that provider was a 503 until restart. Now an attempt with no verdict hands the slot back, if it holds it: the breaker gives each call it lets in a ticket (`admit()`), and only the ticket of the current half-open round frees the slot. So calls let in before the breaker opened, cancelled together at shutdown, cannot let several test calls out at once. A test call still out after `circuit_breaker_half_open_timeout_s` (150 s) reopens the breaker for a new test after the cooldown. A passing health probe does not touch the breaker (see the defaults).
+- **Limits survive a Redis restart (X-NOSCRIPT).** The rate limiter loaded its Lua script once, by SHA. After Redis restarted or flushed its scripts, every check got NOSCRIPT, failed open, and let every request through, with no sign. The script now runs through `register_script`, which reloads it on NOSCRIPT. Each check that fails open counts in `inferroute_limit_checks_failed_open_total{limit="rate"|"quota"}`.
+- **A usage row is never lost to a slow or cancelled insert (MON-03).** The insert has 5 s. A row that times out, or whose request is cancelled while it is written, goes to the outbox and is written later. The deadline also covers a reconnect to Postgres, and a connect it cuts short now starts the reconnect backoff, as a failed connect does: otherwise, while the connect hangs (a host that drops packets), every reply waited the whole 5 s on a fresh connect.
+- **A quota hold settles in the period it was taken in (MON-07).** A hold taken before midnight (or before the month turned) and settled after it was charged to the new day. The old day kept the whole hold, and the new one was given back what it never held. The hold now keeps its own period's keys.
+- **A cancelled coalescing leader no longer strands its followers (RR-11).** Followers waited on the leader's call until their own timeout. Now the first follower becomes the leader and makes the call. Followers get the reply as soon as the provider answers, before the leader caches it, so a leader cancelled during its cache write leaves them the reply, and the provider is not called a second time.
+- **A provider is out of routing until its first probe passes (RR-12).** The health checker treated every provider as healthy until it had failed three probes. Startup now waits for one round of probes, at most `health_check_timeout_s`. A provider that has never passed a probe leaves routing on its first failure.
+- **A reused reply gets its own id (PERF-17).** A cache hit and a coalesced follower returned the first caller's `chatcmpl` id, so two requests shared one id. Each now gets a fresh one, and `x_routing.cached_from` names the reply it reused.
+- **Usage ids cannot run out (MON-14).** `usage_log.id` was a 32-bit `SERIAL`: after 2,147,483,647 rows every insert failed. New tables use `BIGSERIAL`. An existing 32-bit table is not rewritten at startup. The gateway logs a warning with the ids left and the two statements that widen it.
+- **A cancelled attempt is charged as unanswered (MON-14, carried).** A request cancelled after it reached the provider, at shutdown say, gave its hold back and left no row, though the provider may bill it. Now it is charged like any unanswered attempt, with an `attempt:unanswered` row. A request cancelled after its reply arrived, while the reply was being cached, is charged the reply's true cost, with an `attempt:unusable` row (`unusable_replies_total{code="cancelled_after_reply"}`): it used to give its hold back and leave no row. Still open, for package 8 (the hold): a cancel that lands while the gateway settles the hold itself, after the reply is in hand, can give the hold back (README, Budgets step 2, says so).
+- **The semantic cache embeds only when it can match (X-SEMEMBED, first half).** It embedded every prompt before it looked at its index, so an empty or stale index cost an embedding call for nothing. Now it checks the index first.
+- **A partial head on a kept connection is not sent again (R2C2-01).** Section 17 sent a request again when the server closed a kept connection "before a byte of answer", but it judged that by the body. A close after part of the status line or headers came back counted as unread, and the request ran twice. The adapters now watch the bytes on the socket, so any byte of answer, head included, makes the close a 502 that is charged. A pool the gateway cannot watch never counts a close as unread. Every transport httpx may send through is watched, the proxy it mounts for `HTTPS_PROXY` included: before, a proxied deployment's closes were never counted as unread, and the idle close that is sent again for free became a charged 502.
+- **`/v1/rag/query` takes a string only; `/v1/rag/upsert` ids must be strings (carried).** A list query was a 500. An id that was a number, `null`, empty or over the column's 128 characters was a 200 with `persisted: false`, and a list or an object was a 500. All are now a 400 `invalid_value`, with `param` naming the field.
+
+What a caller will notice:
+
+- A reply served from the cache, or shared with a coalesced request, has its own `id`. `x_routing.cached_from` holds the id of the reply it reused.
+- `/v1/rag/query` with a `query` that is not a string is a 400 `invalid_value` (`param: "query"`). `/v1/rag/upsert` with a document id that is not a non-empty string of at most 128 characters is a 400 `invalid_value` (`param: "documents[i].id"`).
+- A request cancelled after it reached the provider is charged its cost bound and leaves an `attempt:unanswered` usage row ("the request was cancelled while the provider had it"). One cancelled after its reply arrived, while the gateway cached it, is charged the reply's cost and leaves an `attempt:unusable` row.
+- A kept connection closed after any byte of answer came back, head included, is a 502 and is not sent again.
+- A provider whose first probe fails is not routed to until a probe passes. Startup waits for the first round of probes, up to `health_check_timeout_s` (5 s by default).
+- A provider whose half-open test call ended with no verdict is tried again, instead of being a 503 until restart.
+- A rate limit or quota keeps holding after Redis restarts.
+
+Settings a deployer must add:
+
+- None are required. `INFERROUTE_CIRCUIT_BREAKER_HALF_OPEN_TIMEOUT_S` is optional (150 s by default): how long a half-open breaker's test call may take before the breaker reopens.
+- A new metric to alert on: `inferroute_limit_checks_failed_open_total{limit}`. Any rise means a limit is not being enforced.
+- Schema: new databases get `usage_log.id BIGINT`. An existing database keeps its 32-bit id until someone runs `ALTER TABLE usage_log ALTER COLUMN id TYPE BIGINT; ALTER SEQUENCE usage_log_id_seq AS BIGINT;`. The table is locked while it is rewritten, so run it in a quiet window. The startup warning shows how many ids are left.
+- Tests only: `INFERROUTE_TEST_REDIS_FLUSHABLE=1` lets the restart test run `SCRIPT FLUSH` on the Redis at `INFERROUTE_TEST_REDIS_URL`. Set it only for a Redis of the test's own.
+
+Tests changed on purpose:
+
+- `tests/ratelimit/test_token_bucket.py`: the mocks stub `register_script` instead of `script_load` and `evalsha`.
+- `tests/gateway/test_tenant_limits.py`: the Redis that is away also fails through `register_script`.
+- `tests/gateway/test_chat_contract.py`: the fake quota's `adjust` takes the hold's `period`.
+- `tests/routing/test_health_checker.py`: two tests first see their provider pass a probe, since a provider never seen working now leaves routing on its first failure.
+- `tests/test_lifespan.py`: the fixture marks every provider healthy after startup. The guard refuses the real probes there, so every provider would otherwise be out of routing.
+- `tests/adapters/test_exchange.py`: its synthetic closes now read through the byte watcher, and say whether the head came back.
+- `tests/resilience/test_breaker_verdicts.py` (new in this package): the three tests of a health probe closing a breaker are gone with that behaviour; two tests now check that only the call holding the test slot hands it back. `tests/test_lifespan.py` checks that a passing probe leaves a cooled breaker to its one test call.
+- `tests/gateway/test_unanswered_attempts.py`: its counting coalescer passes on `join`'s new `then` argument (the leader's cache write, which now runs after the followers have the reply).
+
+Defaults:
+
+- Default taken 2026-12-25, owner to confirm: a half-open test call may take 150 s before the breaker reopens (longer than the read timeout, so a slow answer is not cut off).
+- Default taken 2026-12-25, owner to confirm: a passing health probe does not close a breaker, open or half-open, although the plan asked that it may. The probe is a models-list call, which passes while chat calls fail or hang (overload, the case a breaker is for). Closing on it, as a first version of this package did, sent every call to such a provider as soon as its cooldown ended, where the breaker lets one test call through; with a hanging provider each of those calls is a 504 charged at its bound. Every way a test call can end now gives a verdict or hands its slot back, and a lost one reopens the breaker after 150 s, so the probe has nothing left to unstick.
+- Default taken 2026-12-25, owner to confirm: only the call that took a half-open test slot hands it back, so a breaker never has more test calls out than `circuit_breaker_half_open_max_calls`.
+- Default taken 2026-12-25, owner to confirm: a connect to Postgres cut short by a caller's deadline or a cancel starts the 30 s reconnect backoff, like a failed connect. Rows written meanwhile go to the outbox.
+- Default taken 2026-12-25, owner to confirm: a request cancelled after its reply arrived is booked as `attempt:unusable` at the reply's true cost (the caller never got the reply), not as a served call.
+- Default taken 2026-12-25, owner to confirm: startup waits for one round of health probes (at most `health_check_timeout_s`).
+- Default taken 2026-12-25, owner to confirm: a provider never seen working leaves routing on its first failed probe. Once it has worked, three failures are still needed.
+- Default taken 2026-12-25, owner to confirm: the usage insert's 5 s deadline is a constant (`USAGE_INSERT_TIMEOUT_S`), not a setting.
+- Default taken 2026-12-25, owner to confirm: followers of a cancelled leader make the call themselves, and are charged for it, rather than getting an error.
+- Default taken 2026-12-25, owner to confirm: a reused reply gets a fresh id, with `x_routing.cached_from` naming the reply it reused.
+- Default taken 2026-12-25, owner to confirm: an existing 32-bit `usage_log` is not rewritten at startup; a warning names the statements.
+- Default taken 2026-12-25, owner to confirm: a cancelled attempt is charged only when the request is known to have gone out (written to the socket, or headers in). A request cancelled before that is not charged.
+- Default taken 2026-12-25, owner to confirm: when the gateway cannot watch a pool's bytes, no close counts as unread, so the request is charged and not sent again.
+- Default taken 2026-12-25, owner to confirm: a RAG document id may be at most 128 characters, the width of the Postgres column.
+
 ## What an existing caller will notice (changed on purpose)
 
 1. A call without an `ir_` key gets a 401. For local use, `INFERROUTE_AUTH_MODE=open`.
@@ -315,7 +377,7 @@ Each finding was reproduced first with its probe. Each fix has a regression test
 18. The semantic cache is off without an embedding endpoint (an OpenAI key, or `INFERROUTE_CACHE_EMBEDDING_BASE_URL`).
 19. OpenAI receives `max_completion_tokens` instead of `max_tokens`.
 20. A control character in `metadata` or in the model name is a 400 `invalid_value`. A model name is stripped of surrounding whitespace, and one over 256 characters is a 400.
-21. A read timeout, or a connection dropped while the reply was awaited, is a 504 (a 502) and is not sent to another provider. A capped tenant is charged that attempt's cost bound, and the attempt shows in `usage_log` and in `/v1/usage` as a request of unknown cost (`unpriced_requests`). A token quota counts every token the attempt held. Two cases are exceptions. A kept connection that the server closed as the request arrived (before any answer, and within 0.25 s of the request going out) never had its request read, so the request is sent again, once. A later close may follow a run, and is a 502 like any connection dropped while the reply was awaited (section 17). An answer that is not HTTP fails over.
+21. A read timeout, or a connection dropped while the reply was awaited, is a 504 (a 502) and is not sent to another provider. A capped tenant is charged that attempt's cost bound, and the attempt shows in `usage_log` and in `/v1/usage` as a request of unknown cost (`unpriced_requests`). A token quota counts every token the attempt held. Two cases are exceptions. A kept connection that the server closed as the request arrived (before any byte of answer, head included, and within 0.25 s of the request going out) never had its request read, so the request is sent again, once. A later close may follow a run, and is a 502 like any connection dropped while the reply was awaited (section 17). An answer that is not HTTP fails over.
 22. A capped tenant's reservation for a request with images is larger (48,169 tokens per image for gpt-4o-mini and for models the catalog does not know, where it was 5,000), so such a request can get a 402 sooner. The token quota holds the same bound while the request is in flight. So a tenant with a token quota can get a 429 `quota_exceeded` sooner while such a request runs, even with no USD cap, for gpt-4o-mini and for models the catalog lacks.
 23. A dated snapshot the snapshot table does not list is unpriced: `cost_usd` null, and a 400 `model_price_unknown` for a capped tenant (`gpt-4o-2024-05-13`, for one).
 24. An embeddings row whose provider reported no token count says `cost_status` `estimated`.
@@ -334,12 +396,9 @@ Each finding was reproduced first with its probe. Each fix has a regression test
 - **CI's meshloop pin**: `.github/workflows/ci.yml` installs agent-mesh commit `ef5d1d6`, which is not on GitHub yet (origin/master has no `src/meshloop`). Push agent-mesh first, or CI fails at the install step, on purpose.
 - **The classifier's own cost** now runs inside the hold but is still not added to the tenant's cost or usage row. Whether tenants pay for routing overhead is a product decision.
 - **Tenant ids are derived from the secret**: keys mode refuses the default, but changing a real secret still starts every tenant afresh. Section 15 (RO-3-rest) lists what a stable stored id takes.
-- **An attempt cancelled while it waits** (the request's task is cancelled, at shutdown say) is not charged: the hold is given back, though the provider may still bill the attempt. Charging it as an unanswered attempt needs the cancellation path to run the same accounting.
 - **OpenAI's patch-based image models** are not in the catalog, so their images are bounded by the largest catalog figure, which their own cap (patches times a per-model multiplier, in OpenAI's vision guide) can exceed. They have no price either, so a capped tenant cannot reach them; a token quota's hold for them can be low, and the quota still counts the tokens billed.
 - `.env.example` was left alone (env files were out of bounds for this work): it does not list the two secrets or the metrics token.
 - The 402 message prints the cap with two decimals, so a cap under a cent reads "$0.00". `cap_usd` in the body is exact.
 - `app/ratelimit/fair_queue.py` and `INFERROUTE_FAIR_QUEUE_ENABLED` exist, but nothing in the request path uses them.
 - `INFERROUTE_DEFAULT_STRATEGY` has no effect in the running gateway: `app/main.py` always builds the IntelligenceAware strategy.
 - **Image holds from the image itself**: a request with an image holds the model's largest per-image figure in the budget and the token quota (item 22). Sizing the hold from the image's own dimensions, when a data URL carries them, would make it exact. It is not done.
-- **A list as `/v1/rag/query`'s `query`** (found in the fourth review; round 1 had it too): the route accepts one, since `_embedding_inputs` allows a list, and retrieval then fails inside the gateway (`'list' object has no attribute 'lower'`), a 500. A caller's mistake should be a 400. The route should take a string only, or retrieve for each string.
-- **RAG document ids that are not strings** (found in the fourth review; round 1 had it too): `/v1/rag/upsert` checks that each document has an `id`, not that it is a string. A number or `null` is a 200 with `persisted: false` (Postgres refuses it, so it lives in one instance's memory), and a list or an object is a 500. Both are a caller's mistake and should be a 400 `invalid_value`.

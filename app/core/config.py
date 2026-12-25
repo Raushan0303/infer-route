@@ -162,6 +162,11 @@ class Settings(BaseSettings):
     circuit_breaker_failure_threshold: int = 5
     circuit_breaker_cooldown_seconds: int = 15
     circuit_breaker_half_open_max_calls: int = 1
+    # A half-open test call with no verdict for this long reopens the breaker,
+    # for a new test after the cooldown. Longer than any call can last (connect
+    # 10 s plus read 120 s), so only a test call lost to a path that records
+    # nothing reaches it.
+    circuit_breaker_half_open_timeout_s: float = 150.0
 
     # Background provider probes (app/routing/health_checker.py). A provider
     # leaves routing only after this many failed probes in a row, and comes

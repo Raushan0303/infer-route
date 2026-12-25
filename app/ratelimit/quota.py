@@ -4,6 +4,7 @@ from dataclasses import dataclass
 from datetime import datetime, timezone
 from app.core.config import settings
 from app.core.constants import QUOTA_DAILY_KEY_PREFIX, QUOTA_MONTHLY_KEY_PREFIX
+from app.observability.metrics import limit_checks_failed_open_total
 
 logger = logging.getLogger("inferroute")
 
@@ -49,21 +50,35 @@ return {1, daily, monthly}
 """
 
 
+@dataclass(frozen=True)
+class QuotaPeriod:
+    """The day's and the month's counters a hold was added to."""
+
+    daily_key: str
+    monthly_key: str
+
+
 @dataclass
 class QuotaHold:
-    """Tokens held against one scope for a call in flight: settled to what the call used, or released."""
+    """Tokens held against one scope for a call in flight: settled to what the call used, or released.
+
+    It settles into the counters it was added to (`period`), not the ones
+    the clock names at settle time: a call held before midnight and settled
+    after it used to give its unused tokens back to the new day (MON-07).
+    """
 
     enforcer: "QuotaEnforcer"
     scope: str
     tokens: int
     _done: bool = False
+    period: QuotaPeriod | None = None  # None: today's counters when it settles
 
     async def settle(self, used_tokens: int) -> None:
         """Replace the held tokens with the ones used. Never raises: the reply is already paid for."""
         if self._done:
             return
         self._done = True
-        await self.enforcer.adjust(self.scope, used_tokens - self.tokens)
+        await self.enforcer.adjust(self.scope, used_tokens - self.tokens, period=self.period)
 
     async def release(self) -> None:
         await self.settle(0)
@@ -85,6 +100,9 @@ class QuotaEnforcer:
     def _monthly_key(self, tenant_id: str) -> str:
         month = datetime.now(timezone.utc).strftime("%Y%m")
         return f"{QUOTA_MONTHLY_KEY_PREFIX}:{tenant_id}:{month}"
+
+    def _period(self, tenant_id: str) -> QuotaPeriod:
+        return QuotaPeriod(self._daily_key(tenant_id), self._monthly_key(tenant_id))
 
     def _seconds_until_midnight_utc(self) -> int:
         now = datetime.now(timezone.utc)
@@ -118,6 +136,7 @@ class QuotaEnforcer:
         try:
             daily_used, monthly_used = await self.used(tenant_id)
         except Exception as e:
+            limit_checks_failed_open_total.labels(limit="quota").inc()
             logger.warning("Quota enforcer Redis error (fail-open): %s", e)
             return QuotaResult(allowed=True, daily_remaining=0, monthly_remaining=0, reset_at=0)
         daily_remaining = max(0, daily_limit - daily_used)
@@ -146,24 +165,30 @@ class QuotaEnforcer:
         daily_limit = self._daily_limit if daily_limit is None else daily_limit
         monthly_limit = self._monthly_limit if monthly_limit is None else monthly_limit
         tokens = max(0, tokens)
+        period = self._period(tenant_id)
         try:
             allowed, daily_used, monthly_used = await self._reserve(
-                keys=[self._daily_key(tenant_id), self._monthly_key(tenant_id)],
+                keys=[period.daily_key, period.monthly_key],
                 args=[tokens, daily_limit, monthly_limit, _DAILY_TTL_S, _MONTHLY_TTL_S])
         except Exception as e:
+            limit_checks_failed_open_total.labels(limit="quota").inc()
             logger.warning("Quota enforcer Redis error (fail-open): %s", e)
             return QuotaResult(allowed=True, daily_remaining=0, monthly_remaining=0, reset_at=0), None
         held = int(allowed) == 1
         before_daily = int(daily_used) - (tokens if held else 0)
         before_monthly = int(monthly_used) - (tokens if held else 0)
         result = self._result(daily_limit - before_daily, monthly_limit - before_monthly)
-        return result, (QuotaHold(self, tenant_id, tokens) if held else None)
+        return result, (QuotaHold(self, tenant_id, tokens, period=period) if held else None)
 
-    async def adjust(self, tenant_id: str, delta: int) -> None:
-        """Add `delta` tokens (negative gives held tokens back). Never raises."""
+    async def adjust(self, tenant_id: str, delta: int, *, period: QuotaPeriod | None = None) -> None:
+        """Add `delta` tokens (negative gives held tokens back) to `period`'s counters, by default today's.
+
+        Never raises.
+        """
         if delta == 0:
             return
-        daily_key, monthly_key = self._daily_key(tenant_id), self._monthly_key(tenant_id)
+        period = period or self._period(tenant_id)
+        daily_key, monthly_key = period.daily_key, period.monthly_key
         try:
             pipe = self._redis.pipeline()
             pipe.incrby(daily_key, delta)

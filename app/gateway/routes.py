@@ -235,6 +235,13 @@ _USAGE_INSERT = """INSERT INTO usage_log
 # asyncpg's client-side DataError.
 _ROW_REJECTED = (asyncpg.DataError, asyncpg.IntegrityConstraintViolationError, ValueError, TypeError, KeyError)
 
+# The longest a request's usage row waits for Postgres (the pool, then the
+# INSERT) before it goes to the outbox. A stream's books are written under the
+# close's 15 s deadline (streaming.CLOSE_TIMEOUT_S), and a stall that reached
+# it used to cancel the INSERT and lose the row (MON-03): this ends first,
+# with a TimeoutError the outbox takes like any other failure.
+USAGE_INSERT_TIMEOUT_S = 5.0
+
 _outbox = UsageOutbox(settings.usage_outbox_path)
 _replay_task: asyncio.Task | None = None
 
@@ -306,14 +313,24 @@ async def _log_usage(tenant_id: str, provider: str, model: str,
         metadata=metadata or {}, cost_status=cost_status,
     )
     try:
-        await _insert_storable(row)
+        async with asyncio.timeout(USAGE_INSERT_TIMEOUT_S):
+            await _insert_storable(row)
+    except asyncio.CancelledError as cancelled:
+        # Shutdown, or a deadline around the caller (a stream's close): the
+        # cancel goes on, and the row goes to the outbox first. Its INSERT may
+        # have gone in; the replay then finds its row_id and writes it once.
+        _keep_for_later(row, cancelled)
+        raise
+    except TimeoutError:
+        _keep_for_later(row, TimeoutError(f"no answer in {USAGE_INSERT_TIMEOUT_S:g} s"))
+        return
     except Exception as e:
         _keep_for_later(row, e)
         return
     start_usage_replay()  # Postgres answered: write any rows it missed
 
 
-def _keep_for_later(row: UsageRow, error: Exception) -> None:
+def _keep_for_later(row: UsageRow, error: BaseException) -> None:
     kept = {"row": row.to_outbox(), "created_at": datetime.now(timezone.utc).isoformat()}
     try:
         _outbox.append(kept)
@@ -909,6 +926,11 @@ async def chat_completions(request: Request):
             raise from_routing_failure(e) from None
         raise
     duration = time.monotonic() - start
+    cached_from = None
+    if not billed:
+        # A reused reply (a cache hit, a coalesced follower's) answers a new
+        # call: it gets an id of its own, or two calls would share one (PERF-17).
+        cached_from, response = response.id, response.model_copy(update={"id": None})
 
     request_total.labels(provider=response.provider, status="success", tenant_id=tenant_id).inc()
     request_duration.labels(provider=response.provider).observe(duration)
@@ -957,6 +979,8 @@ async def chat_completions(request: Request):
         strategy=getattr(request.app.state, "strategy_name", "intelligence_aware"),
         latency_ms=duration * 1000, complexity=complexity, tier=tier, ab_variant=variant,
     )
+    if cached_from:
+        routing["cached_from"] = cached_from
     return chat_completion(response, cost=cost, routing=routing, rag=rag_used)
 
 
@@ -1171,6 +1195,8 @@ async def rag_query(request: Request):
 
     if not query:
         raise HTTPException(status_code=400, detail="query required")
+    if not isinstance(query, str):  # a list reached retrieval, which takes one text, and failed there: a 500
+        raise GatewayError(400, "query must be a non-empty string", code="invalid_value", param="query")
     texts = _embedding_inputs(query, "query")
 
     rag_service = getattr(request.app.state, "rag_service", None)
@@ -1179,6 +1205,25 @@ async def rag_query(request: Request):
 
     results = await _metered_rag_query(request, principal, rag_service, namespace, query, texts, top_k=top_k)
     return {"results": results, "namespace": namespace, "count": len(results)}
+
+
+# rag_documents.id is VARCHAR(128) (app/core/database.py): a longer id is refused by Postgres.
+RAG_DOCUMENT_ID_MAX_CHARS = 128
+
+
+def _check_document_ids(documents: list[dict]) -> None:
+    """Each id a non-empty string the RAG table can hold, or the 400 that names the first that is not.
+
+    Postgres refused any other id, so the document lived in one instance's
+    memory only (a 200 with persisted false), and a list or an object failed
+    inside the gateway (a 500).
+    """
+    for index, document in enumerate(documents):
+        doc_id = document["id"]
+        if not isinstance(doc_id, str) or not doc_id or len(doc_id) > RAG_DOCUMENT_ID_MAX_CHARS:
+            raise GatewayError(400, f"documents[{index}].id must be a non-empty string of at most "
+                                    f"{RAG_DOCUMENT_ID_MAX_CHARS} characters", code="invalid_value",
+                               param=f"documents[{index}].id")
 
 
 @router.post("/v1/rag/upsert")
@@ -1194,6 +1239,7 @@ async def rag_upsert(request: Request):
     if not isinstance(documents, list) or not all(isinstance(d, dict) and "id" in d for d in documents):
         raise GatewayError(400, "documents must be a list of objects with an id and a content",
                            code="invalid_value", param="documents")
+    _check_document_ids(documents)
     texts = _embedding_inputs([d.get("content") for d in documents], "documents.content")
 
     rag_service = getattr(request.app.state, "rag_service", None)

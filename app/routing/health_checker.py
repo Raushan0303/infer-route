@@ -6,6 +6,13 @@ once took routing away from a working provider for nine minutes. So a
 provider leaves routing only after `failure_threshold` probes in a row have
 failed, and it comes back on the first probe that succeeds.
 
+That benefit of the doubt is for a provider seen working. One no probe has
+passed yet leaves routing on its first failed probe, and start() runs the
+first round before it returns, so the gateway serves with each provider's
+health known (RR-12). Before, every provider was routable from the start,
+and one that was never up (vLLM with no server behind it) took the first
+requests for three rounds, 20 to 30 s.
+
 Probes run concurrently, each with its own timeout: a provider whose probe
 hangs fails its probe, and can no longer hold up every other provider's
 check (the probes used to run one after another, without a timeout).
@@ -41,6 +48,7 @@ class HealthChecker:
         self._failure_threshold = failure_threshold
         self._timeout_s = timeout_s
         self._failures: dict[str, int] = {}  # provider id -> failed probes in a row
+        self._seen_working: set[str] = set()  # providers a probe has passed for
         self._running = False
         self._task: asyncio.Task | None = None
 
@@ -48,7 +56,12 @@ class HealthChecker:
         return self._failures.get(provider_id, 0)
 
     async def start(self):
+        """The first round, then the rest in the background. Returns once every provider has been probed.
+
+        The first round takes at most `timeout_s`: the probes run at the same time.
+        """
         self._running = True
+        await self._round()
         self._task = asyncio.create_task(self._loop())
         logger.info("Health checker started (interval=%ss, a provider leaves routing after %d failed probes "
                     "in a row)", self._interval, self._failure_threshold)
@@ -72,11 +85,14 @@ class HealthChecker:
 
     async def _loop(self):
         while self._running:
-            try:
-                await self.check_once()
-            except Exception:  # a bug in one round must not end health checking for good
-                logger.exception("Health check round failed")
             await asyncio.sleep(self._interval)
+            await self._round()
+
+    async def _round(self) -> None:
+        try:
+            await self.check_once()
+        except Exception:  # a bug in one round must not end health checking for good
+            logger.exception("Health check round failed")
 
     async def _probe(self, provider: ProviderHealth) -> bool:
         try:
@@ -92,11 +108,12 @@ class HealthChecker:
         provider_id = provider.provider_id
         if healthy:
             self._failures[provider_id] = 0
+            self._seen_working.add(provider_id)
             self._registry.mark_healthy(provider_id)
             provider_healthy.labels(provider=provider_id).set(1)
             return
         failures = self._failures[provider_id] = self._failures.get(provider_id, 0) + 1
-        if failures >= self._failure_threshold:
+        if failures >= self._failure_threshold or provider_id not in self._seen_working:
             self._registry.mark_unhealthy(provider_id)
             provider_healthy.labels(provider=provider_id).set(0)
         else:

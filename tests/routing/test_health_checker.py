@@ -92,7 +92,8 @@ def healthy_gauge(provider_id):
 
 @pytest.mark.asyncio
 async def test_one_failed_probe_leaves_the_provider_in_routing():
-    registry, checker = checked(("hc_one", ScriptedProbe(False)))
+    registry, checker = checked(("hc_one", ScriptedProbe(True, False)))
+    await checker.check_once()  # seen working first: a provider never seen working leaves on one failure
     await checker.check_once()
     assert status_of(registry, "hc_one") == "HEALTHY"
     assert checker.consecutive_failures("hc_one") == 1
@@ -101,7 +102,8 @@ async def test_one_failed_probe_leaves_the_provider_in_routing():
 
 @pytest.mark.asyncio
 async def test_the_provider_leaves_routing_after_n_failed_probes_in_a_row():
-    registry, checker = checked(("hc_down", ScriptedProbe(False)), threshold=3)
+    registry, checker = checked(("hc_down", ScriptedProbe(True, False)), threshold=3)
+    await checker.check_once()  # seen working first
     for _ in range(2):
         await checker.check_once()
     assert status_of(registry, "hc_down") == "HEALTHY"
@@ -198,3 +200,29 @@ async def test_a_round_that_raises_does_not_end_health_checking():
 def test_a_threshold_below_one_is_refused():
     with pytest.raises(ValueError):
         HealthChecker(ProviderRegistry(strategy_name="round_robin"), failure_threshold=0)
+
+
+# -- Before the first probe (RR-12) ---------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_start_returns_with_every_provider_probed():
+    registry, checker = checked(("hc_never_up", ScriptedProbe(False)), ("hc_up", ScriptedProbe(True)), threshold=3)
+    checker._interval = 3600  # only the round start() runs
+    await checker.start()
+    try:
+        assert status_of(registry, "hc_never_up") == "UNHEALTHY"
+        assert status_of(registry, "hc_up") == "HEALTHY"
+        assert [p.provider_id for p in registry.get_healthy()] == ["hc_up"]
+    finally:
+        await checker.stop()
+
+
+@pytest.mark.asyncio
+async def test_a_provider_never_seen_working_leaves_routing_on_its_first_failed_probe():
+    registry, checker = checked(("hc_first", ScriptedProbe(False, True)), threshold=3)
+    await checker.check_once()
+    assert status_of(registry, "hc_first") == "UNHEALTHY"
+    assert healthy_gauge("hc_first") == 0
+    await checker.check_once()  # and comes in on its first passing one
+    assert status_of(registry, "hc_first") == "HEALTHY"

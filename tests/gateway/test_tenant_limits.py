@@ -147,8 +147,10 @@ async def test_a_failed_call_gives_its_quota_hold_back(harness):
 class _RedisAway:
     """The rate limiter's Redis, unreachable: the limiter lets requests through."""
 
-    async def script_load(self, script):
-        raise ConnectionError("Redis is away")
+    def register_script(self, script):
+        async def run(**_):
+            raise ConnectionError("Redis is away")
+        return run
 
 
 @pytest.mark.asyncio

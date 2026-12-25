@@ -14,6 +14,7 @@ stream() is the same call read event by event: StreamTranslator turns the
 Messages API events into provider-neutral ones, and the reply at its end
 comes from translate_reply(), exactly as complete() would return it.
 """
+import asyncio
 import contextlib
 import copy
 import json
@@ -32,7 +33,8 @@ from anthropic.lib.streaming import BetaAsyncMessageStream
 
 from app.adapters.base import upstream_headers
 from app.adapters.errors import ProviderError, ProviderUnreachable, parse_retry_after, redact, status_for_error_type
-from app.adapters.exchange import Exchange, note_resent
+from app.adapters.exchange import Exchange, note_resent, observe_answer_bytes
+from app.resilience.billable_attempts import report_cancelled_attempt
 from app.adapters.stream_events import (
     RefusalDelta,
     StreamEnd,
@@ -203,11 +205,14 @@ async def _attach_exchange(request: httpx2.Request) -> None:
 
 
 def _traced(client: httpx2.AsyncClient) -> httpx2.AsyncClient:
-    """`client`, every request it sends reporting its steps to the current call's Exchange (a hook added in place)."""
+    """`client`, every request it sends reporting its steps to the current call's Exchange (a hook added in place).
+
+    Its connections also report each byte of an answer head (observe_answer_bytes).
+    """
     hooks = client.event_hooks
     if _attach_exchange not in hooks["request"]:
         client.event_hooks = {**hooks, "request": [*hooks["request"], _attach_exchange]}
-    return client
+    return observe_answer_bytes(client)
 
 
 def _sdk_base_url(base_url: str) -> str:
@@ -710,10 +715,20 @@ class AnthropicAdapter:
                                               "before reading the request") from None
                 resent = True
                 note_resent(self._provider_id)
+            except asyncio.CancelledError:
+                if exchange.sent_at is not None:  # it went out: Claude may run it, and bill it
+                    report_cancelled_attempt(self._provider_id, params["model"])
+                raise
             finally:
                 _EXCHANGE.reset(token)
         try:
             yield stream
+        except asyncio.CancelledError:
+            # The answer's head was in. Once a stream has been handed to the
+            # gateway's stream accounting, nobody collects this any more, and
+            # that accounting books the call.
+            report_cancelled_attempt(self._provider_id, params["model"])
+            raise
         finally:
             await manager.__aexit__(None, None, None)
 

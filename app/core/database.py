@@ -79,9 +79,12 @@ CREATE TABLE IF NOT EXISTS feedback (
     created_at TIMESTAMPTZ DEFAULT NOW()
 );
 
--- Usage tracking table. `model` is the model that served the call.
+-- Usage tracking table. `model` is the model that served the call. A 64-bit
+-- id: a 32-bit one runs out at 2,147,483,647 rows, and every row after that
+-- is refused. A table made before keeps its id until it is converted by hand
+-- (_warn_if_usage_id_is_32_bit), since the change rewrites the table.
 CREATE TABLE IF NOT EXISTS usage_log (
-    id SERIAL PRIMARY KEY,
+    id BIGSERIAL PRIMARY KEY,
     tenant_id VARCHAR(128) NOT NULL,
     provider VARCHAR(64) NOT NULL,
     model VARCHAR(128) NOT NULL,
@@ -257,6 +260,14 @@ GROUP BY c.conname
 # Whether a migration step is in place: "ok", "pending" (not run yet) or "failed: <why>".
 MigrationState = dict[str, str]
 
+_INT4_MAX = 2**31 - 1
+_USAGE_ID_SQL = """
+SELECT format_type(a.atttypid, a.atttypmod) AS type,
+       (SELECT last_value FROM usage_log_id_seq) AS last_id
+FROM pg_attribute a
+WHERE a.attrelid = 'usage_log'::regclass AND a.attname = 'id' AND NOT a.attisdropped
+"""
+
 
 
 def _identifier(name: str) -> str:
@@ -314,7 +325,13 @@ class Database:
             raise
 
     async def connect(self, dsn: str = None, min_size: int = 2, max_size: int = 10):
-        """Open the pool and nothing else. A failure starts the reconnect backoff."""
+        """Open the pool and nothing else. A failure starts the reconnect backoff.
+
+        So does a connect cancelled part way: a caller's deadline (the usage
+        insert's, MON-03) cut a connect that hangs (a host that drops packets).
+        Without the backoff each next request would wait out its whole
+        deadline on a fresh connect.
+        """
         dsn = dsn or settings.postgres_dsn
         try:
             pool = await asyncpg.create_pool(
@@ -323,7 +340,7 @@ class Database:
                 max_size=max_size,
                 command_timeout=30,
             )
-        except Exception:
+        except BaseException:
             self._next_attempt_at = time.monotonic() + self.reconnect_backoff_s
             raise
         self._pool = pool
@@ -348,6 +365,28 @@ class Database:
                 raise
             self.migration["schema"] = "ok"
             self.migration["rag"] = await self._step(conn, RAG_SCHEMA_SQL, "RAG tables (pgvector)")
+            await self._warn_if_usage_id_is_32_bit(conn)
+
+    @staticmethod
+    async def _warn_if_usage_id_is_32_bit(conn) -> None:
+        """Say so at every start while usage_log, made by an earlier release, still has a 32-bit id.
+
+        The startup migration never rewrites a table (see the top of this
+        module), and changing the id's type does: on a large table it holds
+        an exclusive lock for minutes. So it is left to the operator, in a
+        quiet hour; until then each start logs how many ids are left.
+        """
+        try:
+            found = await conn.fetchrow(_USAGE_ID_SQL)
+            if found is None or found["type"] != "integer":
+                return
+            left = _INT4_MAX - (found["last_id"] or 0)
+        except Exception as e:  # a sequence named otherwise: nothing to say, and nothing to fail
+            logger.debug("Could not read usage_log's id type: %s", e)
+            return
+        logger.warning("usage_log.id is a 32-bit integer: %d ids are left, and once they run out every usage "
+                       "row is refused. Convert it when the table can be locked for a rewrite: ALTER TABLE "
+                       "usage_log ALTER COLUMN id TYPE BIGINT; ALTER SEQUENCE usage_log_id_seq AS BIGINT;", left)
 
     async def wait_for_background(self) -> None:
         """Until the background index build (or late migration) is over. For shutdown and tests."""
