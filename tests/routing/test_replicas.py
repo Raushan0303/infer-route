@@ -6,6 +6,8 @@ import math
 import httpx
 import pytest
 
+from app.adapters.errors import ProviderError, ProviderUnreachable
+
 from app.adapters.vllm import VLLMAdapter
 from app.gateway.models import InferRouteMessage, InferRouteRequest
 from app.routing.replicas import (
@@ -149,21 +151,56 @@ async def test_kill_one_replica_zero_failed_requests(policy):
 async def test_all_replicas_dead_raises():
     adapter = VLLMReplicaAdapter(ReplicaPool(
         replicas=[_replica("x", _dead_handler), _replica("y", _dead_handler)], policy="least_outstanding"))
-    with pytest.raises(httpx.ConnectError):
+    # Adapters report "never reached the replica" as ProviderUnreachable (a
+    # ProviderError), which the gateway's failover understands.
+    with pytest.raises(ProviderUnreachable):
         await adapter.complete(req("s"))
 
 
 @pytest.mark.asyncio
 async def test_stream_fails_over_before_first_chunk():
+    # Changed on purpose: stream() yields parsed events, and a stream must
+    # carry a finish_reason to count as a reply (the old body had none).
     def stream_handler(request: httpx.Request):
-        body = "data: " + json.dumps({"choices": [{"delta": {"content": "hi"}}]}) + "\n\ndata: [DONE]\n\n"
+        chunks = [{"id": "c1", "model": "m", "choices": [{"index": 0, "delta": {"content": "hi"}}]},
+                  {"id": "c1", "model": "m", "choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}]}]
+        body = "".join(f"data: {json.dumps(c)}\n\n" for c in chunks) + "data: [DONE]\n\n"
         return httpx.Response(200, content=body.encode(), headers={"content-type": "text/event-stream"})
 
     replicas = [_replica("dead", _dead_handler), _replica("ok", stream_handler)]
     adapter = VLLMReplicaAdapter(ReplicaPool(replicas=replicas, policy="round_robin"))
-    chunks = [c async for c in adapter.stream_complete(req("s"))]
-    assert chunks[-1] == "data: [DONE]"
+    events = [e async for e in adapter.stream(req("s"))]
+    assert events[-1].reply.content == "hi" and events[-1].reply.provider == "vllm"
     assert adapter.retries == 1
+    assert all(r.in_flight == 0 for r in replicas)
+
+
+@pytest.mark.asyncio
+async def test_stream_never_replays_on_another_replica_once_it_started():
+    def broken_after_first_chunk(request: httpx.Request):
+        first = {"id": "c1", "model": "m", "choices": [{"index": 0, "delta": {"content": "hi"}}]}
+        return httpx.Response(200, headers={"content-type": "text/event-stream"},
+                              stream=_BreaksOff(f"data: {json.dumps(first)}\n\n".encode()))
+
+    replicas = [_replica("flaky", broken_after_first_chunk), _replica("ok", _ok_handler("ok"))]
+    adapter = VLLMReplicaAdapter(ReplicaPool(replicas=replicas, policy="round_robin"))
+    seen = []
+    with pytest.raises(ProviderError):
+        async for event in adapter.stream(req("s")):
+            seen.append(event)
+    assert [type(e).__name__ for e in seen] == ["StreamStart", "TextDelta"]
+    assert adapter.retries == 0  # the reply had started: a retry would send it twice
+
+
+class _BreaksOff(httpx.AsyncByteStream):
+    """A body that sends its first bytes and then loses the connection."""
+
+    def __init__(self, first: bytes):
+        self._first = first
+
+    async def __aiter__(self):
+        yield self._first
+        raise httpx.ReadError("connection reset")
 
 
 @pytest.mark.asyncio

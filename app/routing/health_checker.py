@@ -1,11 +1,27 @@
+"""Background probes that decide which providers routing may use.
+
+One failed probe proves little: a dropped connection, a slow second, a
+deploy on the provider's side. Marking a provider unhealthy on one failure
+once took routing away from a working provider for nine minutes. So a
+provider leaves routing only after `failure_threshold` probes in a row have
+failed, and it comes back on the first probe that succeeds.
+
+Probes run concurrently, each with its own timeout: a provider whose probe
+hangs fails its probe, and can no longer hold up every other provider's
+check (the probes used to run one after another, without a timeout).
+"""
 import asyncio
 import logging
 import time
 
+from app.core.constants import DEFAULT_HEALTH_CHECK_INTERVAL, DEFAULT_HEALTH_CHECK_TIMEOUT
+from app.observability.metrics import provider_healthy
 from app.routing.provider_registry import ProviderRegistry
-from app.core.constants import DEFAULT_HEALTH_CHECK_INTERVAL
+from app.routing.strategies import ProviderHealth
 
 logger = logging.getLogger("inferroute")
+
+DEFAULT_FAILURE_THRESHOLD = 3
 
 
 class HealthChecker:
@@ -13,17 +29,29 @@ class HealthChecker:
     def __init__(
         self,
         registry: ProviderRegistry,
-        interval: int = DEFAULT_HEALTH_CHECK_INTERVAL,
+        interval: float = DEFAULT_HEALTH_CHECK_INTERVAL,
+        *,
+        failure_threshold: int = DEFAULT_FAILURE_THRESHOLD,
+        timeout_s: float = DEFAULT_HEALTH_CHECK_TIMEOUT,
     ):
+        if failure_threshold < 1:
+            raise ValueError("failure_threshold must be at least 1")
         self._registry = registry
         self._interval = interval
+        self._failure_threshold = failure_threshold
+        self._timeout_s = timeout_s
+        self._failures: dict[str, int] = {}  # provider id -> failed probes in a row
         self._running = False
         self._task: asyncio.Task | None = None
+
+    def consecutive_failures(self, provider_id: str) -> int:
+        return self._failures.get(provider_id, 0)
 
     async def start(self):
         self._running = True
         self._task = asyncio.create_task(self._loop())
-        logger.info("Health checker started (interval=%ds)", self._interval)
+        logger.info("Health checker started (interval=%ss, a provider leaves routing after %d failed probes "
+                    "in a row)", self._interval, self._failure_threshold)
 
     async def stop(self):
         self._running = False
@@ -35,21 +63,42 @@ class HealthChecker:
                 pass
         logger.info("Health checker stopped")
 
+    async def check_once(self) -> None:
+        """Probe every provider once, all at the same time, and record what each probe showed."""
+        providers = self._registry.get_all()
+        results = await asyncio.gather(*(self._probe(p) for p in providers))
+        for provider, healthy in zip(providers, results):
+            self._record(provider, healthy)
+
     async def _loop(self):
         while self._running:
-            for provider in self._registry.get_all():
-                try:
-                    healthy = await provider.adapter.health_check()
-                    if healthy:
-                        self._registry.mark_healthy(provider.provider_id)
-                    else:
-                        self._registry.mark_unhealthy(provider.provider_id)
-                    provider.last_check_time = time.time()
-                except Exception as e:
-                    self._registry.mark_unhealthy(provider.provider_id)
-                    logger.debug(
-                        "Health check failed for %s: %s",
-                        provider.provider_id,
-                        e,
-                    )
+            try:
+                await self.check_once()
+            except Exception:  # a bug in one round must not end health checking for good
+                logger.exception("Health check round failed")
             await asyncio.sleep(self._interval)
+
+    async def _probe(self, provider: ProviderHealth) -> bool:
+        try:
+            return await asyncio.wait_for(provider.adapter.health_check(), self._timeout_s) is True
+        except TimeoutError:
+            logger.debug("Health check for %s timed out after %ss", provider.provider_id, self._timeout_s)
+        except Exception as e:
+            logger.debug("Health check failed for %s: %s", provider.provider_id, e)
+        return False
+
+    def _record(self, provider: ProviderHealth, healthy: bool) -> None:
+        provider.last_check_time = time.time()
+        provider_id = provider.provider_id
+        if healthy:
+            self._failures[provider_id] = 0
+            self._registry.mark_healthy(provider_id)
+            provider_healthy.labels(provider=provider_id).set(1)
+            return
+        failures = self._failures[provider_id] = self._failures.get(provider_id, 0) + 1
+        if failures >= self._failure_threshold:
+            self._registry.mark_unhealthy(provider_id)
+            provider_healthy.labels(provider=provider_id).set(0)
+        else:
+            logger.info("Health check failed for %s (%d of %d in a row before it leaves routing)",
+                        provider_id, failures, self._failure_threshold)

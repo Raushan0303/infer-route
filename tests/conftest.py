@@ -1,6 +1,95 @@
+import atexit
+import ipaddress
+import os
+import shutil
+import socket
+import tempfile
+
+# Before any app import: Settings() is built at import time. An empty endpoint
+# turns OTLP export off, so no test leaves a background exporter posting
+# spans to localhost:4318 at interpreter exit.
+os.environ["INFERROUTE_OTLP_EXPORTER_ENDPOINT"] = ""
+
+# The gateway's default is auth_mode "keys". Most suites predate keys and
+# drive the app as an open-mode loopback caller, so the process runs open on
+# 127.0.0.1. The keys mode has its own suites (tests/auth/), which build an
+# Authenticator over a test registry instead of reading these settings.
+os.environ["INFERROUTE_AUTH_MODE"] = "open"
+os.environ["INFERROUTE_GATEWAY_HOST"] = "127.0.0.1"
+# Key files from any test that issues keys through the real app go to a
+# throwaway directory, never the working tree.
+_KEY_DIR = tempfile.mkdtemp(prefix="inferroute-test-keys-")
+atexit.register(shutil.rmtree, _KEY_DIR, ignore_errors=True)
+os.environ["INFERROUTE_KEY_STORE"] = "json"
+os.environ["INFERROUTE_KEY_STORE_PATH"] = os.path.join(_KEY_DIR, "keys.json")
+os.environ["INFERROUTE_USAGE_OUTBOX_PATH"] = os.path.join(_KEY_DIR, "usage_outbox.jsonl")
+os.environ.pop("INFERROUTE_ADMIN_TOKEN", None)
+os.environ.pop("INFERROUTE_METRICS_TOKEN", None)
+# The host names test transports put in the Host header: open mode serves
+# only the names this lists (app/gateway/middleware.py open_mode_refusal).
+os.environ["INFERROUTE_OPEN_MODE_ALLOWED_HOSTS"] = "localhost,127.0.0.1,::1,test,t,testserver"
+os.environ.pop("INFERROUTE_CORS_ALLOW_ORIGINS", None)
+# No budget ledger from the real lifespan: it would talk to a Redis on
+# localhost. The budget suites install a fakeredis ledger themselves.
+os.environ["INFERROUTE_BUDGET_ENABLED"] = "false"
+
+# No test may reach a real provider: only loopback and Unix sockets connect.
+# A test that needs a provider uses a fake transport instead.
+_real_connect = socket.socket.connect
+_real_connect_ex = socket.socket.connect_ex
+_real_getaddrinfo = socket.getaddrinfo
+_LOCAL_NAMES = {"localhost", "testserver", "test", "t"}
+
+
+def _is_local(host) -> bool:
+    if isinstance(host, bytes):
+        host = host.decode()
+    if not isinstance(host, str) or host in _LOCAL_NAMES:
+        return True
+    try:
+        return ipaddress.ip_address(host.split("%")[0]).is_loopback
+    except ValueError:
+        return False
+
+
+def _guard(address) -> None:
+    if isinstance(address, tuple) and not _is_local(address[0]):
+        raise OSError(f"network access is disabled in tests (tried {address[0]})")
+
+
+def _guarded_connect(self, address):
+    _guard(address)
+    return _real_connect(self, address)
+
+
+def _guarded_connect_ex(self, address):
+    _guard(address)
+    return _real_connect_ex(self, address)
+
+
+def _guarded_getaddrinfo(host, *args, **kwargs):
+    if not _is_local(host):
+        raise socket.gaierror(f"network access is disabled in tests (tried to resolve {host})")
+    return _real_getaddrinfo(host, *args, **kwargs)
+
+
+socket.socket.connect = _guarded_connect
+socket.socket.connect_ex = _guarded_connect_ex
+socket.getaddrinfo = _guarded_getaddrinfo
+
 import pytest
 from unittest.mock import AsyncMock, MagicMock
 from app.routing.strategies import ProviderHealth
+
+
+@pytest.fixture(autouse=True)
+def _usage_outbox_per_test(monkeypatch, tmp_path):
+    """Each test its own usage outbox: rows one test keeps (its Postgres is
+    unreachable) never replay into another test's database fake."""
+    from app.gateway import routes
+    from app.gateway.usage_outbox import UsageOutbox
+    monkeypatch.setattr(routes, "_outbox", UsageOutbox(tmp_path / "usage_outbox.jsonl"))
+    monkeypatch.setattr(routes, "_replay_task", None)
 
 
 @pytest.fixture

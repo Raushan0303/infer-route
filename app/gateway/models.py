@@ -1,40 +1,375 @@
-from pydantic import BaseModel
-from time import time
+"""Wire models for POST /v1/chat/completions.
+
+The request is the OpenAI chat-completions shape, accepted in full, so an
+agent's tool turns, structured outputs and sampling settings survive the trip
+through the gateway. Two rules decide what happens to a field:
+
+- A field that would change the answer but cannot be honoured is rejected with
+  a 400 naming it (unknown fields included). A dropped field would quietly
+  change what the caller gets back.
+- A field that cannot change the answer (store, service_tier, ...) is accepted
+  so stock OpenAI clients work, and is never forwarded.
+
+InferRoute's own fields (metadata, namespace) stay in the gateway; adapters
+build upstream payloads from an allow-list, never from a dump of the request.
+"""
+import time
+from typing import Annotated, Any, Literal
+
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 
-class InferRouteMessage(BaseModel):
-    role: str
-    content: str
+class UnsupportedValue(ValueError):
+    """A request field InferRoute understands but cannot honour.
+
+    Raised inside validators; the route turns it into a 400 that names the
+    field (`param`) and says why (`code`).
+    """
+
+    def __init__(self, param: str, message: str, code: str = "unsupported_value"):
+        super().__init__(message)
+        self.param = param
+        self.code = code
 
 
-class InferRouteRequest(BaseModel):
+class _Strict(BaseModel):
+    # Unknown fields are a 400, not a silent drop: they might change the answer.
+    model_config = ConfigDict(extra="forbid")
+
+
+# --------------------------------------------------------------------------
+# Message content
+# --------------------------------------------------------------------------
+
+
+class TextPart(_Strict):
+    type: Literal["text"]
+    text: str
+
+
+class ImageURL(_Strict):
+    url: str  # an https:// URL or a data: URL with base64 bytes
+    detail: Literal["auto", "low", "high"] | None = None
+
+
+class ImagePart(_Strict):
+    type: Literal["image_url"]
+    image_url: ImageURL
+
+
+ContentPart = Annotated[TextPart | ImagePart, Field(discriminator="type")]
+
+
+class FunctionCall(_Strict):
+    name: str
+    arguments: str  # a JSON string, exactly as OpenAI sends it
+
+
+class ToolCall(_Strict):
+    id: str
+    type: Literal["function"] = "function"
+    function: FunctionCall
+
+
+Role = Literal["system", "developer", "user", "assistant", "tool"]
+
+
+class InferRouteMessage(_Strict):
+    role: Role
+    content: str | list[ContentPart] | None = None
+    name: str | None = None
+    tool_calls: list[ToolCall] | None = None
+    tool_call_id: str | None = None
+    # Fields OpenAI clients echo back when they replay an assistant reply.
+    refusal: str | None = None
+    annotations: list[Any] | None = None  # citations metadata; never forwarded
+    audio: None = None  # audio replies are not supported; a non-null value is a 400
+    function_call: None = None  # the legacy function-calling API is not supported
+
+    @model_validator(mode="after")
+    def _check_role_rules(self) -> "InferRouteMessage":
+        if self.tool_calls and self.role != "assistant":
+            raise UnsupportedValue("tool_calls", "only assistant messages may carry tool_calls")
+        if self.role == "tool":
+            if not self.tool_call_id:
+                raise UnsupportedValue("tool_call_id", "a tool message needs the tool_call_id it answers",
+                                       code="missing_required_parameter")
+            if self.has_images:
+                raise UnsupportedValue("content", "tool messages carry text only")
+        if self.role in ("system", "developer") and self.has_images:
+            raise UnsupportedValue("content", f"{self.role} messages carry text only")
+        if self.role == "user" and self.content is None:
+            raise UnsupportedValue("content", "a user message needs content", code="missing_required_parameter")
+        return self
+
+    @property
+    def text(self) -> str:
+        """The message's text: the string, or its text parts joined; "" when there is none."""
+        if self.content is None:
+            return ""
+        if isinstance(self.content, str):
+            return self.content
+        return "".join(part.text for part in self.content if isinstance(part, TextPart))
+
+    @property
+    def has_images(self) -> bool:
+        return isinstance(self.content, list) and any(isinstance(p, ImagePart) for p in self.content)
+
+
+# --------------------------------------------------------------------------
+# Tools and output formats
+# --------------------------------------------------------------------------
+
+
+class FunctionDefinition(_Strict):
+    name: str
+    description: str | None = None
+    parameters: dict[str, Any] | None = None
+    strict: bool | None = None
+
+
+class Tool(_Strict):
+    type: Literal["function"]
+    function: FunctionDefinition
+
+
+class NamedFunction(_Strict):
+    name: str
+
+
+class NamedToolChoice(_Strict):
+    type: Literal["function"]
+    function: NamedFunction
+
+
+ToolChoice = Literal["auto", "none", "required"] | NamedToolChoice
+
+
+class JSONSchemaSpec(_Strict):
+    model_config = ConfigDict(extra="forbid", populate_by_name=True)
+
+    name: str
+    description: str | None = None
+    # "schema" shadows a BaseModel attribute, hence the alias. Dump with
+    # by_alias=True to get the wire name back.
+    schema_: dict[str, Any] | None = Field(default=None, alias="schema")
+    strict: bool | None = None
+
+
+class TextFormat(_Strict):
+    type: Literal["text"]
+
+
+class JSONObjectFormat(_Strict):
+    type: Literal["json_object"]
+
+
+class JSONSchemaFormat(_Strict):
+    type: Literal["json_schema"]
+    json_schema: JSONSchemaSpec
+
+
+ResponseFormat = Annotated[TextFormat | JSONObjectFormat | JSONSchemaFormat, Field(discriminator="type")]
+
+ReasoningEffort = Literal["none", "minimal", "low", "medium", "high", "xhigh", "max"]
+
+
+class StreamOptions(_Strict):
+    # True: the stream ends with a chunk carrying usage (and InferRoute's
+    # cost_usd and x_routing), as OpenAI does.
+    include_usage: bool | None = None
+    # OpenAI pads chunks against length side channels; accepted, not applied.
+    include_obfuscation: bool | None = None
+
+# OpenAI's limits on `metadata`, so metadata that works there works here.
+MAX_METADATA_KEYS = 16
+MAX_METADATA_KEY_CHARS = 64
+MAX_METADATA_VALUE_CHARS = 512
+
+
+def check_metadata(value: dict, param: str = "metadata") -> dict[str, str]:
+    """String keys to string values, at most 16 pairs, short keys, bounded values."""
+    if not isinstance(value, dict):
+        raise UnsupportedValue(param, "metadata must be an object of string keys and string values",
+                               code="invalid_value")
+    if len(value) > MAX_METADATA_KEYS:
+        raise UnsupportedValue(param, f"metadata holds at most {MAX_METADATA_KEYS} keys", code="invalid_value")
+    for key, item in value.items():
+        if not isinstance(key, str) or not key:
+            raise UnsupportedValue(param, "metadata keys must be non-empty strings", code="invalid_value")
+        if len(key) > MAX_METADATA_KEY_CHARS:
+            raise UnsupportedValue(param, f"metadata key {key[:MAX_METADATA_KEY_CHARS]!r}... is longer than "
+                                          f"{MAX_METADATA_KEY_CHARS} characters", code="invalid_value")
+        if not isinstance(item, str):
+            raise UnsupportedValue(param, f"metadata value for {key!r} must be a string", code="invalid_value")
+        if len(item) > MAX_METADATA_VALUE_CHARS:
+            raise UnsupportedValue(param, f"metadata value for {key!r} is longer than "
+                                          f"{MAX_METADATA_VALUE_CHARS} characters", code="invalid_value")
+    return value
+
+
+# --------------------------------------------------------------------------
+# The request
+# --------------------------------------------------------------------------
+
+
+class InferRouteRequest(_Strict):
     messages: list[InferRouteMessage]
     model: str
-    max_tokens: int | None = None
-    temperature: float = 1.0
-    stream: bool = False
+
+    # Output length: OpenAI has two names for one setting.
+    max_tokens: int | None = Field(default=None, ge=1)
+    max_completion_tokens: int | None = Field(default=None, ge=1)
+
+    # Sampling. None means "not set": providers use their own defaults.
+    temperature: float | None = Field(default=None, ge=0, le=2)
+    top_p: float | None = Field(default=None, ge=0, le=1)
     stop: list[str] | None = None
+    seed: int | None = None
+    frequency_penalty: float | None = Field(default=None, ge=-2, le=2)
+    presence_penalty: float | None = Field(default=None, ge=-2, le=2)
+
+    tools: list[Tool] | None = None
+    tool_choice: ToolChoice | None = None
+    parallel_tool_calls: bool | None = None
+    response_format: ResponseFormat | None = None
+    reasoning_effort: ReasoningEffort | None = None
+    user: str | None = None
+
+    n: int | None = None
+    logprobs: bool | None = None
+    top_logprobs: int | None = None
+
+    stream: bool = False
+    stream_options: StreamOptions | None = None
+
+    # InferRoute's own fields: used by the gateway, never sent upstream.
+    # metadata attributes the call in usage_log (campaign, run_id, ...).
+    metadata: dict[str, Any] | None = None
     namespace: str | None = None
+
+    # Answer-neutral OpenAI fields: accepted so stock clients work, never forwarded.
+    store: bool | None = None
+    service_tier: str | None = None
+    safety_identifier: str | None = None
+    prompt_cache_key: str | None = None
+
+    @field_validator("stop", mode="before")
+    @classmethod
+    def _stop_as_list(cls, value: Any) -> Any:
+        # OpenAI accepts one string or a list; everything downstream sees a list.
+        return [value] if isinstance(value, str) else value
+
+    @field_validator("metadata")
+    @classmethod
+    def _check_metadata(cls, value: dict[str, Any] | None) -> dict[str, str] | None:
+        # param "": the error is about this field itself, which pydantic's loc already names.
+        return None if value is None else check_metadata(value, param="")
+
+    @model_validator(mode="after")
+    def _check_cross_field_rules(self) -> "InferRouteRequest":
+        if not self.messages:
+            raise UnsupportedValue("messages", "messages must not be empty", code="missing_required_parameter")
+        if (self.max_tokens is not None and self.max_completion_tokens is not None
+                and self.max_tokens != self.max_completion_tokens):
+            raise UnsupportedValue("max_completion_tokens",
+                                   "max_tokens and max_completion_tokens disagree; send one of them",
+                                   code="invalid_value")
+        if self.n not in (None, 1):
+            raise UnsupportedValue("n", "InferRoute returns one choice per request; n must be 1")
+        if self.logprobs or self.top_logprobs is not None:
+            raise UnsupportedValue("logprobs", "logprobs are not supported")
+        self._check_tool_choice()
+        return self
+
+    def _check_tool_choice(self) -> None:
+        choice = self.tool_choice
+        tool_names = {tool.function.name for tool in self.tools or []}
+        if choice == "required" and not tool_names:
+            raise UnsupportedValue("tool_choice", "tool_choice 'required' needs at least one tool",
+                                   code="invalid_value")
+        if isinstance(choice, NamedToolChoice) and choice.function.name not in tool_names:
+            raise UnsupportedValue("tool_choice",
+                                   f"tool_choice names {choice.function.name!r}, which is not in tools",
+                                   code="invalid_value")
+
+    @property
+    def output_cap(self) -> int | None:
+        """The caller's output-token limit, whichever name it came under."""
+        return self.max_completion_tokens or self.max_tokens
+
+    @property
+    def has_images(self) -> bool:
+        return any(m.has_images for m in self.messages)
+
+    @property
+    def has_tool_turns(self) -> bool:
+        """True when the conversation already contains tool calls or tool results."""
+        return any(m.role == "tool" or m.tool_calls for m in self.messages)
+
+    @property
+    def wants_structured_output(self) -> bool:
+        return self.response_format is not None and self.response_format.type != "text"
+
+
+# --------------------------------------------------------------------------
+# What adapters return
+# --------------------------------------------------------------------------
+
+FinishReason = Literal["stop", "length", "tool_calls", "content_filter"]
 
 
 class InferRouteUsage(BaseModel):
+    # input_tokens is INCLUSIVE: uncached input + cache reads + cache writes,
+    # the same meaning as OpenAI's prompt_tokens.
     input_tokens: int
     output_tokens: int
+    cache_read_tokens: int = 0
+    cache_write_tokens: int = 0
+    # Where the provider ran the call, when it says ("global", "us"): some
+    # regions are billed at a premium (app/routing/pricing.py).
+    inference_geo: str | None = None
+
+
+class ModelUsage(InferRouteUsage):
+    """Usage of one model within a reply that more than one model worked on."""
+
+    model: str
 
 
 class InferRouteResponse(BaseModel):
     id: str = ""
-    content: str
-    model: str
+    content: str | None = None
+    model: str  # the model that actually answered
     usage: InferRouteUsage
     provider: str
     latency_ms: float = 0.0
+    tool_calls: list[ToolCall] | None = None
+    finish_reason: FinishReason = "stop"
+    stop_reason: str | None = None  # the provider's own value, kept when it maps loosely
+    refusal: str | None = None
+    refusal_category: str | None = None
+    # Set when several models billed for one reply (a server-side fallback):
+    # each entry is priced at its own model's rates.
+    billed_usage: list[ModelUsage] | None = None
+    fallback_from: str | None = None  # the model that declined, when a fallback answered
+    # Request fields the provider could not take and the adapter left out.
+    dropped_params: list[str] = Field(default_factory=list)
 
 
 class OpenAIChatCompletionResponse(BaseModel):
     id: str
     object: str = "chat.completion"
-    created: int = int(time())
+    # The time of the reply. A plain default would be evaluated once, at import.
+    created: int = Field(default_factory=lambda: int(time.time()))
     model: str
     choices: list[dict]
     usage: dict
+
+
+def message_text(message: object) -> str:
+    """The text of any message-like object: an InferRouteMessage, or a test double with .content."""
+    if isinstance(message, InferRouteMessage):
+        return message.text
+    content = getattr(message, "content", None)
+    return content if isinstance(content, str) else ""

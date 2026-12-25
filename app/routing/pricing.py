@@ -1,34 +1,240 @@
 """List prices per 1M tokens, keyed by the model that actually served the call.
 
-Pricing must follow the model, not the provider: the same provider can serve
-several models (a request for "gpt-4o" passes through the OpenAI adapter
-unmapped). When a model is not in the table, the provider's registered
-rates are used.
+Pricing follows the model, not the provider: one provider serves several
+models, and a server-side fallback can hand a reply to a different model.
+A model that is not in this table has an UNKNOWN price. It is never billed
+at another model's rate: the cost is reported as null and the caller decides
+(meshloop stops a budgeted run on a null cost rather than guess).
 
-Prices in USD per 1M tokens (input, output). Checked 8 Oct 2026 (Claude 5.5 rows 15 Dec 2026):
-  OpenAI   https://platform.openai.com/docs/pricing
-  Groq     https://groq.com/pricing
-  Anthropic https://www.anthropic.com/pricing
+Each row carries four rates: uncached input, output, cache reads and
+5-minute cache writes. None means the rate is not published here, and a call
+that used it has an unknown cost.
+
+Sources (USD per 1M tokens):
+  Claude: the claude-api skill reference, shared/models.md (model list and
+    Fable/Mythos/Opus 4.8 prices, lines 78-84) and shared/model-migration.md
+    (Opus 5.5 line 2056, Sonnet 5.5 and Sonnet 5 line 2104, Haiku 5.5 and
+    Haiku 4.5 line 2257, Fable 5.1 cache rates line 1711, Fable 5.2 line 2421).
+    Cache reads are 0.1x input and 5-minute writes 1.25x input unless a
+    row says otherwise (model-migration.md line 1711: "on every other model").
+  OpenAI: https://platform.openai.com/docs/pricing (checked 8 Oct 2026);
+    cached input is half the input rate on the gpt-4o family.
+  Groq: https://groq.com/pricing (checked 8 Oct 2026); no prompt caching on these models.
+  claude-3-5-haiku-20241022, claude-sonnet-4-20250514: https://www.anthropic.com/pricing (8 Oct 2026).
+  Inference geography: US-only inference (usage.inference_geo "us") bills
+    1.1x every rate on the Claude API (shared/google-cloud-anthropic-managed.md
+    line 72: "the same 1.1x multiplier as on the Claude API"); "global" is the
+    standard rate. A region a row does not list has an unknown cost.
 """
+import re
+from dataclasses import dataclass
+from typing import Literal
 
-MODEL_PRICES_PER_1M: dict[str, tuple[float, float]] = {
-    "gpt-4o-mini": (0.15, 0.60),
-    "gpt-4o": (2.50, 10.00),
-    "llama-3.3-70b-versatile": (0.59, 0.79),
-    "llama-3.1-8b-instant": (0.05, 0.08),
-    "claude-haiku-5-5": (0.10, 0.50),   # prompts up to 100K tokens
-    "claude-sonnet-5-5": (2.00, 10.00),
-    "claude-opus-5-5": (4.00, 20.00),
-    "claude-3-5-haiku-20241022": (0.80, 4.00),
-    "claude-sonnet-4-20250514": (3.00, 15.00),
+from app.gateway.models import InferRouteUsage, ModelUsage
+
+
+@dataclass(frozen=True)
+class Rates:
+    input: float
+    output: float
+    cache_read: float | None = None
+    cache_write: float | None = None  # 5-minute TTL writes
+
+
+@dataclass(frozen=True)
+class ModelPrice:
+    base: Rates
+    # Prompts longer than long_context_threshold tokens are billed at
+    # long_context rates for the whole call (Claude Haiku 5.5).
+    long_context: Rates | None = None
+    long_context_threshold: int | None = None
+    # Multipliers on every rate, by where the call ran (usage.inference_geo).
+    # None: the provider does not bill by region, so any region is the base rate.
+    geo_multipliers: dict[str, float] | None = None
+
+    def rates_for(self, prompt_tokens: int) -> Rates:
+        if self.long_context and self.long_context_threshold is not None \
+                and prompt_tokens > self.long_context_threshold:
+            return self.long_context
+        return self.base
+
+    def geo_multiplier(self, inference_geo: str | None) -> float | None:
+        """The multiplier for a call that ran in `inference_geo`; None when that region's price is unknown."""
+        if self.geo_multipliers is None or inference_geo is None:
+            return 1.0
+        return self.geo_multipliers.get(inference_geo)
+
+    @property
+    def dearest_geo_multiplier(self) -> float:
+        """The highest multiplier any region can bill: what a budget bound assumes."""
+        return max(self.geo_multipliers.values()) if self.geo_multipliers else 1.0
+
+
+# The Claude API's regional premium (sources above).
+_CLAUDE_GEO_MULTIPLIERS = {"global": 1.0, "us": 1.1}
+
+
+def _claude(input_rate: float, output_rate: float, cache_read: float | None = None,
+            cache_write: float | None = None) -> ModelPrice:
+    """A Claude row; cache rates default to the standard 0.1x / 1.25x of input."""
+    return ModelPrice(Rates(
+        input=input_rate,
+        output=output_rate,
+        cache_read=round(input_rate * 0.1, 6) if cache_read is None else cache_read,
+        cache_write=round(input_rate * 1.25, 6) if cache_write is None else cache_write,
+    ), geo_multipliers=_CLAUDE_GEO_MULTIPLIERS)
+
+
+MODEL_PRICES: dict[str, ModelPrice] = {
+    # Claude (shared/models.md, shared/model-migration.md)
+    "claude-fable-5-2": _claude(8.00, 40.00, cache_read=0.20, cache_write=10.00),
+    "claude-mythos-5-2": _claude(8.00, 40.00, cache_read=0.20, cache_write=10.00),
+    "claude-fable-5-1": _claude(10.00, 50.00, cache_read=0.25, cache_write=12.50),
+    "claude-mythos-5-1": _claude(10.00, 50.00, cache_read=0.25, cache_write=12.50),
+    "claude-fable-5": _claude(10.00, 50.00, cache_read=1.00, cache_write=12.50),
+    "claude-mythos-5": _claude(10.00, 50.00, cache_read=1.00, cache_write=12.50),
+    "claude-opus-5-5": _claude(4.00, 20.00, cache_read=0.20, cache_write=5.00),
+    "claude-opus-5": _claude(5.00, 25.00),
+    "claude-opus-4-8": _claude(5.00, 25.00),
+    "claude-sonnet-5-5": _claude(2.00, 10.00, cache_read=0.10, cache_write=2.50),
+    "claude-sonnet-5": _claude(2.00, 10.00, cache_read=0.20, cache_write=2.50),
+    "claude-haiku-5-5": ModelPrice(
+        base=Rates(input=0.10, output=0.50, cache_read=0.01, cache_write=0.125),
+        long_context=Rates(input=0.50, output=2.50, cache_read=0.05, cache_write=0.625),
+        long_context_threshold=100_000,
+        geo_multipliers=_CLAUDE_GEO_MULTIPLIERS,
+    ),
+    "claude-haiku-4-5": _claude(1.00, 5.00),
+    "claude-3-5-haiku-20241022": _claude(0.80, 4.00),
+    "claude-sonnet-4-20250514": _claude(3.00, 15.00),
+    # OpenAI
+    "gpt-4o-mini": ModelPrice(Rates(input=0.15, output=0.60, cache_read=0.075)),
+    "gpt-4o": ModelPrice(Rates(input=2.50, output=10.00, cache_read=1.25)),
+    # Groq
+    "llama-3.3-70b-versatile": ModelPrice(Rates(input=0.59, output=0.79)),
+    "llama-3.1-8b-instant": ModelPrice(Rates(input=0.05, output=0.08)),
+}
+
+# Embedding models (input only), for metering /v1/embeddings and /v1/rag/*.
+# Kept apart from MODEL_PRICES, which is the chat catalog's price list.
+# Source: the OpenAI pricing page's embeddings table, as last known; not
+# re-checked when these rows were added.
+EMBEDDING_PRICES: dict[str, ModelPrice] = {
+    "text-embedding-3-small": ModelPrice(Rates(input=0.02, output=0.0)),
+    "text-embedding-3-large": ModelPrice(Rates(input=0.13, output=0.0)),
+    "text-embedding-ada-002": ModelPrice(Rates(input=0.10, output=0.0)),
 }
 
 
-def prices_for(model: str, provider=None) -> tuple[float, float]:
-    """(input, output) USD per 1M tokens for the model that served the call."""
-    for name, prices in MODEL_PRICES_PER_1M.items():
-        if model == name or model.startswith(name + "-"):
-            return prices
-    if provider is not None:
-        return provider.cost_per_1m_input, provider.cost_per_1m_output
-    return 0.0, 0.0
+# A dated snapshot ("gpt-4o-mini-2024-07-18", "claude-haiku-4-5-20251001") is
+# priced as its family. Only a date may follow: "claude-opus-5-6" must not
+# match "claude-opus-5".
+_SNAPSHOT_SUFFIX = re.compile(r"-(\d{8}|\d{4}-\d{2}-\d{2})")
+
+
+def price_for(model: str, provider=None) -> ModelPrice | None:
+    """The price of `model`, or None when it is unknown.
+
+    A provider registered with flat_price=True (self-hosted vLLM) charges its
+    registered rates for every model it serves, cached tokens included.
+    """
+    if model in MODEL_PRICES:
+        return MODEL_PRICES[model]
+    for name, price in MODEL_PRICES.items():
+        if model.startswith(name) and _SNAPSHOT_SUFFIX.fullmatch(model[len(name):]):
+            return price
+    if provider is not None and getattr(provider, "flat_price", False):
+        rate_in, rate_out = provider.cost_per_1m_input, provider.cost_per_1m_output
+        return ModelPrice(Rates(input=rate_in, output=rate_out, cache_read=rate_in, cache_write=rate_in))
+    return None
+
+
+def prices_for(model: str, provider=None) -> tuple[float, float] | None:
+    """(input, output) USD per 1M tokens, or None when the model's price is unknown."""
+    price = price_for(model, provider)
+    if price is None:
+        return None
+    return price.base.input, price.base.output
+
+
+# "estimated": the provider never reported the usage (a stream the client
+# left), so the cost is the gateway's floor estimate of it.
+CostStatus = Literal["priced", "estimated", "unknown", "not_billed"]
+
+
+@dataclass(frozen=True)
+class CallCost:
+    usd: float | None
+    status: CostStatus
+
+    @classmethod
+    def not_billed(cls) -> "CallCost":
+        """A reply served from cache or shared with an in-flight call: nobody paid for it again."""
+        return cls(usd=0.0, status="not_billed")
+
+
+def _usage_cost_usd(price: ModelPrice, usage: InferRouteUsage) -> float | None:
+    rates = price.rates_for(usage.input_tokens)
+    if usage.cache_read_tokens and rates.cache_read is None:
+        return None
+    if usage.cache_write_tokens and rates.cache_write is None:
+        return None
+    multiplier = price.geo_multiplier(usage.inference_geo)
+    if multiplier is None:
+        return None
+    uncached = max(0, usage.input_tokens - usage.cache_read_tokens - usage.cache_write_tokens)
+    total = (
+        uncached * rates.input
+        + usage.cache_read_tokens * (rates.cache_read or 0.0)
+        + usage.cache_write_tokens * (rates.cache_write or 0.0)
+        + usage.output_tokens * rates.output
+    )
+    return total * multiplier / 1_000_000
+
+
+@dataclass(frozen=True)
+class PricedPart:
+    """One model's share of a call: what it used, and what that cost (None: price unknown)."""
+
+    model: str
+    usage: InferRouteUsage
+    usd: float | None
+
+
+def priced_parts(model: str, usage: InferRouteUsage, provider=None,
+                 billed_usage: list[ModelUsage] | None = None) -> list[PricedPart]:
+    """Every model that billed for one call, each priced at its own rates.
+
+    `billed_usage` lists per-model usage when more than one model billed for
+    the reply (a server-side fallback); otherwise `usage` is billed at `model`.
+    """
+    parts: list[tuple[str, InferRouteUsage]] = (
+        [(entry.model, entry) for entry in billed_usage] if billed_usage else [(model, usage)]
+    )
+    priced = []
+    for part_model, part_usage in parts:
+        price = price_for(part_model, provider)
+        priced.append(PricedPart(part_model, part_usage,
+                                 None if price is None else _usage_cost_usd(price, part_usage)))
+    return priced
+
+
+def total_cost(parts: list[PricedPart]) -> CallCost:
+    """The call's cost: unknown if any part's price is, never a partial sum passed off as the total."""
+    if any(part.usd is None for part in parts):
+        return CallCost(usd=None, status="unknown")
+    return CallCost(usd=round(sum(part.usd for part in parts), 8), status="priced")
+
+
+def cost_of_call(model: str, usage: InferRouteUsage, provider=None,
+                 billed_usage: list[ModelUsage] | None = None) -> CallCost:
+    """What one billed upstream call cost: every token at its own model's own rate."""
+    return total_cost(priced_parts(model, usage, provider, billed_usage))
+
+
+def embedding_cost(model: str, tokens: int) -> CallCost:
+    """What embedding `tokens` with `model` cost; unknown for a model without a price."""
+    price = EMBEDDING_PRICES.get(model)
+    if price is None:
+        return CallCost(usd=None, status="unknown")
+    return CallCost(usd=round(tokens * price.base.input / 1_000_000, 8), status="priced")

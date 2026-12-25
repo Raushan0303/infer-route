@@ -2,6 +2,8 @@ import json
 import logging
 import hashlib
 
+from app.gateway.models import message_text
+
 logger = logging.getLogger("inferroute")
 
 CLASSIFIER_SYSTEM_PROMPT = """You are a prompt complexity classifier. Classify the user's prompt into exactly one of three categories:
@@ -35,7 +37,7 @@ class ComplexityClassifier:
 
     async def classify(self, request) -> tuple[str, float, str]:
         """Returns (complexity, confidence, source) where source is 'heuristic', 'cache', or 'llm'."""
-        prompt = " ".join(m.content for m in request.messages if hasattr(m, "content"))
+        prompt = " ".join(message_text(m) for m in request.messages)
 
         # Step 1: Heuristic classification (0ms)
         complexity, confidence = self._heuristic_classify(prompt, request)
@@ -99,7 +101,8 @@ class ComplexityClassifier:
         complex_score = sum(1 for kw in complex_keywords if re.search(r'\b' + re.escape(kw) + r'\b', prompt_lower))
         simple_score = sum(1 for kw in simple_keywords if re.search(r'\b' + re.escape(kw) + r'\b', prompt_lower))
 
-        if request.max_tokens and request.max_tokens > 2000:
+        output_cap = getattr(request, "output_cap", None) or getattr(request, "max_tokens", None)
+        if isinstance(output_cap, int) and output_cap > 2000:
             complex_score += 2
 
         if prompt_len > 2000:
@@ -143,7 +146,7 @@ class ComplexityClassifier:
             )
 
             response = await self._adapter.complete(request)
-            content = response.content.strip()
+            content = (response.content or "").strip()
 
             # Parse JSON response
             if content.startswith("{"):

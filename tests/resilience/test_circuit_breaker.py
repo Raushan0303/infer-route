@@ -1,5 +1,7 @@
 import pytest
 import time
+from prometheus_client import REGISTRY
+
 from app.resilience.circuit_breaker import CircuitBreaker, CircuitBreakerState
 
 
@@ -78,3 +80,37 @@ async def test_success_resets_failure_count():
     for _ in range(3):
         await cb.record_failure()
     assert cb.state == CircuitBreakerState.CLOSED
+
+
+def breaker_gauge(provider_id):
+    return REGISTRY.get_sample_value("inferroute_circuit_breaker_state", {"provider": provider_id})
+
+
+@pytest.mark.asyncio
+async def test_the_state_gauge_follows_every_state_change(monkeypatch):
+    now = [1000.0]
+    monkeypatch.setattr(time, "time", lambda: now[0])
+    cb = CircuitBreaker("cb_gauge", failure_threshold=2, cooldown_seconds=10)
+    assert breaker_gauge("cb_gauge") == 0  # CLOSED
+    await cb.record_failure()
+    assert breaker_gauge("cb_gauge") == 0
+    await cb.record_failure()
+    assert breaker_gauge("cb_gauge") == 1  # OPEN
+    now[0] += 10
+    assert cb.state == CircuitBreakerState.HALF_OPEN
+    assert breaker_gauge("cb_gauge") == 2  # moved by the read that found the cooldown over
+    await cb.record_failure()
+    assert breaker_gauge("cb_gauge") == 1  # the trial call failed: OPEN again
+    now[0] += 10
+    assert await cb.can_execute()
+    await cb.record_success()
+    assert breaker_gauge("cb_gauge") == 0  # CLOSED
+
+
+@pytest.mark.asyncio
+async def test_a_reset_breaker_shows_closed():
+    cb = CircuitBreaker("cb_reset", failure_threshold=1, cooldown_seconds=60)
+    await cb.record_failure()
+    assert breaker_gauge("cb_reset") == 1
+    cb.reset()
+    assert breaker_gauge("cb_reset") == 0

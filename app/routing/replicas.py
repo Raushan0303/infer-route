@@ -45,19 +45,24 @@ import hashlib
 import logging
 import math
 import time
-from collections.abc import Callable, Sequence
+from collections.abc import AsyncIterator, Callable, Sequence
 from dataclasses import dataclass, field
 
 import httpx
 
-from app.gateway.models import InferRouteMessage, InferRouteRequest, InferRouteResponse
+from app.adapters.errors import ProviderUnreachable
+from app.adapters.stream_events import StreamEnd, StreamEvent
+
+from app.gateway.models import InferRouteMessage, InferRouteRequest, InferRouteResponse, message_text
 
 logger = logging.getLogger("inferroute.replicas")
 
 POLICIES = ("round_robin", "least_outstanding", "prefix_aware")
 
 # Errors where the request provably never reached the replica: safe to retry.
-RETRYABLE_CONNECT_ERRORS = (httpx.ConnectError, httpx.ConnectTimeout)
+# Adapters report them as ProviderUnreachable, streams included; the raw
+# httpx errors stay for adapters written before that.
+RETRYABLE_CONNECT_ERRORS = (httpx.ConnectError, httpx.ConnectTimeout, ProviderUnreachable)
 
 
 class NoReplicaAvailable(RuntimeError):
@@ -85,7 +90,7 @@ def prefix_key(messages: Sequence[InferRouteMessage], prefix_chars: int) -> str:
     """
     parts, length = [], 0
     for m in messages:
-        piece = f"<|{m.role}|>{m.content}\n"
+        piece = f"<|{m.role}|>{message_text(m)}\n"
         parts.append(piece)
         length += len(piece)
         if length >= prefix_chars:
@@ -216,8 +221,8 @@ class ReplicaPool:
 class VLLMReplicaAdapter:
     """One provider ("vllm") backed by several replicas.
 
-    Implements the adapter interface (complete, stream_complete,
-    health_check, close), so the rest of InferRoute is unchanged.
+    Implements the adapter interface (complete, stream, health_check,
+    close), so the rest of InferRoute is unchanged.
     """
 
     def __init__(self, pool: ReplicaPool, provider_id: str = "vllm",
@@ -250,7 +255,7 @@ class VLLMReplicaAdapter:
             return response
         raise last_error or NoReplicaAvailable("no vLLM replica available")
 
-    async def stream_complete(self, request: InferRouteRequest, extra_headers: dict = None):
+    async def stream(self, request: InferRouteRequest, extra_headers: dict = None) -> AsyncIterator[StreamEvent]:
         tried: set[str] = set()
         last_error: Exception | None = None
         for _ in range(self._max_attempts):
@@ -261,9 +266,11 @@ class VLLMReplicaAdapter:
             replica.in_flight += 1
             started = False
             try:
-                async for chunk in replica.adapter.stream_complete(request, extra_headers=extra_headers):
+                async for event in replica.adapter.stream(request, extra_headers=extra_headers):
                     started = True
-                    yield chunk
+                    if isinstance(event, StreamEnd):
+                        event.reply.provider = self._provider_id
+                    yield event
                 replica.served += 1
                 return
             except RETRYABLE_CONNECT_ERRORS as e:

@@ -1584,7 +1584,7 @@ async function sendChat() {
     document.getElementById('pg-loading').remove();
 
     if (data.error) {
-      chatArea.innerHTML += `<div class="chat-msg assistant"><div class="role">Assistant</div><div class="content" style="color:var(--red)">Error: ${escapeHtml(data.error.detail || data.error)}</div></div>`;
+      chatArea.innerHTML += `<div class="chat-msg assistant"><div class="role">Assistant</div><div class="content" style="color:var(--red)">Error: ${escapeHtml(data.error.message || data.error.detail || data.error)}</div></div>`;
     } else {
       const content = data.choices?.[0]?.message?.content || 'No response';
       chatArea.innerHTML += `<div class="chat-msg assistant"><div class="role">Assistant</div><div class="content">${escapeHtml(content)}</div></div>`;
@@ -2459,7 +2459,7 @@ async function sendRagToLLM() {
     });
     const data = await resp.json();
     if (data.error) {
-      div.innerHTML = `<span style="color:var(--red)">Error: ${escapeHtml(data.error.detail || data.error)}</span>`;
+      div.innerHTML = `<span style="color:var(--red)">Error: ${escapeHtml(data.error.message || data.error.detail || data.error)}</span>`;
     } else {
       const content = data.choices?.[0]?.message?.content || 'No response';
       let html = `<div style="margin-bottom:12px">${escapeHtml(content)}</div>`;

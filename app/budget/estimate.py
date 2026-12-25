@@ -1,0 +1,171 @@
+"""An upper bound on what one chat call can cost: the amount a budget reserves before the call.
+
+bound = (input estimate x the dearest input rate) + (output cap x the output rate),
+priced at the most expensive model that might answer the request and bill.
+It is pessimistic on purpose; settling charges the true cost and gives the
+rest back.
+
+- Input: UTF-8 bytes of everything the model reads (text, tool calls and
+  results, tool definitions, a JSON schema) divided by a bytes-per-token
+  setting, plus a fixed allowance per message, per image and for tools.
+- Cache writes are priced pessimistically: every input token at the higher
+  of the uncached and the cache-write rate (writes cost 1.25x input on Claude),
+  in the dearest region the model can run in (US-only Claude is 1.1x).
+- Output: the request's max_tokens, else the provider's own default (the
+  Anthropic adapter's), else a setting.
+- Candidates: every registered provider that serves the model, healthy or
+  not, so the bound holds whichever one the router picks. A server-side
+  refusal fallback adds a second attempt at its dearest target model.
+- Not covered: retrieval context a namespace request adds inside the gateway,
+  and an attempt a provider bills but fails (a timeout mid-generation).
+  Both settle at their true cost and can carry a tenant past its cap by that
+  much.
+"""
+import json
+import math
+from dataclasses import dataclass
+
+from app.gateway.models import ImagePart, InferRouteMessage, InferRouteRequest, TextPart
+from app.routing.model_pinning import parse_model, serving_providers
+from app.routing.pricing import ModelPrice, price_for
+from app.routing.strategies import ProviderHealth
+
+_TOKENS_PER_REQUEST = 16  # framing around the whole conversation
+_TOKENS_PER_MESSAGE = 8  # role markers and separators
+_TOKENS_FOR_TOOLS = 600  # the instructions a provider adds when tools are present
+
+
+class UnpricedModel(LookupError):
+    """A model that may answer has no known price, so a USD cap cannot be enforced."""
+
+    def __init__(self, model: str, provider_id: str):
+        super().__init__(f"no price is known for {model!r} (provider {provider_id})")
+        self.model = model
+        self.provider_id = provider_id
+
+
+@dataclass(frozen=True)
+class CallBound:
+    usd: float
+    input_tokens: int
+    output_tokens: int
+    model: str  # the candidate the bound was priced at: the dearest
+    provider_id: str
+
+
+def _utf8(text: str | None) -> int:
+    return len(text.encode()) if text else 0
+
+
+def _message_bytes_and_images(message: InferRouteMessage) -> tuple[int, int]:
+    size = _utf8(message.role) + _utf8(message.name) + _utf8(message.tool_call_id)
+    images = 0
+    if isinstance(message.content, str):
+        size += _utf8(message.content)
+    for part in message.content if isinstance(message.content, list) else ():
+        if isinstance(part, TextPart):
+            size += _utf8(part.text)
+        elif isinstance(part, ImagePart):
+            images += 1  # priced by pixels, not by the bytes of its URL
+    for call in message.tool_calls or ():
+        size += _utf8(call.id) + _utf8(call.function.name) + _utf8(call.function.arguments)
+    return size, images
+
+
+def input_token_bound(request: InferRouteRequest, *, bytes_per_token: float, tokens_per_image: int) -> int:
+    size, images = 0, 0
+    for message in request.messages:
+        message_size, message_images = _message_bytes_and_images(message)
+        size += message_size
+        images += message_images
+    if request.tools:
+        size += _utf8(json.dumps([tool.model_dump(mode="json", exclude_none=True) for tool in request.tools]))
+    if request.response_format is not None and request.response_format.type == "json_schema":
+        size += _utf8(json.dumps(request.response_format.model_dump(mode="json", by_alias=True, exclude_none=True)))
+    tokens = math.ceil(size / bytes_per_token) + _TOKENS_PER_REQUEST
+    tokens += _TOKENS_PER_MESSAGE * len(request.messages) + tokens_per_image * images
+    return tokens + (_TOKENS_FOR_TOOLS if request.tools else 0)
+
+
+def _class_hint(adapter: object, name: str):
+    """An attribute the adapter's class defines. A mock's invented attributes do not count."""
+    if getattr(type(adapter), name, None) is None:
+        return None
+    return getattr(adapter, name)
+
+
+def output_token_bound(request: InferRouteRequest, adapter: object, assumed_output_tokens: int) -> int:
+    if request.output_cap:
+        return request.output_cap
+    default = _class_hint(adapter, "default_max_tokens")
+    return default if isinstance(default, int) and default > 0 else assumed_output_tokens
+
+
+def attempt_usd(price: ModelPrice, input_tokens: int, output_tokens: int) -> float:
+    """One attempt at `price`, every input token at the dearer of the uncached and cache-write rates.
+
+    In the dearest region the model bills in: the region a call runs in is
+    known only from its reply.
+    """
+    rates = price.rates_for(input_tokens)
+    input_rate = max(rates.input, rates.cache_write or 0.0)
+    usd = (input_tokens * input_rate + output_tokens * rates.output) / 1_000_000
+    return usd * price.dearest_geo_multiplier
+
+
+def _priced(model: str, provider: ProviderHealth) -> ModelPrice:
+    price = price_for(model, provider)
+    if price is None:
+        raise UnpricedModel(model, provider.provider_id)
+    return price
+
+
+def _fallback_models(provider: ProviderHealth, model: str) -> tuple[str, ...]:
+    hint = _class_hint(provider.adapter, "server_fallback_models")
+    models = hint(model) if callable(hint) else ()
+    return tuple(models) if isinstance(models, (tuple, list)) else ()
+
+
+def _candidate_usd(provider: ProviderHealth, model: str, input_tokens: int, output_tokens: int) -> float:
+    usd = attempt_usd(_priced(model, provider), input_tokens, output_tokens)
+    fallbacks = _fallback_models(provider, model)
+    if fallbacks:
+        # A declined attempt can bill, and then the fallback model bills too.
+        usd += max(attempt_usd(_priced(m, provider), input_tokens, output_tokens) for m in fallbacks)
+    return usd
+
+
+def call_bound(request: InferRouteRequest, providers: list[ProviderHealth], *, bytes_per_token: float,
+               tokens_per_image: int, assumed_output_tokens: int) -> CallBound | None:
+    """The bound, or None when no provider serves the model (the router answers 404 and nothing is spent).
+
+    Raises UnpricedModel when any candidate's price, or its fallback's, is unknown.
+    """
+    target = parse_model(request.model, providers)
+    candidates = serving_providers(target, providers)
+    if not candidates:
+        return None
+    input_tokens = input_token_bound(request, bytes_per_token=bytes_per_token, tokens_per_image=tokens_per_image)
+    best: CallBound | None = None
+    for provider in candidates:
+        model = provider.default_model if target.is_auto else target.model
+        model = model or request.model  # a provider without a catalog passes the name through
+        output_tokens = output_token_bound(request, provider.adapter, assumed_output_tokens)
+        usd = _candidate_usd(provider, model, input_tokens, output_tokens)
+        if best is None or usd > best.usd:
+            best = CallBound(usd=usd, input_tokens=input_tokens, output_tokens=output_tokens,
+                             model=model, provider_id=provider.provider_id)
+    return best
+
+
+def token_bound(request: InferRouteRequest, providers: list[ProviderHealth], *, bytes_per_token: float,
+                tokens_per_image: int, assumed_output_tokens: int) -> int:
+    """The most tokens one call can count against a token quota: the input estimate plus the largest output cap.
+
+    What a quota holds while the call is in flight. A model nobody serves is
+    bounded by the request's own cap (the router answers 404 and nothing is used).
+    """
+    input_tokens = input_token_bound(request, bytes_per_token=bytes_per_token, tokens_per_image=tokens_per_image)
+    candidates = serving_providers(parse_model(request.model, providers), providers)
+    outputs = [output_token_bound(request, provider.adapter, assumed_output_tokens) for provider in candidates]
+    return input_tokens + max(outputs, default=request.output_cap or assumed_output_tokens)

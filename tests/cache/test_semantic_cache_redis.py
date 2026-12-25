@@ -43,7 +43,8 @@ async def test_lookup_does_not_evict_unmatched_entries(monkeypatch):
     monkeypatch.setattr(sc, "xfetch_expired", lambda created_at, ttl: True)
     await cache.get(tenant, req("prompt05"))
     # Only the matched entry may be dropped (its caller refreshes it).
-    assert await r.scard(cache._index_key(tenant)) == 19
+    # Entries live under a partition for their model and settings (all req() share one).
+    assert await r.scard(cache._index_key(tenant, partition=sc.semantic_partition(req("x")))) == 19
     await r.aclose()
 
 

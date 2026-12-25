@@ -1,0 +1,110 @@
+"""app/main.py's lifespan as production runs it: with provider keys set.
+
+Each hosted provider is registered only when its key is set, so no other
+suite runs this wiring: a provider registered with the wrong catalog, alias
+map or options would pass every other test. The keys here are fakes, the
+network guard in tests/conftest.py keeps every provider unreachable, and
+nothing is sent to one: routes are planned, never called.
+"""
+import logging
+
+import pytest
+from fastapi.testclient import TestClient
+
+from app.core.config import settings
+from app.gateway.models import InferRouteRequest
+from app.main import _shutdown, app
+
+
+@pytest.fixture
+def production_keys(monkeypatch):
+    for name, value in {
+        "anthropic_api_key": "sk-ant-test-wiring", "anthropic_cheap_model": "claude-haiku-5-5",
+        "openai_api_key": "sk-test-wiring", "groq_api_key": "gsk-test-wiring",
+        "health_check_interval_s": 3600.0,  # one probe at startup, refused by the guard
+    }.items():
+        monkeypatch.setattr(settings, name, value)
+
+
+@pytest.fixture
+def client(production_keys):
+    with TestClient(app, base_url="http://127.0.0.1") as client:
+        yield client
+
+
+def registered() -> dict:
+    return {p.provider_id: p for p in app.state.registry.get_all()}
+
+
+def request_for(model: str) -> InferRouteRequest:
+    return InferRouteRequest.model_validate({"model": model, "messages": [{"role": "user", "content": "hi"}]})
+
+
+def test_every_provider_with_a_key_is_registered_with_its_catalog(client):
+    providers = registered()
+    assert set(providers) == {"openai", "groq", "anthropic", "anthropic-cheap", "vllm"}
+    assert providers["openai"].model_patterns == ("gpt-*", "chatgpt-*", "o1*", "o3*", "o4*")
+    assert providers["groq"].model_patterns == (
+        "llama-*", "meta-llama/*", "openai/gpt-oss-*", "qwen/*", "moonshotai/*", "gemma2-*")
+    assert providers["anthropic"].model_patterns == providers["anthropic-cheap"].model_patterns == ("claude-*",)
+
+
+@pytest.mark.parametrize("model, served_by", [
+    ("gpt-4o", {"openai"}),
+    ("llama-3.3-70b-versatile", {"groq"}),
+    ("claude-opus-5-5", {"anthropic", "anthropic-cheap"}),
+    ("email-classifier:latest", {"vllm"}),
+])
+def test_a_pinned_model_routes_only_to_the_providers_that_serve_it(client, model, served_by):
+    plan = client.portal.call(app.state.routing_service.plan, request_for(model))
+    assert {p.provider_id for p in plan.providers} == served_by
+
+
+def test_auto_reaches_each_provider_as_its_own_default_model(client):
+    providers = registered()
+    expected = {"openai": "gpt-4o-mini", "groq": "llama-3.3-70b-versatile", "anthropic": "claude-sonnet-5-5",
+                "anthropic-cheap": "claude-haiku-5-5", "vllm": "email-classifier:latest"}
+    for provider_id, model in expected.items():
+        assert providers[provider_id].adapter.resolve_model("auto") == model, provider_id
+
+
+def test_the_claude_adapters_get_the_production_options(client):
+    for provider_id in ("anthropic", "anthropic-cheap"):
+        adapter = registered()[provider_id].adapter
+        params, _ = adapter.build_params(request_for("claude-opus-5-5"))
+        assert params["cache_control"] == {"type": "ephemeral"}  # prompt caching on
+        assert params["fallbacks"] == "default"  # refusal fallbacks on
+        assert params["max_tokens"] == 16000  # not the old 4096 cut-off
+        assert adapter._client.max_retries == 0  # the gateway's failover retries, not the SDK
+
+
+def test_openai_gets_the_output_cap_its_reasoning_models_accept(client):
+    providers = registered()
+    assert providers["openai"].adapter._output_cap_field == "max_completion_tokens"
+    assert providers["groq"].adapter._output_cap_field == "max_tokens"
+
+
+def test_shutdown_with_mcp_off_runs_every_step(monkeypatch, production_keys):
+    # mcp_gateway was only assigned when MCP was on: shutdown raised NameError
+    # at its first line and skipped every close after it.
+    monkeypatch.setattr(settings, "mcp_enabled", False)
+    with TestClient(app, base_url="http://127.0.0.1"):
+        checker = app.state.health_checker
+    assert not checker._running
+
+
+@pytest.mark.asyncio
+async def test_a_failing_shutdown_step_does_not_skip_the_ones_after_it(caplog):
+    ran = []
+
+    async def close_pool():
+        ran.append("postgres")
+
+    def close_redis():
+        raise ConnectionError("redis went away")
+
+    with caplog.at_level(logging.WARNING, logger="inferroute"):
+        await _shutdown([("Redis", close_redis), ("absent", None),
+                         ("tracing flush", lambda: ran.append("flush")), ("Postgres", close_pool)])
+    assert ran == ["flush", "postgres"]
+    assert "'Redis' failed" in caplog.text and "redis went away" in caplog.text

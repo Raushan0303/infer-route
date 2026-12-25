@@ -1,0 +1,40 @@
+"""CORS: origins come from a setting, and a wildcard never comes with credentials."""
+import pytest
+from fastapi.middleware.cors import CORSMiddleware
+
+from app.gateway.middleware import RequestIdMiddleware, auth_middleware, cors_options
+from app.main import app
+
+
+def test_no_origins_by_default():
+    options = cors_options("")
+    assert options["allow_origins"] == [] and options["allow_credentials"] is False
+
+
+def test_a_wildcard_never_allows_credentials():
+    assert cors_options("*")["allow_credentials"] is False
+    assert cors_options("https://app.example, *")["allow_credentials"] is False
+
+
+def test_listed_origins_may_send_credentials_and_read_our_headers():
+    options = cors_options(" https://app.example ,https://studio.example,, ")
+    assert options["allow_origins"] == ["https://app.example", "https://studio.example"]
+    assert options["allow_credentials"] is True
+    assert {"X-Request-Id", "Retry-After", "X-RateLimit-Remaining"} <= set(options["expose_headers"])
+
+
+def test_cors_wraps_auth_and_the_request_id_wraps_everything():
+    # user_middleware lists the outermost first. CORS outside auth lets a
+    # browser read a 401 or 429; the request id outside all of it marks every response.
+    stack = [m.kwargs.get("dispatch", m.cls) for m in app.user_middleware]
+    assert stack[0] is RequestIdMiddleware and stack[1] is CORSMiddleware
+    assert stack.index(CORSMiddleware) < stack.index(auth_middleware)
+
+
+@pytest.mark.asyncio
+async def test_the_default_app_answers_no_foreign_origin(harness):
+    harness.open_mode()
+    r = await harness.request("OPTIONS", "/v1/chat/completions", headers={
+        "Origin": "https://evil.example", "Access-Control-Request-Method": "POST",
+        "Access-Control-Request-Headers": "authorization,content-type"})
+    assert "access-control-allow-origin" not in r.headers

@@ -24,6 +24,14 @@ jobs:
     env:
       INFERROUTE_TEST_REDIS_URL: redis://localhost:6390/0
       INFERROUTE_TRACING_ENABLED: "false"
+      # tests/contract runs real meshloop agents through the gateway: the
+      # contract this gateway exists for. Here a missing meshloop fails the
+      # build (tests/contract/test_meshloop_installed.py) instead of skipping it.
+      INFERROUTE_REQUIRE_MESHLOOP: "1"
+      # meshloop is not on PyPI yet: this pins the agent-mesh commit the
+      # contract suite last passed against. The commit must be on GitHub (push
+      # agent-mesh first) for pip to fetch it; move the pin with meshloop.
+      MESHLOOP_SPEC: "meshloop @ git+https://github.com/Raushan0303/agent-mesh.git@ef5d1d6a20c1052d684bc6778e5f5d28b006d237"
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
@@ -31,4 +39,5 @@ jobs:
           python-version: ${{ matrix.python-version }}
           cache: pip
       - run: pip install -r requirements.txt
+      - run: pip install "$MESHLOOP_SPEC"
       - run: python -m pytest tests/ -q

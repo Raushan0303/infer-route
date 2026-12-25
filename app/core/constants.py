@@ -19,6 +19,16 @@ METRIC_REQUEST_TOTAL = "inferroute_request_total"
 METRIC_REQUEST_DURATION = "inferroute_request_duration_seconds"
 METRIC_PROVIDER_IN_FLIGHT = "inferroute_provider_in_flight"
 METRIC_CIRCUIT_BREAKER_STATE = "inferroute_circuit_breaker_state"
+METRIC_PROVIDER_HEALTHY = "inferroute_provider_healthy"
+METRIC_TIME_TO_FIRST_TOKEN = "inferroute_time_to_first_token_seconds"
+
+# Billed usage, by tenant and by the model that billed (app/observability/usage_metrics.py)
+METRIC_INPUT_TOKENS = "inferroute_input_tokens_total"
+METRIC_OUTPUT_TOKENS = "inferroute_output_tokens_total"
+METRIC_CACHE_READ_TOKENS = "inferroute_cache_read_tokens_total"
+METRIC_CACHE_WRITE_TOKENS = "inferroute_cache_write_tokens_total"
+METRIC_COST_USD = "inferroute_cost_usd_total"
+METRIC_COST_UNKNOWN = "inferroute_cost_unknown_total"
 
 CACHE_KEY_PREFIX_EXACT = "cache:exact"
 CACHE_KEY_PREFIX_SEMANTIC = "cache:semantic"

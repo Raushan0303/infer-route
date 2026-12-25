@@ -5,16 +5,16 @@
 ![Python](https://img.shields.io/badge/Python-3.11+-blue.svg)
 ![FastAPI](https://img.shields.io/badge/FastAPI-async-009688.svg)
 ![Redis](https://img.shields.io/badge/Redis-stack-red.svg)
-![Tests](https://img.shields.io/badge/tests-216-brightgreen.svg)
+![Tests](https://img.shields.io/badge/tests-912-brightgreen.svg)
 ![License](https://img.shields.io/badge/license-MIT-blue.svg)
 
 [Live Architecture Walkthrough →](https://uiagent-sigma.vercel.app/architecture) · [AgentMesh (sister project)](https://github.com/Raushan0303/agent-mesh)
 
-> Status: Weeks 1-13 complete. A 3-tier hybrid classifier (heuristic → Redis-cached LLM classification) routes prompts by complexity (simple → gpt-4o-mini, medium → Llama-3.3-70B, complex → GPT-4o); on a 60-prompt labeled mix that is an estimated 66.8% cheaper than sending everything to GPT-4o at list prices (`benchmarks/routing_cost.py`). That estimate ignores quality; the measured eval (`benchmarks/routing_quality.py`, n=500, Claude Haiku 5.5 vs Sonnet 5.5) found the heuristic router sends 98.6% of GSM8K/MMLU questions to the strong model and saves nothing, while the cheap model alone was within 0.4 points at 7.6% of the cost (docs/PLAN.md §2.1). A two-tier cache (exact-match + semantic cosine similarity with XFetch probabilistic TTL) plus request coalescing: exact hits measured at 0.3 ms p50 against Redis; semantic hits are an O(n) scan (≈4 ms at 10 entries, 33 ms at 100) plus the embedding call (`benchmarks/cache_latency.py`). Per-tenant Redis token buckets: in a noisy-neighbor benchmark, a quiet tenant's 429 rate went from 96% to 0% after fixing the middleware order (`benchmarks/tenant_spillover.py`). Per-call cost computation with split input/output token pricing returns `cost_usd` on every response. API keys never leave the auth layer: metrics, traces, logs and upstream headers carry an opaque HMAC-derived tenant ID. v1.1 (in progress): replica load balancing and prefix-aware routing across vLLM replicas; see [docs/PLAN.md](docs/PLAN.md).
+> Status: Weeks 1-13 complete. A 3-tier hybrid classifier (heuristic → Redis-cached LLM classification) routes `"auto"` prompts by complexity to a cheap, standard or premium provider (by default gpt-4o-mini, Llama-3.3-70B on Groq, Claude Sonnet 5.5); on a 60-prompt labeled mix, with GPT-4o as the premium tier, that is an estimated 66.8% cheaper than sending everything to GPT-4o at list prices (`benchmarks/routing_cost.py`). That estimate ignores quality; the measured eval (`benchmarks/routing_quality.py`, n=500, Claude Haiku 5.5 vs Sonnet 5.5) found the heuristic router sends 98.6% of GSM8K/MMLU questions to the strong model and saves nothing, while the cheap model alone was within 0.4 points at 7.6% of the cost (docs/PLAN.md §2.1). A two-tier cache (exact-match + semantic cosine similarity with XFetch probabilistic TTL) plus request coalescing: exact hits measured at 0.3 ms p50 against Redis; semantic hits are an O(n) scan (≈4 ms at 10 entries, 33 ms at 100) plus the embedding call (`benchmarks/cache_latency.py`). Per-tenant Redis token buckets: in a noisy-neighbor benchmark, a quiet tenant's 429 rate went from 96% to 0% after fixing the middleware order (`benchmarks/tenant_spillover.py`). Every response carries `cost_usd`, priced per model from a table of input, output, cache-read and cache-write rates, and `null` when no price is known. It is built for agents to run through in production: per-tenant `ir_` keys, USD budgets enforced before a provider is called, exact model pinning, OpenAI-format streaming, and attribution metadata in `/v1/usage` (a [meshloop](#use-it-from-meshloop) contract suite runs real agents through the real app). API keys never leave the auth layer: metrics, traces, logs and the usage table carry an opaque HMAC-derived tenant ID, and providers receive only W3C trace headers. v1.1 (in progress): replica load balancing and prefix-aware routing across vLLM replicas; see [docs/PLAN.md](docs/PLAN.md).
 
 ### Three design decisions worth knowing before reading the code
 
-1. **InferRoute owns pricing, the caller owns the budget.** Every provider is registered with split `cost_per_1k_input` / `cost_per_1k_output` rates (they're not the same — GPT-4o charges 4x more for output). InferRoute computes the actual `cost_usd` per call from real token counts and returns it in the response; callers (like AgentMesh) never maintain their own pricing table that goes stale when a provider changes rates.
+1. **InferRoute owns pricing; the caller owns its run's budget.** A price table (`app/routing/pricing.py`) holds each model's USD rates per 1M tokens for input, output, cache reads and cache writes (they differ: GPT-4o charges 4x more for output than input). InferRoute computes `cost_usd` per call from the provider's real token counts, at the rates of the model that actually answered, and returns it in the response, or `null` when it has no price (never a guess). Callers (like AgentMesh and its meshloop agents) never keep a pricing table that goes stale when a provider changes rates. A tenant's own USD cap is enforced by InferRoute too ([Budgets](#budgets-402)).
 2. **The router is application-agnostic by rule.** If a piece of code needs to know what an "agent" or a "workflow" is, it doesn't belong in InferRoute — it would work identically for a Temporal-orchestrated agent, a raw `curl` script, or a Jupyter notebook. This is what keeps the gateway reusable across projects.
 3. **LLM-level tracing is a pluggable backend, not a Jaeger side-effect.** Distributed tracing (OpenTelemetry → Jaeger) shows the request path across services; Langfuse shows the LLM call itself — prompt, completion, tokens, cost, routing decision — as a first-class `TracingBackend` that can swap to LangSmith without touching call sites.
 
@@ -28,6 +28,7 @@
 - [How It Connects to AgentMesh](#how-it-connects-to-agentmesh)
 - [Key Engineering Decisions](#key-engineering-decisions)
 - [API Reference](#api-reference)
+- [Use it from meshloop](#use-it-from-meshloop)
 - [Test Results](#test-results)
 - [Glossary](#glossary)
 - [Tech Stack](#tech-stack)
@@ -42,13 +43,26 @@
 - Python 3.11+
 - `pip install -r requirements.txt`
 
+### Two secrets first
+
+auth_mode "keys" (the default) refuses to start with the development tenant secret, and without an admin token no key can be issued (the admin surfaces are off). Put both in `.env` or the environment:
+
+```bash
+# Derives every tenant's opaque ID. Set it BEFORE issuing keys and never change it:
+# budgets, quotas and usage are keyed by the IDs it derives, so a new secret
+# starts every tenant afresh (a capped tenant's spend so far stops counting).
+export INFERROUTE_TENANT_ID_SECRET="$(python -c 'import secrets; print(secrets.token_urlsafe(48))')"
+# Guards key management and the other admin surfaces. At least 32 characters.
+export INFERROUTE_ADMIN_TOKEN="$(python -c 'import secrets; print(secrets.token_urlsafe(48))')"
+```
+
 ### One-command setup (using Makefile)
 
 ```bash
 # Terminal 1: infrastructure
 make infra
 
-# Terminal 2: gateway
+# Terminal 2: gateway (python server.py: checks the settings, then binds INFERROUTE_GATEWAY_HOST, 127.0.0.1 by default)
 make gateway
 ```
 
@@ -60,17 +74,24 @@ docker compose up -d
 
 # Terminal 2: gateway
 source venv/bin/activate
-uvicorn app.main:app --reload --port 8070
+python server.py
 ```
 
 ### Send a request
 
 ```bash
-# Health check
+# Health check (no key needed: the status only; the admin token also gets providers, MCP and migration details)
 curl http://localhost:8070/v1/health
+
+# Every other call needs an API key (auth_mode "keys" is the default).
+# The CLI asks for the admin token, which must match INFERROUTE_ADMIN_TOKEN
+# in the gateway's settings, and prints the new key once.
+python -m app.admin keys create --tenant me --name "local dev"
+export INFERROUTE_API_KEY=ir_...
 
 # Chat completion (OpenAI-compatible)
 curl -X POST http://localhost:8070/v1/chat/completions \
+  -H "Authorization: Bearer $INFERROUTE_API_KEY" \
   -H "Content-Type: application/json" \
   -d '{
     "messages": [{"role": "user", "content": "What is 2+2?"}],
@@ -78,25 +99,36 @@ curl -X POST http://localhost:8070/v1/chat/completions \
   }'
 ```
 
+For a quick local try without keys, start the gateway with `INFERROUTE_AUTH_MODE=open`: any bearer string is then accepted (it names the tenant), from this machine only. A request is refused (403 `open_mode_loopback_only`) when it reached a non-loopback interface, came from another address, carries proxy headers (`X-Forwarded-For`, `Forwarded`, ...: a tunnel or reverse proxy), names a host outside `INFERROUTE_OPEN_MODE_ALLOWED_HOSTS` (a DNS-rebinding page), or comes from a web page whose `Origin` `INFERROUTE_CORS_ALLOW_ORIGINS` does not list.
+
 ### Run tests
 
 ```bash
-# Full suite (216 tests)
+# Full suite (912 tests; 4 need Redis on :6390 and 5 a throwaway Postgres,
+# and skip without them; tests/contract needs meshloop installed and skips without it)
 make test
 # or: python -m pytest tests/ -v
 
 # By category
-make test-routing     # 30 routing tests
-make test-cache       # 25 cache tests
-make test-resilience  # 11 circuit breaker + failover tests
-make test-ratelimit   # 11 rate limiting tests
+make test-routing     # 93 routing tests
+make test-cache       # 62 cache tests
+make test-resilience  # 27 circuit breaker + failover tests
+make test-ratelimit   # 21 rate limiting tests
 make test-rag         # 11 RAG tests
-make test-mcp         # 11 MCP gateway tests
+make test-mcp         # 13 MCP gateway tests
 ```
 
 ### View in Grafana / Prometheus
 
 Open http://localhost:3000 (Grafana) or http://localhost:9090 (Prometheus) to see request metrics, circuit breaker states, and cache hit rates.
+
+`/metrics` carries every tenant's spend, so the Prometheus container scrapes it with a bearer token (a container is not a local caller, so open mode needs it too). Give the gateway one and the scrape the same value:
+
+```bash
+export INFERROUTE_METRICS_TOKEN=$(python -c "import secrets; print(secrets.token_urlsafe(32))")
+mkdir -p .inferroute/prometheus
+printf %s "$INFERROUTE_METRICS_TOKEN" > .inferroute/prometheus/metrics_token   # gitignored; read on every scrape
+```
 
 ---
 
@@ -108,7 +140,10 @@ Client (AgentMesh / curl / any app)
     ▼
 FastAPI Gateway ─────────────────── app/gateway/routes.py
     │ POST /v1/chat/completions
-    │ Middleware: auth → tracing → rate_limit → metrics
+    │ Middleware (outermost first): request id → CORS → trace context
+    │   → metrics → auth (ir_ key → tenant) → rate_limit → tracing
+    │ Then: validate (400) → model allowlist (403) → token quota (429)
+    │   → USD budget hold (402), all before any provider is called
     │
     ▼
 Cache Pipeline ──────────────────── app/cache/pipeline.py
@@ -124,12 +159,18 @@ Complexity Classifier ───────────── app/routing/comple
     │
     ▼
 Routing Service ─────────────────── app/routing/routing_service.py
-    ├── Mode 1: Config-based (dynamic scoring)
-    │     DynamicRouter scores providers on: latency × load × cost × weight
+    ├── A named model is pinned (app/routing/model_pinning.py):
+    │     only providers serving exactly that model, else 404
+    │
+    ├── "auto", Mode 1: Config-based (a tenant routing config, X-Config-Id)
+    │     DynamicRouter weighted score: 0.35 latency + 0.25 load
+    │       + 0.20 cost + 0.20 weight
     │     Returns ordered list, best provider first
     │
-    └── Mode 2: Strategy-based (fallback)
-          Round-robin / weighted / lowest-latency
+    └── "auto", Mode 2: Strategy-based (the default)
+          IntelligenceAware: complexity tier → provider
+          (strategies.py also has round-robin, least-connections,
+           weighted, latency- and cost-aware)
     │
     ▼
 Failover Chain ──────────────────── app/resilience/failover.py
@@ -138,22 +179,31 @@ Failover Chain ──────────────────── app/
     │     Acquire retry budget slot
     │     Call provider adapter
     │     If success → return
-    │     If failure → next provider
+    │     If the request itself was refused (400/404/413/422):
+    │       pinned model → that error, no failover (the same model
+    │       elsewhere would refuse it too); "auto" → next provider
+    │       (another model may take it), the error if all refuse
+    │     If failure → next provider (a reply that cannot be used, or
+    │       an account out of credit, does not trip the breaker)
     │
-    └── All providers failed → 503
+    └── All providers failed → 502 (all rate-limited → 429 with
+        Retry-After; none healthy → 503)
     │
     ▼
 Provider Adapters ───────────────── app/adapters/
-    ├── OpenAI adapter     (GPT-4o, GPT-4o-mini, etc.)
-    ├── Anthropic adapter  (Claude 3.5 Sonnet, Haiku, etc.)
+    ├── OpenAI adapter     (GPT-4o, GPT-4o-mini, etc.; also Groq)
+    ├── Anthropic adapter  (official SDK: Claude Sonnet 5.5, Haiku 5.5,
+    │                       Opus 5.5, ...; prompt caching on by default)
     └── vLLM adapter       (self-hosted, OpenAI-compatible)
     │
     ▼
-Response ────────────────────────── app/gateway/models.py
-    Returns: content + model + provider + usage + cost_usd + latency_ms
+Response ────────────────────────── app/gateway/openai_format.py
+    Returns: OpenAI chat.completion + usage (cache tokens included)
+      + cost_usd + x_routing (the model that answered, cache status, ...)
+    Settles the budget hold at the true cost; counts the token quota
     Caches result in exact + semantic cache
     Records trace (OpenTelemetry + Langfuse)
-    Records usage in Postgres (usage_log table)
+    Records usage in Postgres (usage_log table, with metadata)
 ```
 
 <details>
@@ -164,7 +214,7 @@ graph TB
     Client["Client<br/>POST /v1/chat/completions"]
 
     subgraph Gateway["FastAPI Gateway :8070"]
-        MW["Middleware<br/>auth → tracing → rate_limit → metrics"]
+        MW["Middleware<br/>request id → CORS → trace → metrics → auth → rate_limit → tracing"]
         Routes["routes.py"]
     end
 
@@ -180,7 +230,7 @@ graph TB
     end
 
     subgraph Router["Routing Service"]
-        Dynamic["DynamicRouter<br/>score: latency × load × cost × weight"]
+        Dynamic["DynamicRouter<br/>weighted score: latency, load, cost, weight"]
         Strategy["Strategy Fallback<br/>round-robin / weighted"]
     end
 
@@ -191,7 +241,7 @@ graph TB
 
     subgraph Adapters["Provider Adapters"]
         OpenAI["OpenAI<br/>GPT-4o, mini"]
-        Anthropic["Anthropic<br/>Claude 3.5"]
+        Anthropic["Anthropic<br/>Claude, official SDK"]
         VLLM["vLLM<br/>self-hosted"]
     end
 
@@ -228,15 +278,16 @@ graph TB
 
 </details>
 
-### The six layers
+### The seven layers
 
 | Layer | What it is | Owner | Key files |
 |---|---|---|---|
 | **Gateway** | FastAPI HTTP API, OpenAI-compatible | Platform | `app/gateway/` |
+| **Auth & budgets** | `ir_` API keys, tenants and their plans, USD budgets | Platform | `app/auth/`, `app/budget/`, `app/admin/` |
 | **Cache** | Exact + semantic + coalescing | Platform | `app/cache/` |
-| **Routing** | Complexity classification + dynamic scoring | Platform | `app/routing/` |
+| **Routing** | Model pinning, complexity classification, dynamic scoring, pricing | Platform | `app/routing/` |
 | **Resilience** | Circuit breakers, failover, retry budget | Platform | `app/resilience/` |
-| **Rate Limiting** | Token bucket + fair queue + quotas | Platform | `app/ratelimit/` |
+| **Rate Limiting** | Token bucket + token quotas | Platform | `app/ratelimit/` |
 | **Observability** | OTel + Langfuse + Prometheus | Platform | `app/observability/` |
 
 ---
@@ -250,24 +301,51 @@ infer-route/
 │   │
 │   ├── gateway/                         # ── HTTP Gateway ──
 │   │   ├── routes.py                    #   POST /v1/chat/completions, /v1/rag/*, /v1/mcp/*, /v1/health
-│   │   ├── models.py                    #   InferRouteRequest/Response, OpenAI-compatible shapes
-│   │   └── middleware.py               #   auth, tracing, rate_limit, metrics middleware
+│   │   ├── models.py                    #   The request (OpenAI's shape, strict) and what adapters return
+│   │   ├── openai_format.py             #   The response body: usage, cost_usd, x_routing
+│   │   ├── streaming.py                 #   "stream": true as OpenAI SSE chunks
+│   │   ├── errors.py                    #   OpenAI-shaped errors with statuses a client can act on
+│   │   ├── catalog.py                   #   GET /v1/models
+│   │   ├── usage.py                     #   GET /v1/usage
+│   │   ├── admin.py                     #   /v1/admin/*: keys and tenant plans
+│   │   ├── access.py                    #   Who may read or change what (tenant, admin)
+│   │   ├── attribution.py               #   Call metadata and X-Request-Id
+│   │   ├── tenancy.py                   #   Opaque HMAC tenant IDs
+│   │   └── middleware.py                #   request id, trace context, auth, rate_limit, tracing, metrics
+│   │
+│   ├── auth/                            # ── API keys ──
+│   │   ├── authenticator.py             #   Authorization header → tenant and its limits ("keys" / "open")
+│   │   ├── keys.py                      #   ir_ keys, key records, limits
+│   │   ├── registry.py                  #   Issue, look up, revoke; tenant plans
+│   │   └── store.py                     #   JSON file or Postgres key store
+│   │
+│   ├── budget/                          # ── USD budgets ──
+│   │   ├── estimate.py                  #   Upper bound of what a call can cost
+│   │   ├── hold.py                      #   Reserve before the call, settle at the true cost after
+│   │   └── ledger.py                    #   Spend per tenant/key and period in Redis (atomic Lua)
+│   │
+│   ├── admin/cli.py                     # python -m app.admin: keys and tenant plans from a shell
 │   │
 │   ├── routing/                         # ── Routing Engine ──
-│   │   ├── routing_service.py           #   Main entry — config-based or strategy-based routing
-│   │   ├── dynamic_router.py            #   Dynamic scoring: latency × load × cost × weight
+│   │   ├── routing_service.py           #   Main entry: pinned model, config-based or strategy-based routing
+│   │   ├── model_pinning.py             #   "auto" vs a named model vs "provider/model"
+│   │   ├── model_catalog.py             #   Context windows and capabilities behind /v1/models
+│   │   ├── pricing.py                   #   USD per 1M tokens per model: input, output, cache read/write
+│   │   ├── dynamic_router.py            #   Weighted score for tenant routing configs
 │   │   ├── complexity_classifier.py     #   Heuristic-first, LLM-fallback complexity classification
-│   │   ├── strategies.py                #   Round-robin, weighted, lowest-latency strategies
+│   │   ├── strategies.py                #   IntelligenceAware (default), round-robin, weighted, ...
 │   │   ├── provider_registry.py         #   Provider registration + health tracking
 │   │   ├── config_registry.py           #   Per-tenant routing configs (Portkey-style)
 │   │   ├── health_checker.py            #   Background health polling
-│   │   └── cost.py                      #   Per-call cost computation from real token counts
+│   │   ├── replicas.py                  #   vLLM replica routing (prefix-aware, bounded load)
+│   │   └── cost.py                      #   Per-call cost from list prices (benchmarks use it)
 │   │
 │   ├── cache/                           # ── Two-Tier Cache ──
 │   │   ├── pipeline.py                  #   Cache pipeline: exact → semantic → coalesce
 │   │   ├── exact_cache.py               #   Exact-match cache (Redis string, O(1))
 │   │   ├── semantic_cache.py            #   Semantic cache (embedding cosine similarity, XFetch TTL)
 │   │   ├── coalescer.py                 #   Request coalescer (dedup concurrent identical calls)
+│   │   ├── policy.py                    #   Cache-Control: no-store / no-cache per request
 │   │   └── embedding.py                 #   Embedding service for semantic cache
 │   │
 │   ├── resilience/                      # ── Fault Tolerance ──
@@ -276,15 +354,17 @@ infer-route/
 │   │   └── retry_budget.py              #   Bounded retry concurrency (prevents retry storms)
 │   │
 │   ├── ratelimit/                       # ── Rate Limiting ──
-│   │   ├── token_bucket.py              #   Redis Lua token bucket (atomic, per-tenant)
+│   │   ├── token_bucket.py              #   Redis Lua token bucket (atomic, per-tenant and per-key)
 │   │   ├── quota.py                     #   Per-tenant token quota enforcement
-│   │   └── fair_queue.py                #   Weighted fair queue (per-tenant concurrency)
+│   │   └── fair_queue.py                #   Weighted fair queue (not wired into the request path)
 │   │
 │   ├── adapters/                        # ── Provider Adapters ──
 │   │   ├── base.py                      #   Base adapter interface
-│   │   ├── openai.py                    #   OpenAI adapter
-│   │   ├── anthropic.py                 #   Anthropic adapter
-│   │   └── vllm.py                      #   vLLM adapter (self-hosted, OpenAI-compatible)
+│   │   ├── openai.py                    #   OpenAI adapter (also Groq)
+│   │   ├── anthropic.py                 #   Anthropic adapter (official anthropic SDK)
+│   │   ├── vllm.py                      #   vLLM adapter (self-hosted, OpenAI-compatible)
+│   │   ├── errors.py                    #   ProviderError: whose fault a failure was
+│   │   └── stream_events.py             #   Provider-neutral stream events
 │   │
 │   ├── rag/                             # ── RAG (shared with AgentMesh) ──
 │   │   ├── rag_service.py               #   Query + upsert + cache
@@ -307,7 +387,9 @@ infer-route/
 │   │
 │   ├── observability/                   # ── Observability ──
 │   │   ├── tracing.py                   #   W3C traceparent propagation + TracingContext
+│   │   ├── trace_context.py             #   The trace every request joins (X-Trace-Id)
 │   │   ├── tracing_backend.py           #   Pluggable backend (Jaeger, Langfuse, LangSmith)
+│   │   ├── usage_metrics.py             #   Billed tokens and cost as Prometheus counters
 │   │   └── metrics.py                   #   Prometheus metrics (request_total, duration, cache hits)
 │   │
 │   └── core/                            # ── Shared Config ──
@@ -315,23 +397,27 @@ infer-route/
 │       ├── constants.py                 #   Redis key prefixes, circuit breaker states
 │       └── database.py                  #   asyncpg pool + usage_log persistence
 │
-├── tests/                               # 216 tests across all modules
-│   ├── routing/                         #   30 tests — strategies, dynamic scoring, cost, health
-│   ├── cache/                           #   25 tests — exact, semantic, coalescer, pipeline
-│   ├── resilience/                      #   11 tests — circuit breaker, failover, retry budget
-│   ├── ratelimit/                       #   11 tests — token bucket, quota, fair queue
+├── tests/                               # 912 tests across all modules
+│   ├── gateway/                         #   253 tests — routes, wire contract, streaming, errors, usage, admin
+│   ├── adapters/                        #   161 tests — OpenAI and Anthropic translation, streaming, errors
+│   ├── routing/                         #   93 tests — pinning, pricing, catalog, strategies, replicas, health
+│   ├── auth/                            #   99 tests — keys, JSON and Postgres stores, authenticator, throttle, CLI
+│   ├── cache/                           #   62 tests — exact, semantic, coalescer, pipeline, agent safety
+│   ├── budget/                          #   46 tests — estimate, ledger, hold
+│   ├── evals/                           #   30 tests — feedback, side-by-side, routing quality
+│   ├── observability/                   #   24 tests — tracing, W3C propagation, Langfuse, the no-network guard
+│   ├── contract/                        #   24 tests — real meshloop agents through the real app
+│   ├── ratelimit/                       #   21 tests — token bucket, quotas checked before the call, fair queue module
+│   ├── resilience/                      #   27 tests — circuit breaker, failover, retry budget
+│   ├── experiments/                     #   17 tests — A/B router, shadow, drift
+│   ├── mcp/                             #   13 tests — gateway, registry
 │   ├── rag/                             #   11 tests — store, retriever, service
-│   ├── mcp/                             #   11 tests — gateway, registry
-│   ├── gateway/                         #   10 tests — routes, RAG chat
-│   ├── observability/                   #   10 tests — tracing, W3C propagation
-│   ├── experiments/                     #   13 tests — A/B router, shadow, drift
-│   ├── evals/                           #   8 tests — feedback, side-by-side
-│   └── adapters/                        #   2 tests — translation
+│   ├── core/                            #   21 tests — database backoff, migration, schema
+│   └── test_lifespan.py                 #   10 tests — app/main.py wiring with provider keys, shutdown
 │
 ├── docker-compose.yml                   # Redis + Postgres + Prometheus + Grafana
 ├── Makefile                             # make infra, make gateway, make test, etc.
-├── requirements.txt
-└── docs-infer-route/                    # HLD/LLD, API reference, tracing docs
+└── requirements.txt
 ```
 
 ---
@@ -369,6 +455,8 @@ OpenAI / Anthropic / vLLM
 **Why they're separate:**
 AgentMesh optimizes for **correctness** (did the agent do the right thing?). InferRoute optimizes for **efficiency** (did we serve the request cheaply and fast?). Mixing them would mean mixing two different optimization targets in the same codebase. See [the origin story blog post](https://github.com/Raushan0303/agent-mesh/blob/main/blog/00-why-i-built-this.md) for the full reasoning.
 
+For the agent SDK's side of the connection (meshloop, in the AgentMesh repo), see [Use it from meshloop](#use-it-from-meshloop).
+
 ---
 
 ## Key Engineering Decisions
@@ -380,7 +468,7 @@ The complexity classifier has two tiers:
 1. **Heuristic** (regex + rules) — instant, no LLM call. Catches obvious cases: greetings, basic math, yes/no questions → "simple". Code generation, system design → "complex". Everything else → "medium".
 2. **LLM fallback** (cached in Redis for 1 hour) — for ambiguous prompts the heuristic can't classify confidently. The LLM classifier returns `{"complexity": "simple|medium|complex", "confidence": 0.0-1.0}`. If confidence < 0.7, we fall back to "medium".
 
-**Why not just use the LLM classifier for everything?** Because it costs money and adds latency. 70% of prompts are classifiable by heuristic. The LLM classifier only fires for the 30% the heuristic can't handle. And those LLM classifications are cached — the same prompt never gets classified twice.
+**Why not just use the LLM classifier for everything?** Because it costs money and adds latency. The heuristic settles the obvious prompts; the LLM classifier fires only for the ones it can't handle (the share has not been measured on real traffic). And those LLM classifications are cached — the same prompt never gets classified twice.
 
 **Measured (estimate, not billed spend):** `python -m benchmarks.routing_cost` runs 60 labeled prompts through the real classifier and strategy and prices them at list prices: routed = 66.8% cheaper than all-GPT-4o, but 5.5× the cost of all-gpt-4o-mini. Input tokens ≈ chars/4, output length assumed per class, answer quality not measured; the heuristic classifier sent 12 of 20 complex prompts to the medium tier. Prices are per 1M tokens, priced by the model that served the call (`app/routing/pricing.py`).
 
@@ -388,39 +476,41 @@ The complexity classifier has two tiers:
 
 | Cache | What it catches | Latency | Hit rate |
 |---|---|---|---|
-| **Exact-match** | Identical query strings | <1ms | ~15% |
+| **Exact-match** | Identical requests | <1ms | not measured |
 | **Semantic** | Similar queries (cosine similarity ≥ 0.95) | O(n) scan: 4 / 33 / 327 ms p50 at 10 / 100 / 1000 entries, + embedding call | not measured |
 
 The exact cache is a simple Redis string lookup — O(1), sub-millisecond. It catches the case where two users ask the exact same question.
 
-The semantic cache uses embedding cosine similarity. "What's the weather?" and "What's the weather like?" hit the same cache entry. This catches the 25% of queries that are semantically identical but textually different.
+The semantic cache uses embedding cosine similarity. "What's the weather?" and "What's the weather like?" hit the same cache entry. This catches queries that are semantically identical but textually different.
 
 **XFetch probabilistic TTL:** The semantic cache uses XFetch — instead of a hard TTL, each entry has a probabilistic freshness check. On a cache hit, there's a small probability of revalidating with the upstream. This prevents stale entries from serving outdated answers while avoiding the thundering herd of simultaneous expirations.
 
 **Request coalescing:** If two users ask the same question at the same time (cache miss for both), only one upstream call is made. The second request awaits the first's result via `asyncio.Future`. This cuts duplicate concurrent calls to zero.
 
+**Scope and opt-out:** every cache entry is keyed by tenant, so one tenant never gets another's answer. Requests with tools, tool turns, a JSON schema or images skip the semantic cache (similar text is not a similar request there) and use only the exact one. A cached reply costs nothing and says so: `cost_usd` is `0.0` and `x_routing.cache_status` is `"exact"`, `"semantic"` or `"coalesced"`. A request sent with `Cache-Control: no-store` neither reads, shares nor writes the cache; `no-cache` gets a fresh answer that may then be cached.
+
 ### 3. Why dynamic scoring instead of static round-robin?
 
 Round-robin treats all providers as equal. They're not. A provider that's currently slow (high latency) or overloaded (high in-flight count) should get fewer requests. A provider that's cheap should get more (for simple queries).
 
-The `DynamicRouter` scores each provider:
+The `DynamicRouter` scores each provider a tenant's routing config lists (the request names the config with `X-Config-Id`; `app/routing/dynamic_router.py`), each signal normalized to 0..1:
 
 ```
-score = (1 / latency) × (1 / (1 + in_flight)) × (1 / cost) × weight
+score = 0.35 × latency_score + 0.25 × load_score + 0.20 × cost_score + 0.20 × weight_score
 ```
 
-- **Latency** — EWMA of recent response times. Fast providers score higher.
-- **Load** — current in-flight request count. Unloaded providers score higher.
-- **Cost** — per-1K-token pricing. Cheap providers score higher.
+- **Latency** — EWMA of recent response times against the config's latency budget (else 2 s). Fast providers score higher.
+- **Load** — current in-flight request count, against 50. Unloaded providers score higher.
+- **Cost** — price per 1M tokens, against the config's cost ceiling. Cheap providers score higher.
 - **Weight** — manual override for business preferences (e.g., "prefer OpenAI 2x over Anthropic").
 
-The providers are ordered by score, and the failover chain tries them in that order. If the top provider's circuit breaker is OPEN, it's skipped and the next provider is tried.
+The providers are ordered by score, and the failover chain tries them in that order. If the top provider's circuit breaker is OPEN, it's skipped and the next provider is tried. Without a routing config, `"auto"` requests go through the IntelligenceAware strategy (complexity tier → provider), and a named model is served only by the providers that serve that exact model.
 
 ### 4. Why per-provider circuit breakers?
 
 Without circuit breakers, if OpenAI goes down, every request to OpenAI times out (30s each), then fails over to Anthropic. With 100 concurrent requests, that's 100 × 30s = 50 minutes of wasted time waiting for timeouts.
 
-With circuit breakers, after 5 consecutive failures, OpenAI's breaker goes OPEN. All subsequent requests skip OpenAI instantly (no timeout wait) and go straight to Anthropic. The breaker goes HALF_OPEN after 30 seconds — one test request is sent. If it succeeds, the breaker closes. If it fails, it stays OPEN.
+With circuit breakers, after 5 consecutive failures, OpenAI's breaker goes OPEN. All subsequent requests skip OpenAI instantly (no timeout wait) and go straight to Anthropic. The breaker goes HALF_OPEN after the cooldown (15 seconds by default, `INFERROUTE_CIRCUIT_BREAKER_COOLDOWN_SECONDS`) — one test request is sent. If it succeeds, the breaker closes. If it fails, it stays OPEN.
 
 **Result:** failover from a down provider happens in <1ms instead of 30s.
 
@@ -430,19 +520,21 @@ Rate limiting must be atomic. If two requests arrive at the same time and both r
 
 The token bucket implementation uses a Redis Lua script that does the read-check-write in a single atomic operation. Redis executes Lua scripts atomically — no other command can interleave. This guarantees correctness under concurrent access.
 
-**Per-tenant isolation:** Each tenant has its own bucket (`rate_limit:{tenant_id}:tokens`). Tenant A hitting their limit doesn't affect Tenant B. The fair queue adds weighted concurrency limits on top — Tenant A can't monopolize all concurrent slots even if they have rate limit budget remaining.
+**Per-tenant isolation:** Each tenant has its own bucket (`ratelimit:bucket:{tenant_id}`), sized by its plan's `requests_per_minute` (else 100 requests, refilling at 10 per second). A key with its own `requests_per_minute` gets a second bucket. Tenant A hitting their limit doesn't affect Tenant B. (A weighted fair queue for concurrency, `app/ratelimit/fair_queue.py`, exists but is not wired into the request path.)
 
 ### 6. Why split input/output token pricing?
 
-Most providers charge different rates for input vs. output tokens. GPT-4o charges $2.50/1K input but $10.00/1K output — 4x more. If you average them, you're wrong on every call that's input-heavy or output-heavy.
+Most providers charge different rates for input vs. output tokens. GPT-4o charges $2.50 per 1M input tokens but $10.00 per 1M output tokens — 4x more. If you average them, you're wrong on every call that's input-heavy or output-heavy. Prompt caching adds two more rates: Claude Sonnet 5.5 bills a cache read at $0.10 per 1M (a twentieth of its $2.00 input rate) and a 5-minute cache write at $2.50.
 
-InferRoute stores `cost_per_1k_input` and `cost_per_1k_output` separately for each provider. After a call completes, it computes:
+`app/routing/pricing.py` keeps those four rates per model, plus a long-context tier where the model has one (Haiku 5.5 above 100K prompt tokens), keyed by the model that actually answered (a dated snapshot is priced as its family). After a call completes, it computes:
 
 ```python
-cost_usd = (input_tokens / 1000 * cost_per_1k_input) + (output_tokens / 1000 * cost_per_1k_output)
+uncached = prompt_tokens - cache_read_tokens - cache_write_tokens
+cost_usd = (uncached * input + cache_read_tokens * cache_read
+            + cache_write_tokens * cache_write + completion_tokens * output) / 1_000_000
 ```
 
-This `cost_usd` is returned in every response and persisted to the `usage_log` table. Callers (like AgentMesh) use it to enforce per-workflow cost ceilings — "stop the workflow if total cost exceeds $5" — without maintaining their own pricing table.
+When a server-side fallback answered, each attempt is billed at its own model's rates. A model with no price in the table gets `cost_usd: null` (and `x_routing.cost_status: "unknown"`), never another model's rate. This `cost_usd` is returned in every response and persisted to the `usage_log` table. Callers (like AgentMesh and meshloop's `budget_usd`) use it to enforce per-run cost ceilings — "stop the run if total cost exceeds $5" — without maintaining their own pricing table.
 
 ---
 
@@ -474,31 +566,47 @@ A replica that refuses a connection is marked down for a cooldown and the reques
 
 ## API Reference
 
-Base URL: `http://localhost:8070`
+Base URL: `http://localhost:8070`. Every path except `/v1/health` needs `Authorization: Bearer <key>` (see [Auth and keys](#auth-and-keys)); `/metrics` takes the metrics token or the admin token. Request bodies are capped per endpoint (chat 32 MiB, embeddings and RAG 8 MiB, everything else 1 MiB): a larger one is a 413 `request_too_large` before it is read.
 
 ### Core endpoints
 
 | Method | Path | Description |
 |---|---|---|
-| `POST` | `/v1/chat/completions` | Chat completion (OpenAI-compatible) |
-| `POST` | `/v1/embeddings` | Generate embeddings |
-| `GET` | `/v1/health` | Gateway liveness + provider health |
-| `GET` | `/v1/usage` | Usage stats (tokens, cost, per-provider breakdown) |
+| `POST` | `/v1/chat/completions` | Chat completion in OpenAI's wire format; `"stream": true` streams it as server-sent events |
+| `GET` | `/v1/models` | Every model this gateway serves by name, with prices, limits and capabilities |
+| `GET` | `/v1/models/{model}` | One model's entry (404 `model_not_found` for any other name) |
+| `GET` | `/v1/usage` | A tenant's tokens and USD over a date range, grouped; its live budget and token quota |
+| `POST` | `/v1/embeddings` | Generate embeddings, metered like chat: token quota, USD budget, usage row |
+| `GET` | `/v1/health` | Liveness for anyone (`status`, `service`); with the admin token (or open mode's local callers) also provider health, breaker states, MCP replicas and `db.migration` |
+| `GET` | `/metrics` | Prometheus scrape. Keys mode: `INFERROUTE_METRICS_TOKEN` or the admin token as the bearer, never a tenant key (the metrics carry every tenant's spend). Open mode: local callers, anyone else (the Prometheus container too) the same tokens |
+
+### Admin endpoints
+
+Each needs the admin token (`INFERROUTE_ADMIN_TOKEN`) as the bearer.
+
+| Method | Path | Description |
+|---|---|---|
+| `POST` | `/v1/admin/keys` | Issue a key: `{"tenant", "name", "limits"?, "allowed_models"?}`. The response is the only time the key is shown |
+| `GET` | `/v1/admin/keys?tenant=` | List key records, never a key or its hash (`include_revoked=true` adds revoked ones) |
+| `POST` | `/v1/admin/keys/{key_id}/revoke` | Revoke a key; this instance refuses it at once |
+| `GET` | `/v1/admin/tenants` | List tenant plans |
+| `GET` | `/v1/admin/tenants/{tenant}` | One tenant's plan, and the limits in effect (gateway defaults filled in) |
+| `PUT` | `/v1/admin/tenants/{tenant}` | Set a tenant's plan: `{"limits": {...}}` replaces it |
 
 ### RAG endpoints
 
 | Method | Path | Description |
 |---|---|---|
-| `POST` | `/v1/rag/query` | Query the RAG store (hybrid retrieval) |
-| `POST` | `/v1/rag/upsert` | Insert/update documents in the RAG store |
+| `POST` | `/v1/rag/query` | Query the RAG store (hybrid retrieval); the query's embedding is metered |
+| `POST` | `/v1/rag/upsert` | Insert/update documents in the RAG store; their embeddings are metered |
 
 ### MCP endpoints
 
 | Method | Path | Description |
 |---|---|---|
-| `GET` | `/v1/mcp/tools` | List registered MCP tools |
-| `POST` | `/v1/mcp/servers/register` | Register an MCP server: `tools/list` discovers its tools |
-| `POST` | `/v1/mcp/tools/{name}/register` | Register a replica for one tool |
+| `GET` | `/v1/mcp/tools` | List registered MCP tools; replica endpoints only for the admin token |
+| `POST` | `/v1/mcp/servers/register` | Register an MCP server: `tools/list` discovers its tools (admin token) |
+| `POST` | `/v1/mcp/tools/{name}/register` | Register a replica for one tool (admin token) |
 | `POST` | `/v1/mcp/tools/{name}/invoke` | `tools/call` on a healthy replica (per-replica breakers, failover) |
 
 ### Routing config endpoints
@@ -506,107 +614,442 @@ Base URL: `http://localhost:8070`
 | Method | Path | Description |
 |---|---|---|
 | `GET` | `/v1/routing/configs` | List routing configs for a tenant |
-| `POST` | `/v1/routing/configs` | Create/update a routing config |
+| `POST` | `/v1/routing/configs` | Create/update a routing config (admin token) |
 | `GET` | `/v1/routing/configs/{id}` | Get a specific routing config |
-| `DELETE` | `/v1/routing/configs/{id}` | Delete a routing config |
+| `DELETE` | `/v1/routing/configs/{id}` | Delete a routing config (admin token) |
+
+A request uses a config by naming it in the `X-Config-Id` header.
 
 ### Experiment endpoints
 
 | Method | Path | Description |
 |---|---|---|
 | `GET` | `/v1/experiments/stats` | A/B experiment stats + drift detection |
+| `GET` | `/v1/experiments/swaps` | Every provider swap, with the stats behind it |
+| `POST` | `/v1/experiments/promote` | Promote the challenger (admin token) |
 | `POST` | `/v1/feedback` | Submit thumbs up/down feedback |
 | `GET` | `/v1/feedback/stats` | Feedback aggregate stats |
 
 ### POST /v1/chat/completions
 
+#### Request
+
+The OpenAI chat-completions body, so stock OpenAI clients and SDKs work unchanged:
+
 ```bash
 curl -X POST http://localhost:8070/v1/chat/completions \
+  -H "Authorization: Bearer $INFERROUTE_API_KEY" \
   -H "Content-Type: application/json" \
-  -H "x-tenant-id: my-tenant" \
   -d '{
-    "messages": [
-      {"role": "user", "content": "Explain how TCP works in 3 sentences."}
-    ],
-    "model": "auto",
+    "model": "claude-sonnet-5-5",
+    "messages": [{"role": "user", "content": "Explain TCP in one sentence."}],
     "max_tokens": 200,
-    "temperature": 0.7
+    "metadata": {"campaign": "launch", "run_id": "run-42"}
   }'
 ```
 
-**Response:**
+| Field | What InferRoute does with it |
+|---|---|
+| `model` (required) | `"auto"` (also `"default"` or `""`) lets the router choose by complexity tier. Any other name **pins** the request: exactly that model answers, failing over only among providers that serve it, else 404 `model_not_found`. `"provider/model"` picks the provider too (`"anthropic/claude-haiku-5-5"`; `"openai/auto"` means that provider's default model). |
+| `messages` (required) | Roles `system`, `developer`, `user`, `assistant`, `tool`. Content is a string or `text` / `image_url` parts. An assistant turn may carry `tool_calls` with `content: null`; a `tool` message needs the `tool_call_id` it answers. Tool-call ids round-trip unchanged. |
+| `max_tokens` or `max_completion_tokens` | The output cap (send one, or both with the same value). Unset on Claude: 16000 (`INFERROUTE_ANTHROPIC_DEFAULT_MAX_TOKENS`). |
+| `tools`, `tool_choice`, `parallel_tool_calls` | Function tools, translated for each provider. |
+| `response_format` | `text`, `json_object` or `json_schema` (Claude takes `json_schema` only). |
+| `reasoning_effort` | Passed to OpenAI; on Claude, `low` to `max` become its effort setting (`none` and `minimal` have no Claude equivalent). |
+| `temperature`, `top_p` | Forwarded where the model takes them. Current Claude models take neither: they are left out and named in `x_routing.dropped_params`. |
+| `stop`, `seed`, `frequency_penalty`, `presence_penalty`, `user` | Forwarded where supported (`stop` and `user` become Claude's `stop_sequences` and `metadata.user_id`). A provider that cannot take one is skipped; if none can, the answer is a 400 naming the field. |
+| `stream`, `stream_options` | See [Streaming](#streaming). |
+| `metadata` | InferRoute's own: what the call was for, up to 16 string pairs (keys up to 64 characters, values up to 512). Stored with the call's usage row and groupable in `/v1/usage`; never sent to a provider. Also accepted as an `X-InferRoute-Metadata` header holding a JSON object; when both name a key, the body wins. |
+| `namespace` | InferRoute's own: put context retrieved from this RAG namespace in front of the last user message. Never sent to a provider. |
+| `store`, `service_tier`, `safety_identifier`, `prompt_cache_key` | Accepted so stock clients work; never forwarded. |
+
+Any other field is a 400 naming it (`unsupported_parameter`), and so are `n` other than 1, `logprobs`, and a `tool_choice` naming a tool that is not in `tools`: a field dropped in silence would quietly change the answer.
+
+Request headers InferRoute reads: `Authorization`; `Cache-Control` (`no-store`: no cached reply, no sharing of an identical call in flight, nothing stored; `no-cache`: a fresh answer, which may then be cached); `X-InferRoute-Metadata`; `X-Config-Id`; `traceparent` and `tracestate` (W3C trace context, the only headers passed on to providers).
+
+#### Response
 
 ```json
 {
-  "id": "chatcmpl-abc123",
+  "id": "msg_01XFDUDYJgAACzvnptvVoYEL",
   "object": "chat.completion",
-  "created": 1724736000,
-  "model": "gpt-4o-mini",
+  "created": 1798154064,
+  "model": "claude-sonnet-5-5",
   "choices": [
     {
       "index": 0,
       "message": {
         "role": "assistant",
-        "content": "TCP is a reliable, ordered delivery protocol..."
+        "content": "TCP delivers bytes reliably and in order."
       },
       "finish_reason": "stop"
     }
   ],
   "usage": {
-    "input_tokens": 42,
-    "output_tokens": 87,
-    "cost_usd": 0.000218
+    "prompt_tokens": 1242,
+    "completion_tokens": 87,
+    "total_tokens": 1329,
+    "prompt_tokens_details": {
+      "cached_tokens": 1200,
+      "cache_write_tokens": 0
+    }
   },
-  "provider": "openai",
-  "latency_ms": 823.4,
-  "cache_hit": false,
-  "routing_decision": "strategy:round_robin",
-  "complexity": "medium"
+  "cost_usd": 0.001074,
+  "x_routing": {
+    "provider": "anthropic",
+    "model": "claude-sonnet-5-5",
+    "requested_model": "claude-sonnet-5-5",
+    "complexity": null,
+    "tier": null,
+    "cache_status": "upstream",
+    "strategy": "intelligence_aware",
+    "latency_ms": 812.4,
+    "ab_variant": null,
+    "cost_status": "priced",
+    "stop_reason": "end_turn",
+    "dropped_params": []
+  }
 }
 ```
 
-The response is OpenAI-compatible (same `choices` / `usage` shape) but adds:
-- `provider` — which provider served the request
-- `cost_usd` — actual cost computed from real token counts
-- `cache_hit` — whether the response came from cache
-- `routing_decision` — how the provider was selected
-- `complexity` — the classifier's verdict (simple/medium/complex)
+Response headers: `X-Request-Id` on every response, errors included (the same id is the usage row's `request_id`); `X-Trace-Id` and `X-Span-Id`; `X-RateLimit-Remaining`; `Retry-After` on a 429.
+
+- `choices[0].message`: `content` is a string, or `null` for a reply that is only tool calls; `tool_calls` as OpenAI sends them; `refusal` when the model declined.
+- `finish_reason`: `stop`, `length` (cut off by the output cap or the context window), `tool_calls`, or `content_filter` (a refusal). The provider's own value is `x_routing.stop_reason`.
+- `usage.prompt_tokens` counts every prompt token, cached or not, as OpenAI's does. `prompt_tokens_details.cached_tokens` are cache reads; `cache_write_tokens` (InferRoute's addition) are cache writes, which Claude bills. Above: 42 uncached + 1200 cached.
+- `cost_usd`: what the call cost, at the rates of the model that answered: 42 × $2.00 + 1200 × $0.10 (cache read) + 87 × $10.00 per 1M = $0.001074 on Claude Sonnet 5.5. `null` when InferRoute has no price for that model (`cost_status: "unknown"`); `0.0` for a reply served from the cache (`"not_billed"`).
+- `x_routing` (InferRoute's addition):
+  - `model`: the model that actually answered. It can differ from `requested_model`: the dated snapshot a provider reports (`gpt-4o-mini-2024-07-18`), the router's pick for `"auto"`, or a Claude server-side fallback, when `fallback_from` names the model that declined.
+  - `complexity`, `tier`: the classifier's verdict, for `"auto"` only.
+  - `cache_status`: `upstream` (the cache missed and a provider answered), `exact`, `semantic`, `coalesced` (an identical call in flight was shared), `miss` (the response cache is off), `bypass` (streams skip the cache).
+  - `cost_status`: `priced`, `unknown` or `not_billed`.
+  - `stop_reason` (the provider's own), `dropped_params`, and `refusal_category` when the model refused.
+
+#### Errors
+
+OpenAI's error shape, with a top-level `detail` holding the same message:
+
+```json
+{
+  "error": {
+    "message": "The model 'mistral-large-2' does not exist or is not served by this gateway",
+    "type": "invalid_request_error",
+    "param": "model",
+    "code": "model_not_found"
+  },
+  "detail": "The model 'mistral-large-2' does not exist or is not served by this gateway"
+}
+```
+
+The status says whose fault a failure was, so a client knows whether a retry can help (meshloop and the OpenAI SDKs retry 408, 409, 429 and the 5xx statuses below, and give up on the rest):
+
+| Status | `code` | When |
+|---|---|---|
+| 400 | `invalid_json`, `unsupported_parameter`, `invalid_value`, `missing_required_parameter`, `unsupported_value` | The request is malformed, or asks for something InferRoute cannot honour; `param` names the field |
+| 400 | `unsupported_content` | No provider serving the model can read the input (an image for a text-only model) |
+| 400 | `model_price_unknown` | The tenant has a USD cap and the model has no known price, so the cap cannot be enforced |
+| 400, 404, 413, 422 | the provider's | A provider refused the request itself: its status and message, with `error.provider`. A pinned request stops there; an `"auto"` request tries the next provider first, and gets this error only when every provider refused it |
+| 400 | `invalid_value` (`param` `tool_choice`, `messages`, ...) | A shape the chosen Claude model rejects, found before any call: forced `tool_choice` on Sonnet 5.5, Opus 5.5, Fable/Mythos 5.1-5.2; a conversation that does not start with a user turn; an assistant prefill on a model without prefill; a JSON schema that cannot be enforced |
+| 401 | `missing_api_key`, `invalid_api_key` | No key, an unknown key, or a revoked one |
+| 402 | `budget_exceeded` | The call might cost more than the tenant's or key's USD budget has left (see [Budgets](#budgets-402)) |
+| 403 | `model_not_allowed` | The key's model allowlist does not include the model |
+| 403 | `admin_not_a_tenant`, `admin_required`, `admin_disabled`, `other_tenant`, `open_mode_loopback_only` | The admin token tried a model call; a tenant key called an admin endpoint; no admin token is configured; a tenant asked for another tenant's data; open mode was reached from off the machine |
+| 404 | `model_not_found` | No provider here serves the named model |
+| 413 | `request_too_large` | The body is larger than the endpoint takes (chat 32 MiB, embeddings and RAG 8 MiB, others 1 MiB; `INFERROUTE_MAX_BODY_BYTES_*`) |
+| 429 | `too_many_failed_authentications` | This address failed authentication `INFERROUTE_AUTH_FAILURE_LIMIT` times (20) within the window (60 s); until it ends, only `ir_` keys are checked from it. `Retry-After` gives the seconds |
+| 429 | `rate_limit_exceeded` | The tenant's (or key's) request rate; `Retry-After` gives the seconds to wait |
+| 429 | `quota_exceeded` | The tenant's or key's daily or monthly token quota is used up; `Retry-After` is the seconds until it resets |
+| 429 | `rate_limit_exceeded` | Every provider for the request is rate-limited; `Retry-After` is the soonest wait one of them gave |
+| 500 | `internal_error` | The gateway itself failed: a bug, or a component it depends on (the RAG store's Redis, say). The message is generic, since the exception's text can name internal hosts; its `X-Request-Id` finds the detail in the logs |
+| 502 | `upstream_error` | Every provider tried failed (5xx, timeouts, refused connections, an account out of credit), or a reply broke a strict schema (`schema_validation_failed`) or Claude's own enforcement (`schema_enforcement_failed`) |
+| 503 | `no_provider_available`, `key_registry_unavailable`, `budget_store_unavailable` | Nothing could be tried: no healthy provider, or a store the request depends on is down. A capped tenant is refused rather than run unmetered |
+
+#### Streaming
+
+`"stream": true` answers `text/event-stream` in OpenAI's chunk format (shortened here):
+
+```
+data: {"id":"msg_01XF...","object":"chat.completion.chunk","created":1798154064,"model":"claude-sonnet-5-5","choices":[{"index":0,"delta":{"role":"assistant","content":""},"finish_reason":null}],"usage":null}
+
+data: {"id":"msg_01XF...",...,"choices":[{"index":0,"delta":{"content":"TCP delivers bytes in order."},"finish_reason":null}],"usage":null}
+
+data: {"id":"msg_01XF...",...,"choices":[{"index":0,"delta":{},"finish_reason":"stop"}],"usage":null}
+
+data: {"id":"msg_01XF...",...,"choices":[],"usage":{"prompt_tokens":42,"completion_tokens":9,"total_tokens":51,"prompt_tokens_details":{"cached_tokens":0,"cache_write_tokens":0}},"cost_usd":0.000174,"x_routing":{"provider":"anthropic","model":"claude-sonnet-5-5",...,"cache_status":"bypass",...,"time_to_first_token_ms":312.5}}
+
+data: [DONE]
+```
+
+- Tool calls stream as `delta.tool_calls` pieces: the first for each call carries its `index`, `id`, `type` and function `name`; the rest carry more `arguments`.
+- The usage chunk (`choices: []`, with `usage`, `cost_usd` and `x_routing`) is sent only with `"stream_options": {"include_usage": true}`, and then every other chunk has `"usage": null`, as OpenAI's do.
+- A failure before the first chunk gets its normal status and error body. After it, the status line has already said 200, so the error arrives as `data: {"error": {...}}` and the stream ends without `[DONE]`.
+- Streams skip the response cache, and are metered like any call: budget hold, token quota, usage row. A stream that breaks off before the provider reports its usage has an unknown cost, so a capped tenant is charged the whole reservation.
+
+### GET /v1/models
+
+OpenAI's model list, with what InferRoute knows besides. One entry:
+
+```json
+{
+  "id": "claude-haiku-5-5",
+  "object": "model",
+  "created": 0,
+  "owned_by": "anthropic",
+  "provider": "anthropic",
+  "providers": ["anthropic"],
+  "pricing": {
+    "currency": "USD",
+    "unit": "per_million_tokens",
+    "input": 0.1,
+    "output": 0.5,
+    "cache_read": 0.01,
+    "cache_write": 0.125,
+    "cache_write_ttl": "5m",
+    "tiers": [
+      {"above_prompt_tokens": 100000, "input": 0.5, "output": 2.5, "cache_read": 0.05, "cache_write": 0.625}
+    ]
+  },
+  "context_window": 1000000,
+  "max_output_tokens": 128000,
+  "capabilities": {"tools": true, "json_schema": true, "vision": true, "streaming": true}
+}
+```
+
+The listing holds each provider's default model and every model in the price table its name patterns match. Prices come from the same table that bills the calls, and a value nobody has published is `null`. A key with a model allowlist sees only the models it may call.
+
+### Auth and keys
+
+- **`auth_mode` "keys"** (the default). Every call sends `Authorization: Bearer ir_...` (`ir_` and 43 more characters). A key belongs to one tenant, and the registry keeps only its SHA-256 hash: in a JSON file by default, in Postgres with `INFERROUTE_KEY_STORE=postgres` (the production choice). A key may carry its own limits and a model allowlist. Each instance reuses a lookup for `INFERROUTE_KEY_CACHE_TTL_S` (30 s): a revocation through the admin API applies at once on that instance, and on the others within 30 s.
+- **`auth_mode` "open"**, for local development. Any bearer string is accepted and names its own tenant. Served only to callers on this machine: a request that arrived on another interface, came from another address, carries proxy headers, names a foreign host, or comes from a web page not in `INFERROUTE_CORS_ALLOW_ORIGINS` gets a 403 `open_mode_loopback_only` that says which. The startup refuses open mode off loopback and with CORS `*`.
+- **The tenant secret** (`INFERROUTE_TENANT_ID_SECRET`) turns tenant names into the opaque IDs that budgets, quotas, metrics and usage rows are keyed by. Keys mode refuses to start with the development default. Set it before issuing keys and never change it: a new secret starts every tenant afresh.
+- **The admin token** (`INFERROUTE_ADMIN_TOKEN`, sent as the bearer) manages keys and tenant plans, in either mode. It is not a tenant, so it cannot make model calls. When it is unset, the admin endpoints refuse every request; one shorter than 32 characters is refused at startup.
+- **The metrics token** (`INFERROUTE_METRICS_TOKEN`) is what a Prometheus scrape of `/metrics` sends (the admin token works too; a tenant key never does). Open mode lets a local caller scrape without it, but not the Prometheus container. See `prometheus.yml`.
+- **Failed authentications are throttled** per client address: after `INFERROUTE_AUTH_FAILURE_LIMIT` (20) in `INFERROUTE_AUTH_FAILURE_WINDOW_S` (60 s), the address gets 429 `too_many_failed_authentications` for anything but an `ir_` key until the window ends, so the admin and metrics tokens cannot be guessed online, while real keys behind the same NAT keep working. `inferroute_auth_failures_total` counts the refusals by reason.
+
+From a shell (the CLI asks for the admin token, or reads it from stdin with `--admin-token-stdin`; it never takes it as an argument, where `ps` and shell history would keep it):
+
+```bash
+python -m app.admin keys create --tenant acme --name "video-studio prod" --monthly-usd 50 --models "claude-*"
+python -m app.admin keys list --tenant acme
+python -m app.admin keys revoke key_0123456789abcdef
+python -m app.admin tenants set acme --monthly-usd 500 --rpm 600
+python -m app.admin tenants list
+```
+
+Or over HTTP:
+
+```bash
+curl -X POST http://localhost:8070/v1/admin/keys \
+  -H "Authorization: Bearer $INFERROUTE_ADMIN_TOKEN" \
+  -H "Content-Type: application/json" \
+  -d '{"tenant": "acme", "name": "video-studio prod", "limits": {"monthly_usd": 50}}'
+```
+
+```json
+{
+  "key": "ir_...",
+  "note": "Store this key now: it is not kept and cannot be shown again.",
+  "key_id": "key_3751354b44358768",
+  "tenant": "acme",
+  "name": "video-studio prod",
+  "created_at": "2026-12-24T23:14:24.861088+00:00",
+  "revoked_at": null,
+  "limits": {"monthly_usd": 50.0},
+  "allowed_models": [],
+  "tenant_id": "t_b9c60d52b182614a"
+}
+```
+
+**Limits** sit on a tenant's plan (shared by all its keys) or on one key: `requests_per_minute`, `daily_tokens`, `monthly_tokens`, `daily_usd`, `monthly_usd`. A limit the plan leaves unset takes the gateway's default: 1M tokens a day and 10M a month (`INFERROUTE_QUOTA_*`), no USD cap unless `INFERROUTE_BUDGET_DEFAULT_*_USD` sets one, and a request bucket of 100 that refills at 10 per second. A key's own limits apply on top of its tenant's.
+
+### Budgets (402)
+
+A tenant or key with a USD cap cannot spend past it, however many calls are in flight:
+
+1. Before any provider is called, InferRoute reserves an upper bound of what the call can cost: its input, estimated from its size, plus its output cap (`max_tokens`, else the provider's default), priced at the dearest model that might answer, in the dearest region it might run in (Claude's `inference_geo: "us"` costs 1.1x), with a Claude server-side fallback counted as a second attempt. One Redis Lua script checks every cap the call falls under (tenant and key, month and day) and holds the amount in all of them, or in none. Context that RAG adds is covered by a second hold before the call, and is capped at `INFERROUTE_RAG_MAX_CONTEXT_BYTES` (64 KiB).
+2. After the call, the hold settles at the true cost and gives the rest back. An error or a cancellation releases all of it. A stream the client left part-way is charged an estimate from the bytes it relayed, never nothing.
+3. A hold whose settle never arrives (the instance crashed, or Redis was unreachable at the end) is charged in full when it expires (`INFERROUTE_BUDGET_RESERVATION_TTL_S`), not forgotten: the call may well have been billed, and forgetting it would let the next calls past the cap.
+
+A call that does not fit is refused with a 402, which clients do not retry (nothing changes before the period resets):
+
+```json
+{
+  "error": {
+    "message": "Budget exceeded: this request can cost up to $0.080185, and the tenant's monthly budget of $0.05 has $0.049680 left ($0.000320 spent, $0.000000 held by calls in flight). It resets at 2027-01-01T00:00:00+00:00.",
+    "type": "insufficient_quota",
+    "param": null,
+    "code": "budget_exceeded",
+    "scope": "tenant",
+    "period": "month",
+    "cap_usd": 0.05,
+    "spent_usd": 0.00032,
+    "reserved_usd": 0.0,
+    "requested_usd": 0.080185,
+    "resets_at": 1798761600
+  },
+  "detail": "Budget exceeded: this request can cost up to $0.080185, ..."
+}
+```
+
+That call asked Claude Sonnet 5.5 for up to 4,000 output tokens: $0.04, plus the same again for the server-side fallback to Claude Sonnet 5 that may also bill. Set `max_tokens`, because the bound is pessimistic on purpose. A capped tenant that names a model with no known price gets 400 `model_price_unknown`, and while the budget store (Redis) is down it gets 503 `budget_store_unavailable`. Uncapped tenants never wait on the store; their spend is still recorded.
+
+### GET /v1/usage
+
+What a tenant used and spent, over any range of days:
+
+```
+GET /v1/usage?start=2026-12-01&end=2026-12-25&group_by=metadata.campaign
+```
+
+- `start`, `end`: UTC dates, both included; by default, this month so far. At most 366 days.
+- `group_by`: `day` (the default), `model`, `provider`, `key`, or `metadata.<key>` for any metadata key the calls carried.
+- A tenant's key sees only that tenant. The admin token names one with `tenant=<name>`.
+
+```json
+{
+  "tenant_id": "t_b9c60d52b182614a",
+  "tenant": "acme",
+  "start": "2026-12-01",
+  "end": "2026-12-25",
+  "group_by": "metadata.campaign",
+  "totals": {
+    "requests": 12, "cache_hits": 3, "input_tokens": 48200, "output_tokens": 3900,
+    "cache_read_tokens": 30000, "cache_write_tokens": 4000, "unpriced_requests": 0, "cost_usd": 0.0731
+  },
+  "groups": [
+    {
+      "key": "launch", "requests": 12, "cache_hits": 3, "input_tokens": 48200, "output_tokens": 3900,
+      "cache_read_tokens": 30000, "cache_write_tokens": 4000, "unpriced_requests": 0, "cost_usd": 0.0731
+    }
+  ],
+  "budget": {
+    "month": {"cap_usd": 50.0, "spent_usd": 0.0731, "reserved_usd": 0.0, "remaining_usd": 49.9269, "resets_at": 1798761600},
+    "day": {"cap_usd": null, "spent_usd": 0.0102, "reserved_usd": 0.0, "remaining_usd": null, "resets_at": 1798156800}
+  },
+  "daily": {"used": 6800, "limit": 1000000, "remaining": 993200},
+  "monthly": {"used": 52100, "limit": 10000000, "remaining": 9947900},
+  "reset_at": 1798156799
+}
+```
+
+Tokens count billed calls only: cache hits are counted in `cache_hits` and cost nothing. `cost_usd` sums the calls whose price was known, and `unpriced_requests` counts the others, so a non-zero count means the cost is a lower bound. `budget` is the live USD ledger; `daily`, `monthly` and `reset_at` are the token quota, which is reserved before each call (its input plus its output cap) and corrected to the tokens used after it, so concurrent calls cannot overrun it.
+
+The rows live in Postgres. While it is down, the reply still comes (200) with `"usage_store": "unavailable"` and `totals` and `groups` null; the budget and quota (Redis) are live as ever. No row is lost meanwhile: a row Postgres cannot take waits in a local outbox (`INFERROUTE_USAGE_OUTBOX_PATH`, shared by the workers of one gateway) with the time it was made, and goes in once Postgres takes rows again (`inferroute_usage_rows_spooled_total`, `_replayed_total`, `_dropped_total`). Costs are stored to 10 decimals in `cost_usd_exact`; an older table's `cost_usd` keeps its 6, and readers take `COALESCE(cost_usd_exact, cost_usd)`.
+
+### Settings
+
+Every setting is an environment variable with the `INFERROUTE_` prefix (or a line in `.env`), defined in `app/core/config.py`. The ones that shape the API:
+
+| Area | Settings (default) |
+|---|---|
+| Serving | `GATEWAY_HOST` (`127.0.0.1`), `GATEWAY_PORT` (`8070`), `CORS_ALLOW_ORIGINS` (empty: no browser origin may call), `TENANT_ID_SECRET` (keys mode refuses the default; set it once, before issuing keys), `MAX_BODY_BYTES_CHAT` (32 MiB), `MAX_BODY_BYTES_EMBEDDINGS` (8 MiB), `MAX_BODY_BYTES_DEFAULT` (1 MiB) |
+| Auth | `AUTH_MODE` (`keys`), `ADMIN_TOKEN` (empty: admin endpoints off; at least 32 characters), `METRICS_TOKEN` (empty: only the admin token may scrape), `AUTH_FAILURE_LIMIT` (`20`) per `AUTH_FAILURE_WINDOW_S` (`60`), `OPEN_MODE_ALLOWED_HOSTS` (`localhost,127.0.0.1,::1`), `KEY_STORE` (`json`; `postgres` in production), `KEY_STORE_PATH` (`.inferroute/keys.json`), `KEY_CACHE_TTL_S` (`30`) |
+| Providers | `ANTHROPIC_API_KEY`, `ANTHROPIC_MODEL` (`claude-sonnet-5-5`, the premium tier), `ANTHROPIC_CHEAP_MODEL` (empty: no cheap Claude tier), `OPENAI_API_KEY`, `GROQ_API_KEY`, `VLLM_BASE_URL`, `VLLM_REPLICA_URLS`. A hosted provider is registered only when its key is set; vLLM always is |
+| Models served | `OPENAI_DEFAULT_MODEL` (`gpt-4o-mini`) and `OPENAI_MODELS` (`gpt-*,chatgpt-*,o1*,o3*,o4*`), likewise `GROQ_*` and `VLLM_*`. Anthropic serves `claude-*` |
+| Claude requests | `ANTHROPIC_PROMPT_CACHING` (`true`), `ANTHROPIC_REFUSAL_FALLBACKS` (`true`: server-side fallbacks on the models that offer them), `ANTHROPIC_DEFAULT_MAX_TOKENS` (`16000`) |
+| USD budgets | `BUDGET_ENABLED` (`true`), `BUDGET_DEFAULT_MONTHLY_USD` and `BUDGET_DEFAULT_DAILY_USD` (none), `BUDGET_RESERVATION_TTL_S` (`900`), `BUDGET_STORE_TIMEOUT_S` (`2.0`), `BUDGET_BYTES_PER_TOKEN` (`2.0`), `BUDGET_TOKENS_PER_IMAGE` (`5000`), `BUDGET_ASSUMED_OUTPUT_TOKENS` (`16384`) |
+| Rate limits and quotas | `RATE_LIMIT_ENABLED` (`true`), `RATE_LIMIT_CAPACITY` (`100`), `RATE_LIMIT_REFILL_RATE` (`10.0` per second), `QUOTA_ENABLED` (`true`), `QUOTA_DAILY_TOKEN_LIMIT` (`1000000`), `QUOTA_MONTHLY_TOKEN_LIMIT` (`10000000`) |
+| Cache | `CACHE_ENABLED` (`true`), `CACHE_TTL_SECONDS` (`3600`), `CACHE_SIMILARITY_THRESHOLD` (`0.95`), `CACHE_EMBEDDING_MODEL` (`text-embedding-3-small`). The semantic cache embeds with OpenAI when `OPENAI_API_KEY` is set, or with `CACHE_EMBEDDING_BASE_URL` (and its own `CACHE_EMBEDDING_API_KEY`); with neither it is off and the exact cache stays on. An embedding waits at most `CACHE_EMBEDDING_TIMEOUT_S` (`2.0`), and the write after a reply runs in the background |
+| Usage and RAG | `USAGE_OUTBOX_PATH` (`.inferroute/usage_outbox.jsonl`), `RAG_MAX_CONTEXT_BYTES` (64 KiB), `EMBEDDING_MAX_INPUTS` (`2048`), `EMBEDDING_MAX_INPUT_BYTES` (32 KiB) |
+| Resilience | `CIRCUIT_BREAKER_FAILURE_THRESHOLD` (`5`), `CIRCUIT_BREAKER_COOLDOWN_SECONDS` (`15`), `HEALTH_CHECK_INTERVAL_S` (`10`), `HEALTH_CHECK_FAILURE_THRESHOLD` (`3`), `RETRY_BUDGET_MAX_CONCURRENT` (`50`) |
+| Stores | `REDIS_URL` (`redis://localhost:6379/0`), `POSTGRES_DSN` |
+| Off by default | `EXPERIMENTS_ENABLED` (an A/B test moves traffic to another model), `SHADOW_TRAFFIC_ENABLED` (every shadow call is billed) |
+| Tracing | `TRACING_ENABLED` (`true`), `OTLP_EXPORTER_ENDPOINT` (empty turns OTLP export off), `LANGFUSE_*`, `LANGSMITH_*` |
+
+---
+
+## Use it from meshloop
+
+[meshloop](https://github.com/Raushan0303/agent-mesh) (the agent SDK in the AgentMesh repo, `src/meshloop`) speaks the OpenAI wire format, so it runs through InferRoute with no adapter. Its `inferroute` preset calls `http://localhost:8070/v1` (`MESHLOOP_INFERROUTE_BASE_URL` moves it) with the key in `INFERROUTE_API_KEY`:
+
+```python
+from meshloop import Agent, tool
+
+
+@tool
+def read_file(path: str) -> str:
+    """Read a text file from the project.
+
+    Args:
+        path: the file's path, relative to the project root.
+    """
+    with open(path) as f:
+        return f.read()
+
+
+agent = Agent("inferroute/claude-sonnet-5-5", tools=[read_file], budget_usd=0.50)
+result = agent.run("What does plan.txt say?")
+print(result.stop_reason, result.answer, result.cost_usd)
+```
+
+What the agent gets from the gateway:
+
+- **The cost of each call.** `budget_usd` works from InferRoute's `cost_usd`, with no price table in the agent. For a model with no known price, `cost_usd` is `null`: a budgeted run then stops before its next step rather than spend blind, and an unbudgeted one carries on.
+- **The model that answered**, in meshloop's event log (`ModelResponded.model`, from `x_routing.model`), even when it is not the one named: a snapshot, the router's pick for `"auto"`, a server-side fallback.
+- **Usage with cache reads and writes**, summed in `result.usage`.
+- **Statuses it can act on.** meshloop retries 408, 409, 429, 500, 502, 503 and 504 at most twice, waiting the `Retry-After` seconds, and ends the run at once on anything else: a 402 budget refusal, a 401 key problem, a 404 unknown model, a provider's 400.
+- **Finish reasons it maps**: `length` stops the run with `StopReason.MAX_TOKENS` (the partial answer kept); `content_filter` ends it as an error, never as an answer.
+
+To attribute a run's calls (`/v1/usage?group_by=metadata.run_id`), or to keep an agent out of the response cache, build the provider yourself:
+
+```python
+import os
+
+from meshloop import Agent, OpenAICompatible
+
+provider = OpenAICompatible(
+    base_url="http://localhost:8070/v1",
+    api_key=os.environ["INFERROUTE_API_KEY"],
+    extra_body={"metadata": {"campaign": "launch", "run_id": "run-42"}},  # into usage_log, never upstream
+    headers={"Cache-Control": "no-store"},  # a fresh answer every turn, nothing cached
+)
+agent = Agent("claude-sonnet-5-5", provider=provider, tools=[read_file], budget_usd=0.50)
+```
+
+Pin a model for agents: with `"auto"`, each turn is routed on its own and may land on a different model. `tests/contract/test_meshloop_contract.py` runs real meshloop agents through the real app, with fakes only at the provider end, and skips where meshloop is not installed. One known gap is on meshloop's side: a 429 `quota_exceeded` whose `Retry-After` is hours away is still retried twice, at meshloop's 60-second cap, before the run fails (the suite marks that test xfail).
 
 ---
 
 ## Test Results
 
-### Full suite: 216 tests
+### Full suite: 912 tests
 
 | Category | Tests | What they cover |
 |---|---|---|
-| **routing** | 46 | Strategies, dynamic scoring, cost computation, health checker; replica policies, bounded load, ring stability, replica kill test |
-| **cache** | 27 | Exact cache hit/miss, semantic cache cosine similarity, coalescer dedup, pipeline integration |
+| **gateway** | 253 | The chat wire contract (with the OpenAI SDK as client), streaming and its accounting, errors and statuses, auto failover, budgets and quotas on the route (concurrent quota holds, RAG context), embeddings metering, keys mode, admin API, the operator-only surfaces (`/metrics`, health details, MCP endpoints), open mode's local-callers rule, body size limits, internal errors that name nothing, `/v1/models`, `/v1/usage`, the usage log and its outbox, CORS, trace correlation, tenant isolation, raw API key never exported |
+| **adapters** | 161 | OpenAI and Anthropic translation both ways, streaming, error classification, prompt caching, server-side fallbacks, no sampling params on current Claude models, system-message placement, forced tool choice, strict schemas (rewritten and checked), cut-off tool calls, `max_completion_tokens`, free health check |
+| **auth** | 99 | Key format and hashing, JSON and Postgres key stores, the authenticator, the failed-auth throttle, the settings the gateway refuses to start with, the admin CLI |
+| **routing** | 93 | Model pinning, pricing (regional premium included), model catalog, strategies, cost computation, health checker; replica policies, bounded load, ring stability, replica kill test |
+| **cache** | 62 | Exact cache hit/miss, semantic cache cosine similarity (Python 3.11 too), the embedding timeout and background write, coalescer dedup, pipeline integration, what an agent must never be served from the cache |
+| **budget** | 46 | The cost bound, the Redis ledger under concurrency, reserve / settle / release, expired holds charged in full |
 | **evals** | 30 | Feedback storage, side-by-side comparison, routing-quality answer extraction, Wilson and paired-bootstrap intervals, MMLU sampling spread |
-| **gateway** | 20 | Route handlers, RAG chat endpoint, error handling, tenant isolation, raw API key never exported |
+| **resilience** | 27 | Circuit breaker CLOSED→OPEN→HALF_OPEN, failover chain and failure kinds, retry budget |
+| **observability** | 24 | W3C traceparent propagation, span creation, LLM trace attributes, Langfuse backend, the no-network guard |
+| **contract** | 24 | Real meshloop agents through the real app: tool runs, cache tokens and cost, pinning, how runs stop, errors and retries, a resumed run, the response cache, attribution; and a check that CI has meshloop |
+| **ratelimit** | 21 | Token bucket atomicity, quotas checked before the call and scoped per key, fair queue module |
+| **core** | 21 | Postgres reconnect backoff, the migration (no table rewrite, indexes built concurrently in the background, pgvector optional, retried off the request path), the schema |
 | **experiments** | 17 | A/B router hash distribution and end-to-end routing, shadow traffic, drift detection |
 | **mcp** | 13 | Tool registration, invocation, circuit breaker per tool replica |
-| **resilience** | 11 | Circuit breaker CLOSED→OPEN→HALF_OPEN, failover chain, retry budget |
-| **ratelimit** | 11 | Token bucket atomicity, quota enforcement, fair queue weighting |
 | **rag** | 11 | Vector store CRUD, hybrid retrieval (BM25 + dense + RRF), RAG service caching |
-| **observability** | 10 | W3C traceparent propagation, span creation, LLM trace attributes |
-| **core** | 4 | Postgres reconnect backoff: a dead database is retried once per window, not on every request |
-| **adapters** | 16 | Provider translation; Anthropic model resolution, no sampling params on current Claude models, free health check |
+| **lifespan** | 10 | `app/main.py` with provider keys set: each provider's catalog, aliases and options, where pinned models route, and a shutdown that runs every step |
 
-Two tests need Redis at `INFERROUTE_TEST_REDIS_URL` (default `redis://localhost:6390/0`) and skip without it. CI runs the whole suite on Python 3.11–3.13 with a Redis service (`.github/workflows/ci.yml`).
+Four tests need Redis at `INFERROUTE_TEST_REDIS_URL` (default `redis://localhost:6390/0`) and skip without it. Five need a throwaway Postgres server: `INFERROUTE_TEST_POSTGRES_DSN` (with pgvector) and `INFERROUTE_TEST_POSTGRES_PLAIN_DSN` (without), see `tests/core/test_migration_postgres.py`. `tests/contract` needs meshloop installed and skips without it, except where `INFERROUTE_REQUIRE_MESHLOOP=1`: CI sets it and installs meshloop at a pinned commit (`.github/workflows/ci.yml`). No test reaches the network: `tests/conftest.py` lets only loopback connect. CI runs the whole suite on Python 3.11–3.13 with a Redis service.
 
 ```bash
 $ make test
-========================= 216 passed =========================
+============== 902 passed, 9 skipped, 1 xfailed ==============
+# with Redis and both Postgres servers: 911 passed, 1 xfailed
 ```
+
+The xfail is the meshloop gap described in [Use it from meshloop](#use-it-from-meshloop).
 
 ---
 
 ## Glossary
 
-**Intelligence-aware routing** — Classifying a prompt's complexity before routing it. Simple prompts go to cheap models (GPT-4o-mini, Haiku). Complex prompts go to premium models (GPT-4o, Claude 3.5 Sonnet). This cuts cost without cutting quality — a greeting doesn't need GPT-4o.
+**Intelligence-aware routing** — Classifying a prompt's complexity before routing it, for requests that name `"auto"`. Simple prompts go to cheap models (GPT-4o-mini, or Claude Haiku 5.5 when `INFERROUTE_ANTHROPIC_CHEAP_MODEL` sets it). Complex prompts go to the premium model (Claude Sonnet 5.5 by default). The aim is to cut cost without cutting quality — a greeting doesn't need a premium model (the measured eval in [Measured results](#measured-results) shows how far the heuristic is from that today).
 
-**Exact cache** — Redis string lookup keyed by the exact prompt text. O(1), sub-millisecond. Catches identical repeated queries.
+**Exact cache** — Redis string lookup keyed by the tenant and a hash of every request field that can change the answer (model, messages, tools, output format, sampling). O(1), sub-millisecond. Catches identical repeated queries.
 
 **Semantic cache** — Redis + embedding cosine similarity. Catches queries that are semantically identical but textually different ("What's the weather?" vs "What's the weather like?"). Uses XFetch probabilistic TTL for freshness.
 
@@ -618,9 +1061,13 @@ $ make test
 
 **Token bucket** — A rate limiting algorithm. The bucket has a capacity and a refill rate. Each request consumes tokens. If the bucket is empty, the request is rejected. Implemented as a Redis Lua script for atomicity.
 
-**Weighted fair queue** — A concurrency limiter that gives each tenant a weighted share of concurrent request slots. Prevents one tenant from monopolizing all slots.
+**Model pinning** — A request that names a model (anything but `"auto"`) is served by exactly that model, failing over only among the providers that serve it, or fails with 404 `model_not_found`. An agent's turns never silently change model.
 
-**Dynamic scoring** — Real-time provider scoring based on latency (EWMA), load (in-flight count), cost (per-1K tokens), and manual weight. The highest-scoring provider is tried first.
+**Budget hold** — The USD a call might cost, reserved against the tenant's caps before any provider is called and settled at the true cost after it. A call that does not fit gets a 402, so concurrent calls cannot overspend.
+
+**Weighted fair queue** — A concurrency limiter that gives each tenant a weighted share of concurrent request slots (`app/ratelimit/fair_queue.py`; not wired into the request path).
+
+**Dynamic scoring** — Real-time provider scoring based on latency (EWMA), load (in-flight count), cost (per 1M tokens), and manual weight, for requests that name a tenant routing config. The highest-scoring provider is tried first.
 
 **XFetch** — A probabilistic cache freshness algorithm. Instead of a hard TTL, each cache hit has a small probability of revalidating with the upstream. Prevents thundering herd on mass expiration while keeping entries fresh.
 
@@ -641,7 +1088,8 @@ $ make test
 | LLM tracing | Langfuse | Prompt/completion/cost/tokens as first-class traces |
 | Schema | Pydantic v2 | Request/response validation, settings management |
 | DB driver | asyncpg | Fast async PostgreSQL access |
-| Testing | pytest + pytest-asyncio | 216 tests across all modules |
+| Provider SDK | anthropic (official) | Claude Messages API: streaming, prompt caching, server-side fallbacks |
+| Testing | pytest + pytest-asyncio | 912 tests across all modules; fake providers, no network |
 
 ---
 

@@ -1,5 +1,6 @@
 from typing import Protocol
 from dataclasses import dataclass, field
+from fnmatch import fnmatchcase
 from itertools import cycle
 import random
 import time
@@ -8,6 +9,7 @@ import asyncio
 import logging
 
 from app.core.config import settings
+from app.gateway.models import message_text
 
 logger = logging.getLogger("inferroute")
 
@@ -26,6 +28,25 @@ class ProviderHealth:
     cost_per_1m_input: float = 0.0
     cost_per_1m_output: float = 0.0
     tier: str = "standard"  # "cheap", "standard", "premium"
+    # Model catalog, for requests that name a model. default_model answers
+    # "auto"/"default"; model_patterns (globs) list the other names this
+    # provider serves exactly. A provider with neither forwards any name
+    # unchanged, so its upstream decides (and 404s a model it lacks).
+    default_model: str = ""
+    model_patterns: tuple[str, ...] = ()
+    # True when the registered rates cover every model it serves, cached
+    # tokens included (self-hosted vLLM); otherwise prices come per model.
+    flat_price: bool = False
+    accepts_images: bool = True
+
+    @property
+    def has_catalog(self) -> bool:
+        return bool(self.default_model or self.model_patterns)
+
+    def serves(self, model: str) -> bool:
+        if not self.has_catalog:
+            return True
+        return model == self.default_model or any(fnmatchcase(model, p) for p in self.model_patterns)
 
     @property
     def cost_per_1m_tokens(self) -> float:
@@ -147,12 +168,13 @@ class IntelligenceAware:
         if request is None or not hasattr(request, "messages"):
             return "medium", 0.4
 
-        prompt = " ".join(m.content.lower() for m in request.messages if hasattr(m, "content"))
+        prompt = " ".join(message_text(m).lower() for m in request.messages)
 
         complex_score = sum(1 for kw in COMPLEXITY_KEYWORDS["complex"] if re.search(r'\b' + re.escape(kw) + r'\b', prompt))
         simple_score = sum(1 for kw in COMPLEXITY_KEYWORDS["simple"] if re.search(r'\b' + re.escape(kw) + r'\b', prompt))
 
-        if request.max_tokens and request.max_tokens > 2000:
+        output_cap = getattr(request, "output_cap", None) or getattr(request, "max_tokens", None)
+        if isinstance(output_cap, int) and output_cap > 2000:
             complex_score += 2
 
         prompt_len = len(prompt)
@@ -186,7 +208,7 @@ class IntelligenceAware:
 
         prompt_preview = ""
         if request and hasattr(request, "messages"):
-            prompt_preview = request.messages[0].content[:60] if request.messages else ""
+            prompt_preview = message_text(request.messages[0])[:60] if request.messages else ""
         logger.info(
             "IntelligenceAware: complexity=%s source=%s prompt='%s...'",
             complexity, source, prompt_preview,

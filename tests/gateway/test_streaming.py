@@ -1,0 +1,372 @@
+"""POST /v1/chat/completions with "stream": true, through the real app.
+
+The client contract is OpenAI's chunk format: chat.completion.chunk objects,
+a finish_reason, a usage chunk when stream_options.include_usage is set, and
+data: [DONE]. Behind it, a stream keeps the same books as a plain call
+(budget, quota, usage_log, metrics, the trace span), however it ends.
+Fake adapters stand in for providers (tests/gateway/app_harness.py).
+"""
+import asyncio
+import json
+
+import pytest
+from prometheus_client import REGISTRY
+
+from app.adapters.errors import FailureKind, ProviderError
+from app.adapters.stream_events import StreamStart, TextDelta
+from app.budget.estimate import call_bound
+from app.budget.ledger import to_nanos
+from app.core.config import settings
+from app.gateway.models import FunctionCall, InferRouteRequest, InferRouteUsage, ToolCall
+from app.main import app
+from app.observability.tracing import TracingContext
+from app.observability.tracing_backend import NoopBackend
+from tests.gateway.app_harness import SONNET, FakeAdapter, reply
+from tests.gateway.test_budget_routes import capped_tenant, month_ledger
+
+
+def sse_data(body: str) -> list:
+    """The data payloads of an SSE body, in order: parsed JSON, or the string "[DONE]"."""
+    payloads = []
+    for event in body.split("\n\n"):
+        if not event.strip():
+            continue
+        assert event.startswith("data: "), event
+        data = event[len("data: "):]
+        payloads.append(data if data == "[DONE]" else json.loads(data))
+    return payloads
+
+
+def content_of(payloads: list) -> str:
+    return "".join(p["choices"][0]["delta"].get("content") or ""
+                   for p in payloads if isinstance(p, dict) and p.get("choices"))
+
+
+def broke_off(*events) -> list:
+    """A provider stream: these events, then a 529 part-way."""
+    return [StreamStart("msg_x", "claude-sonnet-5-5", usage=InferRouteUsage(input_tokens=1000, output_tokens=0)),
+            *events, ProviderError("anthropic", FailureKind.PROVIDER, 529, "Overloaded", error_type="overloaded_error")]
+
+
+def counter(name: str, **labels) -> float:
+    return REGISTRY.get_sample_value(name, labels) or 0.0
+
+
+# ----------------------------------------------------------------------
+# The wire format
+# ----------------------------------------------------------------------
+
+@pytest.mark.asyncio
+async def test_a_stream_is_openai_chunks_ending_in_done(harness):
+    harness.sonnet(reply(content="Hello world", id="msg_1"))
+    r = await harness.chat(stream=True)
+    assert r.status_code == 200 and r.headers["content-type"].startswith("text/event-stream")
+    payloads = sse_data(r.text)
+    assert payloads[-1] == "[DONE]"
+    chunks = payloads[:-1]
+    assert {c["object"] for c in chunks} == {"chat.completion.chunk"}
+    assert {c["id"] for c in chunks} == {"msg_1"} and {c["model"] for c in chunks} == {"claude-sonnet-5-5"}
+    assert len({c["created"] for c in chunks}) == 1
+    assert chunks[0]["choices"][0]["delta"] == {"role": "assistant", "content": ""}
+    assert content_of(chunks) == "Hello world"
+    assert chunks[-1]["choices"][0] == {"index": 0, "delta": {}, "finish_reason": "stop"}
+    assert all("usage" not in c and "x_routing" not in c for c in chunks)  # not asked for
+
+
+@pytest.mark.asyncio
+async def test_include_usage_ends_with_a_usage_chunk_carrying_cost_and_routing(harness):
+    usage = InferRouteUsage(input_tokens=12_000, output_tokens=800, cache_read_tokens=10_000)
+    harness.sonnet(reply(content="ok", usage=usage))
+    r = await harness.chat(stream=True, stream_options={"include_usage": True})
+    payloads = sse_data(r.text)
+    *content_chunks, usage_chunk, done = payloads
+    assert done == "[DONE]"
+    assert all(c["usage"] is None for c in content_chunks)  # OpenAI's null on every other chunk
+    assert usage_chunk["choices"] == []
+    assert usage_chunk["usage"] == {
+        "prompt_tokens": 12_000, "completion_tokens": 800, "total_tokens": 12_800,
+        "prompt_tokens_details": {"cached_tokens": 10_000, "cache_write_tokens": 0}}
+    # Sonnet 5.5: 2,000 uncached at $2, 10,000 cache reads at $0.10, 800 out at $10 (per 1M).
+    assert usage_chunk["cost_usd"] == pytest.approx((2_000 * 2.0 + 10_000 * 0.10 + 800 * 10.0) / 1e6)
+    routing = usage_chunk["x_routing"]
+    assert (routing["provider"], routing["model"], routing["cost_status"]) == ("anthropic", "claude-sonnet-5-5",
+                                                                              "priced")
+    assert routing["cache_status"] == "bypass" and routing["time_to_first_token_ms"] >= 0
+
+
+@pytest.mark.asyncio
+async def test_tool_calls_stream_the_openai_way(harness):
+    call = ToolCall(id="toolu_1", function=FunctionCall(name="get_weather", arguments='{"city": "Paris"}'))
+    harness.sonnet(reply(content=None, tool_calls=[call], finish_reason="tool_calls"))
+    payloads = sse_data((await harness.chat(stream=True)).text)
+    pieces = [p["choices"][0]["delta"]["tool_calls"][0] for p in payloads[:-1] if "tool_calls" in p["choices"][0]["delta"]]
+    assert pieces[0] == {"index": 0, "id": "toolu_1", "type": "function",
+                         "function": {"name": "get_weather", "arguments": ""}}
+    assert all(set(p) == {"index", "function"} and set(p["function"]) == {"arguments"} for p in pieces[1:])
+    assert json.loads("".join(p["function"]["arguments"] for p in pieces[1:])) == {"city": "Paris"}
+    assert payloads[-2]["choices"][0]["finish_reason"] == "tool_calls"
+
+
+@pytest.mark.asyncio
+async def test_a_refusal_ends_with_content_filter(harness):
+    harness.sonnet(reply(content=None, refusal="Not this one.", finish_reason="content_filter"))
+    payloads = sse_data((await harness.chat(stream=True)).text)
+    assert {"refusal": "Not this one."} in [p["choices"][0]["delta"] for p in payloads[:-1]]
+    assert payloads[-2]["choices"][0]["finish_reason"] == "content_filter"
+
+
+@pytest.mark.asyncio
+async def test_stream_options_are_checked_like_every_other_field(harness):
+    harness.sonnet()
+    r = await harness.chat(stream=True, stream_options={"include_usage": True, "frobnicate": 1})
+    assert r.status_code == 400
+    assert (r.json()["error"]["code"], r.json()["error"]["param"]) == ("unsupported_parameter",
+                                                                       "stream_options.frobnicate")
+
+
+# ----------------------------------------------------------------------
+# Failures: before the first byte, a status; after it, an error event
+# ----------------------------------------------------------------------
+
+@pytest.mark.asyncio
+async def test_failover_happens_before_the_first_byte(harness):
+    down = FakeAdapter(ProviderError("anthropic", FailureKind.PROVIDER, 529, "Overloaded"))
+    up = FakeAdapter(reply(content="from the second", provider="anthropic-2"))
+    harness.providers(anthropic=(*SONNET, down), **{"anthropic-2": (*SONNET, up)})
+    r = await harness.chat(stream=True, stream_options={"include_usage": True})
+    payloads = sse_data(r.text)
+    assert r.status_code == 200 and content_of(payloads[:-1]) == "from the second"
+    assert payloads[-2]["x_routing"]["provider"] == "anthropic-2"
+    assert len(down.requests) == 1 and len(up.requests) == 1
+
+
+@pytest.mark.asyncio
+async def test_a_callers_error_before_the_first_byte_keeps_its_status(harness):
+    harness.sonnet(ProviderError("anthropic", FailureKind.CALLER, 400, "messages: bad tool schema",
+                                 error_type="invalid_request_error"))
+    r = await harness.chat(stream=True)
+    assert r.status_code == 400 and r.headers["content-type"].startswith("application/json")
+    assert r.json()["error"]["message"] == "messages: bad tool schema"
+
+
+@pytest.mark.asyncio
+async def test_every_provider_rate_limited_is_a_429_with_retry_after_in_seconds(harness):
+    harness.sonnet(ProviderError("anthropic", FailureKind.RATE_LIMITED, 429, "slow down", retry_after_s=3.2))
+    r = await harness.chat(stream=True)
+    assert r.status_code == 429 and r.headers["retry-after"] == "4"
+
+
+@pytest.mark.asyncio
+async def test_an_error_after_the_first_byte_is_an_error_event_and_no_done(harness):
+    adapter = harness.sonnet(broke_off(TextDelta("par")))
+    breaker = app.state.routing_service._circuit_breakers["anthropic"]
+    r = await harness.chat(stream=True, stream_options={"include_usage": True})
+    assert r.status_code == 200
+    payloads = sse_data(r.text)
+    assert "[DONE]" not in payloads
+    assert content_of(payloads[:-1]) == "par"
+    error = payloads[-1]["error"]
+    assert (error["type"], error["code"], error["provider"]) == ("server_error", "upstream_error", "anthropic")
+    assert "stopped part-way" in error["message"]
+    assert breaker._failure_count == 1  # the provider failed: its breaker hears of it
+    assert adapter.open_streams == 0
+
+
+# ----------------------------------------------------------------------
+# The books: usage_log, quota, metrics, budget
+# ----------------------------------------------------------------------
+
+@pytest.mark.asyncio
+async def test_a_finished_stream_is_logged_counted_and_metered(harness):
+    harness.sonnet(reply(content="ok", usage=InferRouteUsage(input_tokens=1500, output_tokens=40,
+                                                             cache_write_tokens=500)))
+    quota = harness.quotas()
+    r = await harness.chat(stream=True, stream_options={"include_usage": True})
+    row = harness.usage_rows[0]
+    tenant_id = row["tenant_id"]
+    labels = {"tenant_id": tenant_id, "model": "claude-sonnet-5-5"}
+    before = {name: counter(name, **labels) for name in (
+        "inferroute_input_tokens_total", "inferroute_output_tokens_total",
+        "inferroute_cache_write_tokens_total", "inferroute_cost_usd_total")}
+    cost = sse_data(r.text)[-2]["cost_usd"]
+    assert (row["routing_decision"], row["finish_reason"], row["cost_usd"]) == ("stream", "stop", cost)
+    assert (row["input_tokens"], row["output_tokens"], row["cache_write_tokens"]) == (1500, 40, 500)
+    assert row["trace_id"] == r.headers["x-trace-id"]
+    status = await quota.check(tenant_id)
+    assert status.daily_remaining == settings.quota_daily_token_limit - 1540
+
+    await harness.chat(stream=True)  # the same again: the counters move by one call's usage
+    assert counter("inferroute_input_tokens_total", **labels) - before["inferroute_input_tokens_total"] == 1500
+    assert counter("inferroute_output_tokens_total", **labels) - before["inferroute_output_tokens_total"] == 40
+    assert counter("inferroute_cache_write_tokens_total", **labels) - before[
+        "inferroute_cache_write_tokens_total"] == 500
+    assert counter("inferroute_cost_usd_total", **labels) - before["inferroute_cost_usd_total"] == pytest.approx(cost)
+
+
+@pytest.mark.asyncio
+async def test_a_stream_that_broke_off_is_logged_with_an_estimated_cost(harness):
+    # Changed on purpose: the row used to say NULL, so a stream that broke off
+    # cost an uncapped tenant nothing although its input was billed.
+    harness.sonnet(broke_off(TextDelta("par")))
+    await harness.chat(stream=True)
+    row = harness.usage_rows[0]
+    assert (row["routing_decision"], row["finish_reason"]) == ("stream:upstream_error", None)
+    assert row["input_tokens"] == 1000  # what the provider had counted when it broke off
+    # 3 bytes sent at the budget's 2 bytes per token: 2 output tokens, at least.
+    assert row["output_tokens"] == 2
+    assert row["cost_usd"] == pytest.approx((1000 * 2.00 + 2 * 10.00) / 1e6)
+
+
+@pytest.mark.asyncio
+async def test_an_uncapped_tenant_is_charged_the_estimate_of_a_stream_it_left(harness):
+    harness.sonnet(broke_off(TextDelta("par")))
+    harness.keys_mode()
+    harness.budgets()
+    api_key = await harness.issue("acme")  # no USD cap: counted, not capped
+    r = await harness.request("POST", "/v1/chat/completions", key=api_key, json={
+        "model": "claude-sonnet-5-5", "messages": [{"role": "user", "content": "hi"}], "stream": True})
+    assert r.status_code == 200
+    spent, reserved = await month_ledger(harness)
+    assert (spent, reserved) == (to_nanos((1000 * 2.00 + 2 * 10.00) / 1e6), 0)
+
+
+@pytest.mark.asyncio
+async def test_a_capped_tenant_whose_stream_broke_off_is_charged_its_reservation(harness):
+    harness.sonnet(broke_off(TextDelta("par")))
+    api_key = await capped_tenant(harness, monthly_usd=5.0)
+    body = {"model": "claude-sonnet-5-5", "messages": [{"role": "user", "content": "hi"}], "stream": True,
+            "max_tokens": 1000}
+    r = await harness.request("POST", "/v1/chat/completions", key=api_key, json=body)
+    assert r.status_code == 200
+    bound = call_bound(InferRouteRequest.model_validate(body), app.state.registry.get_all(),
+                       bytes_per_token=settings.budget_bytes_per_token,
+                       tokens_per_image=settings.budget_tokens_per_image,
+                       assumed_output_tokens=settings.budget_assumed_output_tokens)
+    # The output (thinking included) is never reported for a broken stream, so
+    # the cap holds only if the whole reservation is charged.
+    assert await month_ledger(harness) == (to_nanos(bound.usd, round_up=True), 0)
+
+
+@pytest.mark.asyncio
+async def test_a_capped_tenant_refused_before_the_stream_gets_a_402_not_a_stream(harness):
+    adapter = harness.sonnet()
+    api_key = await capped_tenant(harness, monthly_usd=0.0001)
+    r = await harness.chat(api_key, stream=True, max_tokens=4000)
+    assert r.status_code == 402 and r.json()["error"]["code"] == "budget_exceeded"
+    assert not adapter.requests
+
+
+# ----------------------------------------------------------------------
+# The client goes away mid-stream
+# ----------------------------------------------------------------------
+
+def _scope(spec_version: str, headers: list[tuple[bytes, bytes]]) -> dict:
+    return {"type": "http", "asgi": {"version": "3.0", "spec_version": spec_version}, "http_version": "1.1",
+            "method": "POST", "scheme": "http", "path": "/v1/chat/completions",
+            "raw_path": b"/v1/chat/completions", "query_string": b"", "root_path": "",
+            "headers": [(b"host", b"test"), (b"content-type", b"application/json"), *headers],
+            "client": ("127.0.0.1", 50000), "server": ("127.0.0.1", 8070)}
+
+
+async def leave_after(body: dict, chunks: int, *, spec_version: str, headers=()) -> list[bytes]:
+    """Drive the app by hand, as uvicorn does, and leave once `chunks` body chunks have arrived.
+
+    spec_version 2.3 (what uvicorn reports): the server sends http.disconnect.
+    2.4: the next send to the gone client raises OSError. Either way the
+    request must end then, not when something times out.
+    """
+    payload, received, gone = json.dumps(body).encode(), [], asyncio.Event()
+    asked = False
+
+    async def receive():
+        nonlocal asked
+        if not asked:
+            asked = True
+            return {"type": "http.request", "body": payload, "more_body": False}
+        await gone.wait()
+        return {"type": "http.disconnect"}
+
+    async def send(message):
+        if gone.is_set():
+            raise OSError("the client went away")
+        if message["type"] == "http.response.body" and message.get("body"):
+            received.append(message["body"])
+            if len(received) >= chunks:
+                gone.set()
+
+    try:
+        await asyncio.wait_for(app(_scope(spec_version, list(headers)), receive, send), timeout=5)
+    except TimeoutError:
+        pytest.fail("the request kept running after its client left")
+    except Exception:
+        pass  # the server's own disconnect error (OSError, ClientDisconnect)
+    return received
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("spec_version", ["2.3", "2.4"])
+async def test_a_client_that_leaves_mid_stream_settles_the_stream(harness, spec_version):
+    still_writing = asyncio.Event()  # never set: the provider is still generating when the client leaves
+    adapter = harness.sonnet([StreamStart("msg_y", "claude-sonnet-5-5",
+                                          usage=InferRouteUsage(input_tokens=700, output_tokens=0)),
+                              TextDelta("Hel"), TextDelta("lo"), TextDelta(" wor"), still_writing, TextDelta("ld")])
+    api_key = await capped_tenant(harness, monthly_usd=5.0)
+    body = {"model": "claude-sonnet-5-5", "messages": [{"role": "user", "content": "hi"}], "stream": True,
+            "max_tokens": 1000}
+    received = await leave_after(body, chunks=2, spec_version=spec_version,
+                                 headers=[(b"authorization", f"Bearer {api_key}".encode())])
+    assert b"Hel" in b"".join(received)
+    assert adapter.open_streams == 0  # the provider's stream was closed, not left running
+    assert app.state.registry.get_all()[0].in_flight == 0
+    spent, reserved = await month_ledger(harness)
+    assert reserved == 0 and spent > 0  # settled (at the reservation: the cost is only estimated), not left held
+    row = harness.usage_rows[0]
+    assert (row["routing_decision"], row["input_tokens"]) == ("stream:client_closed", 700)
+    # "Hello" reached the client (5 bytes, so 3 tokens at least): the row has the floor estimate, not NULL.
+    assert row["output_tokens"] >= 3
+    assert row["cost_usd"] == pytest.approx((700 * 2.00 + row["output_tokens"] * 10.00) / 1e6)
+
+
+# ----------------------------------------------------------------------
+# Tracing and RAG
+# ----------------------------------------------------------------------
+
+@pytest.mark.asyncio
+async def test_the_stream_ends_its_trace_span_once_with_its_cost(harness):
+    tracing = TracingContext(backend=NoopBackend())
+    ended = []
+    real_end = tracing.end_span
+    tracing.end_span = lambda span: (ended.append(span), real_end(span))
+    harness.set_state(tracing_ctx=tracing)
+    harness.sonnet(reply(content="ok", usage=InferRouteUsage(input_tokens=1000, output_tokens=100,
+                                                             cache_read_tokens=400)))
+    r = await harness.chat(stream=True)
+    assert r.status_code == 200
+    assert len(ended) == 1
+    span = ended[0]
+    assert span.trace_id == r.headers["x-trace-id"]
+    assert (span.input_tokens, span.output_tokens, span.cache_read_tokens) == (1000, 100, 400)
+    assert span.cost == pytest.approx((600 * 2.0 + 400 * 0.10 + 100 * 10.0) / 1e6)
+    assert span.cost_status == "priced" and span.routing_decision == "stream"
+
+
+@pytest.mark.asyncio
+async def test_a_stream_gets_the_rag_context_a_plain_call_gets(harness):
+    class Rag:
+        async def query(self, tenant_id, namespace, query, top_k=3):
+            return [{"content": "Paris is in France.", "doc_id": "d1", "score": 0.9, "source": "atlas"}]
+
+    adapter = harness.sonnet()
+    harness.set_state(rag_service=Rag())
+    await harness.chat(stream=True, namespace="geo")
+    assert adapter.requests[0].messages[-1].content.startswith("Context:\nParis is in France.")
+
+
+@pytest.mark.asyncio
+async def test_a_key_may_stream_only_its_allowed_models(harness):
+    adapter = harness.sonnet()
+    harness.keys_mode()
+    api_key = await harness.issue("acme", allowed_models=["claude-haiku-*"])
+    r = await harness.chat(api_key, stream=True)
+    assert r.status_code == 403 and r.json()["error"]["code"] == "model_not_allowed"
+    assert not adapter.requests

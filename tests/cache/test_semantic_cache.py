@@ -133,3 +133,19 @@ async def test_semantic_cache_redis_error_returns_none():
     )
     result = await cache.get("tenant_a", req)
     assert result is None  # fails gracefully
+
+
+def test_similarity_works_on_python_3_11_which_has_no_math_sumprod(monkeypatch):
+    # Load a fresh copy of the module as 3.11 would: math without sumprod.
+    import importlib.util
+    import math
+
+    import app.cache.semantic_cache as installed
+    monkeypatch.delattr(math, "sumprod", raising=False)
+    spec = importlib.util.spec_from_file_location("semantic_cache_on_311", installed.__file__)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    assert module._dot is module._python_dot
+    assert module.cosine_similarity([1.0, 0.0, 0.0], [1.0, 0.0, 0.0]) == pytest.approx(1.0)
+    assert module.cosine_similarity([1.0, 2.0], [2.0, 4.0]) == pytest.approx(1.0)
+    assert module.cosine_similarity([1.0, 0.0], [0.0, 1.0]) == pytest.approx(0.0)

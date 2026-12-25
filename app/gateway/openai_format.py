@@ -1,0 +1,85 @@
+"""The chat.completion body a client reads, in OpenAI's wire names.
+
+Besides the OpenAI fields, every reply carries InferRoute's own:
+  cost_usd   what the call cost, or null when the price is unknown
+  x_routing  who answered and why: provider, the model that actually
+             answered, cache status, cost status, the raw stop reason
+"""
+import uuid
+
+from app.gateway.models import InferRouteRequest, InferRouteResponse, OpenAIChatCompletionResponse
+from app.routing.pricing import CallCost
+
+
+def assistant_message(response: InferRouteResponse) -> dict:
+    message: dict = {"role": "assistant", "content": response.content}
+    if response.tool_calls:
+        message["tool_calls"] = [call.model_dump(mode="json") for call in response.tool_calls]
+    if response.refusal:
+        message["refusal"] = response.refusal
+    return message
+
+
+def usage_block(response: InferRouteResponse) -> dict:
+    usage = response.usage
+    return {
+        "prompt_tokens": usage.input_tokens,  # inclusive of cached tokens
+        "completion_tokens": usage.output_tokens,
+        "total_tokens": usage.input_tokens + usage.output_tokens,
+        "prompt_tokens_details": {
+            "cached_tokens": usage.cache_read_tokens,
+            "cache_write_tokens": usage.cache_write_tokens,
+        },
+    }
+
+
+def routing_block(
+    request: InferRouteRequest,
+    response: InferRouteResponse,
+    *,
+    cost: CallCost,
+    cache_status: str,
+    strategy: str,
+    latency_ms: float,
+    complexity: str | None,
+    tier: str | None,
+    ab_variant: str | None,
+) -> dict:
+    block = {
+        "provider": response.provider,
+        "model": response.model,  # the model that actually answered
+        "requested_model": request.model,
+        "complexity": complexity,
+        "tier": tier,
+        "cache_status": cache_status,
+        "strategy": strategy,
+        "latency_ms": round(latency_ms, 1),
+        "ab_variant": ab_variant,
+        "cost_status": cost.status,
+        "stop_reason": response.stop_reason,
+        "dropped_params": response.dropped_params,
+    }
+    if response.refusal_category:
+        block["refusal_category"] = response.refusal_category
+    if response.fallback_from:
+        block["fallback_from"] = response.fallback_from
+    return block
+
+
+def chat_completion(response: InferRouteResponse, *, cost: CallCost, routing: dict,
+                    rag: dict | None = None) -> dict:
+    body = OpenAIChatCompletionResponse(
+        id=response.id or f"chatcmpl-{uuid.uuid4().hex}",
+        model=response.model,
+        choices=[{
+            "index": 0,
+            "message": assistant_message(response),
+            "finish_reason": response.finish_reason,
+        }],
+        usage=usage_block(response),
+    ).model_dump()
+    body["cost_usd"] = cost.usd
+    body["x_routing"] = routing
+    if rag:
+        body["x_rag"] = rag
+    return body

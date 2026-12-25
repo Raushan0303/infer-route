@@ -1,10 +1,27 @@
+from collections.abc import Callable
 from contextlib import asynccontextmanager
+import inspect
 import logging
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 
-from app.gateway.routes import router as gateway_router
-from app.gateway.middleware import auth_middleware, metrics_middleware, rate_limit_middleware, tracing_middleware
+from app.auth.setup import build_authenticator, build_key_registry, check_auth_settings
+from app.budget.ledger import BudgetLedger
+from app.gateway.admin import admin_router
+from app.gateway.catalog import catalog_router
+from app.gateway.routes import router as gateway_router, start_usage_replay, stop_usage_replay
+from app.gateway.usage import usage_router
+from app.gateway.errors import GatewayError, gateway_error_handler
+from app.gateway.middleware import (
+    BodySizeLimitMiddleware,
+    RequestIdMiddleware,
+    TraceContextMiddleware,
+    auth_middleware,
+    cors_options,
+    metrics_middleware,
+    rate_limit_middleware,
+    tracing_middleware,
+)
 from app.core.config import settings
 from app.adapters.openai import OpenAIAdapter
 from app.adapters.anthropic import AnthropicAdapter
@@ -23,7 +40,6 @@ from app.cache.pipeline import CachePipeline
 from app.ratelimit.token_bucket import TokenBucketRateLimiter
 from app.ratelimit.quota import QuotaEnforcer
 from app.resilience.circuit_breaker import CircuitBreaker
-from app.observability.metrics import circuit_breaker_state
 from app.experiments.ab_router import ABRouter
 from app.experiments.shadow_traffic import ShadowTrafficManager
 from app.experiments.drift_detector import DriftDetector
@@ -43,8 +59,56 @@ from fastapi import Response
 logger = logging.getLogger("inferroute")
 
 
+def _globs(value: str) -> tuple[str, ...]:
+    return tuple(part.strip() for part in value.split(",") if part.strip())
+
+
+def _aliases(model: str) -> dict[str, str]:
+    # Only the gateway's own aliases are mapped; every other name passes
+    # through unchanged, so a pinned request gets exactly the model it names.
+    return {"auto": model, "default": model}
+
+
+def _list_prices(model: str) -> tuple[float, float]:
+    """Rates the router uses to compare providers by cost (billing prices each reply separately)."""
+    prices = prices_for(model)
+    if prices is None:
+        logger.warning("No list price for %s: its replies will report cost_usd null", model)
+        return 0.0, 0.0
+    return prices
+
+
+def _semantic_cache_embeddings() -> EmbeddingService | None:
+    """The semantic cache's embedding endpoint, or None for no semantic cache.
+
+    With neither an OpenAI key nor INFERROUTE_CACHE_EMBEDDING_BASE_URL there
+    is nothing to embed with: a call to api.openai.com without a key fails
+    every time, after a round trip (or, where egress is blocked, a connect
+    timeout) in front of every eligible request.
+    """
+    timeout_s = settings.cache_embedding_timeout_s
+    if settings.cache_embedding_base_url:
+        # Another endpoint gets its own key: OpenAI's must not leave for it.
+        return EmbeddingService(base_url=settings.cache_embedding_base_url,
+                                api_key=settings.cache_embedding_api_key, timeout_s=timeout_s)
+    if settings.openai_api_key:
+        return EmbeddingService(base_url="https://api.openai.com/v1", api_key=settings.openai_api_key,
+                                timeout_s=timeout_s)
+    logger.info("Semantic cache off: set INFERROUTE_OPENAI_API_KEY or INFERROUTE_CACHE_EMBEDDING_BASE_URL to "
+                "embed prompts (the exact cache stays on)")
+    return None
+
+
 @asynccontextmanager
 async def lifespan(app: FastAPI):
+    # Before anything else: refuse unsafe settings (app/auth/setup.py). The
+    # address this checks is INFERROUTE_GATEWAY_HOST, the one server.py binds
+    # (and checks itself, before binding). A process started as
+    # `uvicorn app.main:app --host ...` binds an address the lifespan never
+    # sees, so open mode also refuses, per request, every request that did
+    # not come from this machine (app/gateway/middleware.py open_mode_refusal).
+    check_auth_settings(settings)
+
     # Build classifier adapter (use Groq if available — fast + cheap)
     classifier_adapter = None
     if settings.groq_api_key:
@@ -78,12 +142,9 @@ async def lifespan(app: FastAPI):
                 base_url="https://api.openai.com/v1",
                 api_key=settings.openai_api_key,
                 provider_id="openai",
-                model_mapping={
-                    "auto": "gpt-4o-mini",
-                    "default": "gpt-4o-mini",
-                    "email-classifier:latest": "gpt-4o-mini",
-                    "llama-3.3-70b-versatile": "gpt-4o-mini",
-                },
+                model_mapping=_aliases(settings.openai_default_model),
+                # Every OpenAI chat model takes this name; its reasoning models refuse max_tokens.
+                output_cap_field="max_completion_tokens",
             ),
             base_url="https://api.openai.com/v1",
             weight=1.0,
@@ -92,6 +153,8 @@ async def lifespan(app: FastAPI):
             cost_per_1m_input=0.15,
             cost_per_1m_output=0.60,
             tier="cheap",
+            default_model=settings.openai_default_model,
+            model_patterns=_globs(settings.openai_models),
         )
 
     if settings.groq_api_key:
@@ -101,13 +164,7 @@ async def lifespan(app: FastAPI):
                 base_url=settings.groq_base_url,
                 api_key=settings.groq_api_key,
                 provider_id="groq",
-                model_mapping={
-                    "gpt-4o-mini": "llama-3.3-70b-versatile",
-                    "gpt-4o": "llama-3.3-70b-versatile",
-                    "gpt-4-turbo": "llama-3.3-70b-versatile",
-                    "auto": "llama-3.3-70b-versatile",
-                    "default": "llama-3.3-70b-versatile",
-                },
+                model_mapping=_aliases(settings.groq_default_model),
             ),
             base_url=settings.groq_base_url,
             weight=1.0,
@@ -116,10 +173,18 @@ async def lifespan(app: FastAPI):
             cost_per_1m_input=0.59,
             cost_per_1m_output=0.79,
             tier="standard",
+            default_model=settings.groq_default_model,
+            model_patterns=_globs(settings.groq_models),
+            accepts_images=False,  # llama-3.3-70b reads text only
         )
 
     if settings.anthropic_api_key:
-        in_price, out_price = prices_for(settings.anthropic_model)
+        anthropic_options = dict(
+            prompt_caching=settings.anthropic_prompt_caching,
+            refusal_fallbacks=settings.anthropic_refusal_fallbacks,
+            default_max_tokens=settings.anthropic_default_max_tokens,
+        )
+        in_price, out_price = _list_prices(settings.anthropic_model)
         registry.register(
             provider_id="anthropic",
             adapter=AnthropicAdapter(
@@ -127,17 +192,20 @@ async def lifespan(app: FastAPI):
                 api_key=settings.anthropic_api_key,
                 provider_id="anthropic",
                 model=settings.anthropic_model,
+                **anthropic_options,
             ),
             base_url="https://api.anthropic.com/v1",
             weight=1.0,
             cost_per_1m_input=in_price,
             cost_per_1m_output=out_price,
             tier="premium",
+            default_model=settings.anthropic_model,
+            model_patterns=("claude-*",),
         )
         # Optional second Anthropic model as the cheap tier, so the router can
         # choose between two Claude models with one key (e.g. Haiku vs Sonnet).
         if settings.anthropic_cheap_model:
-            in_price, out_price = prices_for(settings.anthropic_cheap_model)
+            in_price, out_price = _list_prices(settings.anthropic_cheap_model)
             registry.register(
                 provider_id="anthropic-cheap",
                 adapter=AnthropicAdapter(
@@ -145,21 +213,18 @@ async def lifespan(app: FastAPI):
                     api_key=settings.anthropic_api_key,
                     provider_id="anthropic-cheap",
                     model=settings.anthropic_cheap_model,
+                    **anthropic_options,
                 ),
                 base_url="https://api.anthropic.com/v1",
                 weight=1.0,
                 cost_per_1m_input=in_price,
                 cost_per_1m_output=out_price,
                 tier="cheap",
+                default_model=settings.anthropic_cheap_model,
+                model_patterns=("claude-*",),
             )
 
-    vllm_model_mapping = {
-        "gpt-4o-mini": "email-classifier:latest",
-        "gpt-4o": "email-classifier:latest",
-        "gpt-4-turbo": "email-classifier:latest",
-        "auto": "email-classifier:latest",
-        "default": "email-classifier:latest",
-    }
+    vllm_model_mapping = _aliases(settings.vllm_default_model)
     replica_urls = [u.strip() for u in settings.vllm_replica_urls.split(",") if u.strip()]
     if replica_urls:
         # Several vLLM replicas behind one provider (app/routing/replicas.py).
@@ -192,18 +257,26 @@ async def lifespan(app: FastAPI):
         cost_per_1m_input=0.0,
         cost_per_1m_output=0.0,
         tier="cheap",
+        default_model=settings.vllm_default_model,
+        model_patterns=_globs(settings.vllm_models),
+        flat_price=True,  # self-hosted: the registered rate covers every model and cached token
+        accepts_images=False,
     )
 
-    health_checker = HealthChecker(registry)
+    health_checker = HealthChecker(
+        registry,
+        interval=settings.health_check_interval_s,
+        failure_threshold=settings.health_check_failure_threshold,
+        timeout_s=settings.health_check_timeout_s,
+    )
     await health_checker.start()
 
     routing_service = RoutingService(registry)
 
-    # Circuit breakers per provider
+    # Circuit breakers per provider. Each keeps its own state gauge current.
     for provider in registry.get_all():
         breaker = CircuitBreaker(provider_id=provider.provider_id)
         routing_service.register_circuit_breaker(provider.provider_id, breaker)
-        circuit_breaker_state.labels(provider=provider.provider_id).set(0)
 
     app.state.routing_service = routing_service
     app.state.health_checker = health_checker
@@ -223,15 +296,18 @@ async def lifespan(app: FastAPI):
     else:
         app.state.quota_enforcer = None
 
+    # USD budgets: reserve-then-settle in Redis (app/budget/ledger.py).
+    app.state.budget_ledger = (
+        BudgetLedger(redis_client, reservation_ttl_s=settings.budget_reservation_ttl_s,
+                     timeout_s=settings.budget_store_timeout_s)
+        if settings.budget_enabled else None
+    )
+
     # Cache pipeline
     if settings.cache_enabled:
-        embedding_service = EmbeddingService(
-            base_url="https://api.openai.com/v1",
-            api_key=settings.openai_api_key,
-        )
-
+        embedding_service = _semantic_cache_embeddings()
         exact_cache = ExactMatchCache(redis_client)
-        semantic_cache = SemanticCache(redis_client, embedding_service)
+        semantic_cache = SemanticCache(redis_client, embedding_service) if embedding_service else None
         coalescer = RequestCoalescer()
 
         app.state.cache_pipeline = CachePipeline(
@@ -264,6 +340,17 @@ async def lifespan(app: FastAPI):
     except Exception as e:
         logger.warning("Postgres init failed (running with in-memory fallback): %s", e)
         app.state.db = None
+    else:
+        # Usage rows kept on disk while Postgres was away (by this process or
+        # an earlier one), written in the background: startup does not wait.
+        start_usage_replay()
+
+    # API keys: the registry (JSON file or Postgres) and the authenticator the
+    # auth middleware uses. The registry exists in open mode too, so keys can
+    # be issued before switching to keys mode.
+    app.state.key_registry = build_key_registry(settings, db)
+    app.state.auth = build_authenticator(settings, app.state.key_registry)
+    logger.info("Auth mode %s, key store %s", settings.auth_mode, settings.key_store)
 
     # Config-based routing (Portkey-style per-tenant configs)
     from app.routing.config_registry import ConfigRegistry
@@ -309,6 +396,7 @@ async def lifespan(app: FastAPI):
         app.state.rag_service = None
 
     # MCP gateway
+    mcp_gateway = None
     if settings.mcp_enabled:
         mcp_registry = MCPRegistry()
         mcp_gateway = MCPGateway(mcp_registry)
@@ -328,21 +416,38 @@ async def lifespan(app: FastAPI):
 
     yield
 
-    if drift_detector:
-        await drift_detector.stop()
-    if mcp_gateway:
-        await mcp_gateway.close()
-    if rag_embedding:
-        await rag_embedding.close()
-    await health_checker.stop()
-    await app.state.routing_service.close()
-    if hasattr(app.state, "tracing_ctx") and app.state.tracing_ctx:
-        app.state.tracing_ctx.flush()
-    if hasattr(app.state, "redis") and app.state.redis:
-        await app.state.redis.aclose()
-    if hasattr(app.state, "embedding_service") and app.state.embedding_service:
-        await app.state.embedding_service.close()
-    await db.close()
+    tracing_ctx = getattr(app.state, "tracing_ctx", None)
+    redis = getattr(app.state, "redis", None)
+    cache_pipeline = getattr(app.state, "cache_pipeline", None)
+    embedding_service = getattr(app.state, "embedding_service", None)
+    # Every step runs even when one before it fails: a skipped close leaks
+    # connections, a skipped flush loses the last spans.
+    await _shutdown([
+        ("drift detector", drift_detector and drift_detector.stop),
+        ("MCP gateway", mcp_gateway and mcp_gateway.close),
+        ("RAG embeddings", rag_embedding and rag_embedding.close),
+        ("health checker", health_checker.stop),
+        ("provider clients", app.state.routing_service.close),
+        ("tracing flush", tracing_ctx and tracing_ctx.flush),
+        ("semantic cache writes", cache_pipeline and cache_pipeline.drain),  # before Redis closes
+        ("Redis", redis and redis.aclose),
+        ("semantic cache embeddings", embedding_service and embedding_service.close),
+        ("usage outbox replay", stop_usage_replay),  # before the pool it writes through closes
+        ("Postgres", db.close),
+    ])
+
+
+async def _shutdown(steps: list[tuple[str, Callable[[], object] | None]]) -> None:
+    """Run each shutdown step in order. A step that fails is logged, and the rest still run."""
+    for what, step in steps:
+        if not step:
+            continue
+        try:
+            result = step()
+            if inspect.isawaitable(result):
+                await result
+        except Exception as e:
+            logger.warning("Shutdown step %r failed, continuing: %s: %s", what, type(e).__name__, e)
 
 
 app = FastAPI(
@@ -350,25 +455,35 @@ app = FastAPI(
     description="Production-grade LLM inference control plane",
     version="0.1.0",
     lifespan=lifespan,
+    # tracing_middleware records each request's span, with its LLM fields, in
+    # the trace X-Trace-Id names. FastAPI's own spans (on whenever a tracer
+    # provider is set) would be a second server span around it, in a trace of
+    # their own whenever the caller sends no traceparent.
+    telemetry={"tracing": False},
 )
 
-app.add_middleware(
-    CORSMiddleware,
-    allow_origins=["*"],
-    allow_credentials=True,
-    allow_methods=["*"],
-    allow_headers=["*"],
-)
+app.add_exception_handler(GatewayError, gateway_error_handler)
 
 # Starlette runs the LAST registered middleware FIRST (outermost). Register
-# innermost → outermost so a request flows metrics → auth → rate_limit →
-# tracing → route. auth must run before rate_limit and tracing because both
-# read request.state.tenant_id (tests/gateway/test_tenant_isolation.py).
+# innermost → outermost so a request flows request-id → CORS → trace-context
+# → body-size → metrics → auth → rate_limit → tracing → route. auth must run before
+# rate_limit and tracing because both read request.state.tenant_id
+# (tests/gateway/test_tenant_isolation.py). CORS sits outside auth so a
+# browser can read a 401 or 429. request-id is outermost so every response,
+# a crash's 500 included, carries X-Request-Id; trace-context sits outside
+# auth and rate limiting so their 401s and 429s carry X-Trace-Id too.
 app.middleware("http")(tracing_middleware)
 app.middleware("http")(rate_limit_middleware)
 app.middleware("http")(auth_middleware)
 app.middleware("http")(metrics_middleware)
+app.add_middleware(BodySizeLimitMiddleware)
+app.add_middleware(TraceContextMiddleware)
+app.add_middleware(CORSMiddleware, **cors_options(settings.cors_allow_origins))
+app.add_middleware(RequestIdMiddleware)
 app.include_router(gateway_router)
+app.include_router(catalog_router)
+app.include_router(usage_router)
+app.include_router(admin_router)
 
 
 @app.get("/metrics")

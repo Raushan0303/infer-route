@@ -5,3 +5,12 @@ scrape_configs:
   - job_name: "inferroute"
     static_configs:
       - targets: ["host.docker.internal:8070"]
+    # /metrics carries every tenant's spend, so it answers 401 without a
+    # bearer token, in open mode too (a container is not a local caller).
+    # Set INFERROUTE_METRICS_TOKEN for the gateway and write the same value
+    # to .inferroute/prometheus/metrics_token (gitignored), which
+    # docker-compose.yml mounts here. The file is read on every scrape, so
+    # writing it needs no restart.
+    authorization:
+      type: Bearer
+      credentials_file: /etc/prometheus/secrets/metrics_token

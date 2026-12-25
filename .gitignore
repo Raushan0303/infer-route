@@ -12,3 +12,5 @@ docs/
 docs-agentmesh/
 docs-infer-route/
 rebuild_git.sh
+# Local key store (INFERROUTE_KEY_STORE=json): key hashes, never commit
+.inferroute/

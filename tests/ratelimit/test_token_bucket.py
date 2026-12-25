@@ -69,3 +69,15 @@ async def test_rate_limit_atomicity_1000_concurrent():
 
     assert allowed == 100
     assert rejected == 900
+
+
+@pytest.mark.asyncio
+async def test_a_fail_open_result_says_its_remaining_count_is_unknown():
+    mock_redis = AsyncMock()
+    mock_redis.script_load.side_effect = Exception("Redis down")
+    result = await TokenBucketRateLimiter(mock_redis).check("tenant_a")
+    assert result.failed_open is True
+    ok = AsyncMock()
+    ok.script_load.return_value = "sha123"
+    ok.evalsha.return_value = [1, 99, 0]
+    assert (await TokenBucketRateLimiter(ok).check("tenant_a")).failed_open is False

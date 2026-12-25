@@ -1,0 +1,242 @@
+"""GET /v1/usage: what a tenant used and spent, in tokens and dollars, over any date range.
+
+    GET /v1/usage?start=2026-12-01&end=2026-12-25&group_by=metadata.campaign
+
+- start, end: UTC dates, both included. Default: this month so far.
+- group_by: day (default), model, provider, key, or metadata.<key> for any
+  metadata key a call carried (campaign, run_id, ...).
+- A tenant sees only its own usage. The admin token names one: tenant=<name>
+  (or tenant_id=<id> for an open-mode tenant).
+
+Tokens count billed calls only; cache hits are counted as cache_hits and
+cost nothing. cost_usd sums the calls whose price was known, and
+unpriced_requests counts the others, so a non-zero count means the cost is
+a lower bound. budget shows the live ledger for this month and day.
+"""
+import logging
+import time
+from dataclasses import dataclass
+from datetime import date, datetime, timedelta, timezone
+from decimal import Decimal
+
+from fastapi import APIRouter, Request
+
+from app.auth.authenticator import Principal, default_tenant_limits
+from app.auth.keys import Limits
+from app.auth.store import KeyStoreError
+from app.budget.ledger import BudgetStoreUnavailable, budget_scopes
+from app.core.database import db
+from app.gateway.access import current_principal, readable_tenant_id
+from app.gateway.errors import GatewayError
+
+logger = logging.getLogger("inferroute")
+usage_router = APIRouter()
+
+MAX_RANGE_DAYS = 366
+METADATA_GROUP = "metadata."
+# Fixed SQL for each grouping; a metadata key is a bind parameter, never SQL text.
+_GROUP_SQL = {
+    "day": "to_char(created_at AT TIME ZONE 'UTC', 'YYYY-MM-DD')",
+    "model": "model",
+    "provider": "provider",
+    "key": "key_id",
+}
+
+_USAGE_SQL = """
+SELECT {group} AS group_key,
+       COUNT(*) AS requests,
+       COUNT(*) FILTER (WHERE COALESCE(cache_hit, FALSE)) AS cache_hits,
+       COALESCE(SUM(input_tokens) FILTER (WHERE NOT COALESCE(cache_hit, FALSE)), 0) AS input_tokens,
+       COALESCE(SUM(output_tokens) FILTER (WHERE NOT COALESCE(cache_hit, FALSE)), 0) AS output_tokens,
+       COALESCE(SUM(cache_read_tokens) FILTER (WHERE NOT COALESCE(cache_hit, FALSE)), 0) AS cache_read_tokens,
+       COALESCE(SUM(cache_write_tokens) FILTER (WHERE NOT COALESCE(cache_hit, FALSE)), 0) AS cache_write_tokens,
+       COALESCE(SUM(COALESCE(cost_usd_exact, cost_usd)), 0) AS cost_usd,
+       COUNT(*) FILTER (WHERE COALESCE(cost_usd_exact, cost_usd) IS NULL) AS unpriced_requests
+FROM usage_log
+WHERE tenant_id = $1 AND created_at >= $2 AND created_at < $3
+GROUP BY 1
+ORDER BY 1
+"""
+
+_COUNTS = ("requests", "cache_hits", "input_tokens", "output_tokens", "cache_read_tokens",
+           "cache_write_tokens", "unpriced_requests")
+
+
+@dataclass(frozen=True)
+class UsageQuery:
+    tenant_id: str
+    start: date
+    end: date  # included
+    group_by: str
+
+    @property
+    def start_at(self) -> datetime:
+        return datetime(self.start.year, self.start.month, self.start.day, tzinfo=timezone.utc)
+
+    @property
+    def end_before(self) -> datetime:
+        return datetime(self.end.year, self.end.month, self.end.day, tzinfo=timezone.utc) + timedelta(days=1)
+
+    def sql(self) -> tuple[str, list]:
+        args: list = [self.tenant_id, self.start_at, self.end_before]
+        if self.group_by.startswith(METADATA_GROUP):
+            args.append(self.group_by[len(METADATA_GROUP):])
+            group = "metadata ->> $4"
+        else:
+            group = _GROUP_SQL[self.group_by]
+        return _USAGE_SQL.format(group=group), args
+
+
+def _date(value: str | None, param: str, default: date) -> date:
+    if not value:
+        return default
+    try:
+        return date.fromisoformat(value)
+    except ValueError:
+        raise GatewayError(400, f"{param} must be a date like 2026-12-01", code="invalid_value",
+                           param=param) from None
+
+
+def _group_by(value: str | None) -> str:
+    value = value or "day"
+    if value in _GROUP_SQL:
+        return value
+    if value.startswith(METADATA_GROUP) and 0 < len(value) - len(METADATA_GROUP) <= 64:
+        return value
+    raise GatewayError(400, "group_by is day, model, provider, key or metadata.<key>", code="invalid_value",
+                       param="group_by")
+
+
+def parse_usage_query(params, tenant_id: str, today: date) -> UsageQuery:
+    end = _date(params.get("end"), "end", today)
+    start = _date(params.get("start"), "start", end.replace(day=1))
+    if end < start:
+        raise GatewayError(400, "end is before start", code="invalid_value", param="end")
+    if (end - start).days >= MAX_RANGE_DAYS:
+        raise GatewayError(400, f"A range covers at most {MAX_RANGE_DAYS} days", code="invalid_value",
+                           param="start")
+    return UsageQuery(tenant_id=tenant_id, start=start, end=end, group_by=_group_by(params.get("group_by")))
+
+
+def _number(value) -> float:
+    return round(float(value), 9) if isinstance(value, Decimal) else round(float(value or 0), 9)
+
+
+def summarize(rows) -> tuple[dict, list[dict]]:
+    """(totals, groups) from the query's rows."""
+    groups = []
+    totals = {name: 0 for name in _COUNTS} | {"cost_usd": 0.0}
+    for row in rows:
+        group = {"key": row["group_key"], **{name: int(row[name]) for name in _COUNTS},
+                 "cost_usd": _number(row["cost_usd"])}
+        groups.append(group)
+        for name in _COUNTS:
+            totals[name] += group[name]
+        totals["cost_usd"] += group["cost_usd"]
+    totals["cost_usd"] = round(totals["cost_usd"], 9)
+    return totals, groups
+
+
+class UsageStoreUnavailable(RuntimeError):
+    """Postgres could not answer the usage query."""
+
+
+async def fetch_usage(query: UsageQuery) -> list:
+    sql, args = query.sql()
+    try:
+        pool = await db.get_pool()
+        async with pool.acquire() as conn:
+            return await conn.fetch(sql, *args)
+    except Exception as e:
+        logger.warning("Usage query failed: %s", e)
+        raise UsageStoreUnavailable(str(e)) from None
+
+
+async def _target(request: Request, principal: Principal) -> tuple[str, str | None, Limits]:
+    """(tenant_id, tenant name, its effective limits) for the usage being asked about."""
+    tenant, tenant_id = request.query_params.get("tenant"), request.query_params.get("tenant_id")
+    target_id = readable_tenant_id(principal, tenant, tenant_id)
+    if not principal.is_admin:
+        return target_id, principal.tenant, principal.tenant_limits.over(default_tenant_limits())
+    return target_id, tenant, (await _plan(request, tenant)).over(default_tenant_limits())
+
+
+async def _plan(request: Request, tenant: str | None) -> Limits:
+    """A named tenant's own limits from the registry (none when it has no policy or is unnamed)."""
+    registry = getattr(request.app.state, "key_registry", None)
+    if not tenant or registry is None:
+        return Limits()
+    try:
+        policy = await registry.tenant_policy(tenant)
+    except KeyStoreError:
+        raise GatewayError(503, "The key registry is unavailable", error_type="server_error",
+                           code="key_registry_unavailable") from None
+    return policy.limits if policy else Limits()
+
+
+async def _budget_view(request: Request, tenant_id: str, limits) -> dict | None:
+    ledger = getattr(request.app.state, "budget_ledger", None)
+    if ledger is None:
+        return None
+    scopes = budget_scopes(tenant_id, None, tenant_monthly_usd=limits.monthly_usd,
+                           tenant_daily_usd=limits.daily_usd)
+    try:
+        balances = await ledger.balances(scopes)
+    except BudgetStoreUnavailable:
+        return {"status": "unavailable"}
+    return {
+        balance.scope.period: {
+            "cap_usd": balance.scope.cap_usd,
+            "spent_usd": balance.spent_usd,
+            "reserved_usd": balance.reserved_usd,
+            "remaining_usd": balance.remaining_usd,
+            "resets_at": balance.scope.resets_at,
+        }
+        for balance in balances
+    }
+
+
+async def _quota_view(request: Request, tenant_id: str, limits) -> dict:
+    """Today's and this month's token counters (Redis), as the endpoint always reported them."""
+    daily_used = monthly_used = 0
+    quota_enforcer = getattr(request.app.state, "quota_enforcer", None)
+    if quota_enforcer is not None:
+        try:
+            daily_used, monthly_used = await quota_enforcer.used(tenant_id)
+        except Exception as e:
+            logger.debug("Quota counters unavailable: %s", e)
+    daily_limit, monthly_limit = limits.daily_tokens, limits.monthly_tokens
+    reset_at = int(time.time()) + quota_enforcer._seconds_until_midnight_utc() if quota_enforcer else 0
+    return {
+        "daily": {"used": daily_used, "limit": daily_limit, "remaining": max(0, daily_limit - daily_used)},
+        "monthly": {"used": monthly_used, "limit": monthly_limit,
+                    "remaining": max(0, monthly_limit - monthly_used)},
+        "reset_at": reset_at,
+    }
+
+
+@usage_router.get("/v1/usage")
+async def get_usage(request: Request):
+    principal = current_principal(request)
+    tenant_id, tenant, limits = await _target(request, principal)
+    query = parse_usage_query(request.query_params, tenant_id, datetime.now(timezone.utc).date())
+    try:
+        totals, groups = summarize(await fetch_usage(query))
+        usage_store = "ok"
+    except UsageStoreUnavailable:
+        # The budget and quota live in Redis and still answer, so the caller
+        # (a dashboard, an agent checking its headroom) keeps them, told the
+        # history is missing, rather than losing the whole reply to a 503.
+        totals, groups, usage_store = None, None, "unavailable"
+    return {
+        "tenant_id": tenant_id,
+        "tenant": tenant,
+        "start": query.start.isoformat(),
+        "end": query.end.isoformat(),
+        "group_by": query.group_by,
+        "usage_store": usage_store,
+        "totals": totals,
+        "groups": groups,
+        "budget": await _budget_view(request, tenant_id, limits),
+        **await _quota_view(request, tenant_id, limits),
+    }

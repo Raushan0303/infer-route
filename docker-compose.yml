@@ -26,6 +26,8 @@ services:
       - "9090:9090"
     volumes:
       - ./prometheus.yml:/etc/prometheus/prometheus.yml
+      # The /metrics bearer token: see prometheus.yml.
+      - ./.inferroute/prometheus:/etc/prometheus/secrets:ro
 
   grafana:
     image: grafana/grafana:latest

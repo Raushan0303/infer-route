@@ -21,6 +21,14 @@ from app.core.constants import (
     METRIC_RAG_CONTEXT_TOKENS,
     METRIC_MCP_TOOL_INVOKE_TOTAL,
     METRIC_MCP_REPLICA_HEALTH,
+    METRIC_PROVIDER_HEALTHY,
+    METRIC_TIME_TO_FIRST_TOKEN,
+    METRIC_INPUT_TOKENS,
+    METRIC_OUTPUT_TOKENS,
+    METRIC_CACHE_READ_TOKENS,
+    METRIC_CACHE_WRITE_TOKENS,
+    METRIC_COST_USD,
+    METRIC_COST_UNKNOWN,
 )
 
 request_total = Counter(
@@ -99,6 +107,27 @@ drift_alert_total = Counter(
     "Drift detection alerts fired",
 )
 
+auth_failures_total = Counter(
+    "inferroute_auth_failures_total",
+    "Requests refused at authentication, by reason (invalid_api_key, missing_api_key, throttled, ...)",
+    ["reason"],
+)
+
+usage_rows_spooled_total = Counter(
+    "inferroute_usage_rows_spooled_total",
+    "Usage rows kept in the local outbox because Postgres could not take them",
+)
+
+usage_rows_replayed_total = Counter(
+    "inferroute_usage_rows_replayed_total",
+    "Usage rows written to Postgres from the local outbox",
+)
+
+usage_rows_dropped_total = Counter(
+    "inferroute_usage_rows_dropped_total",
+    "Usage rows lost: Postgres rejected them as invalid, or it was away and the outbox could not keep them",
+)
+
 feedback_total = Counter(
     METRIC_FEEDBACK_TOTAL,
     "Feedback submissions",
@@ -139,3 +168,31 @@ mcp_replica_health = Gauge(
     "MCP replica health (1=healthy, 0=unhealthy)",
     ["tool_name", "replica_id"],
 )
+
+provider_healthy = Gauge(
+    METRIC_PROVIDER_HEALTHY,
+    "Provider health as routing sees it (1=healthy, 0=unhealthy)",
+    ["provider"],
+)
+
+time_to_first_token = Histogram(
+    METRIC_TIME_TO_FIRST_TOKEN,
+    "Seconds from a streamed request's arrival to its first content chunk",
+    ["provider"],
+    buckets=[0.1, 0.25, 0.5, 1.0, 2.0, 5.0, 10.0, 30.0, 60.0],
+)
+
+# Billed usage. tenant_id is the opaque tenant id (never a name or a key);
+# model is the model that billed, so a server-side fallback counts each
+# model's own share. input_tokens includes cache reads and writes, as
+# prompt_tokens does; the cache counters say how much of it was cached.
+input_tokens_total = Counter(METRIC_INPUT_TOKENS, "Billed input tokens, cached ones included",
+                             ["tenant_id", "model"])
+output_tokens_total = Counter(METRIC_OUTPUT_TOKENS, "Billed output tokens", ["tenant_id", "model"])
+cache_read_tokens_total = Counter(METRIC_CACHE_READ_TOKENS, "Billed input tokens read from the prompt cache",
+                                  ["tenant_id", "model"])
+cache_write_tokens_total = Counter(METRIC_CACHE_WRITE_TOKENS, "Billed input tokens written to the prompt cache",
+                                   ["tenant_id", "model"])
+cost_usd_total = Counter(METRIC_COST_USD, "Cost of billed calls in USD, at list prices", ["tenant_id", "model"])
+# cost_usd_total under-counts by these: calls billed at a price nobody knows.
+cost_unknown_total = Counter(METRIC_COST_UNKNOWN, "Billed calls whose cost is unknown", ["tenant_id", "model"])

@@ -1,105 +1,414 @@
+import ipaddress
 import time
 import logging
-from fastapi import Request, Response
+from collections.abc import Callable
+from fastapi import Request
+from starlette.datastructures import Headers, MutableHeaders
 from starlette.responses import JSONResponse
+from starlette.types import ASGIApp, Message, Receive, Scope, Send
+from app.auth.authenticator import Authenticator, Principal, bearer_token, is_loopback_host
+from app.core.config import settings
+from app.gateway.attribution import REQUEST_ID_HEADER, new_request_id
+from app.gateway.errors import GatewayError
 from app.observability.metrics import rate_limit_rejected_total
-from app.observability.tracing import TracingContext
-from app.gateway.tenancy import tenant_id_for_key
+from app.observability.trace_context import TraceContext
+from app.ratelimit.token_bucket import BucketSize
 
 logger = logging.getLogger("inferroute")
 
+# Reachable without a key: liveness. It answers anyone with its status only;
+# the details are for the operator (app/gateway/routes.py health()).
+PUBLIC_PATHS = frozenset({"/v1/health"})
+# The Prometheus scrape: every tenant's spend, so in keys mode it needs the
+# metrics token or the admin token, never a tenant's key.
+METRICS_PATH = "/metrics"
+# Headers a reverse proxy or a tunnel (nginx, ngrok, cloudflared) adds: a
+# request carrying one did not start on this machine.
+_PROXY_HEADERS = ("forwarded", "x-forwarded-for", "x-forwarded-host", "x-real-ip", "cf-connecting-ip",
+                  "true-client-ip")
 
-def resolve_tenant(request: Request) -> str:
-    """Set request.state.tenant_id from the Authorization header (idempotent).
+TRACE_ID_HEADER = "X-Trace-Id"
+SPAN_ID_HEADER = "X-Span-Id"
 
-    The raw key is never stored on the request: only its opaque tenant ID,
-    which is what metrics, traces, logs, Redis keys and upstream headers see.
+# Response headers a browser client may read.
+CORS_EXPOSED_HEADERS = ("X-Request-Id", TRACE_ID_HEADER, SPAN_ID_HEADER, "X-RateLimit-Remaining", "Retry-After")
+
+
+def cors_options(allow_origins: str) -> dict:
+    """CORSMiddleware options from the comma-separated origins setting.
+
+    Empty (the default): no web page may call the gateway; agents call it
+    server to server. "*" lets any page call it, never with credentials:
+    with both, any site a user visits could make calls as that user.
     """
-    tenant_id = getattr(request.state, "tenant_id", None)
-    if tenant_id is not None:
-        return tenant_id
-    auth = request.headers.get("Authorization", "")
-    api_key = auth[7:] if auth.startswith("Bearer ") else ""
-    request.state.tenant_id = tenant_id_for_key(api_key)
-    return request.state.tenant_id
+    origins = [origin.strip() for origin in allow_origins.split(",") if origin.strip()]
+    return {
+        "allow_origins": origins,
+        "allow_credentials": bool(origins) and "*" not in origins,
+        "allow_methods": ["*"],
+        "allow_headers": ["*"],
+        "expose_headers": list(CORS_EXPOSED_HEADERS),
+    }
+
+
+class RequestIdMiddleware:
+    """X-Request-Id on every response: errors, 401s, 429s and crashes included.
+
+    Pure ASGI and outermost, so a response no other layer produced (an
+    unhandled exception) still carries the id, as an OpenAI-shaped 500.
+    The same id is the usage row's request_id.
+    """
+
+    def __init__(self, app: ASGIApp):
+        self.app = app
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        if scope["type"] != "http":
+            await self.app(scope, receive, send)
+            return
+        request_id = new_request_id()
+        scope.setdefault("state", {})["request_id"] = request_id
+        started = False
+
+        async def send_with_id(message: Message) -> None:
+            nonlocal started
+            if message["type"] == "http.response.start":
+                started = True
+                MutableHeaders(scope=message)[REQUEST_ID_HEADER] = request_id
+            await send(message)
+
+        try:
+            await self.app(scope, receive, send_with_id)
+        except Exception:
+            if started:
+                raise
+            logger.exception("Unhandled error serving request %s", request_id)
+            error = GatewayError(500, "The gateway failed to serve this request", error_type="server_error",
+                                 code="internal_error")
+            response = JSONResponse(status_code=500, content=error.body(),
+                                    headers={REQUEST_ID_HEADER: request_id, **_trace_headers(scope)})
+            await response(scope, receive, send)
+
+
+def _trace_headers(scope: Scope) -> dict[str, str]:
+    """The trace TraceContextMiddleware placed the request in, for a response it never saw (a crash)."""
+    trace: TraceContext | None = scope.get("state", {}).get("trace")
+    if trace is None:
+        return {}
+    return {TRACE_ID_HEADER: trace.trace_id, SPAN_ID_HEADER: trace.span_id}
+
+
+def body_limit_for(path: str) -> int:
+    """The largest request body `path` takes, in bytes."""
+    if path == "/v1/chat/completions":
+        return settings.max_body_bytes_chat
+    if path == "/v1/embeddings" or path.startswith("/v1/rag/"):
+        return settings.max_body_bytes_embeddings
+    return settings.max_body_bytes_default
+
+
+class _BodyTooLarge(Exception):
+    """Raised from receive() at the chunk that takes a body past its limit."""
+
+
+class BodySizeLimitMiddleware:
+    """413 for a request body larger than its endpoint takes, before it fills the gateway's memory.
+
+    A body is read whole, then parsed and validated into several copies, so
+    without a cap one caller can exhaust the gateway with a few big requests.
+    A declared Content-Length over the limit is refused before a byte of the
+    body is read; a body sent without one (chunked) is counted as it arrives
+    and refused at the chunk that passes the limit. Pure ASGI: every route
+    reads its body through the counted receive().
+    """
+
+    def __init__(self, app: ASGIApp, limit_for: Callable[[str], int] = body_limit_for):
+        self.app = app
+        self._limit_for = limit_for
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        if scope["type"] != "http":
+            await self.app(scope, receive, send)
+            return
+        limit = self._limit_for(scope["path"])
+        declared = Headers(scope=scope).get("content-length", "")
+        if declared.isdigit() and int(declared) > limit:
+            await _too_large(limit)(scope, receive, send)
+            return
+        received = 0
+        started = False
+
+        async def counted_receive() -> Message:
+            nonlocal received
+            message = await receive()
+            if message["type"] == "http.request":
+                received += len(message.get("body", b""))
+                if received > limit:
+                    raise _BodyTooLarge()
+            return message
+
+        async def watched_send(message: Message) -> None:
+            nonlocal started
+            started = started or message["type"] == "http.response.start"
+            await send(message)
+
+        try:
+            await self.app(scope, counted_receive, watched_send)
+        except Exception as e:
+            if started or not _is_body_too_large(e):
+                raise
+            await _too_large(limit)(scope, receive, send)
+
+
+def _is_body_too_large(exc: BaseException) -> bool:
+    # Each http middleware (BaseHTTPMiddleware) reads the body in a task
+    # group, so on its way out the exception arrives wrapped in a group.
+    if isinstance(exc, BaseExceptionGroup):
+        return any(_is_body_too_large(inner) for inner in exc.exceptions)
+    return isinstance(exc, _BodyTooLarge)
+
+
+def _too_large(limit: int) -> JSONResponse:
+    error = GatewayError(413, f"The request body is larger than this endpoint takes ({limit} bytes)",
+                         code="request_too_large")
+    return JSONResponse(status_code=413, content=error.body())
+
+
+class TraceContextMiddleware:
+    """Every request joins a W3C trace, and every response says which one (X-Trace-Id, X-Span-Id).
+
+    The caller's traceparent is honoured when valid; otherwise the request
+    starts a new trace (app/observability/trace_context.py). Pure ASGI, and
+    outside auth and rate limiting, so their 401s and 429s carry the trace id
+    too, with tracing on or off: the id is also the usage row's trace_id.
+    tracing_middleware adds the span when tracing is on.
+    """
+
+    def __init__(self, app: ASGIApp):
+        self.app = app
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        if scope["type"] != "http":
+            await self.app(scope, receive, send)
+            return
+        headers = Headers(scope=scope)
+        app_state = getattr(scope.get("app"), "state", None)
+        trace = TraceContext.from_headers(
+            headers.get("traceparent"), headers.get("tracestate"),
+            sampled=getattr(app_state, "tracing_ctx", None) is not None,
+        )
+        state = scope.setdefault("state", {})
+        state["trace"] = trace
+        state["trace_id"] = trace.trace_id
+
+        async def send_with_trace(message: Message) -> None:
+            if message["type"] == "http.response.start":
+                response_headers = MutableHeaders(scope=message)
+                response_headers[TRACE_ID_HEADER] = trace.trace_id
+                response_headers[SPAN_ID_HEADER] = trace.span_id  # the span tracing_middleware recorded, if any
+            await send(message)
+
+        await self.app(scope, receive, send_with_trace)
+
+
+def get_authenticator(app) -> Authenticator:
+    """The app's authenticator (built at startup), or one built from settings on first use."""
+    authenticator = getattr(app.state, "auth", None)
+    if authenticator is None:
+        from app.auth.setup import build_authenticator
+        authenticator = app.state.auth = build_authenticator()
+    return authenticator
+
+
+def _arrived_on_loopback(request: Request) -> bool:
+    """False only when the connection provably reached a non-loopback interface.
+
+    scope["server"] is the local address the socket accepted on: 0.0.0.0
+    binding shows the real interface (a LAN address for a LAN client). Test
+    transports put a hostname there, which proves nothing either way.
+    """
+    server = request.scope.get("server")
+    host = server[0] if server else None
+    if not host or not _is_ip(host):
+        return True
+    return is_loopback_host(host)
+
+
+def _is_ip(host: str) -> bool:
+    try:
+        ipaddress.ip_address(host.strip("[]").split("%")[0])
+    except ValueError:
+        return False
+    return True
+
+
+def client_address(request: Request) -> str | None:
+    """The caller's address, as the server saw it (behind a trusted proxy, uvicorn's --proxy-headers)."""
+    client = request.scope.get("client")
+    return client[0] if client else None
+
+
+def open_mode_refusal(request: Request) -> str | None:
+    """Why open mode may not trust this request, or None when it provably comes from this machine.
+
+    Open mode spends the provider keys for anyone it serves, so each way a
+    caller elsewhere could reach a loopback socket is closed: a LAN interface,
+    a proxy or tunnel on this host, a DNS-rebinding page (its Host is its own
+    name), and a web page the developer has open (its Origin is the page's).
+    """
+    if not _arrived_on_loopback(request):
+        return "it reached a network interface, not loopback"
+    client = client_address(request)
+    if client and _is_ip(client) and not is_loopback_host(client):
+        return f"it came from {client}, not from this machine"
+    proxied = next((name for name in _PROXY_HEADERS if name in request.headers), None)
+    if proxied:
+        return f"it came through a proxy or tunnel (it carries {proxied})"
+    host = _host_name(request.headers.get("host", ""))
+    if host not in _names(settings.open_mode_allowed_hosts):
+        return f"its Host header names {host!r}, which INFERROUTE_OPEN_MODE_ALLOWED_HOSTS does not list"
+    origin = request.headers.get("origin")
+    if origin is not None and origin.rstrip("/").lower() not in _names(settings.cors_allow_origins):
+        return f"it came from the web page {origin!r}, which INFERROUTE_CORS_ALLOW_ORIGINS does not list"
+    return None
+
+
+def _host_name(host_header: str) -> str:
+    """The name in a Host header, without its port: "[::1]:8070" -> "::1", "localhost:8070" -> "localhost"."""
+    host = host_header.strip().lower()
+    if host.startswith("["):
+        return host[1:host.index("]")] if "]" in host else host
+    return host.rsplit(":", 1)[0] if host.count(":") == 1 else host
+
+
+def _names(setting: str) -> set[str]:
+    return {name.strip().rstrip("/").lower() for name in setting.split(",") if name.strip()}
+
+
+def _refuse_untrusted_open_mode_caller(request: Request) -> None:
+    reason = open_mode_refusal(request)
+    if reason:
+        raise GatewayError(
+            403, f'auth_mode "open" serves only callers on this machine, and this request is not one: {reason}. '
+                 "Set INFERROUTE_AUTH_MODE=keys to serve other callers",
+            error_type="permission_error", code="open_mode_loopback_only")
+
+
+async def _authorize(request: Request) -> Principal | None:
+    """The caller of a keyed route, or None for the metrics scrape. Raises GatewayError (401/403/429/503)."""
+    authenticator = get_authenticator(request.app)
+    authorization = request.headers.get("authorization")
+    address = client_address(request)
+    if request.url.path == METRICS_PATH:
+        if not (authenticator.mode == "open" and open_mode_refusal(request) is None):
+            authenticator.authorize_scrape(authorization, address=address)
+        return None
+    if authenticator.mode == "open" and not authenticator.is_admin_token(bearer_token(authorization)):
+        _refuse_untrusted_open_mode_caller(request)
+    return await authenticator.authenticate(authorization, on_loopback=_arrived_on_loopback(request),
+                                            address=address)
 
 
 async def auth_middleware(request: Request, call_next):
-    resolve_tenant(request)
-    response = await call_next(request)
-    return response
+    """Set request.state.principal and request.state.tenant_id, or answer 401/403/429/503 here."""
+    if request.method == "OPTIONS" or request.url.path in PUBLIC_PATHS:
+        return await call_next(request)
+    try:
+        principal = await _authorize(request)
+    except GatewayError as e:
+        return JSONResponse(status_code=e.status, content=e.body(), headers=e.headers)
+    if principal is not None:
+        request.state.principal = principal
+        request.state.tenant_id = principal.tenant_id
+    return await call_next(request)
+
+
+def _buckets(principal: Principal) -> list[tuple[str, BucketSize | None]]:
+    """The tenant's bucket (sized by its plan, else the default) and the key's own, if it has one."""
+    rpm = principal.tenant_limits.requests_per_minute
+    buckets = [(principal.tenant_id, BucketSize.per_minute(rpm) if rpm else None)]
+    if principal.key_id and principal.key_limits.requests_per_minute:
+        buckets.append((f"{principal.tenant_id}:key:{principal.key_id}",
+                        BucketSize.per_minute(principal.key_limits.requests_per_minute)))
+    return buckets
+
+
+def _rate_limited(principal: Principal, result) -> JSONResponse:
+    rate_limit_rejected_total.labels(tenant_id=principal.tenant_id).inc()
+    error = GatewayError(429, "Rate limit exceeded", error_type="rate_limit_error", code="rate_limit_exceeded",
+                         extra={"retry_after": result.retry_after})
+    body = error.body()
+    body["retry_after"] = result.retry_after  # the old top-level field, for existing clients
+    return JSONResponse(
+        status_code=429, content=body,
+        headers={"X-RateLimit-Remaining": str(result.remaining), "Retry-After": str(result.retry_after)},
+    )
 
 
 async def rate_limit_middleware(request: Request, call_next):
-    if request.method == "GET" and request.url.path == "/v1/health":
-        return await call_next(request)
-
+    principal = getattr(request.state, "principal", None)
     rate_limiter = getattr(request.app.state, "rate_limiter", None)
-    if rate_limiter is None:
+    # No principal: a public path. The admin is the operator, not a tenant.
+    if rate_limiter is None or principal is None or principal.is_admin:
         return await call_next(request)
 
-    # Resolve here too, so the bucket key never depends on middleware order.
-    tenant_id = resolve_tenant(request)
-    result = await rate_limiter.check(tenant_id)
-
-    if not result.allowed:
-        rate_limit_rejected_total.labels(tenant_id=tenant_id).inc()
-        return JSONResponse(
-            status_code=429,
-            content={"detail": "Rate limit exceeded", "retry_after": result.retry_after},
-            headers={
-                "X-RateLimit-Remaining": str(result.remaining),
-                "Retry-After": str(result.retry_after),
-            },
-        )
+    remaining, known = None, True
+    for bucket, size in _buckets(principal):
+        # The default-sized call keeps its old shape: check(tenant_id).
+        result = await (rate_limiter.check(bucket, size=size) if size else rate_limiter.check(bucket))
+        if not result.allowed:
+            return _rate_limited(principal, result)
+        known = known and not getattr(result, "failed_open", False)
+        remaining = result.remaining if remaining is None else min(remaining, result.remaining)
 
     response = await call_next(request)
-    response.headers["X-RateLimit-Remaining"] = str(result.remaining)
+    if known:  # a limiter that could not reach Redis does not know what is left
+        response.headers["X-RateLimit-Remaining"] = str(remaining)
     return response
 
 
 async def tracing_middleware(request: Request, call_next):
-    """Extract W3C traceparent from incoming headers and create root span."""
+    """Record the request as a span in the trace TraceContextMiddleware placed it in.
+
+    A streamed reply is still running when call_next returns, and its cost is
+    known only at its end, so a stream ends its span itself (after it has
+    recorded its usage) through request.state.end_trace_span.
+    """
     tracing_ctx = getattr(request.app.state, "tracing_ctx", None)
-    if tracing_ctx is None:
+    trace: TraceContext | None = getattr(request.state, "trace", None)
+    if tracing_ctx is None or trace is None:
         return await call_next(request)
 
-    # Extract W3C traceparent from AgentMesh/upstream
-    headers = dict(request.headers)
-    traceparent = TracingContext.extract_traceparent(headers)
-
-    trace_id = traceparent["trace_id"] if traceparent else None
-    parent_id = traceparent["parent_id"] if traceparent else ""
-
-    # Start root span for this request
     span = tracing_ctx.start_span(
         name=f"{request.method} {request.url.path}",
-        trace_id=trace_id,
-        parent_id=parent_id,
+        trace_id=trace.trace_id,
+        parent_id=trace.parent_id,
         attributes={
             "http.method": request.method,
             "http.url": str(request.url),
             "tenant_id": getattr(request.state, "tenant_id", "anonymous"),
         },
     )
-
-    # Store on request state for routes to use
+    # Upstream calls are children of this span, and X-Span-Id names it.
+    trace.span_id = span.span_id
     request.state.trace_span = span
-    request.state.trace_id = span.trace_id
 
+    ended = False
+
+    def end_span() -> None:
+        nonlocal ended
+        if not ended:
+            ended = True
+            tracing_ctx.end_span(span)
+
+    request.state.end_trace_span = end_span
     try:
         response = await call_next(request)
-
-        # Record response status
         tracing_ctx.set_llm_attributes(span, attributes={**span.attributes, "http.status_code": response.status_code})
-
-        # Add trace IDs to response headers for client correlation
-        response.headers["X-Trace-Id"] = span.trace_id
-        response.headers["X-Span-Id"] = span.span_id
-
         return response
     finally:
-        tracing_ctx.end_span(span)
+        if not getattr(request.state, "stream_ends_trace_span", False):
+            end_span()
 
 
 async def metrics_middleware(request: Request, call_next):

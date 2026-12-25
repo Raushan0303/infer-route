@@ -1,4 +1,11 @@
 import logging
+from collections.abc import AsyncGenerator, Awaitable, Callable
+from dataclasses import dataclass
+
+import anyio
+
+from app.adapters.errors import FailureKind, ProviderError
+from app.adapters.stream_events import StreamEvent, StreamStart
 from app.gateway.models import InferRouteRequest, InferRouteResponse
 from app.routing.provider_registry import ProviderRegistry
 from app.routing.config_registry import ConfigRegistry, RoutingConfig
@@ -6,10 +13,73 @@ from app.routing.dynamic_router import DynamicRouter
 from app.observability.metrics import provider_in_flight
 from app.resilience.circuit_breaker import CircuitBreaker
 from app.resilience.retry_budget import RetryBudget
-from app.resilience.failover import FailoverChain
+from app.resilience.failover import FailoverChain, NoProviderAvailable
+from app.routing.model_pinning import (
+    ModelNotServed,
+    ModelTarget,
+    UnsupportedInput,
+    image_capable,
+    parse_model,
+    serving_providers,
+)
+from app.routing.strategies import IntelligenceAware, ProviderHealth
 from app.core.config import settings
 
 logger = logging.getLogger("inferroute")
+
+
+@dataclass
+class RoutePlan:
+    providers: list[ProviderHealth]
+    request: InferRouteRequest
+    # A pinned model: every provider in the plan serves exactly that model.
+    # Otherwise the gateway chose each provider's model (see FailoverChain).
+    pinned: bool = False
+
+
+def _charges_breaker(error: BaseException | None) -> bool:
+    """A stream that failed mid-way counts against its provider as a failed call would.
+
+    A client going away (cancellation, GeneratorExit) is nobody's failure.
+    """
+    if not isinstance(error, Exception):
+        return False
+    return not isinstance(error, ProviderError) or error.kind == FailureKind.PROVIDER
+
+
+class OpenedStream:
+    """A provider stream that has started: its StreamStart is in hand, the rest still to read.
+
+    Whoever reads it calls aclose() once at the end, finished or not: that
+    closes the provider's stream if it is still open and does the bookkeeping
+    open_stream() began (the in-flight count, and the breaker on a failure).
+    """
+
+    def __init__(self, provider_id: str, start: StreamStart, events: AsyncGenerator[StreamEvent, None],
+                 on_close: Callable[[BaseException | None], Awaitable[None]]):
+        self.provider_id = provider_id
+        self.start = start
+        self._events = events
+        self._on_close = on_close
+        self._closed = False
+
+    def __aiter__(self) -> "OpenedStream":
+        return self
+
+    async def __anext__(self) -> StreamEvent:
+        return await self._events.__anext__()
+
+    async def aclose(self, error: BaseException | None = None) -> None:
+        """Idempotent, and shielded: it runs to the end even while the request is being cancelled."""
+        if self._closed:
+            return
+        self._closed = True
+        with anyio.CancelScope(shield=True):
+            try:
+                await self._events.aclose()
+            except Exception as e:  # the stream is being abandoned; how its close went changes nothing
+                logger.debug("Closing the %s stream failed: %s", self.provider_id, e)
+            await self._on_close(error)
 
 
 class RoutingService:
@@ -27,84 +97,177 @@ class RoutingService:
 
     async def route(self, request: InferRouteRequest, extra_headers: dict = None,
                     preferred_provider: str = None) -> InferRouteResponse:
-        # Extract tenant_id and config_id from headers
-        tenant_id = (extra_headers or {}).get("x-tenant-id", "default")
-        config_id = (extra_headers or {}).get("x-config-id")
+        plan = await self.plan(request, extra_headers, preferred_provider)
+        return await self._execute_with_failover(plan, extra_headers)
 
+    async def plan(self, request: InferRouteRequest, extra_headers: dict = None,
+                   preferred_provider: str = None) -> RoutePlan:
+        """The providers to try, in order, and the request as they should see it.
+
+        Raises ModelNotServed (no provider serves a pinned model),
+        UnsupportedInput (none of them can take the input) or
+        NoProviderAvailable (they exist but none is healthy).
+        """
+        target = parse_model(request.model, self._registry.get_all())
+        if target.is_pinned:
+            return await self._pinned_plan(target, request, extra_headers)
+        return await self._auto_plan(request, extra_headers, preferred_provider)
+
+    async def _pinned_plan(self, target: ModelTarget, request: InferRouteRequest,
+                           extra_headers: dict | None) -> RoutePlan:
+        # Only providers serving this exact model are candidates, so failover
+        # can never swap in a different model. Tiers and A/B do not apply.
+        candidates = serving_providers(target, self._registry.get_all())
+        if not candidates:
+            named = f"{target.provider_id}/{target.model}" if target.provider_id else target.model
+            raise ModelNotServed(named)
+        candidates = self._able_to_read(candidates, request)
+        healthy_ids = {p.provider_id for p in self._registry.get_healthy()}
+        healthy = [p for p in candidates if p.provider_id in healthy_ids]
+        if not healthy:
+            raise NoProviderAvailable(f"No healthy provider serves {target.model!r}")
+        ordered = await self._config_order(healthy, extra_headers)
+        if ordered is healthy:  # no tenant config: spread load over the best-matching providers
+            ordered = await self._balance(healthy, target, request)
+        if request.model != target.model:
+            request = request.model_copy(update={"model": target.model})
+        return RoutePlan(providers=ordered, request=request, pinned=True)
+
+    async def _auto_plan(self, request: InferRouteRequest, extra_headers: dict | None,
+                         preferred_provider: str | None) -> RoutePlan:
         # Mode 1: Config-based routing (Portkey-style, dynamic scoring)
-        if config_id and self._config_registry:
-            config = await self._config_registry.get(tenant_id, config_id)
-            if config:
-                ordered = self._dynamic_router.select(config, circuit_breakers=self._circuit_breakers)
-                if ordered:
-                    logger.debug("Config-based routing: tenant=%s config=%s → %s (scored %d providers)",
-                                 tenant_id, config_id, ordered[0].provider_id, len(ordered))
-                    return await self._execute_with_failover(ordered, request, extra_headers)
-                logger.warning("Config %s matched no providers, falling back to strategy", config_id)
+        config_ordered = await self._config_providers(extra_headers)
+        if config_ordered:
+            return RoutePlan(providers=self._able_to_read(config_ordered, request), request=request)
 
-        # Mode 2: Strategy-based routing (existing behavior — heuristic/auto)
+        # Mode 2: Strategy-based routing (heuristic/auto)
         healthy = self._registry.get_healthy()
         if not healthy:
-            raise RuntimeError("No healthy providers available")
+            raise NoProviderAvailable("No healthy providers available")
+        capable = self._able_to_read(healthy, request)
 
         # A/B experiments pin the request to the variant's provider when it
         # is healthy; otherwise the strategy decides. Failover still applies.
-        selected = next((p for p in healthy if p.provider_id == preferred_provider), None)
+        selected = next((p for p in capable if p.provider_id == preferred_provider), None)
         if selected is None:
             selected = await self._registry.select(request=request)
-        if selected is None:
-            selected = healthy[0]
+        if selected is None or selected not in capable:
+            selected = capable[0]
 
-        ordered = [selected] + [p for p in healthy if p.provider_id != selected.provider_id]
-        return await self._execute_with_failover(ordered, request, extra_headers)
+        ordered = [selected] + [p for p in capable if p.provider_id != selected.provider_id]
+        return RoutePlan(providers=ordered, request=request)
 
-    async def _execute_with_failover(self, ordered, request, extra_headers):
+    async def _config_providers(self, extra_headers: dict | None) -> list[ProviderHealth]:
+        tenant_id = (extra_headers or {}).get("x-tenant-id", "default")
+        config_id = (extra_headers or {}).get("x-config-id")
+        if not (config_id and self._config_registry):
+            return []
+        config = await self._config_registry.get(tenant_id, config_id)
+        if not config:
+            return []
+        ordered = self._dynamic_router.select(config, circuit_breakers=self._circuit_breakers)
+        if ordered:
+            logger.debug("Config-based routing: tenant=%s config=%s → %s (scored %d providers)",
+                         tenant_id, config_id, ordered[0].provider_id, len(ordered))
+        else:
+            logger.warning("Config %s matched no providers, falling back to strategy", config_id)
+        return ordered
+
+    async def _config_order(self, providers: list[ProviderHealth], extra_headers: dict | None) -> list[ProviderHealth]:
+        """A tenant's routing config may reorder the serving providers, never add others."""
+        config_ordered = await self._config_providers(extra_headers)
+        if not config_ordered:
+            return providers
+        ids = [p.provider_id for p in providers]
+        preferred = [p for p in config_ordered if p.provider_id in ids]
+        return preferred + [p for p in providers if p not in preferred]
+
+    async def _balance(self, providers: list[ProviderHealth], target: ModelTarget,
+                       request: InferRouteRequest) -> list[ProviderHealth]:
+        """Load-balance among the providers whose default is the pinned model (else all).
+
+        The tier-picking strategy (IntelligenceAware) does not apply: its job
+        is choosing a model, and a pinned request has already chosen one.
+        """
+        best = [p for p in providers if p.default_model == target.model] or providers
+        strategy = self._registry.strategy_instance
+        if len(best) < 2 or isinstance(strategy, IntelligenceAware):
+            return providers
+        selected = await strategy.select(best, request=request)
+        if selected not in best:
+            return providers
+        return [selected] + [p for p in providers if p is not selected]
+
+    @staticmethod
+    def _able_to_read(providers: list[ProviderHealth], request: InferRouteRequest) -> list[ProviderHealth]:
+        if not (isinstance(request, InferRouteRequest) and request.has_images):
+            return providers
+        capable = image_capable(providers)
+        if not capable:
+            raise UnsupportedInput("image input is not supported by the providers serving this model",
+                                   param="messages")
+        return capable
+
+    def _enter(self, provider_id: str) -> None:
+        self._registry.increment_in_flight(provider_id)
+        provider_in_flight.labels(provider=provider_id).inc()
+
+    def _leave(self, provider_id: str) -> None:
+        self._registry.decrement_in_flight(provider_id)
+        provider_in_flight.labels(provider=provider_id).dec()
+
+    async def _execute_with_failover(self, plan: RoutePlan, extra_headers):
         """Execute request with failover chain across ordered providers."""
         async def action(provider):
-            self._registry.increment_in_flight(provider.provider_id)
-            provider_in_flight.labels(provider=provider.provider_id).inc()
+            self._enter(provider.provider_id)
             try:
-                response = await provider.adapter.complete(request, extra_headers=extra_headers)
+                response = await provider.adapter.complete(plan.request, extra_headers=extra_headers)
                 self._registry.update_latency(provider.provider_id, response.latency_ms)
                 return response
             finally:
-                self._registry.decrement_in_flight(provider.provider_id)
-                provider_in_flight.labels(provider=provider.provider_id).dec()
+                self._leave(provider.provider_id)
 
-        return await self._failover_chain.execute(ordered, action)
+        return await self._failover_chain.execute(plan.providers, action, caller_errors_fail_over=not plan.pinned)
 
-    async def stream_route(self, request: InferRouteRequest, extra_headers: dict = None):
-        """Route a streaming request. Yields SSE chunks from the selected provider."""
-        tenant_id = (extra_headers or {}).get("x-tenant-id", "default")
-        config_id = (extra_headers or {}).get("x-config-id")
+    async def open_stream(self, request: InferRouteRequest, extra_headers: dict = None) -> OpenedStream:
+        """Start the reply on the first provider in the plan that can start it.
 
-        selected = None
+        Failover works as for route() until a provider's stream has started
+        (its StreamStart arrived). After that the client is reading the reply,
+        and what it has read cannot be taken back, so a later failure ends the
+        stream instead. Raises what route() raises.
+        """
+        plan = await self.plan(request, extra_headers)
 
-        # Mode 1: Config-based routing
-        if config_id and self._config_registry:
-            config = await self._config_registry.get(tenant_id, config_id)
-            if config:
-                ordered = self._dynamic_router.select(config, circuit_breakers=self._circuit_breakers)
-                if ordered:
-                    selected = ordered[0]
+        async def start(provider: ProviderHealth) -> OpenedStream:
+            return await self._start_stream(provider, plan.request, extra_headers)
 
-        # Mode 2: Strategy-based routing (fallback)
-        if selected is None:
-            healthy = self._registry.get_healthy()
-            if not healthy:
-                raise RuntimeError("No healthy providers available")
-            selected = await self._registry.select(request=request)
-            if selected is None:
-                selected = healthy[0]
+        return await self._failover_chain.execute(plan.providers, start, caller_errors_fail_over=not plan.pinned)
 
-        self._registry.increment_in_flight(selected.provider_id)
-        provider_in_flight.labels(provider=selected.provider_id).inc()
+    async def _start_stream(self, provider: ProviderHealth, request: InferRouteRequest,
+                            extra_headers: dict | None) -> OpenedStream:
+        provider_id = provider.provider_id
+        self._enter(provider_id)
+        events = provider.adapter.stream(request, extra_headers=extra_headers)
         try:
-            async for chunk in selected.adapter.stream_complete(request, extra_headers=extra_headers):
-                yield chunk, selected.provider_id
-        finally:
-            self._registry.decrement_in_flight(selected.provider_id)
-            provider_in_flight.labels(provider=selected.provider_id).dec()
+            first = await anext(events, None)
+            if not isinstance(first, StreamStart):
+                raise ProviderError.unavailable(provider_id, "the stream ended before the reply started")
+        except BaseException:
+            with anyio.CancelScope(shield=True):
+                await events.aclose()
+            self._leave(provider_id)
+            raise
+        breaker = self._circuit_breakers.get(provider_id)
+
+        async def on_close(error: BaseException | None) -> None:
+            # No update_latency here: a stream's duration is the reply's
+            # length, not the provider's speed, and would skew latency routing.
+            self._leave(provider_id)
+            if breaker is not None and _charges_breaker(error):
+                await breaker.record_failure()
+
+        return OpenedStream(provider_id, first, events, on_close)
 
     def get_provider_status(self) -> list[dict]:
         statuses = self._registry.get_provider_status()

@@ -30,14 +30,45 @@ class LLMTraceSpan:
     completion: str = ""
     model: str = ""
     provider: str = ""
-    input_tokens: int = 0
+    input_tokens: int = 0  # inclusive of cache reads and writes, like prompt_tokens
     output_tokens: int = 0
-    cost: float = 0.0
+    cache_read_tokens: int = 0
+    cache_write_tokens: int = 0
+    cost: float | None = None  # USD; None while unknown (or when the price is unknown)
+    cost_status: str = ""  # priced | unknown | not_billed, as in x_routing.cost_status
     routing_decision: str = ""
     complexity: str = ""
     cache_hit: bool = False
     tenant_id: str = ""
     latency_ms: float = 0.0
+    # The id the LLM backend filed this span under. TracingContext replaces
+    # span_id with the OpenTelemetry span's id (the one traceparent carries),
+    # so a backend looks its own record up by this key (backend_key()).
+    backend_id: str = ""
+
+
+def backend_key(span: LLMTraceSpan) -> str:
+    return span.backend_id or span.span_id
+
+
+def _usage_details(span: LLMTraceSpan) -> dict[str, int] | None:
+    """The span's tokens as Langfuse usage types.
+
+    Langfuse prices each usage type on its own and adds them up, so they must
+    not overlap: "input" is the uncached part here, as in Langfuse's own SDK
+    integrations, which subtract cache reads and writes from it. The span's
+    input_tokens stays inclusive, like prompt_tokens.
+    """
+    if not (span.input_tokens or span.output_tokens):
+        return None
+    uncached = max(0, span.input_tokens - span.cache_read_tokens - span.cache_write_tokens)
+    details = {"input": uncached, "output": span.output_tokens}
+    if span.cache_read_tokens:
+        details["input_cache_read"] = span.cache_read_tokens
+    if span.cache_write_tokens:
+        details["input_cache_creation"] = span.cache_write_tokens
+    details["total"] = span.input_tokens + span.output_tokens
+    return details
 
 
 class TracingBackend(ABC):
@@ -124,7 +155,7 @@ class LangfuseBackend(TracingBackend):
         span.end_time = time.time()
         span.latency_ms = (span.end_time - span.start_time) * 1000
 
-        lf_obs = self._observations.get(span.span_id)
+        lf_obs = self._observations.get(backend_key(span))
         if lf_obs:
             lf_obs.update(
                 input=span.prompt[:2000] if span.prompt else None,
@@ -134,7 +165,10 @@ class LangfuseBackend(TracingBackend):
                     "provider": span.provider,
                     "input_tokens": span.input_tokens,
                     "output_tokens": span.output_tokens,
+                    "cache_read_tokens": span.cache_read_tokens,
+                    "cache_write_tokens": span.cache_write_tokens,
                     "cost": span.cost,
+                    "cost_status": span.cost_status,
                     "routing_decision": span.routing_decision,
                     "complexity": span.complexity,
                     "cache_hit": span.cache_hit,
@@ -142,16 +176,15 @@ class LangfuseBackend(TracingBackend):
                     "latency_ms": span.latency_ms,
                     **span.attributes,
                 },
-                usage_details={
-                    "input": span.input_tokens,
-                    "output": span.output_tokens,
-                } if span.input_tokens or span.output_tokens else None,
+                usage_details=_usage_details(span),
+                # The gateway's own price, so Langfuse does not infer another one.
+                cost_details={"total": span.cost} if span.cost is not None else None,
             )
             lf_obs.end()
-            del self._observations[span.span_id]
+            del self._observations[backend_key(span)]
 
     def add_event(self, span: LLMTraceSpan, name: str, attributes: dict = None):
-        lf_obs = self._observations.get(span.span_id)
+        lf_obs = self._observations.get(backend_key(span))
         if lf_obs:
             lf_obs.create_event(name=name, metadata=attributes or {})
 
@@ -201,7 +234,7 @@ class LangSmithBackend(TracingBackend):
             "LangSmith span ended: trace=%s name=%s duration=%.1fms provider=%s",
             span.trace_id, span.name, span.latency_ms, span.provider,
         )
-        self._spans.pop(span.span_id, None)
+        self._spans.pop(backend_key(span), None)
 
     def add_event(self, span: LLMTraceSpan, name: str, attributes: dict = None):
         span.events.append({

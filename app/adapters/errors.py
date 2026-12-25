@@ -1,0 +1,184 @@
+"""One error type for every upstream failure, classified for failover.
+
+Adapters raise ProviderError and nothing else, so the failover chain decides
+from `kind` alone:
+
+- CALLER: the request itself is wrong (400, 404, 413, 422). Every provider
+  would say the same, so the status goes back to the caller unchanged: no
+  failover, and the provider's breaker is not charged with a failure.
+- RATE_LIMITED: the provider is up but throttling us (429). Try the next
+  provider; if every one is throttled the caller gets a 429 with Retry-After.
+- PROVIDER: this provider failed (401/403, 5xx, timeouts, unreadable replies).
+  Charge its breaker and try the next one. A reply that arrived but must not
+  be used (it broke the requested schema) also tries the next provider, but
+  leaves the breaker alone: the provider is up (`provider_answered`).
+- UNSUPPORTED: this provider cannot take the request as written (a field it
+  has no equivalent for), found before any call. Another provider may honour
+  it, so try the next one; if none can, the caller gets that 400.
+"""
+import email.utils
+import math
+import time
+from enum import StrEnum
+
+# Upstream statuses that describe the request, not the provider.
+CALLER_STATUSES = frozenset({400, 404, 413, 422})
+
+# Anthropic's error types, for errors that arrive inside a 200 stream.
+_ANTHROPIC_TYPE_STATUS = {
+    "invalid_request_error": 400,
+    "authentication_error": 401,
+    "billing_error": 402,
+    "permission_error": 403,
+    "not_found_error": 404,
+    "conflict_error": 409,
+    "request_too_large": 413,
+    "rate_limit_error": 429,
+    "api_error": 500,
+    "timeout_error": 504,
+    "overloaded_error": 529,
+}
+
+# A 429 that no amount of waiting fixes: our account's spend cap (Anthropic)
+# or its credit or spend limit running out. OpenAI sends type
+# "insufficient_quota" and a code naming what ran out
+# (https://platform.openai.com/docs/guides/error-codes); either one is enough.
+_SPEND_CAP_CODES = frozenset({
+    "enforced_spend_limit_reached",
+    "insufficient_quota",
+    "credit_balance_exhausted",
+    "organization_spend_limit_exceeded",
+    "project_spend_limit_exceeded",
+    "api_key_spend_limit_exceeded",
+    "organization_usage_limit_exceeded",
+})
+
+
+class FailureKind(StrEnum):
+    CALLER = "caller"
+    RATE_LIMITED = "rate_limited"
+    PROVIDER = "provider"
+    UNSUPPORTED = "unsupported"
+
+
+def classify_status(status: int, error_code: str | None = None, error_type: str | None = None) -> FailureKind:
+    if status in CALLER_STATUSES:
+        return FailureKind.CALLER
+    if status == 429:
+        # A spend cap is our account's problem: fail over and let the breaker
+        # stop us hammering it, rather than telling the caller to wait.
+        spend_cap = error_code in _SPEND_CAP_CODES or error_type in _SPEND_CAP_CODES
+        return FailureKind.PROVIDER if spend_cap else FailureKind.RATE_LIMITED
+    return FailureKind.PROVIDER
+
+
+def status_for_error_type(error_type: str | None, default: int = 502) -> int:
+    """The HTTP status an Anthropic error type stands for (mid-stream errors arrive in a 200)."""
+    return _ANTHROPIC_TYPE_STATUS.get(error_type or "", default)
+
+
+def parse_retry_after(value: str | None, now: float | None = None) -> float | None:
+    """Retry-After as seconds to wait: either delta-seconds or an HTTP date."""
+    if not value:
+        return None
+    value = value.strip()
+    try:
+        seconds = float(value)
+    except ValueError:
+        try:
+            when = email.utils.parsedate_to_datetime(value)
+        except (TypeError, ValueError):
+            return None
+        if when is None:
+            return None
+        seconds = when.timestamp() - (time.time() if now is None else now)
+    if math.isnan(seconds) or math.isinf(seconds):
+        return None
+    return max(0.0, seconds)
+
+
+def redact(text: str, *secrets: str) -> str:
+    """Remove credentials from text that is about to leave the process."""
+    for secret in secrets:
+        if secret:
+            text = text.replace(secret, "[redacted]")
+    return text
+
+
+class ProviderError(Exception):
+    """An upstream call failed. `message` is already safe to show the caller."""
+
+    def __init__(
+        self,
+        provider_id: str,
+        kind: FailureKind,
+        status: int,
+        message: str,
+        *,
+        error_type: str | None = None,
+        code: str | None = None,
+        param: str | None = None,
+        retry_after_s: float | None = None,
+        provider_answered: bool = False,
+    ):
+        super().__init__(f"{provider_id}: {status} {message}")
+        self.provider_id = provider_id
+        self.kind = kind
+        self.status = status
+        self.message = message
+        self.error_type = error_type
+        self.code = code
+        self.param = param
+        self.retry_after_s = retry_after_s
+        # The provider is up and answered; only its answer is unusable.
+        self.provider_answered = provider_answered
+
+    @classmethod
+    def from_status(
+        cls,
+        provider_id: str,
+        status: int,
+        message: str,
+        *,
+        error_type: str | None = None,
+        code: str | None = None,
+        param: str | None = None,
+        retry_after_s: float | None = None,
+    ) -> "ProviderError":
+        return cls(provider_id, classify_status(status, code, error_type), status, message,
+                   error_type=error_type, code=code, param=param, retry_after_s=retry_after_s)
+
+    @classmethod
+    def unsupported(cls, provider_id: str, message: str, *, param: str | None = None,
+                    code: str = "unsupported_value") -> "ProviderError":
+        """The request cannot be translated for this provider: a 400 unless another provider can take it."""
+        return cls(provider_id, FailureKind.UNSUPPORTED, 400, message,
+                   error_type="invalid_request_error", code=code, param=param)
+
+    @classmethod
+    def unusable_reply(cls, provider_id: str, message: str, *, code: str) -> "ProviderError":
+        """The provider answered, but the answer must not be used (it broke the requested schema).
+
+        A 502: another provider, or the same one asked again, can answer
+        properly, so it fails over and a client retries it. The breaker is not
+        charged, because the provider is up and one tenant's hard schema must
+        not take it away from everyone else.
+        """
+        return cls(provider_id, FailureKind.PROVIDER, 502, message, error_type="upstream_error", code=code,
+                   provider_answered=True)
+
+    @classmethod
+    def unavailable(cls, provider_id: str, message: str, status: int = 502) -> "ProviderError":
+        """No usable answer: a timeout, a dropped connection or a reply we cannot read."""
+        return cls(provider_id, FailureKind.PROVIDER, status, message, error_type="upstream_error")
+
+
+class ProviderUnreachable(ProviderError):
+    """The request never reached the provider (connection refused, connect timeout).
+
+    Safe to retry anywhere, even for a call with side effects: nothing was sent.
+    The vLLM replica pool retries these on another replica.
+    """
+
+    def __init__(self, provider_id: str, message: str = "could not connect to the provider"):
+        super().__init__(provider_id, FailureKind.PROVIDER, 502, message, error_type="upstream_error")

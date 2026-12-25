@@ -1,3 +1,5 @@
+from typing import Literal
+
 from pydantic_settings import BaseSettings
 from pydantic import BaseModel
 
@@ -16,12 +18,78 @@ class ProviderConfig(BaseModel):
 
 
 class Settings(BaseSettings):
-    gateway_host: str = "0.0.0.0"
+    # The address server.py binds. Loopback by default: serving the network
+    # is a deliberate choice, and auth_mode "open" refuses it.
+    gateway_host: str = "127.0.0.1"
     gateway_port: int = 8070
 
-    # HMAC secret for deriving opaque tenant IDs from API keys
-    # (app/gateway/tenancy.py). Set a real value per deployment.
+    # HMAC secret for deriving opaque tenant IDs from tenant names and keys
+    # (app/gateway/tenancy.py). Set a long random value per deployment BEFORE
+    # issuing keys, and never change it: budgets, quotas and usage rows are
+    # keyed by the IDs it derives, so a new secret starts every tenant afresh
+    # (a capped tenant's month-to-date spend no longer counts). auth_mode
+    # "keys" refuses to start with this default.
     tenant_id_secret: str = "dev-only-change-me"
+
+    # --- Who may call (app/auth) ---
+    # "keys": every call needs an ir_ key from the key registry.
+    # "open": every caller is trusted, as before keys existed. For local
+    # development only: refused unless the gateway listens on loopback.
+    auth_mode: Literal["keys", "open"] = "keys"
+    # Guards the admin surfaces: key management, A/B promote, MCP and
+    # routing-config writes. Empty = those surfaces refuse every request.
+    # At least 32 characters: a shorter one is refused at startup.
+    admin_token: str = ""
+    # The bearer a Prometheus scrape of GET /metrics sends in keys mode (the
+    # admin token works too): the metrics carry every tenant's spend. Empty =
+    # only the admin token. Open mode serves /metrics to its local callers.
+    metrics_token: str = ""
+    # Failed authentications one client address may make per window; past
+    # that, until the window ends, it may offer only ir_ keys (429 otherwise),
+    # so the admin and metrics tokens cannot be guessed at the gateway's speed.
+    auth_failure_limit: int = 20
+    auth_failure_window_s: float = 60.0
+    # Open mode trusts every caller, so it serves only requests that provably
+    # come from this machine: a Host header naming it (a DNS-rebinding page
+    # sends its own name), no Origin outside cors_allow_origins (a web page
+    # the developer visits), no proxy headers (a tunnel or reverse proxy in
+    # front), and a loopback client address. Comma-separated host names.
+    open_mode_allowed_hosts: str = "localhost,127.0.0.1,::1"
+    key_store: Literal["json", "postgres"] = "json"  # postgres in production
+    key_store_path: str = ".inferroute/keys.json"
+    # Usage rows Postgres could not take wait here, and are written when it is
+    # back (app/gateway/usage_outbox.py). Every worker of one gateway shares it.
+    usage_outbox_path: str = ".inferroute/usage_outbox.jsonl"
+    # How long one instance reuses a key lookup. A key revoked through another
+    # instance keeps working here for up to this long.
+    key_cache_ttl_s: float = 30.0
+    # Browser origins allowed to call the gateway, comma-separated. "*" is
+    # honoured only without credentials (a browser rejects the pair anyway).
+    cors_allow_origins: str = ""
+    # The largest request body each endpoint takes (BodySizeLimitMiddleware):
+    # a body is held in memory, parsed and validated, so an unbounded one lets
+    # a single caller exhaust the gateway. Chat carries images as data URLs
+    # (Anthropic's own request limit is 32 MB).
+    max_body_bytes_chat: int = 32 * 1024 * 1024
+    max_body_bytes_embeddings: int = 8 * 1024 * 1024  # /v1/embeddings and /v1/rag/*
+    max_body_bytes_default: int = 1024 * 1024
+
+    # --- USD budgets (app/budget) ---
+    budget_enabled: bool = True
+    # Caps for tenants whose own policy sets none. None = uncapped.
+    budget_default_monthly_usd: float | None = None
+    budget_default_daily_usd: float | None = None
+    # A reservation whose request never settles (a crashed instance) is
+    # forgotten after this long. Longer than any request can run.
+    budget_reservation_ttl_s: int = 900
+    budget_store_timeout_s: float = 2.0
+    # The input estimate counts this many UTF-8 bytes per token. English and
+    # code run about 4 on current tokenizers, so 2 leaves room for denser text.
+    budget_bytes_per_token: float = 2.0
+    budget_tokens_per_image: int = 5000
+    # Output assumed when a request sets no max_tokens and its provider has no
+    # default of its own (the Anthropic adapter has one).
+    budget_assumed_output_tokens: int = 16384
 
     # Several vLLM replicas behind the "vllm" provider (app/routing/replicas.py).
     # Empty = the single vllm_base_url, exactly as before.
@@ -44,6 +112,21 @@ class Settings(BaseSettings):
     groq_api_key: str = ""
     groq_base_url: str = "https://api.groq.com/openai/v1"
 
+    # Anthropic request defaults (app/adapters/anthropic.py).
+    anthropic_prompt_caching: bool = True       # request-level cache_control on every call
+    anthropic_refusal_fallbacks: bool = True    # fallbacks: "default" on models that offer it
+    anthropic_default_max_tokens: int = 16000   # when the caller sets no output limit
+
+    # Model catalogs: the model each provider serves for "auto"/"default", and
+    # comma-separated globs of the other names it serves exactly. A request
+    # naming a model no catalog lists gets 404 model_not_found.
+    openai_default_model: str = "gpt-4o-mini"
+    openai_models: str = "gpt-*,chatgpt-*,o1*,o3*,o4*"
+    groq_default_model: str = "llama-3.3-70b-versatile"
+    groq_models: str = "llama-*,meta-llama/*,openai/gpt-oss-*,qwen/*,moonshotai/*,gemma2-*"
+    vllm_default_model: str = "email-classifier:latest"
+    vllm_models: str = ""
+
     ewma_alpha: float = 0.3
 
     cache_enabled: bool = True
@@ -52,6 +135,15 @@ class Settings(BaseSettings):
     cache_similarity_threshold: float = 0.95
     cache_embedding_model: str = "text-embedding-3-small"
     cache_embedding_dim: int = 1536
+    # The semantic cache embeds each eligible prompt before the call. Empty
+    # base URL = OpenAI's API, used only when the OpenAI key is set; with
+    # neither there is no semantic cache (the exact cache stays on). Another
+    # endpoint (a local embedding server) gets its own key, never OpenAI's.
+    cache_embedding_base_url: str = ""
+    cache_embedding_api_key: str = ""
+    # The most an embedding may cost a request: a slow or unreachable endpoint
+    # (egress blocked by a firewall) is a cache miss after this, not a stall.
+    cache_embedding_timeout_s: float = 2.0
 
     rate_limit_enabled: bool = True
     rate_limit_capacity: int = 100
@@ -68,14 +160,22 @@ class Settings(BaseSettings):
     circuit_breaker_cooldown_seconds: int = 15
     circuit_breaker_half_open_max_calls: int = 1
 
+    # Background provider probes (app/routing/health_checker.py). A provider
+    # leaves routing only after this many failed probes in a row, and comes
+    # back on the first probe that succeeds.
+    health_check_interval_s: float = 10.0
+    health_check_failure_threshold: int = 3
+    health_check_timeout_s: float = 5.0
+
     retry_budget_max_concurrent: int = 50
 
-    experiments_enabled: bool = True
+    # Off by default: an experiment silently moves traffic to another model.
+    experiments_enabled: bool = False
     ab_split_percentage: float = 0.5
     ab_variant_a_provider: str = "openai"
     ab_variant_b_provider: str = "anthropic"
 
-    shadow_traffic_enabled: bool = True
+    shadow_traffic_enabled: bool = False  # off by default: every shadow call is billed
     shadow_traffic_percentage: float = 0.1
     shadow_target_provider: str = "vllm"
 
@@ -91,6 +191,14 @@ class Settings(BaseSettings):
     rag_top_k: int = 10
     rag_rerank_top_k: int = 5
     rag_cache_ttl: int = 1800
+    # The most retrieved text one chat request gets (UTF-8 bytes; the rest of
+    # the context is cut). Its cost is reserved on top of the request's bound.
+    rag_max_context_bytes: int = 64 * 1024
+    # Limits on text sent to the embedding model (/v1/embeddings, /v1/rag/*),
+    # which the gateway's own key pays for. OpenAI takes at most 2048 inputs
+    # and 8192 tokens per input; 32 KiB is about that many tokens.
+    embedding_max_inputs: int = 2048
+    embedding_max_input_bytes: int = 32 * 1024
 
     mcp_enabled: bool = True
     mcp_health_check_interval: int = 30
@@ -99,7 +207,7 @@ class Settings(BaseSettings):
 
     tracing_enabled: bool = True
     tracing_service: str = "langfuse"
-    otlp_exporter_endpoint: str = "http://localhost:4318/v1/traces"
+    otlp_exporter_endpoint: str = "http://localhost:4318/v1/traces"  # empty = no OTLP export
 
     # Langfuse settings
     langfuse_public_key: str = ""

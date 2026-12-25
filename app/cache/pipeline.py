@@ -1,8 +1,10 @@
+import asyncio
 import logging
 from app.gateway.models import InferRouteRequest, InferRouteResponse
 from app.cache.exact_cache import ExactMatchCache, request_hash
 from app.cache.semantic_cache import SemanticCache
 from app.cache.coalescer import RequestCoalescer
+from app.cache.policy import CachePolicy
 from app.observability.metrics import (
     cache_hit_total,
     cache_miss_total,
@@ -17,14 +19,28 @@ class CachePipeline:
     def __init__(
         self,
         exact_cache: ExactMatchCache,
-        semantic_cache: SemanticCache,
+        semantic_cache: SemanticCache | None,
         coalescer: RequestCoalescer,
         routing_service,
     ):
         self._exact = exact_cache
-        self._semantic = semantic_cache
+        self._semantic = semantic_cache  # None: no embedding endpoint configured
         self._coalescer = coalescer
         self._routing = routing_service
+        # Semantic writes in flight. Each embeds the prompt, a network call,
+        # so it runs after the reply has gone rather than in front of it.
+        self._semantic_writes: set[asyncio.Task] = set()
+
+    async def drain(self) -> None:
+        """Until the semantic writes in flight are done. For shutdown and tests."""
+        await asyncio.gather(*self._semantic_writes, return_exceptions=True)
+
+    def _store_semantic(self, tenant_id: str, request: InferRouteRequest, response: InferRouteResponse) -> None:
+        if self._semantic is None:
+            return
+        task = asyncio.get_running_loop().create_task(self._semantic.set(tenant_id, request, response))
+        self._semantic_writes.add(task)
+        task.add_done_callback(self._semantic_writes.discard)
 
     async def process(
         self,
@@ -33,27 +49,22 @@ class CachePipeline:
         transform: callable = None,
         extra_headers: dict = None,
         preferred_provider: str = None,
+        policy: CachePolicy = CachePolicy(),
     ) -> tuple[InferRouteResponse, str]:
-        # 1. Try exact-match cache
-        cached = await self._exact.get(tenant_id, request)
-        if cached is not None:
-            cache_hit_total.labels(cache_type="exact").inc()
-            logger.debug("Exact cache hit for tenant=%s", tenant_id)
-            return cached, "exact"
+        if policy.read:
+            # 1. Try exact-match cache
+            cached = await self._exact.get(tenant_id, request)
+            if cached is not None:
+                cache_hit_total.labels(cache_type="exact").inc()
+                logger.debug("Exact cache hit for tenant=%s", tenant_id)
+                return cached, "exact"
 
-        # 2. Try semantic cache
-        cached = await self._semantic.get(tenant_id, request)
-        if cached is not None:
-            cache_hit_total.labels(cache_type="semantic").inc()
-            logger.debug("Semantic cache hit for tenant=%s", tenant_id)
-            return cached, "semantic"
-
-        # 3. Coalesce + call upstream
-        # Requests pinned to different providers (A/B variants) must not share
-        # one upstream call.
-        coalesce_key = f"{tenant_id}:{preferred_provider or ''}:{request_hash(request)}"
-
-        in_flight_before = self._coalescer.in_flight_count
+            # 2. Try semantic cache
+            cached = await self._semantic.get(tenant_id, request) if self._semantic is not None else None
+            if cached is not None:
+                cache_hit_total.labels(cache_type="semantic").inc()
+                logger.debug("Semantic cache hit for tenant=%s", tenant_id)
+                return cached, "semantic"
 
         async def call_upstream() -> InferRouteResponse:
             # Apply transform (e.g. RAG augmentation) before routing.
@@ -65,15 +76,26 @@ class CachePipeline:
             response = await self._routing.route(
                 route_request, extra_headers=extra_headers, preferred_provider=preferred_provider,
             )
-            # Write to both caches on success (keyed by original request)
-            await self._exact.set(tenant_id, request, response)
-            await self._semantic.set(tenant_id, request, response)
+            # A declined reply is not an answer to reuse: the next attempt may
+            # be served (a server-side fallback, a different provider).
+            if policy.write and response.finish_reason != "content_filter":
+                await self._exact.set(tenant_id, request, response)
+                self._store_semantic(tenant_id, request, response)
             return response
 
-        response = await self._coalescer.coalesce(coalesce_key, call_upstream)
+        if not policy.read:
+            # A caller that refuses cached answers does not share another
+            # caller's in-flight call either.
+            response = await call_upstream()
+            cache_miss_total.inc()
+            return response, "upstream"
 
-        if self._coalescer.in_flight_count < in_flight_before:
-            # This request was coalesced (the key already existed when we tried)
+        # 3. Coalesce + call upstream
+        # Requests pinned to different providers (A/B variants) must not share
+        # one upstream call.
+        coalesce_key = f"{tenant_id}:{preferred_provider or ''}:{request_hash(request)}"
+        response, is_leader = await self._coalescer.join(coalesce_key, call_upstream)
+        if not is_leader:
             coalesced_requests_total.inc()
             return response, "coalesced"
 

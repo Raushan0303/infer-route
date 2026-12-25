@@ -1,11 +1,109 @@
-import time
+"""Adapter for OpenAI-compatible chat-completions APIs (OpenAI, Groq, vLLM).
+
+The client already speaks this API, so the request goes out as it came in:
+the payload is built from an allow-list of OpenAI fields, which keeps
+InferRoute's own fields (metadata, namespace) from ever reaching a provider.
+The model name passes through unchanged unless it is one of this provider's
+aliases ("auto", "default"): a request pinned to "gpt-4o" is never quietly
+served by another model.
+
+stream() reads the provider's chunks (ChunkReader) and yields the gateway's
+neutral events (app/adapters/stream_events.py); the gateway writes the
+chunks its client gets. Usage is asked for upstream
+(stream_options.include_usage) whatever the client asked, since a stream
+is billed by it; only a server that rejects stream_options is registered
+with stream_usage=False, and its streams have an unknown cost.
+"""
 import json
+import time
+from collections.abc import AsyncIterator
+
 import httpx
+
+from app.adapters.base import upstream_headers
+from app.adapters.errors import ProviderError, ProviderUnreachable, parse_retry_after, redact
+from app.adapters.stream_events import (
+    RefusalDelta,
+    StreamEnd,
+    StreamEvent,
+    StreamStart,
+    TextDelta,
+    ToolCallDelta,
+)
 from app.gateway.models import (
+    FunctionCall,
     InferRouteRequest,
     InferRouteResponse,
     InferRouteUsage,
+    ToolCall,
 )
+
+# Request fields forwarded unchanged when set. Anything else stays in the gateway.
+# The output cap is not among them: build_payload() sends it under the one
+# name the provider takes.
+FORWARDED_FIELDS = (
+    "temperature", "top_p", "stop", "seed",
+    "frequency_penalty", "presence_penalty", "tools", "tool_choice", "parallel_tool_calls",
+    "response_format", "reasoning_effort", "user", "n",
+)
+_FINISH_REASONS = frozenset({"stop", "length", "tool_calls", "content_filter"})
+
+# The two names of the output cap. OpenAI deprecated max_tokens and refuses it
+# on its reasoning models (o1, o3, o4-mini, ...): "Use 'max_completion_tokens'
+# instead". Self-hosted servers (vLLM, Ollama) and Groq read max_tokens.
+OUTPUT_CAP_FIELDS = ("max_tokens", "max_completion_tokens")
+
+
+def build_payload(request: InferRouteRequest, model: str, output_cap_field: str = "max_tokens") -> dict:
+    payload: dict = {
+        "model": model,
+        "messages": [
+            # annotations are reply metadata a client echoed back; they carry nothing for the model.
+            m.model_dump(mode="json", exclude_none=True, exclude={"annotations"})
+            for m in request.messages
+        ],
+    }
+    for field in FORWARDED_FIELDS:
+        value = getattr(request, field)
+        if value is None:
+            continue
+        if hasattr(value, "model_dump"):
+            value = value.model_dump(mode="json", by_alias=True, exclude_none=True)
+        elif isinstance(value, list):
+            value = [v.model_dump(mode="json", by_alias=True, exclude_none=True) if hasattr(v, "model_dump")
+                     else v for v in value]
+        payload[field] = value
+    if request.output_cap is not None:
+        # A client may send either name; the provider gets exactly one.
+        payload[output_cap_field] = request.output_cap
+    return payload
+
+
+def _tool_call(call: dict) -> ToolCall:
+    # Read leniently: providers add their own fields (index, ...) to replies.
+    function = call["function"]
+    arguments = function.get("arguments")
+    if not isinstance(arguments, str):  # some servers send the object itself
+        arguments = json.dumps(arguments if arguments is not None else {})
+    return ToolCall(id=call["id"], function=FunctionCall(name=function["name"], arguments=arguments))
+
+
+def _usage(data: dict) -> InferRouteUsage:
+    usage = data.get("usage") or {}
+    details = usage.get("prompt_tokens_details") or {}
+    prompt = usage.get("prompt_tokens") or 0
+    cache_read = details.get("cached_tokens") or 0
+    cache_write = details.get("cache_write_tokens") or 0
+    if cache_read + cache_write > prompt:
+        # This provider reports prompt_tokens without its cached tokens;
+        # callers expect the inclusive count.
+        prompt += cache_read + cache_write
+    return InferRouteUsage(
+        input_tokens=prompt,
+        output_tokens=usage.get("completion_tokens") or 0,
+        cache_read_tokens=cache_read,
+        cache_write_tokens=cache_write,
+    )
 
 
 class OpenAIAdapter:
@@ -19,69 +117,137 @@ class OpenAIAdapter:
         read_timeout: int = 120,
         provider_id: str = "openai",
         model_mapping: dict = None,
+        *,
+        transport: httpx.AsyncBaseTransport | None = None,
+        stream_usage: bool = True,
+        output_cap_field: str = "max_tokens",
     ):
+        if output_cap_field not in OUTPUT_CAP_FIELDS:
+            raise ValueError(f"output_cap_field must be one of {OUTPUT_CAP_FIELDS}")
         self._provider_id = provider_id
         self._model_mapping = model_mapping or {}
+        self._api_key = api_key
+        self._output_cap_field = output_cap_field
+        # Ask for the usage chunk on streams. Off only for a server that
+        # rejects stream_options; its streams then have an unknown cost.
+        self._stream_usage = stream_usage
+        headers = {"content-type": "application/json"}
+        if api_key:
+            headers["Authorization"] = f"Bearer {api_key}"
         self._client = httpx.AsyncClient(
             base_url=base_url,
-            headers={"Authorization": f"Bearer {api_key}"},
+            headers=headers,
             timeout=httpx.Timeout(connect=connect_timeout, read=read_timeout, write=30, pool=5),
             limits=httpx.Limits(max_connections=max_connections),
+            transport=transport,
         )
+
+    @property
+    def default_model(self) -> str:
+        return self._model_mapping.get("default") or self._model_mapping.get("auto", "")
+
+    def resolve_model(self, requested: str) -> str:
+        """Aliases map to this provider's model; every other name passes through unchanged."""
+        return self._model_mapping.get(requested, requested)
 
     async def complete(self, request: InferRouteRequest, extra_headers: dict = None) -> InferRouteResponse:
         start = time.monotonic()
+        model = self.resolve_model(request.model)
+        payload = build_payload(request, model, self._output_cap_field)
+        try:
+            resp = await self._client.post("/chat/completions", json=payload,
+                                           headers=upstream_headers(extra_headers))
+        except (httpx.ConnectError, httpx.ConnectTimeout):
+            raise ProviderUnreachable(self._provider_id) from None
+        except httpx.TimeoutException:
+            raise ProviderError.unavailable(self._provider_id, "timed out waiting for the provider",
+                                            status=504) from None
+        except httpx.TransportError:
+            raise ProviderError.unavailable(self._provider_id, "could not reach the provider") from None
+        if resp.status_code >= 400:
+            raise self._status_error(resp)
+        data = self._read_json(resp)
+        return self._translate_reply(data, model, (time.monotonic() - start) * 1000)
 
-        model = self._model_mapping.get(request.model, self._model_mapping.get("default", request.model))
-        payload = {
-            "model": model,
-            "messages": [{"role": m.role, "content": m.content} for m in request.messages],
-            "temperature": request.temperature,
-        }
-        if request.max_tokens:
-            payload["max_tokens"] = request.max_tokens
-        if request.stop:
-            payload["stop"] = request.stop
+    def _read_json(self, resp) -> dict:
+        try:
+            data = resp.json()
+        except (json.JSONDecodeError, ValueError):
+            raise ProviderError.unavailable(self._provider_id, "unreadable reply from the provider") from None
+        if not isinstance(data, dict) or not data.get("choices"):
+            raise ProviderError.unavailable(self._provider_id, "reply has no choices")
+        return data
 
-        resp = await self._client.post("/chat/completions", json=payload, headers=extra_headers)
-        resp.raise_for_status()
-        data = resp.json()
-
-        latency_ms = (time.monotonic() - start) * 1000
-
-        return InferRouteResponse(
-            id=data.get("id", ""),
-            content=data["choices"][0]["message"]["content"],
-            model=data.get("model", request.model),
-            usage=InferRouteUsage(
-                input_tokens=data["usage"]["prompt_tokens"],
-                output_tokens=data["usage"]["completion_tokens"],
-            ),
-            provider=self._provider_id,
-            latency_ms=latency_ms,
+    def _status_error(self, resp) -> ProviderError:
+        try:
+            error = (resp.json() or {}).get("error") or {}
+        except (json.JSONDecodeError, ValueError, AttributeError):
+            error = {}
+        if not isinstance(error, dict):
+            error = {"message": str(error)}
+        message = redact(str(error.get("message") or f"HTTP {resp.status_code}"), self._api_key)
+        code = error.get("code")
+        return ProviderError.from_status(
+            self._provider_id, resp.status_code, message,
+            error_type=error.get("type"),
+            code=str(code) if code is not None else None,
+            param=error.get("param"),
+            retry_after_s=parse_retry_after(resp.headers.get("retry-after")),
         )
 
-    async def stream_complete(self, request: InferRouteRequest, extra_headers: dict = None):
-        """Yield SSE chunks from provider. OpenAI-compatible streaming."""
-        model = self._model_mapping.get(request.model, self._model_mapping.get("default", request.model))
-        payload = {
-            "model": model,
-            "messages": [{"role": m.role, "content": m.content} for m in request.messages],
-            "temperature": request.temperature,
-            "stream": True,
-        }
-        if request.max_tokens:
-            payload["max_tokens"] = request.max_tokens
-        if request.stop:
-            payload["stop"] = request.stop
+    def _translate_reply(self, data: dict, model: str, latency_ms: float) -> InferRouteResponse:
+        choice = data["choices"][0]
+        message = choice.get("message") or {}
+        raw_finish = choice.get("finish_reason")
+        try:
+            tool_calls = [_tool_call(call) for call in message.get("tool_calls") or []]
+        except (KeyError, TypeError, ValueError):
+            raise ProviderError.unavailable(self._provider_id, "reply has malformed tool_calls") from None
+        return InferRouteResponse(
+            id=data.get("id", ""),
+            content=message.get("content"),
+            model=data.get("model") or model,
+            usage=_usage(data),
+            provider=self._provider_id,
+            latency_ms=latency_ms,
+            tool_calls=tool_calls or None,
+            finish_reason=raw_finish if raw_finish in _FINISH_REASONS else "stop",
+            stop_reason=raw_finish,
+            refusal=message.get("refusal"),
+        )
 
-        async with self._client.stream("POST", "/chat/completions", json=payload, headers=extra_headers) as resp:
-            resp.raise_for_status()
-            async for line in resp.aiter_lines():
-                if line.startswith("data: "):
-                    yield line
-                    if line == "data: [DONE]":
+    async def stream(self, request: InferRouteRequest, extra_headers: dict = None) -> AsyncIterator[StreamEvent]:
+        """The reply as provider-neutral stream events (app/adapters/stream_events.py).
+
+        Usage is always requested (stream_options.include_usage), whatever the
+        client asked for: a stream the gateway cannot meter cannot be billed.
+        The client's own stream_options decide only what the client is sent.
+        """
+        start = time.monotonic()
+        model = self.resolve_model(request.model)
+        payload = {**build_payload(request, model, self._output_cap_field), "stream": True}
+        if self._stream_usage:
+            payload["stream_options"] = {"include_usage": True}
+        reader = ChunkReader(self._provider_id, model, self._api_key)
+        try:
+            async with self._client.stream("POST", "/chat/completions", json=payload,
+                                           headers=upstream_headers(extra_headers)) as resp:
+                if resp.status_code >= 400:
+                    await resp.aread()
+                    raise self._status_error(resp)
+                async for line in resp.aiter_lines():
+                    for event in reader.feed(line):
+                        yield event
+                    if reader.done:
                         break
+        except (httpx.ConnectError, httpx.ConnectTimeout):
+            raise ProviderUnreachable(self._provider_id) from None
+        except httpx.TimeoutException:
+            raise ProviderError.unavailable(self._provider_id, "timed out waiting for the provider",
+                                            status=504) from None
+        except httpx.TransportError:
+            raise ProviderError.unavailable(self._provider_id, "the provider's stream broke off") from None
+        yield reader.end((time.monotonic() - start) * 1000)
 
     async def health_check(self) -> bool:
         try:
@@ -92,3 +258,151 @@ class OpenAIAdapter:
 
     async def close(self) -> None:
         await self._client.aclose()
+
+
+# ----------------------------------------------------------------------
+# Stream reading
+# ----------------------------------------------------------------------
+
+
+class _CallParts:
+    """One tool call as it streams in."""
+
+    def __init__(self, index: int, call_id: str, name: str):
+        self.index = index
+        self.id = call_id
+        self.name = name
+        self.arguments: list[str] = []
+
+
+class ChunkReader:
+    """An OpenAI-compatible SSE stream in, provider-neutral stream events out.
+
+    Read leniently, like replies: providers add fields of their own (Groq
+    reports usage under x_groq) and some send tool arguments as an object.
+    These providers have no fallback that could void a tool call, so tool
+    calls are passed on as they arrive.
+    """
+
+    def __init__(self, provider_id: str, model: str, api_key: str = ""):
+        self._provider_id = provider_id
+        self._model = model
+        self._api_key = api_key
+        self._id = ""
+        self._started = False
+        self._text: list[str] = []
+        self._refusal: list[str] = []
+        self._calls: dict[object, _CallParts] = {}  # the provider's index -> the call, in order of arrival
+        self._finish_reason: str | None = None
+        self._usage: dict | None = None
+        self.done = False  # [DONE] arrived
+
+    def feed(self, line: str) -> list[StreamEvent]:
+        """The events one line of the stream becomes."""
+        if not line.startswith("data:"):
+            return []  # blank lines, comments, event: and id: fields carry nothing here
+        data = line[len("data:"):].strip()
+        if data == "[DONE]":
+            self.done = True
+            return []
+        if not data:
+            return []
+        chunk = self._parse(data)
+        events = self._start(chunk)
+        usage = chunk.get("usage") or (chunk.get("x_groq") or {}).get("usage")
+        if isinstance(usage, dict):
+            self._usage = usage
+        for choice in chunk.get("choices") or []:
+            if isinstance(choice, dict) and choice.get("index", 0) == 0:  # n is always 1
+                events.extend(self._choice(choice))
+        return events
+
+    def end(self, latency_ms: float) -> StreamEnd:
+        """The whole reply, once the stream is over. Raises if it never finished."""
+        if not self._started:
+            raise ProviderError.unavailable(self._provider_id, "the stream ended before the reply started")
+        if self._finish_reason is None:
+            raise ProviderError.unavailable(self._provider_id, "the stream ended before the reply finished")
+        raw_finish = self._finish_reason
+        reply = InferRouteResponse(
+            id=self._id,
+            content="".join(self._text) or None,
+            model=self._model,
+            usage=_usage({"usage": self._usage}),
+            provider=self._provider_id,
+            latency_ms=latency_ms,
+            tool_calls=[ToolCall(id=c.id, function=FunctionCall(name=c.name, arguments="".join(c.arguments)))
+                        for c in self._calls.values()] or None,
+            finish_reason=raw_finish if raw_finish in _FINISH_REASONS else "stop",
+            stop_reason=raw_finish,
+            refusal="".join(self._refusal) or None,
+        )
+        return StreamEnd(reply, usage_reported=self._usage is not None)
+
+    def _parse(self, data: str) -> dict:
+        try:
+            chunk = json.loads(data)
+        except json.JSONDecodeError:
+            raise ProviderError.unavailable(self._provider_id, "unreadable chunk in the provider's stream") from None
+        if not isinstance(chunk, dict):
+            raise ProviderError.unavailable(self._provider_id, "unreadable chunk in the provider's stream")
+        if chunk.get("error"):
+            raise self._stream_error(chunk["error"])
+        return chunk
+
+    def _start(self, chunk: dict) -> list[StreamEvent]:
+        if self._started:
+            return []
+        self._started = True
+        self._id = str(chunk.get("id") or "")
+        self._model = chunk.get("model") or self._model
+        return [StreamStart(response_id=self._id, model=self._model)]
+
+    def _choice(self, choice: dict) -> list[StreamEvent]:
+        delta = choice.get("delta") or {}
+        events: list[StreamEvent] = []
+        content = delta.get("content")
+        if isinstance(content, str) and content:
+            self._text.append(content)
+            events.append(TextDelta(content))
+        refusal = delta.get("refusal")
+        if isinstance(refusal, str) and refusal:
+            self._refusal.append(refusal)
+            events.append(RefusalDelta(refusal))
+        for call in delta.get("tool_calls") or []:
+            events.extend(self._tool_call(call))
+        if choice.get("finish_reason"):
+            self._finish_reason = choice["finish_reason"]
+        return events
+
+    def _tool_call(self, call: object) -> list[StreamEvent]:
+        if not isinstance(call, dict):
+            raise ProviderError.unavailable(self._provider_id, "malformed tool call in the provider's stream")
+        function = call.get("function") or {}
+        key = call.get("index", 0)
+        events: list[StreamEvent] = []
+        parts = self._calls.get(key)
+        if parts is None:
+            if not call.get("id") or not function.get("name"):
+                # The client needs both to run the call and answer it.
+                raise ProviderError.unavailable(self._provider_id,
+                                                "the provider streamed a tool call without an id or name")
+            parts = self._calls[key] = _CallParts(len(self._calls), call["id"], function["name"])
+            events.append(ToolCallDelta(index=parts.index, id=parts.id, name=parts.name))
+        arguments = function.get("arguments")
+        if arguments is not None and not isinstance(arguments, str):
+            arguments = json.dumps(arguments)
+        if arguments:
+            parts.arguments.append(arguments)
+            events.append(ToolCallDelta(index=parts.index, arguments=arguments))
+        return events
+
+    def _stream_error(self, error: object) -> ProviderError:
+        """An error chunk inside a 200 stream. It has no HTTP status, so its type stands in for one."""
+        if not isinstance(error, dict):
+            error = {"message": str(error)}
+        message = redact(str(error.get("message") or "the provider's stream reported an error"), self._api_key)
+        error_type, code = error.get("type"), error.get("code")
+        status = 429 if error_type == "rate_limit_error" or code == "rate_limit_exceeded" else 502
+        return ProviderError.from_status(self._provider_id, status, message, error_type=error_type,
+                                         code=str(code) if code is not None else None)

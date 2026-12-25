@@ -1,0 +1,97 @@
+"""The admin HTTP endpoints for keys and tenant plans."""
+import logging
+
+import pytest
+
+from app.auth.registry import KeyRegistry
+from app.auth.store import KeyStoreError
+from app.gateway.tenancy import tenant_id_for_name
+from tests.gateway.app_harness import ADMIN_TOKEN
+
+
+async def admin(harness, method, path, json=None):
+    return await harness.request(method, path, key=ADMIN_TOKEN, json=json)
+
+
+@pytest.mark.asyncio
+async def test_issuing_a_key_shows_it_once_and_never_logs_it(harness, caplog):
+    caplog.set_level(logging.INFO, logger="inferroute")
+    harness.keys_mode()
+    r = await admin(harness, "POST", "/v1/admin/keys", {
+        "tenant": "acme", "name": "video-studio prod", "limits": {"monthly_usd": 50, "requests_per_minute": 120},
+        "allowed_models": ["claude-*"]})
+    assert r.status_code == 201, r.text
+    body = r.json()
+    assert body["key"].startswith("ir_") and body["tenant_id"] == tenant_id_for_name("acme")
+    assert body["limits"] == {"requests_per_minute": 120, "monthly_usd": 50.0}
+    assert "key_hash" not in body and "not kept" in body["note"]
+    assert body["key"] not in caplog.text and body["key_id"] in caplog.text
+    listed = (await admin(harness, "GET", "/v1/admin/keys")).json()["keys"]
+    assert [k["key_id"] for k in listed] == [body["key_id"]] and body["key"] not in str(listed)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("payload,code,param", [
+    ({"tenant": "acme", "name": "x", "scopes": ["all"]}, "unsupported_parameter", "scopes"),
+    ({"tenant": "Not A Name", "name": "x"}, "invalid_value", None),
+    ({"name": "x"}, "invalid_value", None),
+    ({"tenant": "acme", "name": "x", "limits": {"monthly_usd": -1}}, "invalid_value", "limits"),
+    ({"tenant": "acme", "name": "x", "limits": "lots"}, "invalid_value", "limits"),
+])
+async def test_bad_key_requests_are_400s(harness, payload, code, param):
+    harness.keys_mode()
+    r = await admin(harness, "POST", "/v1/admin/keys", payload)
+    assert r.status_code == 400, r.text
+    assert (r.json()["error"]["code"], r.json()["error"]["param"]) == (code, param)
+
+
+@pytest.mark.asyncio
+async def test_revoked_keys_are_listed_only_when_asked(harness):
+    harness.keys_mode()
+    _, keep = await harness.keys.issue("acme", "keep")
+    _, gone = await harness.keys.issue("acme", "gone")
+    assert (await admin(harness, "POST", f"/v1/admin/keys/{gone.key_id}/revoke")).json()["revoked_at"]
+    active = (await admin(harness, "GET", "/v1/admin/keys?tenant=acme")).json()["keys"]
+    every = (await admin(harness, "GET", "/v1/admin/keys?tenant=acme&include_revoked=true")).json()["keys"]
+    assert [k["key_id"] for k in active] == [keep.key_id]
+    assert {k["key_id"] for k in every} == {keep.key_id, gone.key_id}
+    missing = await admin(harness, "POST", "/v1/admin/keys/key_nope/revoke")
+    assert missing.status_code == 404 and missing.json()["error"]["code"] == "key_not_found"
+
+
+@pytest.mark.asyncio
+async def test_tenant_plans_and_their_effective_limits(harness, monkeypatch):
+    from app.core.config import settings
+    monkeypatch.setattr(settings, "budget_default_daily_usd", 2.0)
+    harness.keys_mode()
+    r = await admin(harness, "PUT", "/v1/admin/tenants/acme", {"limits": {"monthly_usd": 40}})
+    assert r.status_code == 200, r.text
+    view = (await admin(harness, "GET", "/v1/admin/tenants/acme")).json()
+    assert view["limits"] == {"monthly_usd": 40.0}
+    assert view["effective_limits"]["monthly_usd"] == 40.0 and view["effective_limits"]["daily_usd"] == 2.0
+    assert view["tenant_id"] == tenant_id_for_name("acme")
+    assert [t["tenant"] for t in (await admin(harness, "GET", "/v1/admin/tenants")).json()["tenants"]] == ["acme"]
+    unknown = (await admin(harness, "GET", "/v1/admin/tenants/nobody")).json()
+    assert unknown["limits"] == {} and unknown["updated_at"] is None
+    bad = await admin(harness, "PUT", "/v1/admin/tenants/acme", {"limits": {}, "plan": "gold"})
+    assert bad.status_code == 400 and bad.json()["error"]["param"] == "plan"
+
+
+class DownStore:
+    async def add_key(self, record):
+        raise KeyStoreError("disk full")
+
+    async def list_keys(self, tenant=None):
+        raise KeyStoreError("disk full")
+
+    async def find_by_hash(self, key_hash):
+        raise KeyStoreError("disk full")
+
+
+@pytest.mark.asyncio
+async def test_a_down_registry_is_a_503(harness):
+    harness.keys_mode()
+    harness.set_state(key_registry=KeyRegistry(DownStore()))
+    r = await admin(harness, "POST", "/v1/admin/keys", {"tenant": "acme", "name": "x"})
+    assert r.status_code == 503 and r.json()["error"]["code"] == "key_registry_unavailable"
+    assert (await admin(harness, "GET", "/v1/admin/keys")).status_code == 503

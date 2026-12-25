@@ -1,0 +1,160 @@
+"""python -m app.admin: issue, list and revoke API keys, and set tenant plans.
+
+    python -m app.admin keys create --tenant acme --name "video-studio prod" --monthly-usd 50
+    python -m app.admin keys list --tenant acme
+    python -m app.admin keys revoke key_0123456789abcdef
+    python -m app.admin tenants set acme --monthly-usd 500 --rpm 600
+    python -m app.admin tenants list
+
+Every command needs the admin token (INFERROUTE_ADMIN_TOKEN). It is read
+from stdin with --admin-token-stdin (for scripts) or asked for at a prompt,
+never taken from the command line, where `ps` and shell history would keep
+it. The commands work on the key store the settings name (key_store,
+key_store_path): the one the gateway reads. A new key is printed once, on
+stdout; nothing stores it. Output is JSON, for people and scripts alike.
+"""
+import argparse
+import asyncio
+import getpass
+import json
+import sys
+from typing import Callable, TextIO
+
+from app.auth.authenticator import admin_token_matches, token_digest
+from app.auth.keys import Limits
+from app.auth.registry import KeyRegistry
+from app.auth.store import KeyStoreError
+from app.gateway.tenancy import tenant_id_for_name
+
+# (flag, Limits field, type)
+_LIMIT_FLAGS = (
+    ("--rpm", "requests_per_minute", int),
+    ("--daily-tokens", "daily_tokens", int),
+    ("--monthly-tokens", "monthly_tokens", int),
+    ("--daily-usd", "daily_usd", float),
+    ("--monthly-usd", "monthly_usd", float),
+)
+
+
+class CommandFailed(Exception):
+    """A command that could not be carried out; the message says why."""
+
+
+def _add_limit_flags(parser: argparse.ArgumentParser) -> None:
+    for flag, name, kind in _LIMIT_FLAGS:
+        parser.add_argument(flag, dest=name, type=kind, metavar="N" if kind is int else "USD")
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(prog="python -m app.admin",
+                                     description="Manage InferRoute API keys and tenant plans.")
+    parser.add_argument("--admin-token-stdin", action="store_true",
+                        help="read the admin token from the first line of stdin instead of a prompt")
+    groups = parser.add_subparsers(dest="group", required=True)
+
+    keys = groups.add_parser("keys", help="API keys").add_subparsers(dest="command", required=True)
+    create = keys.add_parser("create", help="issue a key; it is printed once")
+    create.add_argument("--tenant", required=True)
+    create.add_argument("--name", required=True, help="what the key is for, e.g. 'video-studio prod'")
+    _add_limit_flags(create)
+    create.add_argument("--models", help="comma-separated model names or globs the key may use (default: any)")
+    listing = keys.add_parser("list", help="list key records (never the keys)")
+    listing.add_argument("--tenant")
+    listing.add_argument("--include-revoked", action="store_true")
+    revoke = keys.add_parser("revoke", help="revoke a key by its key_id")
+    revoke.add_argument("key_id")
+
+    tenants = groups.add_parser("tenants", help="tenant plans: limits all of a tenant's keys share")
+    tenant_commands = tenants.add_subparsers(dest="command", required=True)
+    plan = tenant_commands.add_parser("set", help="replace a tenant's limits (a limit not given is unset)")
+    plan.add_argument("tenant")
+    _add_limit_flags(plan)
+    tenant_commands.add_parser("list", help="list tenant plans")
+    return parser
+
+
+def _limits(args: argparse.Namespace) -> Limits:
+    return Limits.from_dict({name: getattr(args, name) for _, name, _ in _LIMIT_FLAGS})
+
+
+def _models(value: str | None) -> list[str]:
+    return [part.strip() for part in (value or "").split(",") if part.strip()]
+
+
+def check_admin_token(configured: str, presented: str) -> None:
+    if not configured:
+        raise CommandFailed("INFERROUTE_ADMIN_TOKEN is not set: the admin commands are disabled")
+    if not admin_token_matches(token_digest(configured), presented):
+        raise CommandFailed("wrong admin token")
+
+
+async def run(args: argparse.Namespace, registry: KeyRegistry, out: TextIO, err: TextIO,
+              key_cache_ttl_s: float) -> None:
+    """Carry out one parsed command. Raises CommandFailed, ValueError or KeyStoreError."""
+    command = (args.group, args.command)
+    if command == ("keys", "create"):
+        api_key, record = await registry.issue(args.tenant, args.name, limits=_limits(args),
+                                               allowed_models=_models(args.models))
+        _print(out, {"key": api_key, **record.to_dict(), "tenant_id": tenant_id_for_name(record.tenant)})
+        err.write("Store this key now: it is not kept and cannot be shown again.\n")
+    elif command == ("keys", "list"):
+        records = await registry.keys(args.tenant)
+        _print(out, [r.to_dict() for r in records if args.include_revoked or not r.is_revoked])
+    elif command == ("keys", "revoke"):
+        record = await registry.revoke(args.key_id)
+        if record is None:
+            raise CommandFailed(f"no key {args.key_id!r}")
+        _print(out, record.to_dict())
+        # Another process cannot reach the gateways' caches: they notice when
+        # their cached lookup expires.
+        err.write(f"Running gateways refuse this key within {key_cache_ttl_s:g}s.\n")
+    elif command == ("tenants", "set"):
+        policy = await registry.set_tenant_limits(args.tenant, _limits(args))
+        _print(out, {**policy.to_dict(), "tenant_id": tenant_id_for_name(policy.tenant)})
+    elif command == ("tenants", "list"):
+        _print(out, [p.to_dict() for p in await registry.tenants()])
+
+
+def _print(out: TextIO, value) -> None:
+    out.write(json.dumps(value, indent=2) + "\n")
+
+
+def _read_token(args: argparse.Namespace, stdin: TextIO, prompt: Callable[[str], str]) -> str:
+    return stdin.readline().strip() if args.admin_token_stdin else prompt("Admin token: ").strip()
+
+
+async def _run_with_store(args, settings, registry, out, err) -> None:
+    owns_database = registry is None and settings.key_store == "postgres"
+    if registry is None:
+        from app.auth.setup import build_key_registry
+        from app.core.database import db
+        registry = build_key_registry(settings, db)
+    try:
+        await run(args, registry, out, err, settings.key_cache_ttl_s)
+    finally:
+        if owns_database:
+            from app.core.database import db
+            await db.close()
+
+
+def main(argv: list[str] | None = None, *, stdin: TextIO | None = None, stdout: TextIO | None = None,
+         stderr: TextIO | None = None, settings=None, registry: KeyRegistry | None = None,
+         prompt: Callable[[str], str] = getpass.getpass) -> int:
+    """Exit status: 0 done, 1 refused or failed, 2 bad usage."""
+    stdin, stdout, stderr = stdin or sys.stdin, stdout or sys.stdout, stderr or sys.stderr
+    if settings is None:
+        from app.core.config import settings
+    try:
+        args = build_parser().parse_args(argv)
+    except SystemExit as e:  # argparse has printed the usage
+        return int(e.code or 0)
+    try:
+        check_admin_token(settings.admin_token, _read_token(args, stdin, prompt))
+        asyncio.run(_run_with_store(args, settings, registry, stdout, stderr))
+    except (CommandFailed, ValueError) as e:
+        stderr.write(f"error: {e}\n")
+        return 1
+    except KeyStoreError as e:
+        stderr.write(f"error: the key store failed: {e}\n")
+        return 1
+    return 0

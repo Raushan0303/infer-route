@@ -9,19 +9,24 @@ from app.core.constants import CACHE_KEY_PREFIX_EXACT
 logger = logging.getLogger("inferroute")
 
 
+# Every request field that can change the answer is part of the key, so an
+# agent never gets a reply produced for different tools, a different output
+# format or different sampling. Fields that cannot change it (user, metadata,
+# stream, store, ...) stay out, so they do not split the cache.
+ANSWER_FIELDS = frozenset({
+    "model", "messages", "max_tokens", "max_completion_tokens", "temperature", "top_p", "stop",
+    "seed", "frequency_penalty", "presence_penalty", "tools", "tool_choice", "parallel_tool_calls",
+    "response_format", "reasoning_effort", "n", "namespace",
+})
+
+
 def canonical_json(request: InferRouteRequest) -> str:
-    return json.dumps(
-        {
-            "model": request.model,
-            "messages": [{"role": m.role, "content": m.content} for m in request.messages],
-            "max_tokens": request.max_tokens,
-            "temperature": request.temperature,
-            "stop": request.stop,
-            "namespace": request.namespace,
-        },
-        sort_keys=True,
-        separators=(",", ":"),
-    )
+    fields = request.model_dump(mode="json", by_alias=True, include=set(ANSWER_FIELDS))
+    # Message fields that are reply metadata, not input to the model.
+    for message in fields["messages"]:
+        message.pop("annotations", None)
+        message.pop("refusal", None)
+    return json.dumps(fields, sort_keys=True, separators=(",", ":"))
 
 
 def request_hash(request: InferRouteRequest) -> str:

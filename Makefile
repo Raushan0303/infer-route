@@ -16,8 +16,8 @@ infra: ## Start Redis + Postgres + Prometheus + Grafana via docker-compose
 	@echo "  Prometheus:   http://localhost:9090"
 	@echo "  Grafana:      http://localhost:3000"
 
-gateway: ## Start the InferRoute gateway (port 8070)
-	$(ACTIVATE) && uvicorn app.main:app --reload --port 8070
+gateway: ## Start the InferRoute gateway (INFERROUTE_GATEWAY_HOST:INFERROUTE_GATEWAY_PORT, default 127.0.0.1:8070)
+	$(ACTIVATE) && $(PYTHON) server.py
 
 dev: ## Start everything — infra + gateway
 	@echo "Run each in a separate terminal:"

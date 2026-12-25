@@ -19,4 +19,6 @@ def test_chat_completions_returns_valid_status():
                 "messages": [{"role": "user", "content": "hi"}],
             },
         )
-        assert resp.status_code in (200, 502, 503)
+        # "test" is a pinned model no registered provider serves: an OpenAI-style 404.
+        assert resp.status_code == 404
+        assert resp.json()["error"]["code"] == "model_not_found"

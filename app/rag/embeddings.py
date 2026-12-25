@@ -34,6 +34,15 @@ class RAGEmbeddingService:
         return data["data"][0]["embedding"]
 
     async def embed_batch(self, texts: list[str]) -> list[list[float]]:
+        embeddings, _ = await self.embed_with_usage(texts)
+        return embeddings
+
+    @property
+    def model(self) -> str:
+        return self._model
+
+    async def embed_with_usage(self, texts: list[str]) -> tuple[list[list[float]], int | None]:
+        """The embeddings, in input order, and the tokens the provider billed (None when it does not say)."""
         client = self._get_client()
         resp = await client.post(
             "/embeddings",
@@ -41,7 +50,9 @@ class RAGEmbeddingService:
         )
         resp.raise_for_status()
         data = resp.json()
-        return [d["embedding"] for d in sorted(data["data"], key=lambda x: x["index"])]
+        embeddings = [d["embedding"] for d in sorted(data["data"], key=lambda x: x["index"])]
+        tokens = (data.get("usage") or {}).get("prompt_tokens")
+        return embeddings, tokens if isinstance(tokens, int) else None
 
     async def close(self):
         if self._client:

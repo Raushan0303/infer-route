@@ -1,0 +1,120 @@
+"""What each call was for and which request it was: usage rows, metadata, and X-Request-Id."""
+import json
+
+import pytest
+
+from app.adapters.openai import build_payload
+from app.auth.keys import Limits
+from app.gateway import routes
+from app.gateway.models import InferRouteUsage, ModelUsage
+from tests.gateway.app_harness import SONNET, FakeAdapter, reply
+
+
+@pytest.mark.asyncio
+async def test_the_usage_row_attributes_the_call(harness):
+    harness.sonnet(reply(
+        model="claude-opus-4-8", finish_reason="tool_calls",
+        usage=InferRouteUsage(input_tokens=5000, output_tokens=300, cache_read_tokens=4000, cache_write_tokens=600),
+        billed_usage=[ModelUsage(model="claude-opus-4-8", input_tokens=5000, output_tokens=300,
+                                 cache_read_tokens=4000, cache_write_tokens=600)],
+    ))
+    harness.keys_mode()
+    api_key, record = await harness.keys.issue("acme", "video-studio")
+    r = await harness.chat(api_key, metadata={"campaign": "q4-launch", "step": "draft"},
+                           headers={"X-InferRoute-Metadata": json.dumps({"run_id": "run_42", "step": "outline"})})
+    assert r.status_code == 200, r.text
+    row = harness.usage_rows[0]
+    assert row["request_id"] == r.headers["x-request-id"] and row["request_id"].startswith("req_")
+    assert row["key_id"] == record.key_id
+    assert (row["requested_model"], row["model"]) == ("claude-sonnet-5-5", "claude-opus-4-8")
+    assert (row["cache_read_tokens"], row["cache_write_tokens"]) == (4000, 600)
+    assert row["finish_reason"] == "tool_calls"
+    # The body wins over the header for a key both name.
+    assert row["metadata"] == {"run_id": "run_42", "step": "draft", "campaign": "q4-launch"}
+    assert row["cost_usd"] == r.json()["cost_usd"]
+
+
+@pytest.mark.asyncio
+async def test_no_metadata_is_an_empty_object(harness):
+    harness.sonnet()
+    harness.open_mode()
+    assert (await harness.chat("dev")).status_code == 200
+    assert harness.usage_rows[0]["metadata"] == {}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("fields,headers,param", [
+    ({"metadata": {"n": 3}}, None, "metadata"),
+    ({"metadata": {"k" * 65: "v"}}, None, "metadata"),
+    ({"metadata": {"k": "v" * 513}}, None, "metadata"),
+    ({"metadata": {f"k{i}": "v" for i in range(17)}}, None, "metadata"),
+    ({}, {"X-InferRoute-Metadata": "campaign=q4"}, "X-InferRoute-Metadata"),
+    ({}, {"X-InferRoute-Metadata": '["q4"]'}, "X-InferRoute-Metadata"),
+    ({}, {"X-InferRoute-Metadata": '{"n": 3}'}, "X-InferRoute-Metadata"),
+    ({"metadata": {f"b{i}": "v" for i in range(10)}},
+     {"X-InferRoute-Metadata": json.dumps({f"h{i}": "v" for i in range(10)})}, "metadata"),
+])
+async def test_metadata_beyond_openais_limits_is_a_400(harness, fields, headers, param):
+    adapter = harness.sonnet()
+    harness.open_mode()
+    r = await harness.chat("dev", headers=headers, **fields)
+    assert r.status_code == 400, r.text
+    assert (r.json()["error"]["code"], r.json()["error"]["param"]) == ("invalid_value", param)
+    assert not adapter.requests
+
+
+@pytest.mark.asyncio
+async def test_sixteen_pairs_from_header_and_body_together_are_fine(harness):
+    harness.sonnet()
+    harness.open_mode()
+    r = await harness.chat("dev", metadata={f"b{i}": "v" for i in range(8)},
+                           headers={"X-InferRoute-Metadata": json.dumps({f"h{i}": "v" for i in range(8)})})
+    assert r.status_code == 200 and len(harness.usage_rows[0]["metadata"]) == 16
+
+
+@pytest.mark.asyncio
+async def test_metadata_from_either_place_is_never_sent_to_the_provider(harness):
+    adapter = harness.sonnet()
+    harness.open_mode()
+    await harness.chat("dev", metadata={"campaign": "q4"}, headers={"X-InferRoute-Metadata": '{"lead": "l1"}'})
+    payload = json.dumps(build_payload(adapter.requests[0], "gpt-4o"))
+    assert "metadata" not in payload and "q4" not in payload and "l1" not in payload
+
+
+@pytest.mark.asyncio
+async def test_every_response_carries_its_own_request_id(harness):
+    harness.providers(anthropic=(*SONNET, FakeAdapter()))
+    harness.keys_mode()
+    harness.rate_limits()
+    harness.budgets()
+    key = await harness.issue("acme", limits=Limits(requests_per_minute=2))
+    poor = await harness.issue("poor")
+    await harness.keys.set_tenant_limits("poor", Limits(monthly_usd=0.0001))
+
+    responses = [(200, await harness.chat(key)),
+                 (404, await harness.chat(key, model="mistral-large")),  # the key's 2 per minute are spent now
+                 (429, await harness.chat(key)),
+                 (401, await harness.chat("ir_" + "x" * 43)),
+                 (402, await harness.chat(poor, max_tokens=4000))]
+    for status, response in responses:
+        assert response.status_code == status, (status, response.text)
+    ids = [response.headers["x-request-id"] for _, response in responses]
+    assert all(i.startswith("req_") for i in ids) and len(set(ids)) == len(ids)
+    limited = responses[2][1]
+    assert limited.json()["error"]["code"] == "rate_limit_exceeded"
+    assert int(limited.headers["retry-after"]) >= 1 and limited.json()["retry_after"] >= 1
+
+
+@pytest.mark.asyncio
+async def test_a_crash_is_an_openai_shaped_500_with_a_request_id(harness, monkeypatch):
+    harness.sonnet()
+    harness.open_mode()
+
+    def crash(*args, **kwargs):
+        raise RuntimeError("a bug, not a provider failure")
+
+    monkeypatch.setattr(routes, "_check_model_allowed", crash)
+    r = await harness.chat("dev")
+    assert r.status_code == 500
+    assert r.json()["error"]["code"] == "internal_error" and r.headers["x-request-id"].startswith("req_")
+    assert "a bug" not in r.text  # internals stay in the log

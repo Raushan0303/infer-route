@@ -31,6 +31,11 @@ class ProviderRegistry:
         cost_per_1m_output: float = 0.0,
         cost_per_1m_tokens: float = None,
         tier: str = "standard",
+        *,
+        default_model: str = "",
+        model_patterns: tuple[str, ...] | list[str] = (),
+        flat_price: bool = False,
+        accepts_images: bool = True,
     ):
         """Register a provider.
 
@@ -51,6 +56,10 @@ class ProviderRegistry:
             cost_per_1m_input=cost_per_1m_input,
             cost_per_1m_output=cost_per_1m_output,
             tier=tier,
+            default_model=default_model,
+            model_patterns=tuple(model_patterns),
+            flat_price=flat_price,
+            accepts_images=accepts_images,
         )
         logger.info(
             "Registered provider: %s (weight=%.2f, tier=%s, cost=$%.4f/1M in, $%.4f/1M out)",

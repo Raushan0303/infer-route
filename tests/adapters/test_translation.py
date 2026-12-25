@@ -3,6 +3,7 @@ from unittest.mock import MagicMock, patch
 from app.adapters.openai import OpenAIAdapter
 from app.adapters.anthropic import AnthropicAdapter
 from app.gateway.models import InferRouteRequest, InferRouteMessage
+from tests.adapters.anthropic_fake import FakeAnthropic, message, text
 
 
 @pytest.mark.asyncio
@@ -44,38 +45,30 @@ async def test_openai_adapter_sends_correct_format():
 
 @pytest.mark.asyncio
 async def test_anthropic_adapter_extracts_system_prompt():
+    # The adapter runs on the official SDK, so the fake is a Messages API
+    # served over httpx2.MockTransport (tests/adapters/anthropic_fake.py).
+    fake = FakeAnthropic(message(text("Hello!"), model="claude-sonnet-4-20250514",
+                                 usage={"input_tokens": 10, "output_tokens": 5}))
     adapter = AnthropicAdapter(
-        base_url="https://api.anthropic.com/v1", api_key="sk-ant-test"
+        base_url="https://api.anthropic.com/v1", api_key="sk-ant-test", http_client=fake.http_client(),
     )
 
-    mock_response = MagicMock()
-    mock_response.status_code = 200
-    mock_response.json.return_value = {
-        "id": "msg_123",
-        "model": "claude-sonnet-4-20250514",
-        "content": [{"type": "text", "text": "Hello!"}],
-        "usage": {"input_tokens": 10, "output_tokens": 5},
-    }
-    mock_response.raise_for_status = MagicMock()
+    req = InferRouteRequest(
+        messages=[
+            InferRouteMessage(role="system", content="You are helpful."),
+            InferRouteMessage(role="user", content="Say hello"),
+        ],
+        model="claude-sonnet-4-20250514",
+    )
+    resp = await adapter.complete(req)
 
-    with patch.object(adapter._client, "post", return_value=mock_response):
-        req = InferRouteRequest(
-            messages=[
-                InferRouteMessage(role="system", content="You are helpful."),
-                InferRouteMessage(role="user", content="Say hello"),
-            ],
-            model="claude-sonnet-4-20250514",
-        )
-        resp = await adapter.complete(req)
+    payload = fake.last_body
+    assert payload["system"] == "You are helpful."
+    assert all(m["role"] != "system" for m in payload["messages"])
 
-        call_args = adapter._client.post.call_args
-        payload = call_args.kwargs["json"]
-        assert payload["system"] == "You are helpful."
-        assert all(m["role"] != "system" for m in payload["messages"])
-
-        assert resp.content == "Hello!"
-        assert resp.usage.input_tokens == 10
-        assert resp.usage.output_tokens == 5
-        assert resp.provider == "anthropic"
+    assert resp.content == "Hello!"
+    assert resp.usage.input_tokens == 10
+    assert resp.usage.output_tokens == 5
+    assert resp.provider == "anthropic"
 
     await adapter.close()

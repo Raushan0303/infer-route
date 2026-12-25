@@ -1,9 +1,52 @@
 import logging
-from app.resilience.circuit_breaker import CircuitBreaker, CircuitBreakerState
+from app.adapters.errors import FailureKind, ProviderError
+from app.resilience.circuit_breaker import CircuitBreaker
 from app.resilience.retry_budget import RetryBudget
 from app.observability.metrics import failover_total
 
 logger = logging.getLogger("inferroute")
+
+
+class NoProviderAvailable(RuntimeError):
+    """No provider was tried: none healthy, every breaker open, or no retry budget left."""
+
+
+class ProvidersExhausted(RuntimeError):
+    """Every provider tried failed. `errors` holds one failure per attempt, in order."""
+
+    def __init__(self, tried: list[str], errors: list[Exception]):
+        super().__init__(f"All providers exhausted. Tried: {tried}. Last error: {errors[-1]}")
+        self.tried = tried
+        self.errors = errors
+
+    @property
+    def upstream_errors(self) -> list[Exception]:
+        """Failures of calls that were made (UNSUPPORTED ones never left the gateway)."""
+        return [e for e in self.errors if _kind(e) != FailureKind.UNSUPPORTED]
+
+    @property
+    def all_rate_limited(self) -> bool:
+        made = self.upstream_errors
+        return bool(made) and all(_kind(e) == FailureKind.RATE_LIMITED for e in made)
+
+    @property
+    def caller_error(self) -> ProviderError | None:
+        """The refusal to pass on when every call made was refused as a bad request, else None.
+
+        Only an auto request gets here (a pinned one stops at the first
+        refusal). A 404 says a provider lacks the model the gateway chose for
+        it, so a refusal about the request itself is the better answer.
+        """
+        made = self.upstream_errors
+        if not made or any(_kind(e) != FailureKind.CALLER for e in made):
+            return None
+        return next((e for e in reversed(made) if e.status != 404), made[-1])
+
+
+def _kind(error: Exception) -> FailureKind:
+    # Anything that is not a ProviderError (a bug, a fake raising RuntimeError)
+    # counts against the provider, as every failure did before.
+    return error.kind if isinstance(error, ProviderError) else FailureKind.PROVIDER
 
 
 class FailoverChain:
@@ -12,11 +55,19 @@ class FailoverChain:
         self._breakers = circuit_breakers
         self._retry_budget = retry_budget
 
-    async def execute(self, providers: list, action):
-        tried = []
-        last_error = None
+    async def execute(self, providers: list, action, *, caller_errors_fail_over: bool = False):
+        """The first success of `action` over `providers`, in order.
 
-        for provider in providers:
+        caller_errors_fail_over: the gateway chose the provider and its model
+        (an "auto" request), so a 400 or 404 may be about that choice (a model
+        the server lacks, a feature that model refuses) rather than about the
+        request, and the next provider is tried. For a pinned model every
+        candidate serves the same model, and the first such answer is final.
+        """
+        tried: list[str] = []
+        errors: list[Exception] = []
+
+        for index, provider in enumerate(providers):
             provider_id = provider.provider_id
             breaker = self._breakers.get(provider_id)
 
@@ -24,41 +75,49 @@ class FailoverChain:
                 logger.debug("Skipping %s — circuit breaker OPEN", provider_id)
                 continue
 
-            tried.append(provider)
-
-            can_retry = await self._retry_budget.acquire()
-            if not can_retry:
+            if not await self._retry_budget.acquire():
                 logger.warning("Retry budget exhausted — cannot try %s", provider_id)
                 break
+            tried.append(provider_id)
 
             try:
                 result = await action(provider)
+                failure = None
+            except Exception as e:
+                failure = e
+            finally:
+                # Also on cancellation (a caller's timeout): a slot that is
+                # never released shrinks the budget until routing stops.
+                await self._retry_budget.release()
+
+            if failure is None:
                 if breaker:
                     await breaker.record_success()
-                await self._retry_budget.release()
                 return result
 
-            except Exception as e:
-                last_error = e
+            kind = _kind(failure)
+            if kind == FailureKind.UNSUPPORTED:
+                pass  # nothing was sent: the breaker has nothing to learn
+            elif kind != FailureKind.PROVIDER or getattr(failure, "provider_answered", False):
+                # The provider answered: a 4xx about the request, a 429 or a
+                # reply it must not hand over proves it is up, so its breaker
+                # is not charged.
                 if breaker:
-                    await breaker.record_failure()
-                await self._retry_budget.release()
+                    await breaker.record_success()
+                if kind == FailureKind.CALLER and not caller_errors_fail_over:
+                    raise failure  # every candidate serves this model: each would refuse it
+            elif breaker:
+                await breaker.record_failure()
+            errors.append(failure)
+            if index + 1 < len(providers):
+                # Label with the next provider in order (the old label used
+                # len(tried), which skipped providers shifted).
+                failover_total.labels(
+                    from_provider=provider_id,
+                    to_provider=providers[index + 1].provider_id,
+                ).inc()
+                logger.warning("Provider %s failed: %s. Failing over to next.", provider_id, failure)
 
-                if len(tried) < len(providers):
-                    next_provider = providers[len(tried)] if len(tried) < len(providers) else None
-                    if next_provider:
-                        failover_total.labels(
-                            from_provider=provider_id,
-                            to_provider=next_provider.provider_id,
-                        ).inc()
-                    logger.warning(
-                        "Provider %s failed: %s. Failing over to next.",
-                        provider_id, e,
-                    )
-                continue
-
-        if last_error:
-            raise RuntimeError(
-                f"All providers exhausted. Tried: {[p.provider_id for p in tried]}. Last error: {last_error}"
-            )
-        raise RuntimeError("No providers available (all circuit breakers open)")
+        if errors:
+            raise ProvidersExhausted(tried, errors)
+        raise NoProviderAvailable("No providers available (all circuit breakers open)")
