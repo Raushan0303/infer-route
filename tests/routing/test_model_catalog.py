@@ -1,7 +1,7 @@
 """The model catalog: what GET /v1/models says about each model, and that its prices are the bill's prices."""
 import pytest
 
-from app.routing.model_catalog import MODEL_SPECS, find_model, model_list
+from app.routing.model_catalog import LARGEST_IMAGE_TOKENS, MODEL_SPECS, find_model, max_image_tokens, model_list
 from app.routing.pricing import MODEL_PRICES
 from app.routing.strategies import ProviderHealth
 
@@ -112,3 +112,21 @@ def test_the_provider_whose_default_it_is_is_named_first(order):
     entry = find_model("claude-sonnet-5-5", providers)
     assert entry["provider"] == entry["owned_by"] == "anthropic"
     assert set(entry["providers"]) == {"anthropic", "anthropic-cheap"}
+
+
+def test_every_model_that_takes_images_says_the_most_one_image_can_bill():
+    for name, spec in MODEL_SPECS.items():
+        assert (spec.max_image_tokens is not None) == bool(spec.capabilities.vision), name
+    claude_high_res = [n for n in MODEL_SPECS if n.startswith("claude-") and MODEL_SPECS[n].max_image_tokens == 4784]
+    assert "claude-haiku-4-5" not in claude_high_res and "claude-haiku-5-5" in claude_high_res
+    assert (max_image_tokens("gpt-4o"), max_image_tokens("gpt-4o-mini")) == (1445, 48_169)
+
+
+def test_a_model_the_catalog_lacks_is_held_at_the_largest_image_figure_it_lists():
+    assert LARGEST_IMAGE_TOKENS == max(spec.max_image_tokens or 0 for spec in MODEL_SPECS.values()) == 48_169
+    assert max_image_tokens("gpt-4o-mini-2099-01-01") == max_image_tokens("llava-next") == LARGEST_IMAGE_TOKENS
+
+
+def test_a_listed_snapshot_bills_images_as_its_family():
+    assert max_image_tokens("gpt-4o-2024-08-06") == max_image_tokens("gpt-4o") == 1445
+    assert max_image_tokens("gpt-4o-2024-05-13") == LARGEST_IMAGE_TOKENS  # unlisted: unknown

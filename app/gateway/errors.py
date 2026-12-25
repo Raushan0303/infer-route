@@ -119,6 +119,27 @@ def _retry_after(errors: list[Exception]) -> int:
     return max(1, math.ceil(min(waits))) if waits else 1
 
 
+def _from_unusable(e: ProviderError) -> GatewayError:
+    # Retryable (502): the model, asked again, can answer properly. Each
+    # attempt is billed, so the caller decides whether to pay for another.
+    # The reply's own code says why it was discarded (schema_validation_failed,
+    # schema_enforcement_failed), so a client can tell it from an outage.
+    return GatewayError(
+        e.status, f"{e.provider_id} answered, but {_safe(e.message)}. The provider billed the reply, so the "
+                  "request was not sent to another provider, which would bill again.",
+        error_type="server_error", code=e.code or "upstream_error", extra={"provider": e.provider_id},
+    )
+
+
+def _from_unanswered(e: ProviderError) -> GatewayError:
+    # Retryable (504 or 502): the caller decides whether to pay for asking again.
+    return GatewayError(
+        e.status, f"{e.provider_id} did not answer: {_safe(e.message)}. The request had reached it, and it may "
+                  "still run it and bill it, so it was not sent to another provider.",
+        error_type="server_error", code="upstream_error", extra={"provider": e.provider_id},
+    )
+
+
 def _describe(e: Exception) -> str:
     if isinstance(e, ProviderError):
         return f"{e.provider_id} returned {e.status}: {_safe(e.message)}"
@@ -180,6 +201,10 @@ def from_routing_failure(exc: Exception) -> GatewayError:
     if isinstance(exc, ProviderError):
         if exc.kind in (FailureKind.CALLER, FailureKind.UNSUPPORTED):
             return _from_provider_error(exc)
+        if exc.unanswered:
+            return _from_unanswered(exc)
+        if exc.billed is not None:
+            return _from_unusable(exc)
         exc = ProvidersExhausted([exc.provider_id], [exc])
     if isinstance(exc, ModelNotServed):
         return GatewayError(404, str(exc), code="model_not_found", param="model")
@@ -214,10 +239,13 @@ def from_stream_failure(exc: Exception) -> GatewayError:
     claiming every provider failed (failover is over once a stream starts).
     """
     if isinstance(exc, ProviderError) and exc.kind in (FailureKind.PROVIDER, FailureKind.RATE_LIMITED):
+        # A reply that arrived but must not be used has a code saying why
+        # (streamed_text_withdrawn, schema_validation_failed): a client can act on it.
+        code = exc.code if exc.provider_answered and exc.code else "upstream_error"
         return GatewayError(
             exc.status, f"The reply stopped part-way: {_describe(exc)}",
             error_type="rate_limit_error" if exc.kind == FailureKind.RATE_LIMITED else "server_error",
-            code="upstream_error", extra={"provider": exc.provider_id},
+            code=code, extra={"provider": exc.provider_id},
         )
     if isinstance(exc, (ProviderError, GatewayError)):
         return from_routing_failure(exc)

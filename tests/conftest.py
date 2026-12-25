@@ -32,6 +32,13 @@ os.environ.pop("INFERROUTE_CORS_ALLOW_ORIGINS", None)
 # No budget ledger from the real lifespan: it would talk to a Redis on
 # localhost. The budget suites install a fakeredis ledger themselves.
 os.environ["INFERROUTE_BUDGET_ENABLED"] = "false"
+# The gateway's own Postgres and Redis at a closed loopback port, whatever the
+# shell or a .env says. The defaults (localhost:5432 and :6379) are where a
+# developer's own databases listen, and the real lifespan (tests/test_lifespan.py)
+# would run its migration there. Suites that need a server name a throwaway
+# one in INFERROUTE_TEST_* (tests/postgres_server.py).
+os.environ["INFERROUTE_POSTGRES_DSN"] = "postgresql://inferroute-tests@127.0.0.1:1/inferroute-tests"
+os.environ["INFERROUTE_REDIS_URL"] = "redis://127.0.0.1:1/0"
 
 # No test may reach a real provider: only loopback and Unix sockets connect.
 # A test that needs a provider uses a fake transport instead.

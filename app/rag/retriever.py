@@ -1,6 +1,7 @@
 import logging
 from dataclasses import dataclass
 from app.core.config import settings
+from app.rag.embeddings import EmbeddingCall
 from app.rag.store import VectorStore
 
 logger = logging.getLogger("inferroute")
@@ -29,10 +30,16 @@ class HybridRetriever:
         query_embedding: list[float] = None,
         top_k: int = None,
     ) -> list[RetrievalResult]:
+        """The documents of `namespace` that best match `query`, from its dense and BM25 ranks fused.
+
+        Without `query_embedding`, the query is embedded here: a paid call
+        this does not report. RAGService embeds it first (embed_query), to
+        say what the call billed.
+        """
         top_k = top_k or settings.rag_top_k
 
-        if query_embedding is None and self._embedding_service:
-            query_embedding = await self._embedding_service.embed(query)
+        if query_embedding is None:
+            query_embedding, _ = await self.embed_query(query)
 
         dense_results = []
         if query_embedding:
@@ -45,6 +52,13 @@ class HybridRetriever:
         reranked = self._rerank(query, fused, settings.rag_rerank_top_k)
 
         return reranked
+
+    async def embed_query(self, query: str) -> tuple[list[float] | None, EmbeddingCall | None]:
+        """`query`'s embedding and the paid call that made it; (None, None) without an embedding service."""
+        if self._embedding_service is None:
+            return None, None
+        embeddings, tokens = await self._embedding_service.embed_with_usage([query])
+        return embeddings[0], EmbeddingCall(tokens)
 
     def _reciprocal_rank_fusion(
         self,

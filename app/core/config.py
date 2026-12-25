@@ -86,6 +86,9 @@ class Settings(BaseSettings):
     # The input estimate counts this many UTF-8 bytes per token. English and
     # code run about 4 on current tokenizers, so 2 leaves room for denser text.
     budget_bytes_per_token: float = 2.0
+    # The least one image is held at. Each model is held at the most one image
+    # can bill on it (the catalog's max_image_tokens: gpt-4o-mini 48,169, and
+    # a model the catalog lacks the same) when that is higher.
     budget_tokens_per_image: int = 5000
     # Output assumed when a request sets no max_tokens and its provider has no
     # default of its own (the Anthropic adapter has one).

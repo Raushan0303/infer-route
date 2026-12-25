@@ -22,6 +22,7 @@ import httpx
 
 from app.adapters.base import upstream_headers
 from app.adapters.errors import ProviderError, ProviderUnreachable, parse_retry_after, redact
+from app.adapters.exchange import Exchange, note_resent
 from app.adapters.stream_events import (
     RefusalDelta,
     StreamEnd,
@@ -52,6 +53,16 @@ _FINISH_REASONS = frozenset({"stop", "length", "tool_calls", "content_filter"})
 # on its reasoning models (o1, o3, o4-mini, ...): "Use 'max_completion_tokens'
 # instead". Self-hosted servers (vLLM, Ollama) and Groq read max_tokens.
 OUTPUT_CAP_FIELDS = ("max_tokens", "max_completion_tokens")
+
+# Failures while the reply was awaited: the request had gone out, so the
+# provider may have run it, and billed it (ProviderError.no_answer). A
+# connect, write or pool failure comes before that: nothing reached the model.
+# Two exceptions, told apart by the connection's history (Exchange): a kept
+# connection the server closed as the request arrived, without reading it
+# (Exchange.closed_unread), and an answer whose head is not HTTP (unreadable,
+# not still running).
+_UNANSWERED = (httpx.ReadTimeout, httpx.ReadError, httpx.RemoteProtocolError)
+_CLOSED = (httpx.ReadError, httpx.RemoteProtocolError)  # the connection closed under the request
 
 
 def build_payload(request: InferRouteRequest, model: str, output_cap_field: str = "max_tokens") -> dict:
@@ -154,20 +165,62 @@ class OpenAIAdapter:
         start = time.monotonic()
         model = self.resolve_model(request.model)
         payload = build_payload(request, model, self._output_cap_field)
-        try:
-            resp = await self._client.post("/chat/completions", json=payload,
-                                           headers=upstream_headers(extra_headers))
-        except (httpx.ConnectError, httpx.ConnectTimeout):
-            raise ProviderUnreachable(self._provider_id) from None
-        except httpx.TimeoutException:
-            raise ProviderError.unavailable(self._provider_id, "timed out waiting for the provider",
-                                            status=504) from None
-        except httpx.TransportError:
-            raise ProviderError.unavailable(self._provider_id, "could not reach the provider") from None
+        resp = await self._send(payload, extra_headers, model, stream=False)
         if resp.status_code >= 400:
             raise self._status_error(resp)
         data = self._read_json(resp)
         return self._translate_reply(data, model, (time.monotonic() - start) * 1000)
+
+    async def _send(self, payload: dict, extra_headers: dict | None, model: str, *, stream: bool) -> httpx.Response:
+        """The provider's response to POST /chat/completions; a failure to get one, as a ProviderError.
+
+        stream=True returns once the headers are in, with the body still to
+        read. When the server closed a kept connection as the request
+        arrived, without reading it (Exchange.closed_unread), the request
+        goes out once more: nothing ran, so sending it again cannot bill
+        twice. Doing it here means the caller never sees the race, and no
+        breaker or replica is blamed for an idle connection. A close that
+        came later may have followed a run: it is not sent again.
+        """
+        headers = upstream_headers(extra_headers)
+        resent = False
+        while True:
+            exchange = Exchange()
+            try:
+                if stream:  # the headers only: the caller reads the body, and closes it
+                    request = self._client.build_request("POST", "/chat/completions", json=payload,
+                                                         headers=headers, extensions=exchange.extensions)
+                    return await self._client.send(request, stream=True)
+                return await self._client.post("/chat/completions", json=payload, headers=headers,
+                                               extensions=exchange.extensions)
+            except (httpx.ConnectError, httpx.ConnectTimeout):
+                raise ProviderUnreachable(self._provider_id) from None
+            except _UNANSWERED as e:
+                if not (isinstance(e, _CLOSED) and exchange.closed_unread):
+                    raise self._unanswered(e, model, exchange) from None
+                if resent:
+                    raise ProviderUnreachable(self._provider_id, "the provider closed the connection twice "
+                                              "before reading the request") from None
+                resent = True
+                note_resent(self._provider_id)
+            except httpx.TimeoutException:
+                raise ProviderError.unavailable(self._provider_id, "timed out waiting for the provider",
+                                                status=504) from None
+            except httpx.TransportError:
+                raise ProviderError.unavailable(self._provider_id, "could not reach the provider") from None
+
+    def _unanswered(self, error: Exception, model: str, exchange: Exchange) -> ProviderError:
+        if exchange.unreadable:
+            # The answer came and is not HTTP: the provider is not still on
+            # the request, and it is as unreadable as a reply that is not JSON.
+            return ProviderError.unavailable(self._provider_id, "unreadable reply from the provider")
+        return self._no_answer(error, model)
+
+    def _no_answer(self, error: Exception, model: str) -> ProviderError:
+        if isinstance(error, httpx.ReadTimeout):
+            return ProviderError.no_answer(self._provider_id, "timed out waiting for the provider", model=model)
+        return ProviderError.no_answer(self._provider_id, "the connection dropped before the provider answered",
+                                       model=model, status=502)
 
     def _read_json(self, resp) -> dict:
         try:
@@ -229,25 +282,32 @@ class OpenAIAdapter:
         if self._stream_usage:
             payload["stream_options"] = {"include_usage": True}
         reader = ChunkReader(self._provider_id, model, self._api_key)
+        resp = await self._send(payload, extra_headers, model, stream=True)
+        # The headers are in, so a failure from here on is an answer
+        # breaking off, never a request the server left unread.
         try:
-            async with self._client.stream("POST", "/chat/completions", json=payload,
-                                           headers=upstream_headers(extra_headers)) as resp:
-                if resp.status_code >= 400:
-                    await resp.aread()
-                    raise self._status_error(resp)
-                async for line in resp.aiter_lines():
-                    for event in reader.feed(line):
-                        yield event
-                    if reader.done:
-                        break
-        except (httpx.ConnectError, httpx.ConnectTimeout):
-            raise ProviderUnreachable(self._provider_id) from None
-        except httpx.TimeoutException:
-            raise ProviderError.unavailable(self._provider_id, "timed out waiting for the provider",
-                                            status=504) from None
-        except httpx.TransportError:
-            raise ProviderError.unavailable(self._provider_id, "the provider's stream broke off") from None
+            if resp.status_code >= 400:
+                await resp.aread()
+                raise self._status_error(resp)
+            async for line in resp.aiter_lines():
+                for event in reader.feed(line):
+                    yield event
+                if reader.done:
+                    break
+        except _UNANSWERED as e:
+            if not reader.started:  # once it has, the gateway's stream accounting has the call
+                raise self._no_answer(e, model) from None
+            raise self._broke_off(e) from None
+        except httpx.TransportError as e:
+            raise self._broke_off(e) from None
+        finally:
+            await resp.aclose()
         yield reader.end((time.monotonic() - start) * 1000)
+
+    def _broke_off(self, error: Exception) -> ProviderError:
+        if isinstance(error, httpx.TimeoutException):
+            return ProviderError.unavailable(self._provider_id, "timed out waiting for the provider", status=504)
+        return ProviderError.unavailable(self._provider_id, "the provider's stream broke off")
 
     async def health_check(self) -> bool:
         try:
@@ -296,6 +356,11 @@ class ChunkReader:
         self._finish_reason: str | None = None
         self._usage: dict | None = None
         self.done = False  # [DONE] arrived
+
+    @property
+    def started(self) -> bool:
+        """The reply has begun: its first chunk arrived."""
+        return self._started
 
     def feed(self, line: str) -> list[StreamEvent]:
         """The events one line of the stream becomes."""

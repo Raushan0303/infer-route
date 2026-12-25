@@ -7,8 +7,10 @@ from datetime import datetime, timezone
 
 import anyio
 import asyncpg
+from contextlib import asynccontextmanager
 from fastapi import APIRouter, Depends, Request, HTTPException
 from pydantic import ValidationError
+from app.adapters.errors import ProviderError
 from app.auth.authenticator import Principal, default_tenant_limits
 from app.auth.keys import Limits
 from app.budget.estimate import token_bound
@@ -35,21 +37,28 @@ from app.gateway.models import (
 from app.gateway.openai_format import chat_completion, routing_block
 from app.gateway.streaming import ChatCompletionStream, EventStreamResponse, StreamResult
 from app.gateway.usage_outbox import UsageOutbox
+from app.gateway.usage_row import UsageRow
 from app.observability.metrics import (
     request_total,
     request_duration,
     rag_augmented_total,
     rag_context_tokens,
     time_to_first_token,
+    unanswered_attempts_total,
+    unusable_replies_total,
     usage_rows_dropped_total,
     usage_rows_replayed_total,
+    usage_rows_sanitized_total,
     usage_rows_spooled_total,
 )
 from app.observability.trace_context import TraceContext
 from app.observability.usage_metrics import record_billed_usage
-from app.core.database import db
+from app.core.database import USAGE_ROW_ID_INDEX, db
 from app.core.config import settings
+from app.rag.embeddings import EmbeddingCall
+from app.rag.store import DocumentIdTaken
 from app.ratelimit.quota import UNLIMITED, QuotaHold
+from app.resilience.billable_attempts import collect_billable_attempts
 from app.routing.model_pinning import is_auto_model, parse_model
 from app.routing.pricing import CallCost, PricedPart, embedding_cost, priced_parts, total_cost
 
@@ -142,8 +151,17 @@ class QuotaHolds:
         """Count what a served reply used. Never raises: the reply goes back regardless."""
         await self._each(lambda hold: hold.settle(usage.input_tokens + usage.output_tokens))
 
+    async def settle_held(self) -> None:
+        """Count every held token as used: an attempt the provider got and never answered may have used them all.
+
+        The same rule BudgetHold.settle_unanswered applies to money. Without
+        it, a tenant limited by token quotas alone could run any number of
+        paid calls that time out, and each would give its tokens back.
+        """
+        await self._each(lambda hold: hold.settle(hold.tokens))
+
     async def release(self) -> None:
-        """Nothing was used (an error, a cache hit): give every held token back."""
+        """Nothing reached a provider (an error before any call, a cache hit): give every held token back."""
         await self._each(lambda hold: hold.release())
 
     async def _each(self, step) -> None:
@@ -195,29 +213,73 @@ def _chat_token_bound(request: Request, internal_request: InferRouteRequest) -> 
     )
 
 
+# A plain INSERT, which runs before idx_usage_log_row_id is built as after.
+# A row whose row_id usage_log already has went in before (an outbox replay
+# cut off after its INSERT): the index refuses it, and _insert_usage reads
+# that refusal, and only that one, as "written before". ON CONFLICT DO
+# NOTHING named no index, so it also skipped a row that clashed on anything
+# else: a billed row whose id the sequence handed out again (a restore that
+# left the sequence behind) vanished as "already written", unlogged.
 _USAGE_INSERT = """INSERT INTO usage_log
     (tenant_id, provider, model, input_tokens, output_tokens, total_tokens, cost_usd, cache_hit,
      routing_decision, trace_id, request_id, key_id, requested_model, cache_read_tokens,
-     cache_write_tokens, finish_reason, metadata, cost_usd_exact, created_at)
-    VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17::jsonb, $18,
-            COALESCE($19::timestamptz, NOW()))"""
+     cache_write_tokens, finish_reason, metadata, cost_usd_exact, sanitized, row_id, cost_status, created_at)
+    VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17::jsonb, $18, $19,
+            $20::uuid, $21, COALESCE($22::timestamptz, NOW()))"""
 
 # Failures that say this row cannot go in as it is (a value out of range, a
-# broken constraint, a malformed row read back from the outbox). Every other
-# failure (Postgres down, unreachable, timing out, its schema not in place
-# yet, or one we did not foresee) keeps the row in the outbox: a billing row
-# dropped on a surprise error is worse than a file that grows, which the
-# spooled metric shows. ValueError covers asyncpg's client-side DataError.
+# broken constraint). Every other failure (Postgres down, unreachable, timing
+# out, its schema not in place yet, or one we did not foresee) keeps the row
+# in the outbox: a billing row dropped on a surprise error is worse than a
+# file that grows, which the spooled metric shows. ValueError covers
+# asyncpg's client-side DataError.
 _ROW_REJECTED = (asyncpg.DataError, asyncpg.IntegrityConstraintViolationError, ValueError, TypeError, KeyError)
 
 _outbox = UsageOutbox(settings.usage_outbox_path)
 _replay_task: asyncio.Task | None = None
 
 
-async def _insert_usage(args: list, created_at: datetime | None = None) -> None:
+async def _insert_usage(row: UsageRow, created_at: datetime | None = None) -> bool:
+    """INSERT one row. False when usage_log already had it (its row_id): it went in before.
+
+    Any other refusal is raised, so that the row is logged and counted
+    (_insert_storable), not taken for one already written.
+    """
     pool = await db.get_pool()
     async with pool.acquire() as conn:
-        await conn.execute(_USAGE_INSERT, *args, created_at)
+        try:
+            await conn.execute(_USAGE_INSERT, *row.insert_args(), created_at)
+        except asyncpg.UniqueViolationError as e:
+            if e.constraint_name != USAGE_ROW_ID_INDEX:
+                raise
+            return False
+    return True
+
+
+async def _insert_storable(row: UsageRow, created_at: datetime | None = None) -> int:
+    """Insert `row`; one Postgres refuses as written goes in once more as its storable copy.
+
+    Returns the rows added: 1, or 0 when usage_log had the row already or
+    refused even its storable copy (then it is dropped, logged and
+    counted). Raises what the insert raises for any other failure: Postgres
+    is away, and the row is for the outbox.
+    """
+    try:
+        return int(await _insert_usage(row, created_at))
+    except _ROW_REJECTED as refused:
+        storable, changed = row.storable()
+        if not changed:
+            _drop(row.request_id, refused)
+            return 0
+        logger.error("Postgres refused the usage row for request %s (%s): it goes in with %s made storable "
+                     "(sanitized = true)", row.request_id, refused, ", ".join(changed))
+    try:
+        added = await _insert_usage(storable, created_at)
+    except _ROW_REJECTED as refused:
+        _drop(row.request_id, refused)
+        return 0
+    usage_rows_sanitized_total.inc()
+    return int(added)
 
 
 async def _log_usage(tenant_id: str, provider: str, model: str,
@@ -227,48 +289,68 @@ async def _log_usage(tenant_id: str, provider: str, model: str,
                      request_id: str | None = None, key_id: str | None = None,
                      requested_model: str | None = None, cache_read_tokens: int = 0,
                      cache_write_tokens: int = 0, finish_reason: str | None = None,
-                     metadata: dict[str, str] | None = None):
-    """One usage_log row per served request: the billing and attribution record.
+                     metadata: dict[str, str] | None = None, cost_status: str | None = None):
+    """One usage_log row per billed call (a served request, or an attempt that got no answer).
 
-    `model` is the model that served the call, `requested_model` the one the
-    caller named. cost_usd None = price unknown (NULL). Never raises. While
+    The billing and attribution record. `model` is the model that served the
+    call, `requested_model` the one the caller named. cost_usd None = cost
+    unknown (NULL); cost_status says how it was arrived at. Never raises. While
     Postgres is away the row waits in the local outbox, and goes in, with the
     time it was made, once Postgres takes rows again.
     """
-    args = [
-        tenant_id, provider, model, input_tokens, output_tokens,
-        input_tokens + output_tokens, cost_usd, cache_hit, routing_decision, trace_id,
-        request_id, key_id, requested_model, cache_read_tokens, cache_write_tokens,
-        finish_reason, json.dumps(metadata or {}), cost_usd,
-    ]
+    row = UsageRow(
+        tenant_id=tenant_id, provider=provider, model=model, input_tokens=input_tokens,
+        output_tokens=output_tokens, cost_usd=cost_usd, cache_hit=cache_hit, routing_decision=routing_decision,
+        trace_id=trace_id, request_id=request_id, key_id=key_id, requested_model=requested_model,
+        cache_read_tokens=cache_read_tokens, cache_write_tokens=cache_write_tokens, finish_reason=finish_reason,
+        metadata=metadata or {}, cost_status=cost_status,
+    )
     try:
-        await _insert_usage(args)
-    except _ROW_REJECTED as e:
-        _drop(request_id, e)
-        return
+        await _insert_storable(row)
     except Exception as e:
-        _keep_for_later(args, request_id, e)
+        _keep_for_later(row, e)
         return
-    start_usage_replay()  # Postgres takes rows again: write any it missed
+    start_usage_replay()  # Postgres answered: write any rows it missed
 
 
-def _keep_for_later(args: list, request_id: str | None, error: Exception) -> None:
-    row = {"args": args, "created_at": datetime.now(timezone.utc).isoformat()}
+def _keep_for_later(row: UsageRow, error: Exception) -> None:
+    kept = {"row": row.to_outbox(), "created_at": datetime.now(timezone.utc).isoformat()}
     try:
-        _outbox.append(row)
+        _outbox.append(kept)
     except OSError as disk_error:
         usage_rows_dropped_total.inc()
         logger.error("Usage row for request %s LOST: Postgres is unavailable (%s) and the outbox %s "
-                     "could not keep it (%s)", request_id, error, _outbox.path, disk_error)
+                     "could not keep it (%s)", row.request_id, error, _outbox.path, disk_error)
         return
     usage_rows_spooled_total.inc()
     logger.warning("Postgres is unavailable (%s): the usage row for request %s waits in %s and is written "
-                   "when Postgres is back", error, request_id, _outbox.path)
+                   "when Postgres is back", error, row.request_id, _outbox.path)
 
 
 def _drop(request_id: str | None, error: Exception) -> None:
     usage_rows_dropped_total.inc()
     logger.error("Usage row for request %s rejected by Postgres and dropped: %s", request_id, error)
+
+
+def _kept_row(kept: dict) -> tuple[UsageRow, datetime]:
+    """The row an outbox line holds, by field name or as an earlier build's INSERT values, and when it was made.
+
+    Raises KeyError, TypeError or ValueError for a line that is not a row.
+    """
+    created_at = datetime.fromisoformat(kept["created_at"])
+    if "args" in kept:
+        return UsageRow.from_earlier_outbox(kept["args"], kept["created_at"]), created_at
+    return UsageRow.from_outbox(kept["row"]), created_at
+
+
+def _drop_unreadable(kept, error: Exception) -> None:
+    """An outbox line that is not a usage row: kept, it would hold back every row after it.
+
+    Logged whole (cut to 2,000 characters), so its row can still be put in by hand.
+    """
+    usage_rows_dropped_total.inc()
+    logger.error("An outbox line is not a usage row and was dropped (%s: %s): %s",
+                 type(error).__name__, error, json.dumps(kept)[:2000])
 
 
 def start_usage_replay() -> None:
@@ -290,15 +372,16 @@ async def replay_usage_outbox() -> int:
     """Write the rows the outbox kept while Postgres was away. Returns how many went in. Never raises."""
     written = 0
 
-    async def write(row: dict) -> None:
+    async def write(kept: dict) -> None:
         nonlocal written
         try:
-            await _insert_usage(row["args"], datetime.fromisoformat(row["created_at"]))
-        except _ROW_REJECTED as e:
-            _drop(_kept_request_id(row), e)
+            row, created_at = _kept_row(kept)
+        except (KeyError, TypeError, ValueError) as e:
+            _drop_unreadable(kept, e)
             return
-        written += 1
-        usage_rows_replayed_total.inc()
+        added = await _insert_storable(row, created_at)
+        written += added
+        usage_rows_replayed_total.inc(added)
 
     try:
         await _outbox.replay(write)
@@ -307,13 +390,6 @@ async def replay_usage_outbox() -> int:
     if written:
         logger.info("Wrote %d usage rows kept while Postgres was away", written)
     return written
-
-
-def _kept_request_id(row) -> str | None:
-    try:
-        return row["args"][10]
-    except (KeyError, IndexError, TypeError):
-        return None
 
 
 def _bound_settings() -> BoundSettings:
@@ -379,7 +455,8 @@ def _within_bytes(text: str, limit: int) -> str:
 def _build_rag_transform(rag_service, tenant_id: str, namespace: str, top_k: int = 3):
     """Build a transform callback that augments the prompt with RAG context.
 
-    Returns (transform_callback, rag_metadata_holder).
+    A chat request passes a _MeteredRetrieval: embedding the query is a paid
+    call. Returns (transform_callback, rag_metadata_holder).
     rag_metadata_holder is a dict that will be populated with retrieval info
     after the transform runs (on cache miss).
     """
@@ -492,6 +569,9 @@ class _StreamAccounting:
     a capped tenant is charged its whole reservation (BudgetHold.settle(None)
     keeps the cap), and the usage row has the input counted so far, a NULL
     cost and routing_decision "stream:client_closed" or "stream:upstream_error".
+    A reply the provider finished that must not reach the client (it broke a
+    strict schema, or left out text already sent: StreamResult.unusable) ends
+    the stream with an error too, but is priced from its own usage.
     """
 
     def __init__(self, request: Request, principal: Principal, internal_request: InferRouteRequest,
@@ -544,15 +624,17 @@ class _StreamAccounting:
             cache_write_tokens=usage.cache_write_tokens,
             finish_reason=result.finish_reason,
             metadata=self._metadata,
+            cost_status=cost.status,
         )
 
     @staticmethod
     def _model(result: StreamResult) -> str:
-        return result.reply.model if result.reply is not None else result.start.model
+        return result.billed.model if result.billed is not None else result.start.model
 
     @staticmethod
     def _reported(result: StreamResult) -> bool:
-        return result.reply is not None and result.usage_reported
+        """The provider finished the reply and said what it used: the one sent, or one that must not be."""
+        return result.billed is not None and result.usage_reported
 
     def _usage(self, result: StreamResult) -> InferRouteUsage:
         """The provider's usage; for a stream that broke off, an estimate of it.
@@ -571,7 +653,7 @@ class _StreamAccounting:
         # Once: the usage chunk and the settlement must show the same cost.
         if self._cost is None:
             if self._reported(result):
-                self._parts = _priced_parts(self._request, result.reply)
+                self._parts = _priced_parts(self._request, result.billed)
                 self._cost = total_cost(self._parts)
             else:
                 # Never free: a stream the client left was still billed for
@@ -588,19 +670,89 @@ class _StreamAccounting:
         record_billed_usage(tenant_id, self._parts)
         status = {"finished": "success", "upstream_error": "error"}.get(result.outcome, result.outcome)
         request_total.labels(provider=result.provider_id, status=status, tenant_id=tenant_id).inc()
+        if result.unusable is not None:
+            code = getattr(result.error, "code", None) or ""
+            unusable_replies_total.labels(provider=result.provider_id, code=code).inc()
         if result.outcome == "finished":
             request_duration.labels(provider=result.provider_id).observe(time.monotonic() - result.started_at)
         if result.time_to_first_token_s is not None:
             time_to_first_token.labels(provider=result.provider_id).observe(result.time_to_first_token_s)
 
     def _record_trace(self, result: StreamResult, cost: CallCost, routing_decision: str) -> None:
-        reply = result.reply or InferRouteResponse(id=result.start.response_id, model=result.start.model,
-                                                   usage=result.usage, provider=result.provider_id)
+        reply = result.billed or InferRouteResponse(id=result.start.response_id, model=result.start.model,
+                                                    usage=result.usage, provider=result.provider_id)
         _record_llm_trace(self._request, reply, provider=result.provider_id, routing_decision=routing_decision,
                           cost=cost, usage=result.usage)
         end_span = getattr(self._request.state, "end_trace_span", None)
         if end_span is not None:
             end_span()
+
+
+@asynccontextmanager
+async def _billable_attempts_paid_for(request: Request, principal: Principal, internal_request: InferRouteRequest,
+                                      hold: BudgetHold, quota: QuotaHolds, metadata: dict[str, str]):
+    """The call inside, with an attempt the provider billed, or may have billed, paid for, not dropped.
+
+    FailoverChain stops at such an attempt and reports it
+    (app/resilience/billable_attempts.py), and its error goes on to the
+    caller: a reply that must not be used (_account_unusable), or a request
+    that went out and got no answer (_account_unanswered). Shielded: a
+    cancellation landing here must not lose the charge or the row.
+    """
+    with collect_billable_attempts() as attempts:
+        try:
+            yield
+        finally:
+            for attempt in attempts:
+                account = _account_unusable if attempt.billed is not None else _account_unanswered
+                with anyio.CancelScope(shield=True):
+                    await account(request, principal, internal_request, hold, quota, metadata, attempt)
+
+
+async def _account_unusable(request: Request, principal: Principal, internal_request: InferRouteRequest,
+                            hold: BudgetHold, quota: QuotaHolds, metadata: dict[str, str],
+                            attempt: ProviderError) -> None:
+    """A reply the provider billed and the caller never got (it broke a strict schema) is booked as the call it was.
+
+    Priced from the usage the provider reported, as a served reply is: the
+    budget hold settles to that cost, the quota counts its tokens, and
+    usage_log gets a row with routing_decision "attempt:unusable" and no
+    finish_reason (the caller got an error, not this reply).
+    """
+    reply = attempt.billed
+    parts = _priced_parts(request, reply)
+    cost = total_cost(parts)
+    await hold.settle(cost.usd)  # first: the money; never raises
+    await quota.settle(reply.usage)
+    record_billed_usage(principal.tenant_id, parts)
+    unusable_replies_total.labels(provider=reply.provider, code=attempt.code or "").inc()
+    await _log_usage(
+        principal.tenant_id, reply.provider, reply.model, reply.usage.input_tokens, reply.usage.output_tokens,
+        routing_decision="attempt:unusable", trace_id=getattr(request.state, "trace_id", ""), cost_usd=cost.usd,
+        request_id=getattr(request.state, "request_id", None), key_id=principal.key_id,
+        requested_model=internal_request.model, cache_read_tokens=reply.usage.cache_read_tokens,
+        cache_write_tokens=reply.usage.cache_write_tokens, metadata=metadata, cost_status=cost.status,
+    )
+
+
+async def _account_unanswered(request: Request, principal: Principal, internal_request: InferRouteRequest,
+                              hold: BudgetHold, quota: QuotaHolds, metadata: dict[str, str],
+                              attempt: ProviderError) -> None:
+    """A capped tenant is charged the attempt's bound, its token quota counts every held token, and usage_log gets its row.
+
+    The row has no tokens (the provider reported none), a NULL cost and
+    cost_status "unknown", so /v1/usage counts it as an unpriced request.
+    """
+    model = attempt.model or internal_request.model
+    await hold.settle_unanswered(attempt.provider_id, model)  # first: the money; never raises
+    await quota.settle_held()
+    unanswered_attempts_total.labels(provider=attempt.provider_id).inc()
+    await _log_usage(
+        principal.tenant_id, attempt.provider_id, model, 0, 0,
+        routing_decision="attempt:unanswered", trace_id=getattr(request.state, "trace_id", ""), cost_usd=None,
+        request_id=getattr(request.state, "request_id", None), key_id=principal.key_id,
+        requested_model=internal_request.model, metadata=metadata, cost_status="unknown",
+    )
 
 
 def _covered(transform, hold: BudgetHold):
@@ -639,7 +791,8 @@ async def _stream_chat(request: Request, principal: Principal, internal_request:
         covered = _covered(transform, hold)
         route_request = await covered(internal_request) if covered is not None else internal_request
         # Failover happens inside, until a provider's reply has started.
-        opened = await routing_service.open_stream(route_request, extra_headers=extra_headers)
+        async with _billable_attempts_paid_for(request, principal, internal_request, hold, quota, metadata):
+            opened = await routing_service.open_stream(route_request, extra_headers=extra_headers)
     except BaseException as e:
         await hold.release()
         await quota.release()
@@ -713,7 +866,8 @@ async def chat_completions(request: Request):
     if namespace:
         rag_service = getattr(request.app.state, "rag_service", None)
         if rag_service is not None:
-            rag_transform, rag_metadata = _build_rag_transform(rag_service, tenant_id, namespace)
+            retrieval = _MeteredRetrieval(request, principal, rag_service)
+            rag_transform, rag_metadata = _build_rag_transform(retrieval, tenant_id, namespace)
 
     quota = await _reserve_quota(request, principal, _chat_token_bound(request, internal_request))
     if internal_request.stream:
@@ -736,11 +890,12 @@ async def chat_completions(request: Request):
             # Inside the hold: the classifier can be a paid call, and a request
             # refused for its budget must not cost the gateway one.
             complexity, tier = await _classify(request, internal_request) if auto else (None, None)
-            response, source = await _serve(
-                request, tenant_id, internal_request, transform=_covered(rag_transform, hold),
-                extra_headers=extra_headers, preferred_provider=preferred_provider,
-                policy=CachePolicy.from_header(request.headers.get("cache-control")),
-            )
+            async with _billable_attempts_paid_for(request, principal, internal_request, hold, quota, metadata):
+                response, source = await _serve(
+                    request, tenant_id, internal_request, transform=_covered(rag_transform, hold),
+                    extra_headers=extra_headers, preferred_provider=preferred_provider,
+                    policy=CachePolicy.from_header(request.headers.get("cache-control")),
+                )
             # Only an upstream call is billed. Cache hits ("exact", "semantic")
             # and coalesced followers reuse a reply that was already paid for.
             billed = source in ("upstream", "miss")
@@ -781,6 +936,7 @@ async def chat_completions(request: Request):
         cache_write_tokens=response.usage.cache_write_tokens,
         finish_reason=response.finish_reason,
         metadata=metadata,
+        cost_status=cost.status,
     )
 
     # Record A/B outcome — only for billed calls actually served by the
@@ -873,6 +1029,12 @@ async def experiment_stats(request: Request):
 
 # --- RAG Endpoints ---
 
+# How long to wait before retrying an upsert the RAG table's earlier key
+# refused: the background step that moves the key takes seconds on a small
+# table and minutes on a large one.
+_RAG_KEY_RETRY_AFTER_S = 60
+
+
 def _embedding_inputs(value, param: str) -> list[str]:
     """`value` as a list of texts within the embedding limits, or the 400 that says what is wrong."""
     texts = [value] if isinstance(value, str) else value
@@ -892,12 +1054,15 @@ def _embedding_inputs(value, param: str) -> list[str]:
 
 async def _metered_embedding(request: Request, principal: Principal, model: str, texts: list[str], *,
                              purpose: str, embed):
-    """Run `embed()` (an embedding call on the gateway's own key) metered like a chat call.
+    """Run `embed()` (embedding on the gateway's own key) metered like a chat call.
 
     The token quota and the USD budget are held before the call, at an upper
     bound of the texts, and settled to what it billed; the call gets a
-    usage_log row. `embed()` returns (result, billed tokens or None); None
-    charges the bound. Raises the 429/402 before anything is spent.
+    usage_log row. `embed()` returns the result and the EmbeddingCall it
+    made; a call whose tokens are unknown is charged the bound. When it made
+    no call (a retrieval its cache served), nothing was billed: both holds
+    are given back and no row is written. Raises the 429/402 before anything
+    is spent.
     """
     tokens_bound = sum(math.ceil(len(t.encode()) / settings.budget_bytes_per_token) for t in texts)
     quota = await _reserve_quota(request, principal, tokens_bound)
@@ -906,24 +1071,68 @@ async def _metered_embedding(request: Request, principal: Principal, model: str,
             getattr(request.app.state, "budget_ledger", None),
             tenant_id=principal.tenant_id, key_id=principal.key_id, tenant_limits=_tenant_caps(principal),
             key_limits=principal.key_limits, model=model, bound_usd=embedding_cost(model, tokens_bound).usd)
-        async with hold:
-            result, billed_tokens = await embed()
-            usage = InferRouteUsage(input_tokens=billed_tokens if billed_tokens is not None else tokens_bound,
-                                    output_tokens=0)
-            cost = embedding_cost(model, usage.input_tokens)
-            await hold.settle(cost.usd)
+        async with hold:  # left without a settle, it gives the whole hold back
+            result, call = await embed()
+            if call is not None:
+                usage = InferRouteUsage(input_tokens=call.tokens if call.tokens is not None else tokens_bound,
+                                        output_tokens=0)
+                cost = embedding_cost(model, usage.input_tokens)
+                await hold.settle(cost.usd)
     except BaseException as e:
         await quota.release()
         if isinstance(e, Exception):
             raise from_routing_failure(e) from None
         raise
+    if call is None:
+        await quota.release()
+        return result
     await quota.settle(usage)
     await _log_usage(
         principal.tenant_id, "openai", model, usage.input_tokens, 0, routing_decision=purpose,
         trace_id=getattr(request.state, "trace_id", ""), cost_usd=cost.usd,
         request_id=getattr(request.state, "request_id", None), key_id=principal.key_id, requested_model=model,
+        cost_status=cost.status if call.tokens is not None or cost.usd is None else "estimated",
     )
     return result
+
+
+async def _embed_texts(embedding_service, texts: list[str]) -> tuple[list[list[float]], EmbeddingCall]:
+    """`texts` embedded in one call, and that call, as _metered_embedding() takes them."""
+    embeddings, tokens = await embedding_service.embed_with_usage(texts)
+    return embeddings, EmbeddingCall(tokens)
+
+
+class _MeteredRetrieval:
+    """The RAG service as a chat request's retrieval sees it: each query metered (_metered_rag_query)."""
+
+    def __init__(self, request: Request, principal: Principal, rag_service):
+        self._request = request
+        self._principal = principal
+        self._rag_service = rag_service
+
+    async def query(self, tenant_id: str, namespace: str, query: str, top_k: int | None = None) -> list[dict]:
+        # tenant_id is the principal's: the transform was built for it.
+        return await _metered_rag_query(self._request, self._principal, self._rag_service, namespace, query,
+                                        [query], top_k=top_k)
+
+
+async def _metered_rag_query(request: Request, principal: Principal, rag_service, namespace: str, query,
+                             texts: list[str], *, top_k: int | None) -> list[dict]:
+    """The documents of `namespace` that match `query`, its embedding metered as a call on the gateway's key.
+
+    The bound (the bytes of `texts` at the budget's rate) is held first: only
+    the service knows whether it will embed. An embedding call is charged
+    what the provider billed (the bound, when it did not say) and leaves its
+    own usage row ("rag:query") under the request's id. A result the
+    service's cache served made no call: it costs nothing and leaves no row.
+    /v1/rag/query and a chat request with a namespace both retrieve through here.
+    """
+    async def search():
+        retrieved = await rag_service.query_with_usage(principal.tenant_id, namespace, query, top_k=top_k)
+        return retrieved.documents, retrieved.embedding_call
+
+    return await _metered_embedding(request, principal, settings.rag_embedding_model, texts,
+                                    purpose="rag:query", embed=search)
 
 
 async def _json_body(request: Request) -> dict:
@@ -947,7 +1156,7 @@ async def create_embeddings(request: Request):
         raise HTTPException(status_code=503, detail="Embedding service not available")
 
     embeddings = await _metered_embedding(request, principal, rag_embedding.model, texts, purpose="embeddings",
-                                          embed=lambda: rag_embedding.embed_with_usage(texts))
+                                          embed=lambda: _embed_texts(rag_embedding, texts))
     return {"data": [{"embedding": e, "index": i} for i, e in enumerate(embeddings)], "model": rag_embedding.model}
 
 
@@ -968,13 +1177,7 @@ async def rag_query(request: Request):
     if rag_service is None:
         raise HTTPException(status_code=503, detail="RAG service not available")
 
-    async def search():
-        # The query is embedded inside the service, which does not report
-        # the tokens: the bound is charged (the query's bytes at the budget's rate).
-        return await rag_service.query(tenant_id, namespace, query, top_k=top_k), None
-
-    results = await _metered_embedding(request, principal, settings.rag_embedding_model, texts,
-                                       purpose="rag:query", embed=search)
+    results = await _metered_rag_query(request, principal, rag_service, namespace, query, texts, top_k=top_k)
     return {"results": results, "namespace": namespace, "count": len(results)}
 
 
@@ -1001,10 +1204,21 @@ async def rag_upsert(request: Request):
     embeddings = None
     if rag_embedding:
         embeddings = await _metered_embedding(request, principal, rag_embedding.model, texts,
-                                              purpose="rag:upsert", embed=lambda: rag_embedding.embed_with_usage(texts))
+                                              purpose="rag:upsert", embed=lambda: _embed_texts(rag_embedding, texts))
 
-    count = await rag_service.upsert(tenant_id, namespace, documents, embeddings)
-    return {"status": "upserted", "count": count, "namespace": namespace}
+    try:
+        result = await rag_service.upsert(tenant_id, namespace, documents, embeddings)
+    except DocumentIdTaken as e:
+        # The gateway's own state, not the caller's mistake: ids are per tenant
+        # and namespace once the RAG table's key has moved, and a retry then
+        # succeeds. The embeddings were made, and are billed.
+        raise GatewayError(
+            503, f"The document id {e.doc_id!r} cannot be stored yet: the gateway is still moving its RAG "
+                 "table to per-tenant document ids, and none of this request's documents were stored. Retry "
+                 "later.", error_type="server_error", code="rag_store_migrating", param="documents",
+            headers={"Retry-After": str(_RAG_KEY_RETRY_AFTER_S)}) from None
+    # persisted false: the documents are in this instance's memory only (Postgres is away or refused them).
+    return {"status": "upserted", "count": result.count, "namespace": namespace, "persisted": result.persisted}
 
 
 # --- MCP Endpoints ---

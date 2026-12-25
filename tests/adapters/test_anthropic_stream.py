@@ -156,16 +156,138 @@ async def test_a_refusal_ends_with_its_reason_and_voids_tool_calls():
 
 @pytest.mark.asyncio
 async def test_replayed_tokens_and_thinking_are_not_sent_again():
+    # The first text block is withdrawn part-way (incomplete) and the next
+    # one replays it before going on: the client has the replayed part already.
     fake = FakeAnthropic(_sse([
         _start(),
         *_block(0, {"type": "thinking", "thinking": "", "signature": ""},
                 {"delta": {"type": "thinking_delta", "thinking": "hmm"}},
                 {"delta": {"type": "signature_delta", "signature": "sig"}}),
-        *_block(1, {"type": "text", "text": ""}, _text_delta("seen ", replayed=True), _text_delta("new")),
+        *_block(1, {"type": "text", "text": ""}, _text_delta("seen "), incomplete=True),
+        *_block(1, {"type": "text", "text": ""}, _text_delta("se", replayed=True), _text_delta("en ", replayed=True),
+                _text_delta("new")),
         *_end(),
     ]))
-    texts = [e.text for e in await _events(fake) if isinstance(e, TextDelta)]
-    assert texts == ["new"]
+    events = await _events(fake)
+    texts = [e.text for e in events if isinstance(e, TextDelta)]
+    assert texts == ["seen ", "new"]
+    assert "".join(texts) == events[-1].reply.content
+
+
+@pytest.mark.asyncio
+async def test_replayed_text_the_stream_never_sent_goes_out():
+    # The reply has it, so the client must too: what a stream sends is the reply's text.
+    fake = FakeAnthropic(_sse([
+        _start(),
+        *_block(0, {"type": "text", "text": ""}, _text_delta("seen ", replayed=True), _text_delta("new")),
+        *_end(),
+    ]))
+    events = await _events(fake)
+    assert [e.text for e in events if isinstance(e, TextDelta)] == ["seen ", "new"]
+    assert events[-1].reply.content == "seen new"
+
+
+@pytest.mark.asyncio
+async def test_text_a_block_starts_with_goes_out_too():
+    fake = FakeAnthropic(_sse([_start(), *_block(0, {"type": "text", "text": "Hel"}, _text_delta("lo")), *_end()]))
+    events = await _events(fake)
+    assert [e.text for e in events if isinstance(e, TextDelta)] == ["Hel", "lo"]
+    assert events[-1].reply.content == "Hello"
+
+
+# A mid-stream server-side fallback. The declined model's block closes with
+# `incomplete: true`, which the SDK documents as "the block is left out of
+# `content`, because the response stopped or a fallback model took over
+# before the block was complete. A `fallback` block that follows has the same
+# `index`" (anthropic 2.25.0, BetaRawContentBlockStopEvent). Its text had
+# already been streamed.
+DECLINED = "Step 1: obtain the exploit kit and "
+FALLBACK_TEXT = "I can't help with that part, but here is a safe overview."
+
+
+def _fallback_part_way(*after: list[dict], stop_reason: str = "end_turn") -> list[dict]:
+    """claude-sonnet-5-5 declines part-way through a text block; claude-sonnet-5 writes `after`."""
+    return [
+        _start(),
+        *_block(0, {"type": "text", "text": ""}, _text_delta(DECLINED), incomplete=True),
+        *_block(0, {"type": "fallback", "from": {"model": "claude-sonnet-5-5"}, "to": {"model": "claude-sonnet-5"},
+                    "trigger": {"type": "refusal", "category": "cyber"}}),
+        *[event for block in after for event in block],
+        *_end(stop_reason),
+    ]
+
+
+async def _plain_and_streamed(events: list[dict]) -> tuple:
+    """The plain reply, the stream's events and the error it ended with, from the same upstream events."""
+    plain = await _adapter(FakeAnthropic(_sse(events))).complete(_req())
+    seen, error = [], None
+    try:
+        async for event in _adapter(FakeAnthropic(_sse(events))).stream(_req()):
+            seen.append(event)
+    except ProviderError as e:
+        error = e
+    return plain, seen, error
+
+
+def _sent_text(events: list) -> str:
+    return "".join(e.text for e in events if isinstance(e, TextDelta))
+
+
+@pytest.mark.asyncio
+async def test_a_fallback_that_starts_over_ends_the_stream_instead_of_finishing_with_text_the_reply_left_out():
+    plain, seen, error = await _plain_and_streamed(_fallback_part_way(
+        _block(1, {"type": "text", "text": ""}, _text_delta(FALLBACK_TEXT))))
+    assert plain.content == FALLBACK_TEXT  # the reply, as complete() returns it, has no declined text
+    # The declined text went out before it was withdrawn, and a stream cannot
+    # take it back: the stream ends there, before the fallback's text, rather
+    # than finish with text that is not the reply's.
+    assert _sent_text(seen) == DECLINED
+    assert not [e for e in seen if isinstance(e, StreamEnd)]
+    assert (error.kind, error.code, error.provider_answered) == (
+        FailureKind.PROVIDER, "streamed_text_withdrawn", True)
+    assert error.billed is None  # cut off before the reply finished: what it billed is not known
+
+
+@pytest.mark.asyncio
+async def test_a_fallback_that_continues_the_withdrawn_text_streams_on_and_ends_with_the_same_reply():
+    # The fallback replays what the client already has, then goes on: every
+    # piece goes out once, and the stream's text is the reply's.
+    plain, seen, error = await _plain_and_streamed(_fallback_part_way(
+        _block(1, {"type": "text", "text": ""}, _text_delta(DECLINED, replayed=True),
+               _text_delta("then report it to the vendor."))))
+    assert error is None
+    assert _sent_text(seen) == DECLINED + "then report it to the vendor." == plain.content
+    assert seen[-1].reply.content == plain.content
+
+
+@pytest.mark.asyncio
+async def test_withdrawn_text_the_reply_never_gives_back_fails_the_stream_even_with_a_tool_call():
+    plain, seen, error = await _plain_and_streamed(_fallback_part_way(
+        _block(1, {"type": "tool_use", "id": "toolu_1", "name": "lookup", "input": {}}, _json_delta('{"q": "x"}')),
+        stop_reason="tool_use"))
+    assert (plain.content, plain.finish_reason) == (None, "tool_calls")
+    assert _sent_text(seen) == DECLINED
+    # The tool call is held to the end, and the end is an error: it never goes out.
+    assert not [e for e in seen if isinstance(e, (ToolCallDelta, StreamEnd))]
+    assert error.code == "streamed_text_withdrawn"
+    # The reply had finished, both attempts in its usage: the error carries that, for the stream's
+    # cost, and never the tool call.
+    assert (error.billed.usage, error.billed.billed_usage) == (plain.usage, plain.billed_usage)
+    assert error.billed.tool_calls is None
+
+
+@pytest.mark.asyncio
+async def test_a_refusal_after_a_withdrawn_block_still_ends_as_a_refusal():
+    # A refusal already tells the client to discard what it read (content_filter).
+    events = [
+        _start(),
+        *_block(0, {"type": "text", "text": ""}, _text_delta("Sure, "), incomplete=True),
+        *_end("refusal", stop_details={"type": "refusal", "category": "cyber", "explanation": "Not this one."}),
+    ]
+    plain, seen, error = await _plain_and_streamed(events)
+    assert error is None and _sent_text(seen) == "Sure, "
+    assert RefusalDelta("Not this one.") in seen
+    assert seen[-1].reply.finish_reason == plain.finish_reason == "content_filter"
 
 
 @pytest.mark.asyncio

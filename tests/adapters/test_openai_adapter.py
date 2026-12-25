@@ -199,3 +199,27 @@ async def test_vllm_adapter_needs_no_key():
     a = VLLMAdapter(base_url="http://vllm.test/v1", transport=httpx.MockTransport(up.handler))
     await a.complete(_req(model="email-classifier:latest"))
     assert "authorization" not in up.requests[-1].headers
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("failure,status", [
+    (httpx.ReadTimeout("slow"), 504),  # the request went out; no reply in read_timeout
+    (httpx.ReadError("connection reset"), 502),
+    (httpx.RemoteProtocolError("Server disconnected without sending a response."), 502),
+])
+async def test_a_request_sent_and_never_answered_says_so_and_names_its_model(failure, status):
+    with pytest.raises(ProviderError) as e:
+        await _adapter(Upstream(failure)).complete(_req())
+    assert (e.value.unanswered, e.value.status, e.value.model) == (True, status, "gpt-4o")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("failure", [
+    httpx.ConnectError("refused"), httpx.ConnectTimeout("no route"),
+    httpx.WriteTimeout("stalled while sending"), httpx.PoolTimeout("no free connection"),
+])
+async def test_a_request_that_never_fully_went_out_is_not_unanswered(failure):
+    # Nothing reached the model, so nothing was billed: failover stays free.
+    with pytest.raises(ProviderError) as e:
+        await _adapter(Upstream(failure)).complete(_req())
+    assert e.value.unanswered is False

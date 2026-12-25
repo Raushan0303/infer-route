@@ -17,5 +17,8 @@ anthropic>=2.25.0,<3
 # Checks a reply against a strict JSON schema the grammar could not enforce in full.
 jsonschema>=4.20
 httpx2>=2.18
+# The HTTP/1.1 parser under both httpx stacks: app/adapters/exchange.py tells its errors (an answer
+# that is not HTTP) from a connection closed before any answer.
+h11>=0.16
 fakeredis[lua]>=2.42
 openai>=3.76,<4

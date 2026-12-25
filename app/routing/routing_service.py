@@ -40,11 +40,16 @@ class RoutePlan:
 def _charges_breaker(error: BaseException | None) -> bool:
     """A stream that failed mid-way counts against its provider as a failed call would.
 
-    A client going away (cancellation, GeneratorExit) is nobody's failure.
+    A client going away (cancellation, GeneratorExit) is nobody's failure,
+    and neither is a reply that arrived but must not be used (it broke a
+    strict schema, or withdrew text already sent): the provider is up, as
+    FailoverChain treats it for a plain call.
     """
     if not isinstance(error, Exception):
         return False
-    return not isinstance(error, ProviderError) or error.kind == FailureKind.PROVIDER
+    if not isinstance(error, ProviderError):
+        return True
+    return error.kind == FailureKind.PROVIDER and not error.provider_answered
 
 
 class OpenedStream:

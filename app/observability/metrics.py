@@ -84,6 +84,26 @@ failover_total = Counter(
     ["from_provider", "to_provider"],
 )
 
+unanswered_attempts_total = Counter(
+    "inferroute_unanswered_attempts_total",
+    "Attempts a provider got and never answered (a read timeout, a dropped connection): billed, at an unknown cost",
+    ["provider"],
+)
+
+requests_resent_total = Counter(
+    "inferroute_requests_resent_total",
+    "Requests sent once more because the provider closed a kept connection without reading them (an idle "
+    "close that crossed the request): free, since nothing ran",
+    ["provider"],
+)
+
+unusable_replies_total = Counter(
+    "inferroute_unusable_replies_total",
+    "Replies a provider finished and billed that the caller did not get (they broke a strict schema, or "
+    "left out text a stream had sent): charged at their reported usage",
+    ["provider", "code"],
+)
+
 quota_exceeded_total = Counter(
     METRIC_QUOTA_EXCEEDED,
     "Quota-exceeded rejections",
@@ -126,6 +146,11 @@ usage_rows_replayed_total = Counter(
 usage_rows_dropped_total = Counter(
     "inferroute_usage_rows_dropped_total",
     "Usage rows lost: Postgres rejected them as invalid, or it was away and the outbox could not keep them",
+)
+
+usage_rows_sanitized_total = Counter(
+    "inferroute_usage_rows_sanitized_total",
+    "Usage rows Postgres refused as written, stored with their text made storable (usage_log.sanitized)",
 )
 
 feedback_total = Counter(

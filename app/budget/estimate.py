@@ -7,7 +7,10 @@ rest back.
 
 - Input: UTF-8 bytes of everything the model reads (text, tool calls and
   results, tool definitions, a JSON schema) divided by a bytes-per-token
-  setting, plus a fixed allowance per message, per image and for tools.
+  setting, plus a fixed allowance per message and for tools, and each image
+  at the most one image can bill on the candidate's model (the catalog's
+  max_image_tokens, app/routing/model_catalog.py; for a model it lacks, the
+  largest it lists), or at the budget_tokens_per_image setting when higher.
 - Cache writes are priced pessimistically: every input token at the higher
   of the uncached and the cache-write rate (writes cost 1.25x input on Claude),
   in the dearest region the model can run in (US-only Claude is 1.1x).
@@ -16,17 +19,19 @@ rest back.
 - Candidates: every registered provider that serves the model, healthy or
   not, so the bound holds whichever one the router picks. A server-side
   refusal fallback adds a second attempt at its dearest target model.
-- Not covered: retrieval context a namespace request adds inside the gateway,
-  and an attempt a provider bills but fails (a timeout mid-generation).
-  Both settle at their true cost and can carry a tenant past its cap by that
-  much.
+- Retrieval context a namespace request adds inside the gateway is covered
+  by a top-up before any provider is called (BudgetHold.cover).
+- An attempt the provider got and never answered (a read timeout) is charged
+  its own bound, attempt_bound_usd(): no attempt follows it (FailoverChain
+  stops there), so the reservation covers it.
 """
 import json
 import math
 from dataclasses import dataclass
 
 from app.gateway.models import ImagePart, InferRouteMessage, InferRouteRequest, TextPart
-from app.routing.model_pinning import parse_model, serving_providers
+from app.routing.model_catalog import max_image_tokens
+from app.routing.model_pinning import ModelTarget, parse_model, serving_providers
 from app.routing.pricing import ModelPrice, price_for
 from app.routing.strategies import ProviderHealth
 
@@ -72,7 +77,20 @@ def _message_bytes_and_images(message: InferRouteMessage) -> tuple[int, int]:
     return size, images
 
 
-def input_token_bound(request: InferRouteRequest, *, bytes_per_token: float, tokens_per_image: int) -> int:
+@dataclass(frozen=True)
+class InputBound:
+    """The input estimate, with its images kept apart: one image bills a different count on each model."""
+
+    tokens: int  # everything but the images
+    images: int
+    tokens_per_image: int  # the least one image is held at (the budget_tokens_per_image setting)
+
+    def for_model(self, model: str) -> int:
+        """The estimate on `model`: each image at the most it can bill there, or the setting when higher."""
+        return self.tokens + self.images * max(self.tokens_per_image, max_image_tokens(model))
+
+
+def measure_input(request: InferRouteRequest, *, bytes_per_token: float, tokens_per_image: int) -> InputBound:
     size, images = 0, 0
     for message in request.messages:
         message_size, message_images = _message_bytes_and_images(message)
@@ -82,9 +100,14 @@ def input_token_bound(request: InferRouteRequest, *, bytes_per_token: float, tok
         size += _utf8(json.dumps([tool.model_dump(mode="json", exclude_none=True) for tool in request.tools]))
     if request.response_format is not None and request.response_format.type == "json_schema":
         size += _utf8(json.dumps(request.response_format.model_dump(mode="json", by_alias=True, exclude_none=True)))
-    tokens = math.ceil(size / bytes_per_token) + _TOKENS_PER_REQUEST
-    tokens += _TOKENS_PER_MESSAGE * len(request.messages) + tokens_per_image * images
-    return tokens + (_TOKENS_FOR_TOOLS if request.tools else 0)
+    tokens = math.ceil(size / bytes_per_token) + _TOKENS_PER_REQUEST + _TOKENS_PER_MESSAGE * len(request.messages)
+    return InputBound(tokens + (_TOKENS_FOR_TOOLS if request.tools else 0), images, tokens_per_image)
+
+
+def input_token_bound(request: InferRouteRequest, *, bytes_per_token: float, tokens_per_image: int) -> int:
+    """The input estimate with every image at `tokens_per_image`, whatever the model (see InputBound.for_model)."""
+    measured = measure_input(request, bytes_per_token=bytes_per_token, tokens_per_image=tokens_per_image)
+    return measured.tokens + measured.images * tokens_per_image
 
 
 def _class_hint(adapter: object, name: str):
@@ -126,13 +149,29 @@ def _fallback_models(provider: ProviderHealth, model: str) -> tuple[str, ...]:
     return tuple(models) if isinstance(models, (tuple, list)) else ()
 
 
-def _candidate_usd(provider: ProviderHealth, model: str, input_tokens: int, output_tokens: int) -> float:
-    usd = attempt_usd(_priced(model, provider), input_tokens, output_tokens)
+def _candidate_usd(provider: ProviderHealth, model: str, measured: InputBound, output_tokens: int) -> float:
+    usd = attempt_usd(_priced(model, provider), measured.for_model(model), output_tokens)
     fallbacks = _fallback_models(provider, model)
     if fallbacks:
         # A declined attempt can bill, and then the fallback model bills too.
-        usd += max(attempt_usd(_priced(m, provider), input_tokens, output_tokens) for m in fallbacks)
+        usd += max(attempt_usd(_priced(m, provider), measured.for_model(m), output_tokens) for m in fallbacks)
     return usd
+
+
+def _candidate_model(target: ModelTarget, provider: ProviderHealth, request: InferRouteRequest) -> str:
+    model = provider.default_model if target.is_auto else target.model
+    return model or request.model  # a provider without a catalog passes the name through
+
+
+def attempt_bound_usd(request: InferRouteRequest, provider: ProviderHealth, model: str, *, bytes_per_token: float,
+                      tokens_per_image: int, assumed_output_tokens: int) -> float:
+    """What one attempt at `provider` serving `model` can cost: call_bound() for that candidate alone.
+
+    Raises UnpricedModel when its price, or its fallback's, is unknown.
+    """
+    measured = measure_input(request, bytes_per_token=bytes_per_token, tokens_per_image=tokens_per_image)
+    output_tokens = output_token_bound(request, provider.adapter, assumed_output_tokens)
+    return _candidate_usd(provider, model, measured, output_tokens)
 
 
 def call_bound(request: InferRouteRequest, providers: list[ProviderHealth], *, bytes_per_token: float,
@@ -145,27 +184,28 @@ def call_bound(request: InferRouteRequest, providers: list[ProviderHealth], *, b
     candidates = serving_providers(target, providers)
     if not candidates:
         return None
-    input_tokens = input_token_bound(request, bytes_per_token=bytes_per_token, tokens_per_image=tokens_per_image)
+    measured = measure_input(request, bytes_per_token=bytes_per_token, tokens_per_image=tokens_per_image)
     best: CallBound | None = None
     for provider in candidates:
-        model = provider.default_model if target.is_auto else target.model
-        model = model or request.model  # a provider without a catalog passes the name through
+        model = _candidate_model(target, provider, request)
         output_tokens = output_token_bound(request, provider.adapter, assumed_output_tokens)
-        usd = _candidate_usd(provider, model, input_tokens, output_tokens)
+        usd = _candidate_usd(provider, model, measured, output_tokens)
         if best is None or usd > best.usd:
-            best = CallBound(usd=usd, input_tokens=input_tokens, output_tokens=output_tokens,
+            best = CallBound(usd=usd, input_tokens=measured.for_model(model), output_tokens=output_tokens,
                              model=model, provider_id=provider.provider_id)
     return best
 
 
 def token_bound(request: InferRouteRequest, providers: list[ProviderHealth], *, bytes_per_token: float,
                 tokens_per_image: int, assumed_output_tokens: int) -> int:
-    """The most tokens one call can count against a token quota: the input estimate plus the largest output cap.
+    """The most tokens one call can count against a token quota: the largest candidate's input and output cap.
 
     What a quota holds while the call is in flight. A model nobody serves is
     bounded by the request's own cap (the router answers 404 and nothing is used).
     """
-    input_tokens = input_token_bound(request, bytes_per_token=bytes_per_token, tokens_per_image=tokens_per_image)
-    candidates = serving_providers(parse_model(request.model, providers), providers)
-    outputs = [output_token_bound(request, provider.adapter, assumed_output_tokens) for provider in candidates]
-    return input_tokens + max(outputs, default=request.output_cap or assumed_output_tokens)
+    measured = measure_input(request, bytes_per_token=bytes_per_token, tokens_per_image=tokens_per_image)
+    target = parse_model(request.model, providers)
+    bounds = [measured.for_model(_candidate_model(target, provider, request))
+              + output_token_bound(request, provider.adapter, assumed_output_tokens)
+              for provider in serving_providers(target, providers)]
+    return max(bounds, default=measured.for_model(request.model) + (request.output_cap or assumed_output_tokens))

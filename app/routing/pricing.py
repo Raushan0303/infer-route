@@ -4,7 +4,8 @@ Pricing follows the model, not the provider: one provider serves several
 models, and a server-side fallback can hand a reply to a different model.
 A model that is not in this table has an UNKNOWN price. It is never billed
 at another model's rate: the cost is reported as null and the caller decides
-(meshloop stops a budgeted run on a null cost rather than guess).
+(meshloop stops a budgeted run on a null cost rather than guess). A dated
+snapshot is priced only when SNAPSHOTS lists it.
 
 Each row carries four rates: uncached input, output, cache reads and
 5-minute cache writes. None means the rate is not published here, and a call
@@ -18,7 +19,10 @@ Sources (USD per 1M tokens):
     Cache reads are 0.1x input and 5-minute writes 1.25x input unless a
     row says otherwise (model-migration.md line 1711: "on every other model").
   OpenAI: https://platform.openai.com/docs/pricing (checked 8 Oct 2026);
-    cached input is half the input rate on the gpt-4o family.
+    cached input is half the input rate on the gpt-4o family. Rechecked on
+    https://developers.openai.com/api/docs/pricing (25 Dec 2026): gpt-4o
+    $2.50 / $10.00, cached $1.25; gpt-4o-mini $0.15 / $0.60, cached $0.075.
+  Dated snapshots: SNAPSHOTS below, each with its own source.
   Groq: https://groq.com/pricing (checked 8 Oct 2026); no prompt caching on these models.
   claude-3-5-haiku-20241022, claude-sonnet-4-20250514: https://www.anthropic.com/pricing (8 Oct 2026).
   Inference geography: US-only inference (usage.inference_geo "us") bills
@@ -26,7 +30,6 @@ Sources (USD per 1M tokens):
     line 72: "the same 1.1x multiplier as on the Claude API"); "global" is the
     standard rate. A region a row does not list has an unknown cost.
 """
-import re
 from dataclasses import dataclass
 from typing import Literal
 
@@ -126,10 +129,41 @@ EMBEDDING_PRICES: dict[str, ModelPrice] = {
 }
 
 
-# A dated snapshot ("gpt-4o-mini-2024-07-18", "claude-haiku-4-5-20251001") is
-# priced as its family. Only a date may follow: "claude-opus-5-6" must not
-# match "claude-opus-5".
-_SNAPSHOT_SUFFIX = re.compile(r"-(\d{8}|\d{4}-\d{2}-\d{2})")
+@dataclass(frozen=True)
+class Snapshot:
+    """A dated model id: billed as its family, unless a price of its own is published."""
+
+    family: str
+    price: ModelPrice | None = None
+
+
+# The dated snapshots the price table knows. A date is no promise of the
+# family's price (OpenAI billed gpt-4o-2024-05-13 at more than gpt-4o), so any
+# snapshot not listed here has an unknown price. OpenAI answers a call to a
+# family with the snapshot that served it, so each family's current snapshots
+# must be here. Claude ids are matched exactly: only a full ID the reference
+# gives is listed.
+# Sources (checked 25 Dec 2026):
+#   gpt-4o-2024-08-06 (gpt-4o's default snapshot) and gpt-4o-2024-11-20:
+#     https://developers.openai.com/api/docs/models/gpt-4o lists both as
+#     gpt-4o snapshots, at its one price. gpt-4o-2024-05-13 is shut down there,
+#     with no price of its own given, so it stays unpriced.
+#   gpt-4o-mini-2024-07-18: https://developers.openai.com/api/docs/models/gpt-4o-mini,
+#     its default and only snapshot.
+#   claude-haiku-4-5-20251001: the full ID of claude-haiku-4-5, the claude-api
+#     skill reference, shared/models.md line 75.
+SNAPSHOTS: dict[str, Snapshot] = {
+    "gpt-4o-2024-11-20": Snapshot("gpt-4o"),
+    "gpt-4o-2024-08-06": Snapshot("gpt-4o"),
+    "gpt-4o-mini-2024-07-18": Snapshot("gpt-4o-mini"),
+    "claude-haiku-4-5-20251001": Snapshot("claude-haiku-4-5"),
+}
+
+
+def family_of(model: str) -> str:
+    """The catalog name of `model`: its family for a listed snapshot, else the name itself."""
+    snapshot = SNAPSHOTS.get(model)
+    return snapshot.family if snapshot is not None else model
 
 
 def price_for(model: str, provider=None) -> ModelPrice | None:
@@ -140,9 +174,9 @@ def price_for(model: str, provider=None) -> ModelPrice | None:
     """
     if model in MODEL_PRICES:
         return MODEL_PRICES[model]
-    for name, price in MODEL_PRICES.items():
-        if model.startswith(name) and _SNAPSHOT_SUFFIX.fullmatch(model[len(name):]):
-            return price
+    snapshot = SNAPSHOTS.get(model)
+    if snapshot is not None:
+        return snapshot.price or MODEL_PRICES[snapshot.family]
     if provider is not None and getattr(provider, "flat_price", False):
         rate_in, rate_out = provider.cost_per_1m_input, provider.cost_per_1m_output
         return ModelPrice(Rates(input=rate_in, output=rate_out, cache_read=rate_in, cache_write=rate_in))

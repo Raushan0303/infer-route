@@ -16,7 +16,7 @@ LEAK = "Error 111 connecting to redis-rag.prod.internal:6379. Connection refused
 
 
 class BrokenRAG:
-    async def query(self, tenant_id, namespace, query, top_k=None):
+    async def query_with_usage(self, tenant_id, namespace, query, top_k=None):
         raise ConnectionError(LEAK)
 
 

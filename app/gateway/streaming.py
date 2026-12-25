@@ -73,6 +73,10 @@ class StreamResult:
     started_at: float  # time.monotonic() when the request arrived
     first_content_at: float | None = None
     reply: InferRouteResponse | None = None  # set only when the provider finished the reply
+    # A reply the provider finished, and billed, that must not reach the
+    # client (it broke a strict schema, or left out text already sent): the
+    # stream ends with an error, and is priced from this reply's usage.
+    unusable: InferRouteResponse | None = None
     usage_reported: bool = False
     outcome: StreamOutcome = "client_closed"  # until it is known to be otherwise
     error: Exception | None = None
@@ -81,10 +85,15 @@ class StreamResult:
     relayed_bytes: int = 0
 
     @property
+    def billed(self) -> InferRouteResponse | None:
+        """The finished reply the provider billed for, whether the client got it or not."""
+        return self.reply if self.reply is not None else self.unusable
+
+    @property
     def usage(self) -> InferRouteUsage:
         """The usage the provider reported: the whole reply's, or what it had counted when the stream broke off."""
-        if self.reply is not None:
-            return self.reply.usage
+        if self.billed is not None:
+            return self.billed.usage
         return self.start.usage or InferRouteUsage(input_tokens=0, output_tokens=0)
 
     @property
@@ -205,6 +214,9 @@ class ChatCompletionStream:
             self.result.outcome, self.result.error = "upstream_error", exc
             if not isinstance(exc, ProviderError):
                 logger.exception("Stream from %s failed in the gateway", self.result.provider_id)
+            elif exc.billed is not None:
+                # Finished and billed, and not to be used: the provider said what it cost.
+                self.result.unusable, self.result.usage_reported = exc.billed, True
             yield self._chunks.error(from_stream_failure(exc))
 
     async def close(self) -> None:

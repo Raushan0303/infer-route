@@ -21,6 +21,7 @@ from app.gateway.models import FunctionCall, InferRouteRequest, InferRouteUsage,
 from app.main import app
 from app.observability.tracing import TracingContext
 from app.observability.tracing_backend import NoopBackend
+from app.rag.rag_service import RetrievedDocuments
 from tests.gateway.app_harness import SONNET, FakeAdapter, reply
 from tests.gateway.test_budget_routes import capped_tenant, month_ledger
 
@@ -170,6 +171,20 @@ async def test_an_error_after_the_first_byte_is_an_error_event_and_no_done(harne
     assert "stopped part-way" in error["message"]
     assert breaker._failure_count == 1  # the provider failed: its breaker hears of it
     assert adapter.open_streams == 0
+
+
+@pytest.mark.asyncio
+async def test_a_reply_that_must_not_be_used_ends_the_stream_with_its_own_code_and_spares_the_breaker(harness):
+    unusable = ProviderError.unusable_reply("anthropic", "the reply broke the strict JSON schema it was asked for",
+                                            code="schema_validation_failed")
+    harness.sonnet([*broke_off(TextDelta("par"))[:-1], unusable])
+    breaker = app.state.routing_service._circuit_breakers["anthropic"]
+    r = await harness.chat(stream=True)
+    error = sse_data(r.text)[-1]["error"]
+    assert (error["type"], error["code"], error["provider"]) == ("server_error", "schema_validation_failed",
+                                                                 "anthropic")
+    # The provider is up and answered, as a plain call's failover treats it.
+    assert breaker._failure_count == 0
 
 
 # ----------------------------------------------------------------------
@@ -353,8 +368,9 @@ async def test_the_stream_ends_its_trace_span_once_with_its_cost(harness):
 @pytest.mark.asyncio
 async def test_a_stream_gets_the_rag_context_a_plain_call_gets(harness):
     class Rag:
-        async def query(self, tenant_id, namespace, query, top_k=3):
-            return [{"content": "Paris is in France.", "doc_id": "d1", "score": 0.9, "source": "atlas"}]
+        async def query_with_usage(self, tenant_id, namespace, query, top_k=3):
+            return RetrievedDocuments([{"content": "Paris is in France.", "doc_id": "d1", "score": 0.9,
+                                        "source": "atlas"}], embedding_call=None)
 
     adapter = harness.sonnet()
     harness.set_state(rag_service=Rag())

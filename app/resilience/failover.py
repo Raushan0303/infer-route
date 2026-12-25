@@ -2,6 +2,7 @@ import logging
 from app.adapters.errors import FailureKind, ProviderError
 from app.resilience.circuit_breaker import CircuitBreaker
 from app.resilience.retry_budget import RetryBudget
+from app.resilience.billable_attempts import report_billable_attempt
 from app.observability.metrics import failover_total
 
 logger = logging.getLogger("inferroute")
@@ -63,6 +64,11 @@ class FailoverChain:
         the server lacks, a feature that model refuses) rather than about the
         request, and the next provider is tried. For a pinned model every
         candidate serves the same model, and the first such answer is final.
+
+        An attempt the provider billed, or may have billed (ProviderError
+        .billable: an answer that must not be used, or none at all), is final
+        too: it is raised as it is, and reported to the request that made it
+        (app/resilience/billable_attempts.py), which pays for it.
         """
         tried: list[str] = []
         errors: list[Exception] = []
@@ -109,6 +115,16 @@ class FailoverChain:
             elif breaker:
                 await breaker.record_failure()
             errors.append(failure)
+            if getattr(failure, "billable", False):
+                # The provider billed this attempt (an answer that must not be
+                # used), or may still be running it and bill it (it never
+                # answered): another provider would bill again for the same
+                # request. The caller gets this failure (a 502 or 504) and
+                # decides whether to pay for asking again.
+                report_billable_attempt(failure)
+                logger.warning("Provider %s got the request and billed it, or may have, without a usable "
+                               "answer: %s. Not failing over.", provider_id, failure)
+                raise failure
             if index + 1 < len(providers):
                 # Label with the next provider in order (the old label used
                 # len(tried), which skipped providers shifted).

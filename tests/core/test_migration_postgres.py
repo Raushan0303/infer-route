@@ -1,27 +1,20 @@
 """The startup migration and the usage SQL against a real Postgres.
 
 Skipped unless INFERROUTE_TEST_POSTGRES_DSN names a throwaway server with
-pgvector (each test creates, and drops, a database of its own). Set
-INFERROUTE_TEST_POSTGRES_PLAIN_DSN to a server without pgvector for the
-case where the extension is missing. For example:
-
-    docker run -d --name pg-vector -e POSTGRES_PASSWORD=test -p 127.0.0.1:55433:5432 pgvector/pgvector:pg16
-    INFERROUTE_TEST_POSTGRES_DSN=postgresql://postgres:test@127.0.0.1:55433/postgres pytest tests/core
+pgvector (tests/postgres_server.py says how to start one).
 """
 import asyncio
-import os
-import uuid
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal
-from urllib.parse import urlsplit, urlunsplit
 
 import asyncpg
 import pytest
-import pytest_asyncio
 
 from app.core import database
 from app.core.database import Database
 from app.gateway import routes, usage
+from app.gateway.usage_row import UsageRow
+from tests.postgres_server import fresh_dsn, migrated as _migrated, plain_dsn  # noqa: F401
 
 # usage_log as the release before this one created it: cost_usd with six
 # decimals, none of the attribution columns.
@@ -41,54 +34,6 @@ CREATE TABLE usage_log (
     created_at TIMESTAMPTZ DEFAULT NOW()
 );
 """
-
-
-def _server(variable: str) -> str:
-    dsn = os.environ.get(variable)
-    if not dsn:
-        pytest.skip(f"{variable} is not set: no Postgres server to migrate")
-    return dsn
-
-
-async def _create_database(server_dsn: str) -> str:
-    name = f"inferroute_test_{uuid.uuid4().hex[:12]}"
-    admin = await asyncpg.connect(server_dsn)
-    try:
-        await admin.execute(f'CREATE DATABASE "{name}"')
-    finally:
-        await admin.close()
-    return urlunsplit(urlsplit(server_dsn)._replace(path=f"/{name}"))
-
-
-async def _drop_database(server_dsn: str, dsn: str) -> None:
-    admin = await asyncpg.connect(server_dsn)
-    try:
-        await admin.execute(f'DROP DATABASE IF EXISTS "{urlsplit(dsn).path[1:]}" WITH (FORCE)')
-    finally:
-        await admin.close()
-
-
-@pytest_asyncio.fixture
-async def fresh_dsn():
-    server = _server("INFERROUTE_TEST_POSTGRES_DSN")
-    dsn = await _create_database(server)
-    yield dsn
-    await _drop_database(server, dsn)
-
-
-@pytest_asyncio.fixture
-async def plain_dsn():
-    server = _server("INFERROUTE_TEST_POSTGRES_PLAIN_DSN")
-    dsn = await _create_database(server)
-    yield dsn
-    await _drop_database(server, dsn)
-
-
-async def _migrated(dsn: str, **kwargs) -> Database:
-    db = Database(**kwargs)
-    await db.init(dsn=dsn, min_size=1, max_size=4)
-    await db.wait_for_background()
-    return db
 
 
 async def _columns(conn) -> set[str]:
@@ -145,6 +90,29 @@ async def test_a_table_held_locked_fails_the_step_in_seconds_and_the_retry_finis
 
 
 @pytest.mark.asyncio
+async def test_a_start_with_nothing_to_add_waits_for_no_lock_on_its_tables(fresh_dsn):
+    # Another instance builds an index CONCURRENTLY, holding SHARE UPDATE
+    # EXCLUSIVE for minutes on a large table. A start then used to queue its
+    # ALTER TABLE for ACCESS EXCLUSIVE (with every column in place), stall
+    # every INSERT behind it, and fail its schema step after lock_timeout.
+    await (await _migrated(fresh_dsn)).close()  # the first start: everything added
+    conn = await asyncpg.connect(fresh_dsn)
+    builder = conn.transaction()
+    await builder.start()
+    await conn.execute("LOCK TABLE usage_log, rag_documents IN SHARE UPDATE EXCLUSIVE MODE")
+    try:
+        started = asyncio.get_running_loop().time()
+        db = await _migrated(fresh_dsn)
+        took = asyncio.get_running_loop().time() - started
+    finally:
+        await builder.rollback()
+        await conn.close()
+    assert db.migration == {"schema": "ok", "rag": "ok", "indexes": "ok"}
+    assert took < 3  # lock_timeout is 5 s: no statement waited for the table
+    await db.close()
+
+
+@pytest.mark.asyncio
 async def test_rows_go_in_with_their_exact_cost_and_a_kept_rows_own_time(fresh_dsn, monkeypatch):
     db = await _migrated(fresh_dsn)
     for module in (routes, usage):
@@ -154,9 +122,8 @@ async def test_rows_go_in_with_their_exact_cost_and_a_kept_rows_own_time(fresh_d
     await routes._log_usage("t_1", "anthropic", "claude-fable-x", 10, 5, cost_usd=None, request_id="req_2")
     an_hour_ago = datetime.now(timezone.utc) - timedelta(hours=1)
     kept = await routes._insert_usage(
-        ["t_1", "openai", "gpt-4o-mini", 1, 1, 2, 0.5, False, "", "", "req_3", None, None, 0, 0, None, "{}", 0.5],
-        an_hour_ago)
-    assert kept is None
+        UsageRow("t_1", "openai", "gpt-4o-mini", 1, 1, cost_usd=0.5, request_id="req_3"), an_hour_ago)
+    assert kept is True  # added (False would mean usage_log had its row_id already)
     pool = await db.get_pool()
     async with pool.acquire() as conn:
         rows = {r["request_id"]: r for r in await conn.fetch("SELECT * FROM usage_log")}
@@ -193,4 +160,29 @@ async def test_without_pgvector_the_gateway_still_gets_every_table_it_writes(pla
             "SELECT table_name FROM information_schema.tables WHERE table_schema = 'public'")}
     assert {"usage_log", "api_keys", "tenant_limits", "feedback", "routing_configs"} <= tables
     assert "rag_documents" not in tables
+    await db.close()
+
+
+@pytest.mark.asyncio
+async def test_rows_written_twice_before_the_row_id_index_existed_do_not_stop_its_build(fresh_dsn, monkeypatch):
+    db = await _migrated(fresh_dsn)
+    monkeypatch.setattr(routes, "db", db)
+    pool = await db.get_pool()
+    async with pool.acquire() as conn:
+        await conn.execute("DROP INDEX idx_usage_log_row_id")  # as on an upgraded table, before the build
+    twice = UsageRow("t_1", "anthropic", "claude-sonnet-5-5", 100, 10, cost_usd=0.0003, request_id="req_twice")
+    for row in (twice, twice, UsageRow("t_1", "openai", "gpt-4o-mini", 5, 1, request_id="req_once")):
+        assert await routes._insert_usage(row) is True  # no index yet: both copies go in
+    await db.close()
+
+    db = await _migrated(fresh_dsn)  # the next start builds it
+    assert db.migration["indexes"] == "ok"
+    pool = await db.get_pool()
+    async with pool.acquire() as conn:
+        assert [r["request_id"] for r in await conn.fetch("SELECT request_id FROM usage_log ORDER BY id")] == \
+            ["req_twice", "req_once"]
+        assert await conn.fetchval("SELECT indisvalid FROM pg_index WHERE indexrelid = "
+                                   "'idx_usage_log_row_id'::regclass") is True
+    monkeypatch.setattr(routes, "db", db)
+    assert await routes._insert_usage(twice) is False  # from now on, once
     await db.close()

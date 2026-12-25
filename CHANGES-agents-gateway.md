@@ -1,8 +1,8 @@
 # What changed on the agents-gateway branch, and why
 
-InferRoute was a router for one prompt at a time. This branch makes it a gateway that meshloop agents run through, for products where many tenants share one gateway (distribution-os, Video Studio). Four builders did the work: the agent contract (A), keys and money (B), streaming and observability (C), and proof plus docs (D). Three reviewers then probed it (protocol, money and security, regressions and operability), and what they confirmed was fixed in section 14. The working tree differs from the index (your 12-15 Dec work) by exactly this.
+InferRoute was a router for one prompt at a time. This branch makes it a gateway that meshloop agents run through, for products where many tenants share one gateway (distribution-os, Video Studio). Four builders did the work: the agent contract (A), keys and money (B), streaming and observability (C), and proof plus docs (D). Three reviewers then probed it (protocol, money and security, regressions and operability), and what they confirmed was fixed in section 14. A second review round fixed seven more findings and wrote down what the eighth would take (section 15). A third round found fourteen problems, most in the second round's own fixes, and section 16 fixes them. The working tree differs from the index (your 12-15 Dec work) by exactly this.
 
-Tests: 912 in all. Locally, 902 pass, 9 skip (4 need Redis on :6390, 5 a throwaway Postgres), and 1 is an expected failure that records a meshloop gap (see the end). With Redis and the two Postgres servers, 911 pass.
+Tests: 1062 in all. Without the Postgres test servers, 1033 pass, 28 skip (they need a throwaway Postgres; the 4 Redis tests skip too when nothing answers on :6390), and 1 is an expected failure that records a meshloop gap (see the end). With Redis and the two Postgres servers, 1061 pass.
 
 ## 1. The chat endpoint speaks OpenAI's format, all of it
 
@@ -34,7 +34,7 @@ Tests: 912 in all. Locally, 902 pass, 9 skip (4 need Redis on :6390, 5 a throwaw
 
 ## 5. Pricing that follows the model
 
-- `app/routing/pricing.py` holds each model's USD rates per 1M tokens for input, output, cache reads and cache writes, plus long-context tiers. A dated snapshot is priced as its family.
+- `app/routing/pricing.py` holds each model's USD rates per 1M tokens for input, output, cache reads and cache writes, plus long-context tiers. A dated snapshot is priced only when the snapshot table lists it (section 15).
 - A model with no price gets `cost_usd: null` and `cost_status: "unknown"`, never another model's rate and never 0.
 - Why: meshloop stops a budgeted run on an unknown cost instead of guessing.
 
@@ -126,6 +126,173 @@ Each finding was reproduced with its probe first, and each fix has a test that f
 - `X-RateLimit-Remaining` is left out when the limiter failed open, instead of reading 0.
 - The Prometheus container in `docker-compose.yml` reads the metrics token from `.inferroute/prometheus/metrics_token` (see `prometheus.yml`).
 
+## 15. Second review: what it found, and the fix
+
+Each finding was reproduced first, with its probe and then a test that failed (against the real Postgres or Redis where the finding is about them). Each fix keeps that test as its regression test, and each was taken out again to watch its tests fail, then put back byte for byte.
+
+**RAG documents belong to one tenant (MS-12)**
+
+- `rag_documents` was keyed by `id` alone, and clients choose the ids ("faq-1"), so one tenant's upsert could overwrite another tenant's document, which that tenant's next query then put into its prompt. The key is now `(tenant_id, namespace, id)`, and a read by id is scoped to the tenant and namespace.
+- An existing table is re-keyed in the background after startup, without a long lock: the new unique index is built `CONCURRENTLY`, then the primary key moves onto it in one short transaction that only changes the catalog (`lock_timeout` 5 s; a busy table is retried at the next start). Corrected in section 16: as first shipped, no upsert reached Postgres until the key had moved, while the API said "upserted". Now upserts go in all along, and one that reuses an id another tenant or namespace holds under the old key is a 503 that stores nothing of its batch.
+
+**A billed call always leaves its usage row (MS-04)**
+
+- A NUL or another control character in `metadata` (the body field or `X-InferRoute-Metadata`), or in the model name, made Postgres refuse the usage row after the call was billed, so the spend vanished from the record. Such a request is now a 400 `invalid_value`, before any provider is called. The model name is stripped of surrounding whitespace (a tab-padded name was routed as the plain name but logged as sent), and a name over 256 characters is a 400.
+- A row Postgres still refuses, such as a provider's own model name longer than its column, goes in once more with its text made storable (cut to the column; NUL and lone surrogates replaced), marked `usage_log.sanitized`, and counted in `inferroute_usage_rows_sanitized_total`. The tokens and the cost are the record, and a shortened label is worth more than a lost row. The outbox replay does the same.
+
+**Each usage row is written once (OUTBOX-DUP)**
+
+- Every row carries its own id, `usage_log.row_id`, made with the row and kept with it in the outbox. A unique index on it (`idx_usage_log_row_id`, built `CONCURRENTLY` in the background, first of the indexes) refuses a row written before, and the insert reads that refusal, and only that one, as "already written". So a replay cut off after its INSERT writes that row once. Before, a crash in the middle of a replay billed the rows already written a second time. (As first shipped this was `INSERT ... ON CONFLICT DO NOTHING`, which also hid a primary-key clash: section 16.)
+- If a replay wrote a row twice before the index existed, the build finds the copy, deletes it (same `row_id`, later `id`) and builds again.
+- The key is the row id, not the request id: one request can leave several rows (a RAG query's embedding, then the chat call).
+- The outbox now keeps each row by field name. A line an earlier build kept (its 18 INSERT values) is still replayed, once (section 16).
+
+**An attempt that got no answer is paid for, and not sent elsewhere (MS-11)**
+
+- A read timeout, or a connection that dropped while the reply was awaited, was charged $0, logged nowhere, and failed over, so the next provider ran (and billed) the same call again. With the real adapters, 3 such requests made 6 billed attempts and left no usage row and no charge.
+- Now such an attempt ends the request: a 504 for a timeout, a 502 for a dropped connection, with a message saying the request reached the provider and was not sent to another. A capped tenant is charged that attempt's own cost bound (at most its reservation; the whole reservation when the model has no price). The attempt leaves a usage row with 0 tokens, `cost_usd` NULL, `cost_status` `unknown` and `routing_decision` `attempt:unanswered`, and counts in `inferroute_unanswered_attempts_total{provider}`. A coalesced request that was handed another request's timeout is not charged for it. Token quotas count every token the attempt held (section 16; as first shipped they gave them back).
+- Two cases are not such an attempt (section 16): a connection kept from an earlier call that the server closes before answering never had its request read, and is sent again once; an answer whose head is not HTTP is an unreadable reply, and fails over. Narrowed in section 17: only a close that comes as the request arrives (within 0.25 s of it going out) is sent again. A later one may follow a run, and stays such an attempt.
+- Why no failover after a read timeout, though the body was sent (the decision the finding asked for): (1) meshloop's read timeout is 120 s, the same as the gateway's upstream read timeout, so a second attempt would start after the client had given up and was already retrying; (2) the provider may still be running the first attempt, and bills it, so a second attempt bills the same work again; (3) `app/routing/replicas.py` already refuses to retry once a server has accepted a request, for the same reason. A timeout before the request was sent (connecting, waiting for a pooled connection, or still writing the body) still fails over, for free.
+- The OpenAI adapter does not stream internally to stay under the read timeout: a server with `stream_usage` off reports usage only on a plain reply, a stream that lost its usage chunk would be priced at zero, and a reasoning model can stay silent past the timeout on a stream too. The reply shape is unchanged.
+
+**Images are bounded per model (MS-10)**
+
+- The budget bound counted 5,000 tokens per image, about 7x too low for gpt-4o-mini: a probe reserved 250,030 tokens for a call that billed 1,841,750. Each catalog model now has its own figure (`ModelSpec.max_image_tokens`), from the providers' docs, cited with their dates in `app/routing/model_catalog.py`: Claude 4,784 on the high-resolution models and 1,568 on the others; gpt-4o 1,445 and gpt-4o-mini 48,169 (85 + 170 and 2,833 + 5,667 tokens per tile, at most 8 tiles). A model the catalog does not know is bounded by the largest figure. `BUDGET_TOKENS_PER_IMAGE` (still 5,000) is now a floor under these.
+
+**Only listed snapshots are priced (MS-18)**
+
+- Any `-YYYY-MM-DD` suffix used to be priced as its family, whatever the provider charges for that snapshot: `gpt-4o-2024-05-13`, which OpenAI's model page lists as shut down and prices nowhere, was billed at gpt-4o's $2.50/$10. Dated snapshots are now priced only from a table (`SNAPSHOTS` in `app/routing/pricing.py`), each naming its family and optionally a price of its own. It lists the snapshots OpenAI's pages show under the family's price today (`gpt-4o-2024-11-20`, `gpt-4o-2024-08-06`, `gpt-4o-mini-2024-07-18`, checked 25 Dec 2026) and `claude-haiku-4-5-20251001`. Any other dated snapshot is unpriced: `cost_usd` null, `cost_status` `unknown`, and a capped tenant naming it gets a 400 `model_price_unknown`. Claude ids are matched exactly too.
+
+**What a stream sends is the reply (P2)**
+
+- When a Claude server-side fallback took over part-way through a text block, the stream had already sent the declined model's text, and then sent the fallback model's text after it, while the reply that a plain call returns, the cache keeps and the trace logs had the fallback's text only. A client saw "Step 1: obtain the exploit kit and I can't help with that part, ...".
+- The wire shape, from the two sources. The SDK (anthropic 2.25.0, `BetaRawContentBlockStopEvent.incomplete`) says a block that closes with `incomplete: true` "is left out of `content`, because the response stopped or a fallback model took over before the block was complete. A `fallback` block that follows has the same `index`", and flags text the API sends again with `replayed: true`. The reference (the claude-api skill, `shared/model-migration.md`) says "already-received content is never invalidated", "a mid-stream block keeps the partial", and "streams keep the partial; non-streaming omits it". They agree on every block that closes normally, which both paths keep. Where they differ, a block the API flags incomplete, the gateway follows the SDK: it is the newer source, it documents that very field (the reference does not mention it), and its own accumulator, which builds the gateway's plain replies too, drops the block.
+- The rule, kept in `StreamTranslator`: a stream finishes only if the text it sent is the reply's text. Text still streams as it arrives. After a withdrawn block, text the reply gives back (replayed) is not sent twice, and once the reply has caught up the stream goes on as usual. If the reply goes another way (the fallback started over), the stream ends at once with an error event, code `streamed_text_withdrawn`, and no `[DONE]`. The provider's stream is closed, so nobody pays for the rest of an answer nobody receives, and the call is booked like any stream that broke off (`stream:upstream_error`). When the provider finished the reply before the stream ended, the row is priced from the usage it reported (section 16); only a stream cut off before that gets an estimate, with a capped tenant charged its reservation. A refusal keeps its own ending (a refusal delta and `content_filter`), which already tells the client not to act on what it read.
+- The trade-off, chosen for an OpenAI-wire client, which has no way to take text back. Holding each text block until it closes would make every stream exact, but a Claude model with server-side fallbacks (the default, Sonnet 5.5) would then stream no text until the block ends, usually the whole answer, and a long silent block can trip a proxy's idle timeout. Letting the text through and logging what was sent would keep the fallback's answer, but the client would finish "successfully" with text that is not the model's reply, which it cannot tell apart and would send back as its history (the SDK says of such a block: "Do not send an item back in a request"). Ending the stream costs the fallback's answer in the rare stream where the fallback starts over; the error says to retry, or to send the request without `stream`, where the reply comes back whole.
+- Two small changes came with it. A stream error for a reply that arrived but must not be used carries that reply's own code (`schema_validation_failed`, `schema_enforcement_failed`, `streamed_text_withdrawn`) instead of `upstream_error`. And it no longer counts against the provider's circuit breaker, as the failover chain already treats it for a plain call: otherwise a tenant whose prompts often trip the classifier could open Anthropic's breaker for everyone.
+
+**Left as it was: tenant ids still follow the secret (RO-3-rest)**
+
+- Not done: it is not a moderate change. Budgets, quotas and usage rows are keyed by the HMAC-derived tenant id, so rotating `INFERROUTE_TENANT_ID_SECRET` still starts every tenant afresh. What a fix takes: (1) a `tenant_id` on `KeyRecord`, kept by both key stores (a JSON field; `ALTER TABLE api_keys ADD COLUMN IF NOT EXISTS tenant_id`, an instant change); (2) `KeyRegistry.issue` giving a new key its tenant's existing id, read from any of that tenant's records, revoked ones included, or the id derived under the current secret for a new tenant, so all of a tenant's keys keep sharing its counters; (3) the authenticator using the stored id, and deriving one only for a record without it; (4) the admin lookups by tenant name (`admin_named_tenant_id` and `readable_tenant_id`, behind `/v1/usage` and the routing-config endpoints) turned into async registry lookups, and the admin API and CLI showing the stored id; (5) a backfill that stores today's derived id on every existing record before the first rotation, since deriving for older keys leaves exactly those tenants orphaned otherwise; (6) tests for each, the Postgres store's against a real server. That is about ten files across auth, both stores, a migration and the admin surfaces. Open mode cannot be fixed this way: its tenant is the HMAC of the bearer string, and there is no record to keep an id in.
+
+**For deployers**
+
+- New settings: none. `BUDGET_TOKENS_PER_IMAGE` keeps its default (5,000) and is now a floor under each model's own figure.
+- Schema, added at startup: `usage_log.sanitized`, `usage_log.row_id` and `usage_log.cost_status` (instant columns); the unique index `idx_usage_log_row_id` (built `CONCURRENTLY` in the background); `rag_documents` re-keyed on `(tenant_id, namespace, id)`, as above.
+- New metrics: `inferroute_usage_rows_sanitized_total` and `inferroute_unanswered_attempts_total{provider}`.
+
+**Tests changed on purpose**
+
+- `tests/gateway/test_usage_log.py`: the exact-arguments test expects `sanitized`, `row_id` and `cost_status` too, and outbox entries hold rows by field name.
+- `tests/core/test_schema.py` and `tests/core/test_database_backoff.py`: the new columns, and indexes described by `OnlineIndex` (one is unique).
+- `tests/routing/test_pricing.py`: `test_only_a_date_suffix_counts_as_the_same_model` became `test_a_listed_snapshot_is_priced_as_its_family_and_a_near_name_is_not`.
+- `tests/adapters/test_anthropic_stream.py`: `test_replayed_tokens_and_thinking_are_not_sent_again` now replays a withdrawn block. Its old case, replayed text the stream never sent, has a test of its own, which expects that text to go out.
+- `tests/core/test_migration_postgres.py`: its Postgres fixtures moved to `tests/postgres_server.py`, shared with the new Postgres suites.
+
+## 16. Third review: what it found, and the fix
+
+Each finding was reproduced first with its probe. Each fix has a regression test that failed when the fix was taken out, and the fix was then put back byte for byte.
+
+**RAG upserts reach Postgres while the key moves (MS-12, C-MS12-WINDOW, C-MS12-ROLLING)**
+
+- On a database an earlier build made, no upsert reached Postgres until the background build of the new key finished, and the API still said "upserted". That build takes minutes on a large table, or until the next start if a shutdown cut it off. The cause: the upsert's `ON CONFLICT` named the new key, which did not exist yet. Now it names none. It runs an UPDATE scoped to the tenant, namespace and id, then an INSERT that inserts nothing when any key the table has would conflict. That works under either key.
+- Under the old id-only key, an id that another tenant or namespace holds cannot go in without overwriting their document. Such an upsert is now a 503 `rag_store_migrating`, with `Retry-After: 60` and `param: "documents"`, and its message names the id. Nothing of the batch is stored, in Postgres or in memory. The 503 stops once the key has moved.
+- `/v1/rag/upsert` now answers `persisted`: true when Postgres has the documents, false when only this instance's memory has them (Postgres was away, or refused the batch and rolled it back whole; section 17). Before, "upserted" hid the difference.
+- Deploy order: a gateway of the previous release upserts with `ON CONFLICT (id)`, which needs the old key. Once the key moves, its RAG writes reach memory only. So upgrade every instance together, or stop the old ones first. Keeping an id-only index for them would also keep their cross-tenant overwrite.
+
+**An answer that must not be used is paid for once (R2-MS-01, R2-MS-02, R2-MS-04)**
+
+- Some replies must not be used: one that broke the caller's strict schema, or one Claude stopped with `schema_enforcement_failed`. Such a reply was billed by the provider, yet it left no usage row, charged $0, and failed over to a second paid call. Now it ends the request with a 502. The 502 carries the reply's own code (`schema_validation_failed`, `schema_enforcement_failed`), says the provider billed the reply, and is not sent to another provider. The call is priced from the usage the provider reported and charged to the budget and the token quota. It leaves a row `attempt:unusable` with `cost_status` priced, and counts in `inferroute_unusable_replies_total{provider,code}`. The breaker is not charged, since the provider is up.
+- The 502 names the broken rule by its place in the caller's schema (`properties/answer/maxLength`), never the value. It used to quote the discarded answer, which then reached the caller unpaid.
+- A stream can end with `streamed_text_withdrawn` after the reply has finished. It is now priced from the reply's usage, like a finished stream; before, it got an estimate.
+
+**Token quotas count unanswered attempts (R2-MS-03)**
+
+- An unanswered attempt (a read timeout, a dropped connection) gave its held tokens back. So a tenant limited by token quotas alone could run any number of paid, timed-out calls. Every held token now counts.
+
+**A request the server never read is sent again (C-MS11-OVERBROAD)**
+
+- MS-11 counted every connection dropped before the answer as a call that may have run. Two cases had not run, and are now handled apart:
+  - The pool kept the connection from an earlier call, and the server closed it before sending a byte of answer. Its keep-alive timer fired (5 s in uvicorn and vLLM, the same as httpx), or it is restarting. Either way it never read the request, so the adapter sends the request once more. A second such close fails over, for free. Narrowed in section 17: as first shipped, this also sent again a request the server had read and worked on before the connection dropped, which then ran twice upstream. Only a close within 0.25 s of the request going out is sent again now.
+  - The answer's head is not HTTP (a bad status line or Content-Length). That is an unreadable reply, and it fails over, as a body that is not JSON does.
+- A read timeout, a new connection that closes, and an answer cut off after its head stay as MS-11 has them. The adapters read the connection's history from httpcore's trace events (`app/adapters/exchange.py`).
+
+**Each billed embedding leaves a row (R2-MS-05)**
+
+- A chat with a `namespace` embeds its query for retrieval, which is a paid call, and that call left no row. It now goes through the same metering as `/v1/rag/query`: it is held in the budget and the token quota, then charged and written as a `rag:query` row under the request's id, before the chat's own row. The charge is an estimate, since the RAG service does not report the embedding's usage. A chat refused for its budget after retrieval still pays for that embedding. Corrected in section 17: a retrieval the RAG cache answered was charged too, though it made no embedding call. Now the service reports the call it made, if any, and its tokens, so a cached retrieval is free and an embedding is charged what the provider billed.
+
+**Usage rows (C-OUTBOX-ONCONFLICT-PK, C-OUTBOX-ROUND1-LINES)**
+
+- `INSERT ... ON CONFLICT DO NOTHING` with no target also swallowed a primary-key clash, as on a restored database whose id sequence is behind its rows. The billed row vanished as "already written", with no log line and no metric. The insert is plain again. Only a clash on `idx_usage_log_row_id` means "written before". Any other clash is logged at ERROR and counted in `inferroute_usage_rows_dropped_total`. The cure for a sequence that is behind is `setval`.
+- The replay dropped outbox lines that an earlier build kept (`{"args": [...]}`, the 18 INSERT values). It now replays them once, with a row id derived from the line. A line in neither format is dropped with a log line of its own.
+
+**Starting next to a long index build (C-ROWID-BUILD-SECOND-START)**
+
+- A second instance could start while the first was building `idx_usage_log_row_id`. Its no-op `ALTER TABLE ... ADD COLUMN IF NOT EXISTS` then queued for the table's exclusive lock, every INSERT waited behind it (up to 3.5 s in the probe), and its schema step failed after 5 s. Now each ADD COLUMN and CREATE INDEX in the startup scripts runs only when the catalog says its column or index is missing. A start with nothing to add asks for no lock on any table.
+
+**Logs (R2-MS-06)**
+
+- The "Postgres connected" line logs only the scheme, the host(s), the port and the database. Before, a password given as `?password=` (or `sslpassword`) was written to the log.
+
+**Image bounds and token quotas (C-MS10-QUOTA, documentation)**
+
+- Item 22 below now says that the per-model image bound also sizes the token-quota hold.
+
+**For deployers**
+
+- New settings: none. No schema change.
+- New metric: `inferroute_unusable_replies_total{provider,code}`.
+- Upgrade every instance together, or stop the old ones first (see above).
+
+**Tests changed on purpose**
+
+- `tests/resilience/test_failover_kinds.py`: the unusable-reply test is now `test_a_billed_reply_that_must_not_be_used_ends_the_chain_without_charging_the_breaker`. It used to expect a failover.
+- `tests/rag/test_store_postgres.py`: in the locked-table test, the second tenant's upsert of `faq-1` under the old key now raises `DocumentIdTaken`. Before, its refusal was a warning and the upsert reported success.
+- `tests/gateway/test_usage_log.py`: `test_rows_an_earlier_build_kept_are_written_when_replayed`. Such lines used to be dropped.
+- `tests/gateway/test_budget_routes.py`: the two retrieval tests now also count the query's embedding. (Changed back in section 17: their fake RAG service makes no embedding call, so there is nothing to count.)
+- `tests/rag/test_store.py`, `tests/rag/test_rag_service.py` and `tests/gateway/test_embedding_metering.py`: `upsert` returns an `UpsertResult` (a count, and whether Postgres has the documents), not a bare count.
+- `tests/adapters/test_anthropic_adapter.py` and `tests/adapters/test_anthropic_stream.py`: existing tests check more, and nothing they checked before was loosened. The strict-schema test looks for the broken rule (`properties/score/minimum`), not just the field name. The unusable-reply and withdrawn-stream tests also check the billed reply the error carries, and that it holds no content or tool call. A stream cut off before its reply finished carries none.
+- `tests/conftest.py`: during tests, the gateway's own `INFERROUTE_POSTGRES_DSN` and `INFERROUTE_REDIS_URL` now point at a closed loopback port, whatever the shell or a `.env` says. The defaults (`localhost:5432`, `:6379`) are where a developer's own databases listen, and loopback is allowed through the network guard. A test that needs a server uses the `INFERROUTE_TEST_*` variables.
+
+## 17. Fourth review: what it found, and the fix
+
+Each finding was reproduced first with its probe. Each fix has a regression test that failed when the fix was taken out, and the fix was then put back byte for byte.
+
+**A request the server held, then dropped, is not sent again (R1-01)**
+
+- Section 16 sent a request again whenever the server closed a kept connection before a byte of answer. That is right for the case it was meant for: an idle close that crosses the request on the wire, which arrives within a round trip (0.1 ms on loopback in the probe). But the same close comes from a server that read the request, worked on it and then crashed, or from a proxy or load balancer that dropped the connection while the model wrote. A reply that is not streamed sends no byte until it is done, so the whole generation was exposed. In the probe, a server held the request for 1 s and then dropped it: the request ran twice upstream, and the gateway recorded one run and charged one call's price.
+- The adapters now time the close (`app/adapters/exchange.py`). A close counts as unread only when it came before the request had all gone out (the write failed), or within `IDLE_CLOSE_WINDOW_S`, 0.25 s, of the request starting to go out. A later close is an attempt that may have run (MS-11): a 502, charged at its bound, a usage row `attempt:unanswered`, and not sent anywhere else.
+- Why 0.25 s: the idle close arrives within one round trip, which is a few ms inside a data center, so the window is generous. A gateway whose round trip to its provider is longer sees the idle race as an attempt that may have run: charged at its bound, and a 502 that meshloop retries. That is the side MS-11 errs on. The other side bills twice and records once.
+- Why from the start of the write: httpcore reports the write complete only after anyio has yielded to the event loop, so on a busy loop that report comes late. Timed from it, a close the server made after working on the request can look immediate: in a probe whose loop stalled for 1 s right after the write, a request the server held for 0.4 s was sent again and ran twice. Nothing waits on the loop between the start of the write and the bytes reaching the socket, so timed from there, a busy loop can only make a close look later, which errs on the charged side.
+- Each request sent again is logged and counted in `inferroute_requests_resent_total{provider}`.
+
+**The loopback test server runs on Python 3.11 and 3.12 (R1-02)**
+
+- `tests/adapters/loopback_server.py` called `asyncio.Server.close_clients()` when it shut down. That method is new in Python 3.13, so every test that uses the server (14 at the time) failed on CI's 3.11 and 3.12 jobs. The server now keeps each connection's handler and writer, and closes them itself before it waits for the listener. The tests were run under Python 3.11.18. No 3.12 interpreter was at hand; 3.12 lacks the method just as 3.11 does, and the server no longer calls it.
+
+**A retrieval the RAG cache answers is free (R1-03)**
+
+- A chat's retrieval (section 16) and `/v1/rag/query` charged the embedding bound, and wrote a `rag:query` row, on every query. That included queries the RAG service's Redis cache answered, which make no embedding call. In the probe, two chats with the same question made one embedding call and left two `rag:query` rows, each charged.
+- `RAGService.query_with_usage` now reports the paid embedding call it made, if any, with the tokens the provider reported (`RetrievedDocuments.embedding_call`). The gateway still holds the bound first, since only the service knows whether it will embed. When the service made no call (a cache hit, or no embedding service), both holds are given back and no row is written. When it made one, the call is charged what the provider billed (`cost_status` `priced`), and charged the bound (`estimated`) only when the provider did not say.
+
+**Concurrent upserts of the same ids both reach Postgres (R1-04)**
+
+- Section 16 made each upsert one transaction, so a batch goes in whole or not at all. Two concurrent upserts that hold the same ids in opposite orders then each locked a row the other waited for. Postgres ended the deadlock by refusing one batch, which stayed in one instance's memory only (`persisted: false`). In the probe that happened in every round. Before section 16, each document was its own statement, and nothing deadlocked.
+- A batch now writes its documents in id order, one per id (the last version of a repeated id, as in memory). So the later of two such batches waits for the earlier one to commit, then goes in. No retry on a deadlock was added: in one order, two upserts cannot deadlock, and a retry would hide a deadlock that came from somewhere else.
+- `persisted: false` means Postgres was away, or refused the batch and rolled it back whole.
+
+**For deployers**
+
+- New settings: none. No schema change.
+- New metric: `inferroute_requests_resent_total{provider}`.
+
+**Tests changed on purpose**
+
+- `tests/gateway/test_budget_routes.py`: the two retrieval tests check again what they checked in round 1. Their fake RAG service makes no embedding call, so the retrieval costs nothing and leaves no row. Section 16 had them pay for an embedding.
+- `tests/gateway/test_budget_routes.py`, `test_embedding_metering.py`, `test_internal_errors.py` and `test_streaming.py`: their RAG service fakes answer `query_with_usage`, which the gateway now calls.
+- `tests/adapters/test_kept_connections.py`: the module docstring says which closes are sent again. Nothing it checked before was loosened.
+- `RAGEmbeddingService` takes an optional httpx `transport`, so a test can run the real service on a `MockTransport`.
+
 ## What an existing caller will notice (changed on purpose)
 
 1. A call without an `ir_` key gets a 401. For local use, `INFERROUTE_AUTH_MODE=open`.
@@ -147,15 +314,32 @@ Each finding was reproduced with its probe first, and each fix has a test that f
 17. Bodies over the limit are a 413; repeated failed authentication from one address is a 429 `too_many_failed_authentications`.
 18. The semantic cache is off without an embedding endpoint (an OpenAI key, or `INFERROUTE_CACHE_EMBEDDING_BASE_URL`).
 19. OpenAI receives `max_completion_tokens` instead of `max_tokens`.
+20. A control character in `metadata` or in the model name is a 400 `invalid_value`. A model name is stripped of surrounding whitespace, and one over 256 characters is a 400.
+21. A read timeout, or a connection dropped while the reply was awaited, is a 504 (a 502) and is not sent to another provider. A capped tenant is charged that attempt's cost bound, and the attempt shows in `usage_log` and in `/v1/usage` as a request of unknown cost (`unpriced_requests`). A token quota counts every token the attempt held. Two cases are exceptions. A kept connection that the server closed as the request arrived (before any answer, and within 0.25 s of the request going out) never had its request read, so the request is sent again, once. A later close may follow a run, and is a 502 like any connection dropped while the reply was awaited (section 17). An answer that is not HTTP fails over.
+22. A capped tenant's reservation for a request with images is larger (48,169 tokens per image for gpt-4o-mini and for models the catalog does not know, where it was 5,000), so such a request can get a 402 sooner. The token quota holds the same bound while the request is in flight. So a tenant with a token quota can get a 429 `quota_exceeded` sooner while such a request runs, even with no USD cap, for gpt-4o-mini and for models the catalog lacks.
+23. A dated snapshot the snapshot table does not list is unpriced: `cost_usd` null, and a 400 `model_price_unknown` for a capped tenant (`gpt-4o-2024-05-13`, for one).
+24. An embeddings row whose provider reported no token count says `cost_status` `estimated`.
+25. Two tenants, or two namespaces, can hold RAG documents with the same id. Before, the second upsert replaced the first.
+26. A stream whose reply leaves out text the stream already sent ends with an error event, `streamed_text_withdrawn`, and no `[DONE]`. Replayed text the stream never sent now goes out (it is in the reply), as does text a block starts with.
+27. A stream that ends because its reply must not be used carries the reply's own code (`schema_validation_failed`, `schema_enforcement_failed`, `streamed_text_withdrawn`), not `upstream_error`, and no longer counts against the provider's circuit breaker.
+28. `/v1/rag/upsert` answers with `persisted`, true when Postgres has the documents. While an existing RAG table still has its old key, an upsert that reuses an id another tenant or namespace holds is a 503 `rag_store_migrating` with `Retry-After: 60`, and none of its documents are stored.
+29. A reply that breaks the caller's strict schema, or that Claude stops with `schema_enforcement_failed`, is a 502 and is not sent to another provider. Before, it failed over, and with `"auto"` the next provider could answer with a 200. The provider billed the reply, so the caller is charged its cost, and a usage row `attempt:unusable` records it. The 502's code is the reply's own, and its message names the broken rule by its place in the schema, never the value.
+30. A stream that ends with `streamed_text_withdrawn` after its reply finished is charged the reply's cost. Before, it was charged an estimate.
+31. A chat with a `namespace` is also charged for its retrieval's embedding, which leaves a `rag:query` usage row under the same request id. This holds even when the chat is then refused for its budget. A retrieval the RAG cache answers makes no embedding call, so it is charged nothing and leaves no row (section 17).
+32. `/v1/rag/query` and a chat's retrieval charge the embedding what the provider billed for it, with `cost_status` `priced`. Before, they always charged the bound, `estimated`. A query the RAG cache answers is free and leaves no `rag:query` row; before, `/v1/rag/query` charged it the bound and wrote a row.
 
 ## Found and left for later
 
 - **meshloop** (read-only from here): `src/meshloop/providers/openai_compat.py:151` retries a 429 even when its `Retry-After` is longer than the most it will wait (`max_retry_after_s`, 60 s). An exhausted daily quota then costs two 60-second waits before the run fails anyway. It should give up at once when `outcome.retry_after > self.max_retry_after_s`. The contract test for this is a strict xfail, so it will fail loudly the day meshloop is fixed, as a reminder to drop the marker.
 - **CI's meshloop pin**: `.github/workflows/ci.yml` installs agent-mesh commit `ef5d1d6`, which is not on GitHub yet (origin/master has no `src/meshloop`). Push agent-mesh first, or CI fails at the install step, on purpose.
 - **The classifier's own cost** now runs inside the hold but is still not added to the tenant's cost or usage row. Whether tenants pay for routing overhead is a product decision.
-- **The outbox delivers at least once**: if the gateway dies in the middle of a replay, the rows already written are written again on the next start (`usage_log.request_id` has no unique index).
-- **Tenant ids are derived from the secret**: keys mode refuses the default, but changing a real secret still starts every tenant afresh. Storing a stable id with each tenant would end that.
+- **Tenant ids are derived from the secret**: keys mode refuses the default, but changing a real secret still starts every tenant afresh. Section 15 (RO-3-rest) lists what a stable stored id takes.
+- **An attempt cancelled while it waits** (the request's task is cancelled, at shutdown say) is not charged: the hold is given back, though the provider may still bill the attempt. Charging it as an unanswered attempt needs the cancellation path to run the same accounting.
+- **OpenAI's patch-based image models** are not in the catalog, so their images are bounded by the largest catalog figure, which their own cap (patches times a per-model multiplier, in OpenAI's vision guide) can exceed. They have no price either, so a capped tenant cannot reach them; a token quota's hold for them can be low, and the quota still counts the tokens billed.
 - `.env.example` was left alone (env files were out of bounds for this work): it does not list the two secrets or the metrics token.
 - The 402 message prints the cap with two decimals, so a cap under a cent reads "$0.00". `cap_usd` in the body is exact.
 - `app/ratelimit/fair_queue.py` and `INFERROUTE_FAIR_QUEUE_ENABLED` exist, but nothing in the request path uses them.
 - `INFERROUTE_DEFAULT_STRATEGY` has no effect in the running gateway: `app/main.py` always builds the IntelligenceAware strategy.
+- **Image holds from the image itself**: a request with an image holds the model's largest per-image figure in the budget and the token quota (item 22). Sizing the hold from the image's own dimensions, when a data URL carries them, would make it exact. It is not done.
+- **A list as `/v1/rag/query`'s `query`** (found in the fourth review; round 1 had it too): the route accepts one, since `_embedding_inputs` allows a list, and retrieval then fails inside the gateway (`'list' object has no attribute 'lower'`), a 500. A caller's mistake should be a 400. The route should take a string only, or retrieve for each string.
+- **RAG document ids that are not strings** (found in the fourth review; round 1 had it too): `/v1/rag/upsert` checks that each document has an `id`, not that it is a string. A number or `null` is a 200 with `persisted: false` (Postgres refuses it, so it lives in one instance's memory), and a list or an object is a 500. Both are a caller's mistake and should be a 400 `invalid_value`.

@@ -2,7 +2,16 @@
 import pytest
 
 from app.gateway.models import InferRouteUsage, ModelUsage
-from app.routing.pricing import CallCost, cost_of_call, price_for
+from app.routing.pricing import (
+    MODEL_PRICES,
+    SNAPSHOTS,
+    CallCost,
+    ModelPrice,
+    Rates,
+    Snapshot,
+    cost_of_call,
+    price_for,
+)
 from app.routing.strategies import ProviderHealth
 
 
@@ -38,7 +47,7 @@ def test_unknown_model_has_unknown_cost_never_another_models_rate():
     assert cost_of_call("gpt-5-turbo-ultra", _usage(10, 10), provider) == CallCost(usd=None, status="unknown")
 
 
-def test_only_a_date_suffix_counts_as_the_same_model():
+def test_a_listed_snapshot_is_priced_as_its_family_and_a_near_name_is_not():
     assert price_for("claude-haiku-4-5-20251001") is price_for("claude-haiku-4-5")
     assert price_for("gpt-4o-mini-2024-07-18") is price_for("gpt-4o-mini")
     assert price_for("claude-opus-5-6") is None  # not Opus 5's price
@@ -86,3 +95,26 @@ def test_a_region_without_a_published_price_has_an_unknown_cost():
     assert cost_of_call("claude-sonnet-5-5", usage) == CallCost(usd=None, status="unknown")
     # A provider that does not bill by region ignores the field.
     assert cost_of_call("gpt-4o-mini", usage).status == "priced"
+
+
+def test_a_dated_snapshot_is_priced_only_when_the_snapshot_table_lists_it():
+    # Round 1 (MS-18): any date after a family's name took the family's price, so
+    # gpt-4o-2024-05-13 was billed at gpt-4o's rates, which were never its own.
+    assert price_for("gpt-4o-2024-08-06") is price_for("gpt-4o")  # gpt-4o's default snapshot
+    assert price_for("gpt-4o-2024-05-13") is None  # shut down; its own price is not published here
+    assert price_for("gpt-4o-mini-2025-01-01") is None  # a date nobody published
+    assert price_for("claude-sonnet-5-5-20261201") is None  # Claude ids are exact
+    assert cost_of_call("gpt-4o-2024-05-13", _usage(10, 10)) == CallCost(usd=None, status="unknown")
+
+
+def test_a_snapshot_with_a_published_price_of_its_own_is_billed_at_it(monkeypatch):
+    own = ModelPrice(Rates(input=5.00, output=15.00))
+    monkeypatch.setitem(SNAPSHOTS, "gpt-4o-2024-05-13", Snapshot("gpt-4o", price=own))
+    assert price_for("gpt-4o-2024-05-13") is own
+    assert cost_of_call("gpt-4o-2024-05-13", _usage(1_000_000, 1_000_000)).usd == pytest.approx(20.00)
+
+
+def test_every_snapshot_belongs_to_a_family_the_table_prices():
+    for name, snapshot in SNAPSHOTS.items():
+        assert snapshot.family in MODEL_PRICES and name not in MODEL_PRICES, name
+        assert name.startswith(snapshot.family + "-"), name

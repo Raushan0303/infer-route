@@ -14,6 +14,7 @@ InferRoute's own fields (metadata, namespace) stay in the gateway; adapters
 build upstream payloads from an allow-list, never from a dump of the request.
 """
 import time
+import unicodedata
 from typing import Annotated, Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
@@ -185,10 +186,31 @@ class StreamOptions(_Strict):
 MAX_METADATA_KEYS = 16
 MAX_METADATA_KEY_CHARS = 64
 MAX_METADATA_VALUE_CHARS = 512
+# usage_log.requested_model is VARCHAR(256).
+MAX_MODEL_CHARS = 256
+
+
+def first_control_character(text: str) -> str | None:
+    """The first control character (tab, newline, NUL, ...) or lone surrogate in `text`, or None.
+
+    Model names and metadata go into usage_log, the billing record, and
+    Postgres stores neither NUL nor a lone surrogate (in text or jsonb): a
+    row holding one would be refused after the call was billed. No model
+    name or attribution value needs a control character, so all are refused
+    before the call.
+    """
+    return next((c for c in text if unicodedata.category(c) in ("Cc", "Cs")), None)
+
+
+def _refuse_control_characters(text: str, what: str, param: str) -> None:
+    char = first_control_character(text)
+    if char is not None:
+        raise UnsupportedValue(param, f"{what} contains U+{ord(char):04X}; control characters and unpaired "
+                                      "surrogates are not allowed", code="invalid_value")
 
 
 def check_metadata(value: dict, param: str = "metadata") -> dict[str, str]:
-    """String keys to string values, at most 16 pairs, short keys, bounded values."""
+    """String keys to string values, at most 16 pairs, short keys, bounded values, no control characters."""
     if not isinstance(value, dict):
         raise UnsupportedValue(param, "metadata must be an object of string keys and string values",
                                code="invalid_value")
@@ -200,11 +222,13 @@ def check_metadata(value: dict, param: str = "metadata") -> dict[str, str]:
         if len(key) > MAX_METADATA_KEY_CHARS:
             raise UnsupportedValue(param, f"metadata key {key[:MAX_METADATA_KEY_CHARS]!r}... is longer than "
                                           f"{MAX_METADATA_KEY_CHARS} characters", code="invalid_value")
+        _refuse_control_characters(key, f"metadata key {key!r}", param)
         if not isinstance(item, str):
             raise UnsupportedValue(param, f"metadata value for {key!r} must be a string", code="invalid_value")
         if len(item) > MAX_METADATA_VALUE_CHARS:
             raise UnsupportedValue(param, f"metadata value for {key!r} is longer than "
                                           f"{MAX_METADATA_VALUE_CHARS} characters", code="invalid_value")
+        _refuse_control_characters(item, f"metadata value for {key!r}", param)
     return value
 
 
@@ -253,6 +277,18 @@ class InferRouteRequest(_Strict):
     service_tier: str | None = None
     safety_identifier: str | None = None
     prompt_cache_key: str | None = None
+
+    @field_validator("model")
+    @classmethod
+    def _canonical_model(cls, value: str) -> str:
+        # Routing ignores surrounding whitespace, so the model the gateway
+        # keeps (in usage_log, the cache key, x_routing) does too: a name
+        # padded past its column must not cost the call its usage row.
+        model = value.strip()
+        _refuse_control_characters(model, "model", param="")
+        if len(model) > MAX_MODEL_CHARS:
+            raise UnsupportedValue("", f"model is longer than {MAX_MODEL_CHARS} characters", code="invalid_value")
+        return model
 
     @field_validator("stop", mode="before")
     @classmethod

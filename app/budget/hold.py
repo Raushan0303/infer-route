@@ -17,7 +17,7 @@ from datetime import datetime
 
 import anyio
 
-from app.budget.estimate import CallBound, UnpricedModel, call_bound
+from app.budget.estimate import CallBound, UnpricedModel, attempt_bound_usd, call_bound
 from app.budget.ledger import BudgetLedger, BudgetScope, BudgetStoreUnavailable, Reservation, budget_scopes
 from app.gateway.models import InferRouteRequest
 from app.routing.strategies import ProviderHealth
@@ -36,7 +36,8 @@ class BudgetHold:
 
     def __init__(self, ledger: BudgetLedger | None, scopes: list[BudgetScope],
                  reservation: Reservation | None, tenant_id: str, bound: CallBound | None = None, *,
-                 providers: list[ProviderHealth] | None = None, bound_settings: BoundSettings | None = None):
+                 providers: list[ProviderHealth] | None = None, bound_settings: BoundSettings | None = None,
+                 request: InferRouteRequest | None = None):
         self._ledger = ledger
         self._scopes = scopes
         self.reservation = reservation
@@ -44,6 +45,7 @@ class BudgetHold:
         self._tenant_id = tenant_id
         self._providers = providers or []
         self._bound_settings = bound_settings
+        self._request = request  # what `bound` was worked out for: what goes to the provider
         self._top_ups: list[Reservation] = []  # cover() held these on top of `reservation`
         self._done = False
 
@@ -79,6 +81,7 @@ class BudgetHold:
             return
         self._top_ups.append(await self._ledger.reserve(self._scopes, missing))
         self.bound = bound
+        self._request = request
 
     async def settle(self, actual_usd: float | None) -> None:
         """Charge the true cost and give back the rest. Never raises: the reply is already paid for."""
@@ -93,6 +96,30 @@ class BudgetHold:
                            self._tenant_id, self.reserved_usd)
             actual_usd = self.reserved_usd
         await self._settle(actual_usd)
+
+    async def settle_unanswered(self, provider_id: str, model: str) -> None:
+        """Settle a call whose last attempt reached `provider_id` and got no answer (a read timeout).
+
+        The provider may have run it and billed it, and never said what for,
+        so the cost is unknown, never zero. A capped tenant is charged that
+        attempt's bound (its own candidate's, at most the reservation), or the
+        whole reservation when the attempt cannot be priced. An uncapped one
+        has nothing honest to add: its usage row records the attempt.
+        """
+        await self.settle(None if self.reservation is None else self._attempt_usd(provider_id, model))
+
+    def _attempt_usd(self, provider_id: str, model: str) -> float | None:
+        provider = next((p for p in self._providers if p.provider_id == provider_id), None)
+        if provider is None or self._request is None or self._bound_settings is None:
+            return None
+        settings = self._bound_settings
+        try:
+            usd = attempt_bound_usd(self._request, provider, model, bytes_per_token=settings.bytes_per_token,
+                                    tokens_per_image=settings.tokens_per_image,
+                                    assumed_output_tokens=settings.assumed_output_tokens)
+        except UnpricedModel:
+            return None
+        return min(usd, self.reserved_usd)  # the cap allowed the reservation, and no more
 
     async def settle_estimate(self, estimate_usd: float | None) -> None:
         """Charge a call whose true cost was never reported (a stream the client left).
@@ -181,7 +208,7 @@ async def open_hold(
         return BudgetHold(ledger, scopes, None, tenant_id, bound)
     reservation = await _reserve_or_fail_closed(ledger, scopes, bound.usd, tenant_id)
     return BudgetHold(ledger, scopes, reservation, tenant_id, bound, providers=providers,
-                      bound_settings=bound_settings)
+                      bound_settings=bound_settings, request=request)
 
 
 async def open_spend_hold(ledger: BudgetLedger | None, *, tenant_id: str, key_id: str | None, tenant_limits,

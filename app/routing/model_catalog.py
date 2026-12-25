@@ -18,10 +18,11 @@ Sources:
     OpenAI's model docs. Their limits are not in the reference used here.
   Groq llama-3.x: tool use per Groq's docs; text-only models. Whether Groq
     enforces json_schema on them is not established here, so it is None.
+  The most one image can bill (max_image_tokens): see the figures below.
 """
 from dataclasses import asdict, dataclass
 
-from app.routing.pricing import ModelPrice, Rates, price_for
+from app.routing.pricing import ModelPrice, Rates, family_of, price_for
 from app.routing.strategies import ProviderHealth
 
 
@@ -39,11 +40,30 @@ class ModelSpec:
     capabilities: Capabilities
     # Retired models stay priced (old usage rows still need a price) but are never listed.
     retired: bool = False
+    # The most input tokens one image can bill: what a budget reserves per image
+    # (app/budget/estimate.py). None for a model that takes no images.
+    max_image_tokens: int | None = None
 
+
+# What one image can bill at most, from the providers' own figures.
+# Claude: the claude-api skill reference, shared/vision-coordinates.md lines
+#   7-10 (read 25 Dec 2026): 4784 visual tokens on the high-resolution tier
+#   ("Claude 4.7 and later models"), 1568 on the standard tier (all others).
+# OpenAI: https://developers.openai.com/api/docs/guides/images-vision (checked
+#   25 Dec 2026), detail "high" or "auto": the image is scaled down to fit
+#   2048 x 2048 and its shortest side to 768 px, then each 512-px tile costs
+#   the model's tile tokens on top of its base tokens. That is 4 x 2 = 8 tiles
+#   at most (a 768 x 2048 image). gpt-4o: 85 base + 170 per tile; gpt-4o-mini:
+#   2833 base + 5667 per tile.
+_CLAUDE_HIGH_RES_IMAGE_TOKENS = 4784
+_CLAUDE_STANDARD_IMAGE_TOKENS = 1568
+_OPENAI_MAX_TILES = 8
+_GPT_4O_IMAGE_TOKENS = 85 + _OPENAI_MAX_TILES * 170  # 1445
+_GPT_4O_MINI_IMAGE_TOKENS = 2833 + _OPENAI_MAX_TILES * 5667  # 48,169
 
 _CLAUDE = Capabilities(tools=True, json_schema=True, vision=True)
-_CLAUDE_1M = ModelSpec(1_000_000, 128_000, _CLAUDE)
-_GPT_4O = ModelSpec(None, None, Capabilities(tools=True, json_schema=True, vision=True))
+_CLAUDE_1M = ModelSpec(1_000_000, 128_000, _CLAUDE, max_image_tokens=_CLAUDE_HIGH_RES_IMAGE_TOKENS)
+_GPT = Capabilities(tools=True, json_schema=True, vision=True)
 _GROQ_LLAMA = ModelSpec(None, None, Capabilities(tools=True, json_schema=None, vision=False))
 
 MODEL_SPECS: dict[str, ModelSpec] = {
@@ -59,17 +79,31 @@ MODEL_SPECS: dict[str, ModelSpec] = {
     "claude-sonnet-5-5": _CLAUDE_1M,
     "claude-sonnet-5": _CLAUDE_1M,
     "claude-haiku-5-5": _CLAUDE_1M,
-    "claude-haiku-4-5": ModelSpec(200_000, 64_000, _CLAUDE),
+    "claude-haiku-4-5": ModelSpec(200_000, 64_000, _CLAUDE, max_image_tokens=_CLAUDE_STANDARD_IMAGE_TOKENS),
     # Retired (shared/models.md): Feb 19 2026 and Jun 15 2026.
-    "claude-3-5-haiku-20241022": ModelSpec(None, None, _CLAUDE, retired=True),
-    "claude-sonnet-4-20250514": ModelSpec(None, None, _CLAUDE, retired=True),
-    "gpt-4o-mini": _GPT_4O,
-    "gpt-4o": _GPT_4O,
+    "claude-3-5-haiku-20241022": ModelSpec(None, None, _CLAUDE, retired=True,
+                                           max_image_tokens=_CLAUDE_STANDARD_IMAGE_TOKENS),
+    "claude-sonnet-4-20250514": ModelSpec(None, None, _CLAUDE, retired=True,
+                                          max_image_tokens=_CLAUDE_STANDARD_IMAGE_TOKENS),
+    "gpt-4o-mini": ModelSpec(None, None, _GPT, max_image_tokens=_GPT_4O_MINI_IMAGE_TOKENS),
+    "gpt-4o": ModelSpec(None, None, _GPT, max_image_tokens=_GPT_4O_IMAGE_TOKENS),
     "llama-3.3-70b-versatile": _GROQ_LLAMA,
     "llama-3.1-8b-instant": _GROQ_LLAMA,
 }
 
 UNKNOWN_SPEC = ModelSpec(None, None, Capabilities(tools=None, json_schema=None, vision=None))
+
+# A model the catalog lacks may bill an image as dearly as any model it lists:
+# a bound must hold for it too.
+LARGEST_IMAGE_TOKENS = max(spec.max_image_tokens or 0 for spec in MODEL_SPECS.values())
+
+
+def max_image_tokens(model: str) -> int:
+    """The most input tokens one image can bill on `model`; for a model the catalog lacks, the largest it lists."""
+    spec = MODEL_SPECS.get(family_of(model))  # a listed snapshot bills images as its family
+    if spec is None or spec.max_image_tokens is None:
+        return LARGEST_IMAGE_TOKENS
+    return spec.max_image_tokens
 
 
 def _rates(rates: Rates) -> dict:

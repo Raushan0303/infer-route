@@ -14,6 +14,7 @@ from app.budget.ledger import budget_scopes, to_nanos
 from app.core.config import settings
 from app.gateway.models import InferRouteRequest, InferRouteUsage
 from app.gateway.tenancy import tenant_id_for_name
+from app.rag.rag_service import RetrievedDocuments
 from tests.gateway.app_harness import FakeAdapter, reply
 
 
@@ -222,15 +223,16 @@ async def test_an_uncapped_tenants_spend_is_counted_for_later(harness):
 
 
 class Retrieval:
-    """A RAG service that returns one large document for every query."""
+    """A RAG service that returns one large document for every query, with no embedding call (as from its cache)."""
 
     def __init__(self, size_bytes: int):
         self.queries = 0
         self._content = "x" * size_bytes
 
-    async def query(self, tenant_id, namespace, query, top_k=None):
+    async def query_with_usage(self, tenant_id, namespace, query, top_k=None):
         self.queries += 1
-        return [{"doc_id": "d1", "score": 0.9, "source": "s", "content": self._content}]
+        return RetrievedDocuments([{"doc_id": "d1", "score": 0.9, "source": "s", "content": self._content}],
+                                  embedding_call=None)
 
 
 @pytest.mark.asyncio

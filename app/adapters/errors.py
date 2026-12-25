@@ -9,9 +9,13 @@ from `kind` alone:
 - RATE_LIMITED: the provider is up but throttling us (429). Try the next
   provider; if every one is throttled the caller gets a 429 with Retry-After.
 - PROVIDER: this provider failed (401/403, 5xx, timeouts, unreadable replies).
-  Charge its breaker and try the next one. A reply that arrived but must not
-  be used (it broke the requested schema) also tries the next provider, but
-  leaves the breaker alone: the provider is up (`provider_answered`).
+  Charge its breaker and try the next one. Two failures end the chain
+  instead, because the provider has billed the attempt, or may have, and
+  the next provider would bill again (`billable`): a reply that arrived but
+  must not be used (`billed`: it broke the requested schema), which leaves
+  the breaker alone since the provider is up (`provider_answered`), and a
+  request that went out and got no answer (`unanswered`: a read timeout, a
+  connection dropped while the reply was awaited).
 - UNSUPPORTED: this provider cannot take the request as written (a field it
   has no equivalent for), found before any call. Another provider may honour
   it, so try the next one; if none can, the caller gets that 400.
@@ -20,6 +24,8 @@ import email.utils
 import math
 import time
 from enum import StrEnum
+
+from app.gateway.models import InferRouteResponse
 
 # Upstream statuses that describe the request, not the provider.
 CALLER_STATUSES = frozenset({400, 404, 413, 422})
@@ -120,6 +126,9 @@ class ProviderError(Exception):
         param: str | None = None,
         retry_after_s: float | None = None,
         provider_answered: bool = False,
+        unanswered: bool = False,
+        model: str | None = None,
+        billed: InferRouteResponse | None = None,
     ):
         super().__init__(f"{provider_id}: {status} {message}")
         self.provider_id = provider_id
@@ -132,6 +141,22 @@ class ProviderError(Exception):
         self.retry_after_s = retry_after_s
         # The provider is up and answered; only its answer is unusable.
         self.provider_answered = provider_answered
+        # The request reached the provider and no answer came back: it may have
+        # run the call and billed it, so the call's cost is unknown, not zero.
+        self.unanswered = unanswered
+        self.model = model  # the model the request was sent for, when the adapter says
+        # A finished reply the provider billed and the caller must not get:
+        # its usage, without its content (unusable_reply).
+        self.billed = billed
+
+    @property
+    def billable(self) -> bool:
+        """The provider has billed this attempt, or may have: an answer that must not be used, or none at all.
+
+        FailoverChain ends at such an attempt, since the next provider would
+        bill again, and the request that made it pays for it.
+        """
+        return self.unanswered or self.billed is not None
 
     @classmethod
     def from_status(
@@ -156,21 +181,41 @@ class ProviderError(Exception):
                    error_type="invalid_request_error", code=code, param=param)
 
     @classmethod
-    def unusable_reply(cls, provider_id: str, message: str, *, code: str) -> "ProviderError":
-        """The provider answered, but the answer must not be used (it broke the requested schema).
+    def unusable_reply(cls, provider_id: str, message: str, *, code: str,
+                       billed: InferRouteResponse | None = None) -> "ProviderError":
+        """The provider answered, but the answer must not be used (it broke the requested schema,
+        or a stream had already sent text the reply then left out).
 
-        A 502: another provider, or the same one asked again, can answer
-        properly, so it fails over and a client retries it. The breaker is not
-        charged, because the provider is up and one tenant's hard schema must
-        not take it away from everyone else.
+        `billed` is the finished reply. The provider billed it, so the request
+        that made it pays for its usage, and it is not sent to another
+        provider, which would bill again. Only the usage travels with the
+        error: the content is dropped here, so no error path can hand out an
+        answer nobody paid for. A 502, which a client may retry: the model,
+        asked again, can answer properly. The breaker is not charged, because
+        the provider is up and one tenant's hard schema must not take it away
+        from everyone else.
         """
+        if billed is not None:
+            billed = billed.model_copy(update={"content": None, "tool_calls": None, "refusal": None})
         return cls(provider_id, FailureKind.PROVIDER, 502, message, error_type="upstream_error", code=code,
-                   provider_answered=True)
+                   provider_answered=True, model=billed.model if billed is not None else None, billed=billed)
 
     @classmethod
     def unavailable(cls, provider_id: str, message: str, status: int = 502) -> "ProviderError":
         """No usable answer: a timeout, a dropped connection or a reply we cannot read."""
         return cls(provider_id, FailureKind.PROVIDER, status, message, error_type="upstream_error")
+
+    @classmethod
+    def no_answer(cls, provider_id: str, message: str, *, model: str | None, status: int = 504) -> "ProviderError":
+        """The request went out and no answer came back: a read timeout, or the connection dropped.
+
+        The provider may still be running the call, and bills it if so, but
+        never says what for: the gateway charges it as a call of unknown cost
+        and does not send it to another provider, which would bill again
+        (FailoverChain). A 504 for a timeout, a 502 for a dropped connection.
+        """
+        return cls(provider_id, FailureKind.PROVIDER, status, message, error_type="upstream_error",
+                   unanswered=True, model=model)
 
 
 class ProviderUnreachable(ProviderError):

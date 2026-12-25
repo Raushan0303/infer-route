@@ -11,7 +11,7 @@ import fakeredis
 import pytest
 
 from app.auth.keys import Limits
-from app.budget.estimate import UnpricedModel
+from app.budget.estimate import UnpricedModel, attempt_bound_usd
 from app.budget.hold import BoundSettings, BudgetHold, open_hold
 from app.budget.ledger import BudgetExceeded, BudgetLedger, BudgetStoreUnavailable, budget_scopes, to_nanos
 from app.gateway.models import InferRouteRequest
@@ -213,3 +213,57 @@ async def test_without_a_ledger_the_hold_does_nothing():
         await hold.settle(1.0)
     assert not hold.capped and hold.reservation is None
     assert not BudgetHold.inactive().capped
+
+
+MINI = ProviderHealth(provider_id="openai", adapter=object(), base_url="", default_model="gpt-4o-mini",
+                      model_patterns=("gpt-4o*",))
+GPT_4O = ProviderHealth(provider_id="openai_big", adapter=object(), base_url="", default_model="gpt-4o",
+                        model_patterns=("gpt-4o*",))
+
+
+@pytest.mark.asyncio
+async def test_an_unanswered_attempt_is_charged_its_own_bound_not_the_dearest_candidates(redis, ledger):
+    request = chat(model="auto")
+    hold = await hold_for(ledger, monthly_usd=5.0, request=request, providers=(MINI, GPT_4O))
+    assert hold.bound.model == "gpt-4o"  # the reservation is priced at the dearer candidate
+
+    await hold.settle_unanswered("openai", "gpt-4o-mini")
+
+    charged = attempt_bound_usd(request, MINI, "gpt-4o-mini", bytes_per_token=SETTINGS.bytes_per_token,
+                                tokens_per_image=SETTINGS.tokens_per_image,
+                                assumed_output_tokens=SETTINGS.assumed_output_tokens)
+    assert 0 < charged < hold.reserved_usd
+    assert await tenant_month(redis) == (to_nanos(charged), 0)
+
+
+@pytest.mark.asyncio
+async def test_an_unanswered_attempt_that_cannot_be_priced_is_charged_the_whole_reservation(redis, ledger):
+    hold = await hold_for(ledger, monthly_usd=5.0)
+    await hold.settle_unanswered("anthropic", "claude-from-the-future")
+    assert await tenant_month(redis) == (hold.reservation.amount_nanos, 0)
+
+
+@pytest.mark.asyncio
+async def test_an_uncapped_unanswered_attempt_adds_nothing_and_settles_the_hold(redis, ledger):
+    hold = await hold_for(ledger)
+    await hold.settle_unanswered("anthropic", "claude-sonnet-5-5")
+    await hold.settle(0.5)  # already settled: no second charge
+    assert await tenant_month(redis) == (0, 0)
+
+
+@pytest.mark.asyncio
+async def test_an_unanswered_attempt_after_retrieval_is_bounded_with_the_context_it_carried(redis, ledger):
+    hold = await hold_for(ledger, monthly_usd=5.0)
+    augmented = chat().model_copy(update={"messages": [InferRouteRequest.model_validate(
+        {"model": "m", "messages": [{"role": "user", "content": "x" * 20_000}]}).messages[0]]})
+    await hold.cover(augmented)
+
+    await hold.settle_unanswered("anthropic", "claude-sonnet-5-5")
+
+    charged = attempt_bound_usd(augmented, SONNET, "claude-sonnet-5-5", bytes_per_token=SETTINGS.bytes_per_token,
+                                tokens_per_image=SETTINGS.tokens_per_image,
+                                assumed_output_tokens=SETTINGS.assumed_output_tokens)
+    assert await tenant_month(redis) == (to_nanos(min(charged, hold.reserved_usd)), 0)
+    assert charged > attempt_bound_usd(chat(), SONNET, "claude-sonnet-5-5", bytes_per_token=SETTINGS.bytes_per_token,
+                                       tokens_per_image=SETTINGS.tokens_per_image,
+                                       assumed_output_tokens=SETTINGS.assumed_output_tokens)

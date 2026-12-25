@@ -10,6 +10,7 @@ from app.budget.estimate import (
     call_bound,
     input_token_bound,
     output_token_bound,
+    token_bound,
 )
 from app.gateway.models import InferRouteRequest
 from app.routing.pricing import price_for
@@ -135,3 +136,60 @@ def test_a_model_nobody_serves_has_no_bound():
 def test_a_flat_priced_self_hosted_model_is_free():
     vllm = provider("vllm", default_model="llama-3-8b", patterns=("llama-*",), flat_price=True)
     assert call_bound(request(model="llama-3-8b"), [vllm], **BOUND).usd == 0.0
+
+
+def _with_images(model: str, images: int) -> InferRouteRequest:
+    picture = {"type": "image_url", "image_url": {"url": "https://example.com/scan.png", "detail": "high"}}
+    return request(model=model, max_tokens=1,
+                   messages=[{"role": "user", "content": [{"type": "text", "text": "describe"}] + [picture] * images}])
+
+
+def _gpt_4o_mini_image_tokens(width: int, height: int) -> int:
+    # OpenAI's formula (developers.openai.com/api/docs/guides/images-vision): fit in 2048 x 2048,
+    # the shortest side down to 768, then 2833 + 5667 per 512-px tile on gpt-4o-mini.
+    scale = min(1.0, 2048 / max(width, height))
+    width, height = int(width * scale), int(height * scale)
+    if min(width, height) > 768:
+        scale = 768 / min(width, height)
+        width, height = int(width * scale), int(height * scale)
+    return 2833 + 5667 * (-(-width // 512)) * (-(-height // 512))
+
+
+def test_an_image_on_gpt_4o_mini_is_reserved_at_the_most_one_image_can_bill():
+    # Round 1 (MS-10): 5000 tokens per image, about a seventh of what gpt-4o-mini bills.
+    gpt = provider(default_model="gpt-4o-mini", patterns=("gpt-*",))
+    no_images = call_bound(_with_images("gpt-4o-mini", 0), [gpt], **BOUND).input_tokens
+    bound = call_bound(_with_images("gpt-4o-mini", 50), [gpt], **BOUND)
+    per_image = (bound.input_tokens - no_images) / 50
+    assert per_image >= _gpt_4o_mini_image_tokens(1024, 2048) == 36_835
+    assert per_image >= max(_gpt_4o_mini_image_tokens(w, h) for w, h in [(768, 2048), (2048, 768), (4000, 4000),
+                                                                         (512, 512), (1536, 2048)]) == 48_169
+
+
+def test_a_model_the_catalog_lacks_is_reserved_at_the_largest_allowance_it_knows():
+    vllm = provider("vllm", default_model="llava-next", patterns=("llava-*",), flat_price=True,
+                    cost_per_1m_input=1.0, cost_per_1m_output=1.0)
+    no_images = call_bound(_with_images("llava-next", 0), [vllm], **BOUND).input_tokens
+    assert call_bound(_with_images("llava-next", 2), [vllm], **BOUND).input_tokens - no_images == 2 * 48_169
+
+
+@pytest.mark.parametrize("model,per_image", [
+    ("claude-sonnet-5-5", 4784),  # Claude 4.7 and later: the high-resolution tier
+    ("claude-haiku-4-5", 1568),  # the standard tier
+    ("gpt-4o", 85 + 8 * 170),  # 8 tiles at most: 768 x 2048 after scaling
+])
+def test_each_model_is_reserved_at_its_own_figure_and_the_setting_is_a_floor(model, per_image):
+    serving = provider(default_model=model, patterns=(model,))
+
+    def image_tokens(floor: int) -> int:
+        settings = {**BOUND, "tokens_per_image": floor}
+        return (call_bound(_with_images(model, 1), [serving], **settings).input_tokens
+                - call_bound(_with_images(model, 0), [serving], **settings).input_tokens)
+
+    assert image_tokens(0) == per_image
+    assert image_tokens(5000) == max(5000, per_image)  # a deployer may hold more, never less
+
+
+def test_the_token_quota_bound_counts_an_image_at_its_models_figure():
+    gpt = provider(default_model="gpt-4o-mini", patterns=("gpt-*",))
+    assert token_bound(_with_images("gpt-4o-mini", 1), [gpt], **BOUND) >= 48_169

@@ -20,9 +20,11 @@ Several worker processes may share the file:
   there. A process that dies mid-replay leaves its claim behind and its lock
   goes with it, so the next replay picks the claim up.
 
-Delivery is at least once: a row whose INSERT was cut off (a crash, or a
-shutdown while it was in flight) is written again. Rows carry request_id,
-so such a duplicate can be told apart. No row is lost.
+The outbox delivers at least once: a row whose INSERT was cut off (a crash,
+or a shutdown while it was in flight) is handed to `write` again. Each row
+carries its own row_id, fixed before its first INSERT, and usage_log skips
+a row_id it has (app/gateway/usage_row.py), so the row is stored once. No
+row is lost.
 """
 import fcntl
 import glob

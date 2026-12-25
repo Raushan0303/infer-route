@@ -180,3 +180,10 @@ async def test_stream_usage_can_be_turned_off_for_a_server_that_rejects_it():
     up = Upstream(_sse(_chunk({"content": "ok"}, "stop")))
     [e async for e in _adapter(up, stream_usage=False).stream(_req())]
     assert "stream_options" not in up.body
+
+
+@pytest.mark.asyncio
+async def test_a_stream_whose_reply_never_started_is_unanswered():
+    with pytest.raises(ProviderError) as e:
+        await _events(Upstream(httpx.ReadTimeout("slow")))
+    assert (e.value.unanswered, e.value.status, e.value.model) == (True, 504, "gpt-4o")

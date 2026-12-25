@@ -1,11 +1,11 @@
 """The schema script: safe to run on every start against tables that already hold rows."""
 import re
 
-from app.core.database import ONLINE_INDEXES, RAG_SCHEMA_SQL, SCHEMA_SQL, _without_password
+from app.core.database import ONLINE_INDEXES, RAG_SCHEMA_SQL, SCHEMA_SQL, loggable_dsn
 from app.gateway.routes import _USAGE_INSERT
 
 NEW_USAGE_COLUMNS = ("request_id", "key_id", "requested_model", "cache_read_tokens", "cache_write_tokens",
-                     "finish_reason", "metadata", "cost_usd_exact")
+                     "finish_reason", "metadata", "cost_usd_exact", "sanitized", "row_id", "cost_status")
 
 
 def test_instances_starting_together_migrate_one_at_a_time():
@@ -36,7 +36,7 @@ def test_every_inserted_column_exists_and_every_value_has_a_placeholder():
 def test_the_key_tables_hold_hashes():
     assert "CREATE TABLE IF NOT EXISTS api_keys" in SCHEMA_SQL and "key_hash CHAR(64) NOT NULL UNIQUE" in SCHEMA_SQL
     assert "CREATE TABLE IF NOT EXISTS tenant_limits" in SCHEMA_SQL
-    assert ONLINE_INDEXES["idx_usage_log_tenant_created"] == "usage_log(tenant_id, created_at)"
+    assert ONLINE_INDEXES["idx_usage_log_tenant_created"].target == "usage_log(tenant_id, created_at)"
 
 
 def test_the_startup_schema_never_rewrites_a_table():
@@ -46,6 +46,17 @@ def test_the_startup_schema_never_rewrites_a_table():
     assert "ALTER COLUMN" not in SCHEMA_SQL and " TYPE " not in SCHEMA_SQL
     assert "ADD COLUMN IF NOT EXISTS cost_usd_exact NUMERIC(20, 10);" in SCHEMA_SQL
     assert "SET LOCAL lock_timeout" in SCHEMA_SQL
+
+
+def test_a_start_with_nothing_to_add_asks_for_no_lock_on_a_table():
+    # ALTER TABLE and CREATE INDEX lock their table before they look for what
+    # they add, so each runs only once the catalog says it is missing.
+    statements = [line for script in (SCHEMA_SQL, RAG_SCHEMA_SQL) for line in script.splitlines()
+                  if ("ADD COLUMN" in line or "INDEX IF NOT EXISTS" in line) and not line.startswith("--")]
+    assert len(statements) == len(NEW_USAGE_COLUMNS) + 8
+    for line in statements:
+        assert line.startswith("DO $$ BEGIN IF ") and line.endswith(" END IF; END $$;"), line
+        assert ("NOT EXISTS (SELECT FROM pg_attribute" in line) != ("to_regclass(" in line), line
 
 
 def test_indexes_on_tables_that_may_be_large_are_not_built_in_the_startup_transaction():
@@ -58,6 +69,13 @@ def test_pgvector_is_not_needed_for_the_tables_the_gateway_writes():
     assert "CREATE EXTENSION IF NOT EXISTS vector;" in RAG_SCHEMA_SQL
 
 
-def test_the_dsn_password_never_reaches_a_log_line():
-    assert _without_password("postgresql://app:s3cr3t@db:5432/inferroute") == "postgresql://app:***@db:5432/inferroute"
-    assert _without_password("postgresql://db/inferroute") == "postgresql://db/inferroute"
+def test_the_dsn_brings_no_credential_into_a_log_line():
+    # Changed on purpose: the user name is left out too, with the whole user part.
+    assert loggable_dsn("postgresql://app:s3cr3t@db:5432/inferroute") == "postgresql://db:5432/inferroute"
+    assert loggable_dsn("postgresql://db/inferroute") == "postgresql://db/inferroute"
+    # asyncpg reads a password from the query string as well.
+    assert loggable_dsn("postgresql://app@db:5432/inferroute?password=s3cr3t&sslpassword=k3y") == \
+        "postgresql://db:5432/inferroute"
+    assert loggable_dsn("postgresql://app:p@ss@db1:5432,db2:5433/inferroute") == \
+        "postgresql://db1:5432,db2:5433/inferroute"
+    assert "s3cr3t" not in loggable_dsn("host=db password=s3cr3t")

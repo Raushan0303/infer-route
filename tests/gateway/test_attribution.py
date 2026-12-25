@@ -53,6 +53,14 @@ async def test_no_metadata_is_an_empty_object(harness):
     ({}, {"X-InferRoute-Metadata": '{"n": 3}'}, "X-InferRoute-Metadata"),
     ({"metadata": {f"b{i}": "v" for i in range(10)}},
      {"X-InferRoute-Metadata": json.dumps({f"h{i}": "v" for i in range(10)})}, "metadata"),
+    # Postgres cannot store NUL or a lone surrogate (in jsonb or text): a row
+    # holding one was refused after the call was billed, and the call left no
+    # usage row. No control character is taken, so the rule is one rule.
+    ({"metadata": {"campaign": "q4\u0000"}}, None, "metadata"),
+    ({"metadata": {"camp\u0000aign": "q4"}}, None, "metadata"),
+    ({"metadata": {"campaign": "two\nlines"}}, None, "metadata"),
+    ({}, {"X-InferRoute-Metadata": '{"campaign": "q4\\u0000"}'}, "X-InferRoute-Metadata"),
+    ({}, {"X-InferRoute-Metadata": '{"campaign": "\\ud800"}'}, "X-InferRoute-Metadata"),
 ])
 async def test_metadata_beyond_openais_limits_is_a_400(harness, fields, headers, param):
     adapter = harness.sonnet()
@@ -60,6 +68,43 @@ async def test_metadata_beyond_openais_limits_is_a_400(harness, fields, headers,
     r = await harness.chat("dev", headers=headers, **fields)
     assert r.status_code == 400, r.text
     assert (r.json()["error"]["code"], r.json()["error"]["param"]) == ("invalid_value", param)
+    assert not adapter.requests
+
+
+@pytest.mark.asyncio
+async def test_a_lone_surrogate_in_body_metadata_is_a_400(harness):
+    # Valid JSON (an escape for half a UTF-16 pair) that Python reads into a str Postgres cannot store.
+    adapter = harness.sonnet()
+    harness.open_mode()
+    body = (b'{"model": "claude-sonnet-5-5", "messages": [{"role": "user", "content": "hi"}], '
+            b'"metadata": {"campaign": "\\ud800"}}')
+    r = await harness.request("POST", "/v1/chat/completions", key="dev", content=body,
+                              headers={"content-type": "application/json"})
+    assert r.status_code == 400, r.text
+    assert (r.json()["error"]["code"], r.json()["error"]["param"]) == ("invalid_value", "metadata")
+    assert not adapter.requests
+
+
+@pytest.mark.asyncio
+async def test_a_model_padded_with_whitespace_is_served_and_logged_under_its_own_name(harness):
+    # The router always ignored the padding; the usage row kept it, and 300
+    # tabs overflowed requested_model's 256 characters, so the row was lost.
+    adapter = harness.sonnet()
+    harness.open_mode()
+    r = await harness.chat("dev", model=" claude-sonnet-5-5" + "\t" * 300)
+    assert r.status_code == 200, r.text
+    assert adapter.requests[0].model == "claude-sonnet-5-5"
+    assert harness.usage_rows[0]["requested_model"] == "claude-sonnet-5-5"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("model", ["claude-sonnet-5-5\u0000", "claude\tsonnet-5-5", "claude-" + "x" * 250])
+async def test_a_model_name_postgres_could_not_keep_is_a_400(harness, model):
+    adapter = harness.sonnet()
+    harness.open_mode()
+    r = await harness.chat("dev", model=model)
+    assert r.status_code == 400, r.text
+    assert (r.json()["error"]["code"], r.json()["error"]["param"]) == ("invalid_value", "model")
     assert not adapter.requests
 
 

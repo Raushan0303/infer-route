@@ -4,9 +4,11 @@ from unittest.mock import patch
 import pytest
 
 from app.adapters.errors import FailureKind, ProviderError
+from app.gateway.models import InferRouteResponse, InferRouteUsage
 from app.resilience.circuit_breaker import CircuitBreaker
 from app.resilience.failover import FailoverChain, NoProviderAvailable, ProvidersExhausted
 from app.resilience.retry_budget import RetryBudget
+from app.resilience.billable_attempts import collect_billable_attempts
 
 
 class P:
@@ -140,16 +142,24 @@ async def test_when_every_provider_refuses_an_auto_request_the_refusal_is_passed
 
 
 @pytest.mark.asyncio
-async def test_an_unusable_reply_fails_over_without_charging_the_breaker():
+async def test_a_billed_reply_that_must_not_be_used_ends_the_chain_without_charging_the_breaker():
+    # Changed on purpose: it failed over, and the next provider billed again for the same request.
     chain, breakers = _chain("a", "b")
+    seen = []
+    reply = InferRouteResponse(content='{"answer": "Canberra"}', model="m", provider="a",
+                               usage=InferRouteUsage(input_tokens=2000, output_tokens=900))
 
     async def action(p):
-        if p.provider_id == "a":
-            raise ProviderError.unusable_reply("a", "broke the schema", code="schema_enforcement_failed")
-        return "ok"
+        seen.append(p.provider_id)
+        raise ProviderError.unusable_reply(p.provider_id, "broke the schema", code="schema_validation_failed",
+                                           billed=reply)
 
-    assert await chain.execute([P("a"), P("b")], action) == "ok"
-    assert breakers["a"].state.name == "CLOSED"
+    with collect_billable_attempts() as attempts:
+        with pytest.raises(ProviderError) as e:
+            await chain.execute([P("a"), P("b")], action)
+    assert seen == ["a"] and attempts == [e.value]  # for the request that made it, to pay for
+    assert e.value.billed.usage == reply.usage and e.value.billed.content is None  # what it cost, never the answer
+    assert breakers["a"].state.name == "CLOSED"  # the provider is up
 
 
 @pytest.mark.parametrize("body", [
@@ -165,3 +175,35 @@ def test_a_429_that_waiting_cannot_fix_is_the_providers_failure(body):
 
 def test_an_ordinary_429_is_a_rate_limit():
     assert ProviderError.from_status("p", 429, "slow", error_type="rate_limit_error").kind == FailureKind.RATE_LIMITED
+
+
+@pytest.mark.asyncio
+async def test_an_attempt_sent_and_never_answered_ends_the_chain_and_is_reported():
+    # The provider may still be running it and will bill it: the next one would bill again.
+    chain, breakers = _chain("a", "b")
+    seen = []
+
+    async def action(p):
+        seen.append(p.provider_id)
+        raise ProviderError.no_answer(p.provider_id, "timed out waiting for the provider", model="m")
+
+    with collect_billable_attempts() as unanswered:
+        with pytest.raises(ProviderError) as e:
+            await chain.execute([P("a"), P("b")], action, caller_errors_fail_over=True)
+    assert seen == ["a"] and e.value.unanswered
+    assert unanswered == [e.value]  # for the request that made it, to account for
+    assert breakers["a"].state.name == "OPEN"  # a timeout is still the provider's failure
+
+
+@pytest.mark.asyncio
+async def test_a_provider_failure_that_was_answered_still_fails_over():
+    chain, _ = _chain("a", "b")
+
+    async def action(p):
+        if p.provider_id == "a":
+            raise ProviderError.unavailable("a", "unreadable reply from the provider")
+        return "ok"
+
+    with collect_billable_attempts() as unanswered:
+        assert await chain.execute([P("a"), P("b")], action) == "ok"
+    assert unanswered == []

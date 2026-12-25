@@ -430,6 +430,25 @@ async def test_upstream_failures_are_classified(reply, kind, status):
     assert (e.value.kind, e.value.status, e.value.provider_id) == (kind, status, "anthropic")
 
 
+@pytest.mark.parametrize("failure,status", [
+    (httpx2.ReadTimeout("slow"), 504),  # the request went out; no reply in read_timeout
+    (httpx2.RemoteProtocolError("Server disconnected without sending a response."), 502),
+])
+@pytest.mark.asyncio
+async def test_a_request_sent_and_never_answered_says_so_and_names_its_model(failure, status):
+    with pytest.raises(ProviderError) as e:
+        await _adapter(FakeAnthropic(failure)).complete(_req(model="claude-haiku-5-5"))
+    assert (e.value.unanswered, e.value.status, e.value.model) == (True, status, "claude-haiku-5-5")
+
+
+@pytest.mark.parametrize("failure", [httpx2.ConnectError("refused"), httpx2.WriteTimeout("stalled")])
+@pytest.mark.asyncio
+async def test_a_request_that_never_fully_went_out_is_not_unanswered(failure):
+    with pytest.raises(ProviderError) as e:
+        await _adapter(FakeAnthropic(failure)).complete(_req())
+    assert e.value.unanswered is False
+
+
 @pytest.mark.asyncio
 async def test_rate_limit_carries_retry_after_seconds():
     a = _adapter(FakeAnthropic(error_response(429, "rate_limit_error", "slow", headers={"retry-after": "7"})))
@@ -485,6 +504,19 @@ async def test_schema_enforcement_failed_is_an_unusable_reply_never_runnable_too
         await _adapter(fake).complete(_req(tools=[STRICT_TOOL]))
     assert (e.value.kind, e.value.status, e.value.code) == (FailureKind.PROVIDER, 502, "schema_enforcement_failed")
     assert e.value.provider_answered  # the provider is up: its breaker is left alone
+
+
+@pytest.mark.asyncio
+async def test_a_discarded_reply_still_carries_what_the_provider_billed_for_it():
+    # Discarded, but billed: the request pays its usage, and no error path can hand out its content.
+    fake = FakeAnthropic(message(tool_use("toolu_1", "delete_file", {"path": 42}), stop_reason="schema_enforcement_failed",
+                                 usage={"input_tokens": 2000, "output_tokens": 900, "cache_read_input_tokens": 500}))
+    with pytest.raises(ProviderError) as e:
+        await _adapter(fake).complete(_req(tools=[STRICT_TOOL]))
+    billed = e.value.billed
+    assert e.value.billable and (billed.provider, billed.model) == ("anthropic", "claude-sonnet-5-5")
+    assert (billed.usage.input_tokens, billed.usage.output_tokens, billed.usage.cache_read_tokens) == (2500, 900, 500)
+    assert (billed.content, billed.tool_calls) == (None, None)
 
 
 @pytest.mark.asyncio
@@ -560,7 +592,29 @@ async def test_a_reply_breaking_a_strict_schema_is_refused():
     with pytest.raises(ProviderError) as e:
         await _adapter(fake).complete(_json_schema_request(True))
     assert (e.value.status, e.value.code) == (502, "schema_validation_failed")
-    assert "score" in e.value.message
+    assert "properties/score/minimum" in e.value.message
+    assert e.value.billed.usage.output_tokens == 30 and e.value.billed.content is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("kind", ["response_format", "tool"])
+async def test_the_error_for_a_broken_strict_schema_names_the_rule_never_the_answer(kind):
+    # jsonschema's own message quotes the value: the discarded answer would come back in the error, free.
+    answer = "Canberra, chosen as a compromise between Sydney and Melbourne"
+    schema = {"type": "object", "properties": {"answer": {"type": "string", "maxLength": 10}},
+              "required": ["answer"], "additionalProperties": False}
+    if kind == "tool":
+        tool = {"type": "function", "function": {"name": "reply", "strict": True, "parameters": schema}}
+        fake = FakeAnthropic(message(tool_use("toolu_1", "reply", {"answer": answer}), stop_reason="tool_use"))
+        request = _req(model="claude-opus-5", tools=[tool])
+    else:
+        fake = FakeAnthropic(message(text(json.dumps({"answer": answer}))))
+        request = _req(response_format={"type": "json_schema", "json_schema": {
+            "name": "r", "strict": True, "schema": schema}})
+    with pytest.raises(ProviderError) as e:
+        await _adapter(fake).complete(request)
+    assert "properties/answer/maxLength" in e.value.message
+    assert "Canberra" not in e.value.message and "Canberra" not in str(e.value)
 
 
 @pytest.mark.asyncio

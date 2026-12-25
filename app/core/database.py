@@ -1,6 +1,9 @@
 import asyncio
+import functools
 import logging
+import re
 import time
+from dataclasses import dataclass
 from urllib.parse import urlsplit, urlunsplit
 
 import asyncpg
@@ -18,18 +21,45 @@ logger = logging.getLogger("inferroute")
 #    rewrites a table (ALTER COLUMN ... TYPE) would hold an exclusive lock
 #    for as long as the rewrite takes, blocking every insert, and on a large
 #    usage_log outlast the 30 s command timeout, rolling the whole step back
-#    on every start. lock_timeout bounds the wait for a busy table's lock.
+#    on every start. lock_timeout bounds the wait for a busy table's lock,
+#    and a start with nothing to add waits for none (_when_missing).
 # 2. ONLINE_INDEXES: indexes added to tables that may already be large,
 #    built in the background after startup with CREATE INDEX CONCURRENTLY
 #    (no write lock), one statement at a time outside any transaction. A
-#    failure is logged and retried at the next start.
+#    failure is logged and retried at the next start; each index on its own,
+#    so one busy table holds no other step back.
 # 3. RAG_SCHEMA_SQL: pgvector and the RAG table. A Postgres without the
-#    extension skips this step; everything else keeps working.
+#    extension skips this step; everything else keeps working. A RAG table
+#    made by an earlier release is re-keyed in step 2's background work
+#    (see RAG_KEY_COLUMNS).
 #
 # Each instance migrates once, at startup. A reconnect later (Postgres came
 # back) only reconnects: DDL never runs on a request's path.
 
-SCHEMA_SQL = """
+# ALTER TABLE takes its table's ACCESS EXCLUSIVE lock, and CREATE INDEX its
+# SHARE lock, before either looks for what it would add. Even with nothing to
+# add, each queues behind a long lock on the table (another instance's
+# CREATE INDEX CONCURRENTLY holds one for minutes on a large usage_log), and
+# every INSERT queues behind the queued statement, for up to lock_timeout, on
+# every start. So the scripts run each ADD COLUMN and CREATE INDEX only when
+# the catalog, which a lookup does not lock, says its column or index is missing.
+_ADD_COLUMN = re.compile(r"^ALTER TABLE (\w+) ADD COLUMN IF NOT EXISTS (\w+) .*;$", re.MULTILINE)
+_CREATE_INDEX = re.compile(r"^CREATE (?:UNIQUE )?INDEX IF NOT EXISTS (\w+) ON .*;$", re.MULTILINE)
+
+
+def _when_missing(script: str) -> str:
+    """`script` with each ADD COLUMN and CREATE INDEX statement run only when what it adds is missing."""
+    script = _ADD_COLUMN.sub(lambda m: _only_if(
+        f"NOT EXISTS (SELECT FROM pg_attribute WHERE attrelid = '{m[1]}'::regclass AND attname = '{m[2]}' "
+        f"AND NOT attisdropped)", m[0]), script)
+    return _CREATE_INDEX.sub(lambda m: _only_if(f"to_regclass('{m[1]}') IS NULL", m[0]), script)
+
+
+def _only_if(condition: str, statement: str) -> str:
+    return f"DO $$ BEGIN IF {condition} THEN {statement} END IF; END $$;"
+
+
+SCHEMA_SQL = _when_missing("""
 -- One instance migrates at a time: several starting together would race on
 -- CREATE TABLE IF NOT EXISTS. The lock ends with this script's transaction.
 SELECT pg_advisory_xact_lock(7349001);
@@ -67,7 +97,8 @@ CREATE TABLE IF NOT EXISTS usage_log (
 
 -- Attribution columns, added in place: the table may already hold rows.
 -- ADD COLUMN IF NOT EXISTS with a constant default or none is instant (no
--- rewrite) and safe to run on every start.
+-- rewrite) and safe to run on every start; it runs only when the column is
+-- missing (_when_missing).
 ALTER TABLE usage_log ADD COLUMN IF NOT EXISTS request_id VARCHAR(64);
 ALTER TABLE usage_log ADD COLUMN IF NOT EXISTS key_id VARCHAR(64);
 ALTER TABLE usage_log ADD COLUMN IF NOT EXISTS requested_model VARCHAR(256);
@@ -81,6 +112,22 @@ ALTER TABLE usage_log ADD COLUMN IF NOT EXISTS metadata JSONB NOT NULL DEFAULT '
 -- table; a new column is instant. Rows write both, and readers take
 -- COALESCE(cost_usd_exact, cost_usd): exact where it exists.
 ALTER TABLE usage_log ADD COLUMN IF NOT EXISTS cost_usd_exact NUMERIC(20, 10);
+
+-- True for a row Postgres refused as written, stored with its text made
+-- storable (app/gateway/usage_row.py): a label may be shortened, the counts
+-- and the cost are as billed. A constant default: instant, no rewrite.
+ALTER TABLE usage_log ADD COLUMN IF NOT EXISTS sanitized BOOLEAN NOT NULL DEFAULT FALSE;
+
+-- Each row's own id, fixed when the gateway makes the row (before its first
+-- INSERT, and kept with it in the outbox). One request can bill more than
+-- one row, so request_id is not the key. NULL on rows made before it.
+ALTER TABLE usage_log ADD COLUMN IF NOT EXISTS row_id UUID;
+
+-- How cost_usd was arrived at, as in x_routing.cost_status: priced,
+-- estimated (the provider never reported the usage), unknown (cost_usd is
+-- NULL: no price, or an attempt that got no answer) or not_billed. NULL on
+-- rows written before it.
+ALTER TABLE usage_log ADD COLUMN IF NOT EXISTS cost_status VARCHAR(16);
 
 -- API keys (app/auth): hashes only, never a key.
 CREATE TABLE IF NOT EXISTS api_keys (
@@ -125,31 +172,86 @@ CREATE INDEX IF NOT EXISTS idx_usage_log_created_at ON usage_log(created_at);
 CREATE INDEX IF NOT EXISTS idx_api_keys_tenant ON api_keys(tenant);
 CREATE INDEX IF NOT EXISTS idx_routing_configs_tenant ON routing_configs(tenant_id);
 CREATE UNIQUE INDEX IF NOT EXISTS idx_routing_configs_lookup ON routing_configs(tenant_id, config_id);
-"""
+""")
+
+
+@dataclass(frozen=True)
+class OnlineIndex:
+    target: str  # "table(columns)"
+    unique: bool = False
+    # For a unique index: deletes the rows a build found duplicated, when a
+    # duplicate can only be the same row written twice.
+    remove_duplicates_sql: str | None = None
+
+    def create_sql(self, name: str) -> str:
+        kind = "UNIQUE INDEX" if self.unique else "INDEX"
+        return f"CREATE {kind} CONCURRENTLY IF NOT EXISTS {name} ON {self.target}"
+
+
+# Effectively-once usage rows: this index refuses a row_id usage_log has
+# (app/gateway/routes.py _insert_usage reads that refusal as "written before"),
+# so an outbox replay cut off after its INSERT does not bill twice. Until it
+# is in place, such a replay can write a row twice; a row_id names one billed
+# attempt, so the build removes the later copies and runs again. First among
+# the online indexes, to keep that window short.
+USAGE_ROW_ID_INDEX = "idx_usage_log_row_id"
 
 # name -> what it indexes. Added after usage_log may already hold millions of rows.
 ONLINE_INDEXES = {
-    "idx_usage_log_tenant_created": "usage_log(tenant_id, created_at)",
-    "idx_usage_log_request_id": "usage_log(request_id)",
+    USAGE_ROW_ID_INDEX: OnlineIndex(
+        "usage_log(row_id)", unique=True,
+        remove_duplicates_sql="DELETE FROM usage_log later USING usage_log earlier "
+                              "WHERE later.row_id = earlier.row_id AND later.id > earlier.id"),
+    "idx_usage_log_tenant_created": OnlineIndex("usage_log(tenant_id, created_at)"),
+    "idx_usage_log_request_id": OnlineIndex("usage_log(request_id)"),
 }
 _INDEX_LOCK = 7349002  # a session advisory lock: one instance builds indexes at a time
 _INDEX_BUILD_TIMEOUT_S = 6 * 3600  # a concurrent build of a large table's index takes minutes, not 30 s
 
-RAG_SCHEMA_SQL = """
+# A RAG document belongs to one tenant and namespace. Clients choose the ids
+# ("faq-1"), so a key on id alone let one tenant's upsert overwrite another
+# tenant's document, which the other tenant's next query then put in its
+# prompt. A table made before this key keeps its old one until the
+# background step moves it, without a long lock: the new unique index is
+# built CONCURRENTLY, then the primary key is swapped onto it in a short
+# transaction, which is catalog-only (the index exists and every key column
+# is NOT NULL). lock_timeout bounds its wait; a busy table is retried at the
+# next start. Until the swap, upserts still go in, since the store's write
+# names no key (app/rag/store.py), except one whose id another tenant or
+# namespace holds: the old key would let it only overwrite, so it is refused
+# (DocumentIdTaken, a 503 that asks for a retry). A gateway of the release
+# before this one upserts with ON CONFLICT (id), which needs the old key: once
+# the key moves, its RAG writes reach memory only, so upgrade every instance
+# together, or stop the old ones first.
+RAG_KEY_COLUMNS = ("tenant_id", "namespace", "id")
+_RAG_KEY_INDEX = "rag_documents_tenant_namespace_id_key"
+_RAG_KEY = OnlineIndex("rag_documents(tenant_id, namespace, id)", unique=True)
+
+RAG_SCHEMA_SQL = _when_missing("""
 SELECT pg_advisory_xact_lock(7349001);
 SET LOCAL lock_timeout = '5s';
 CREATE EXTENSION IF NOT EXISTS vector;
 
 CREATE TABLE IF NOT EXISTS rag_documents (
-    id VARCHAR(128) PRIMARY KEY,
+    id VARCHAR(128) NOT NULL,
     tenant_id VARCHAR(128) NOT NULL,
     namespace VARCHAR(256) NOT NULL DEFAULT '',
     content TEXT NOT NULL,
     embedding vector(1536),
     metadata JSONB DEFAULT '{}',
-    created_at TIMESTAMPTZ DEFAULT NOW()
+    created_at TIMESTAMPTZ DEFAULT NOW(),
+    PRIMARY KEY (tenant_id, namespace, id)
 );
 CREATE INDEX IF NOT EXISTS idx_rag_documents_tenant_namespace ON rag_documents(tenant_id, namespace);
+""")
+
+_RAG_PRIMARY_KEY_SQL = """
+SELECT c.conname, array_agg(a.attname::text ORDER BY k.position) AS columns
+FROM pg_constraint c
+CROSS JOIN LATERAL unnest(c.conkey) WITH ORDINALITY AS k(attnum, position)
+JOIN pg_attribute a ON a.attrelid = c.conrelid AND a.attnum = k.attnum
+WHERE c.conrelid = 'rag_documents'::regclass AND c.contype = 'p'
+GROUP BY c.conname
 """
 
 # Whether a migration step is in place: "ok", "pending" (not run yet) or "failed: <why>".
@@ -157,13 +259,23 @@ MigrationState = dict[str, str]
 
 
 
-def _without_password(dsn: str) -> str:
-    """The DSN fit for a log line: postgresql://user:secret@host/db -> postgresql://user:***@host/db."""
+def _identifier(name: str) -> str:
+    """`name` quoted as an SQL identifier."""
+    return '"' + name.replace('"', '""') + '"'
+
+
+def loggable_dsn(dsn: str) -> str:
+    """Where `dsn` points, fit for a log line: its scheme, host(s), port and database, nothing else.
+
+    postgresql://user:secret@db:5432/app?sslpassword=x -> postgresql://db:5432/app. A credential
+    can sit in the user part or in the query string (asyncpg reads ?password= and ?sslpassword=
+    there too), so neither is kept.
+    """
     parts = urlsplit(dsn)
-    if not parts.password:
-        return dsn
-    netloc = parts.netloc.replace(f":{parts.password}@", ":***@", 1)
-    return urlunsplit(parts._replace(netloc=netloc))
+    if not parts.scheme:
+        return "(a DSN that is not a URL)"
+    hosts = parts.netloc.rpartition("@")[2]  # rpartition: a password may hold an unescaped "@"
+    return urlunsplit((parts.scheme, hosts, parts.path, "", ""))
 
 
 class DatabaseUnavailable(RuntimeError):
@@ -216,7 +328,7 @@ class Database:
             raise
         self._pool = pool
         self._next_attempt_at = 0.0
-        logger.info("Postgres connected: %s", _without_password(dsn))
+        logger.info("Postgres connected: %s", loggable_dsn(dsn))
 
     async def migrate(self) -> MigrationState:
         """The core schema and the RAG step now; the index build in the background.
@@ -280,26 +392,66 @@ class Database:
                     self.migration["indexes"] = "ok"  # another instance is building them now
                     return
                 try:
-                    for name, target in ONLINE_INDEXES.items():
-                        await self._build_index(conn, name, target)
+                    failures = await self._run_background_steps(conn)
                 finally:
                     await conn.execute("SELECT pg_advisory_unlock($1)", _INDEX_LOCK)
-            self.migration["indexes"] = "ok"
         except Exception as e:
             logger.warning("Postgres index build failed, retried at the next start (%s: %s)", type(e).__name__, e)
-            self.migration["indexes"] = f"failed: {type(e).__name__}"
+            failures = [e]
+        self.migration["indexes"] = f"failed: {type(failures[0]).__name__}" if failures else "ok"
+
+    async def _run_background_steps(self, conn) -> list[Exception]:
+        """Each background step on its own, so one that fails (a busy table) holds none of the others back.
+
+        The RAG re-key first: it closes a hole between tenants, and its table
+        is small next to usage_log. Returns the failures, each logged.
+        """
+        steps = [(f"index {name}", functools.partial(self._build_index, conn, name, index))
+                 for name, index in ONLINE_INDEXES.items()]
+        if self.migration["rag"] == "ok":
+            steps.insert(0, ("the RAG documents' key", functools.partial(self._move_rag_key, conn)))
+        failures = []
+        for what, step in steps:
+            try:
+                await step()
+            except Exception as e:
+                logger.warning("Postgres migration step %s failed, retried at the next start (%s: %s)",
+                               what, type(e).__name__, e)
+                failures.append(e)
+        return failures
 
     @staticmethod
-    async def _build_index(conn, name: str, target: str) -> None:
+    async def _build_index(conn, name: str, index: OnlineIndex) -> None:
         valid = await conn.fetchval(
             "SELECT i.indisvalid FROM pg_index i JOIN pg_class c ON c.oid = i.indexrelid "
             "WHERE c.relname = $1 AND c.relnamespace = current_schema()::regnamespace", name)
         if valid:
             return
+        drop = f"DROP INDEX CONCURRENTLY IF EXISTS {name}"
         if valid is False:  # a concurrent build that failed half-way leaves an invalid index: rebuild it
-            await conn.execute(f"DROP INDEX CONCURRENTLY IF EXISTS {name}", timeout=_INDEX_BUILD_TIMEOUT_S)
-        await conn.execute(f"CREATE INDEX CONCURRENTLY IF NOT EXISTS {name} ON {target}",
-                           timeout=_INDEX_BUILD_TIMEOUT_S)
+            await conn.execute(drop, timeout=_INDEX_BUILD_TIMEOUT_S)
+        try:
+            await conn.execute(index.create_sql(name), timeout=_INDEX_BUILD_TIMEOUT_S)
+        except asyncpg.UniqueViolationError:
+            if index.remove_duplicates_sql is None:
+                raise
+            await conn.execute(drop, timeout=_INDEX_BUILD_TIMEOUT_S)  # the failed build left it invalid
+            removed = await conn.execute(index.remove_duplicates_sql, timeout=_INDEX_BUILD_TIMEOUT_S)
+            logger.warning("Removed rows written twice before %s existed (%s); building it again", name, removed)
+            await conn.execute(index.create_sql(name), timeout=_INDEX_BUILD_TIMEOUT_S)
+
+    async def _move_rag_key(self, conn) -> None:
+        """Key an earlier rag_documents on RAG_KEY_COLUMNS, holding its exclusive lock only for the swap."""
+        current = await conn.fetchrow(_RAG_PRIMARY_KEY_SQL)
+        if current is not None and tuple(current["columns"]) == RAG_KEY_COLUMNS:
+            return
+        await self._build_index(conn, _RAG_KEY_INDEX, _RAG_KEY)
+        drop_old = f"DROP CONSTRAINT {_identifier(current['conname'])}, " if current is not None else ""
+        async with conn.transaction():
+            await conn.execute("SET LOCAL lock_timeout = '5s'")
+            await conn.execute(f"ALTER TABLE rag_documents {drop_old}"
+                               f"ADD CONSTRAINT rag_documents_pkey PRIMARY KEY USING INDEX {_RAG_KEY_INDEX}")
+        logger.info("rag_documents is now keyed by (tenant_id, namespace, id)")
 
     async def get_pool(self) -> asyncpg.Pool:
         if self._pool is not None:

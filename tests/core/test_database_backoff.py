@@ -1,5 +1,6 @@
 """get_pool() must not retry a dead Postgres on every request."""
 import asyncio
+import logging
 from contextlib import asynccontextmanager
 
 import pytest
@@ -80,6 +81,11 @@ class RecordingPool:
             async def fetchval(self, sql, *args):
                 await pool._run(sql)
                 return True if "pg_try_advisory_lock" in sql else None
+
+            async def fetchrow(self, sql, *args):
+                await pool._run(sql)
+                # The RAG table's primary key, as this release creates it: nothing to re-key.
+                return {"conname": "rag_documents_pkey", "columns": list(database.RAG_KEY_COLUMNS)}
 
         self._conn = Conn()
 
@@ -164,6 +170,16 @@ async def test_large_table_indexes_are_built_concurrently_one_statement_at_a_tim
     db = Database()
     await db.init()
     await db.wait_for_background()
-    builds = [sql for sql in pool.statements if sql.startswith("CREATE INDEX")]
-    assert builds == [f"CREATE INDEX CONCURRENTLY IF NOT EXISTS {name} ON {target}"
-                      for name, target in database.ONLINE_INDEXES.items()]
+    builds = [sql for sql in pool.statements if sql.startswith(("CREATE INDEX", "CREATE UNIQUE INDEX"))]
+    assert builds == [index.create_sql(name) for name, index in database.ONLINE_INDEXES.items()]
+    assert all(" CONCURRENTLY IF NOT EXISTS " in sql for sql in builds)
+
+
+@pytest.mark.asyncio
+async def test_the_connected_log_line_names_no_credential(monkeypatch, caplog):
+    # A made-up DSN: asyncpg takes the password from the query string as well as the user part.
+    serve(monkeypatch, RecordingPool())
+    caplog.set_level(logging.INFO, logger="inferroute")
+    await Database().connect("postgresql://ir@db.internal:5432/inferroute?password=made-up-secret-7f3a")
+    assert "Postgres connected: postgresql://db.internal:5432/inferroute" in caplog.text
+    assert "made-up-secret-7f3a" not in caplog.text
