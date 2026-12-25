@@ -136,9 +136,9 @@ class JoinCountingCoalescer(RequestCoalescer):
         super().__init__()
         self.joined = 0
 
-    async def join(self, key, factory):
+    async def join(self, key, factory, then=None):
         self.joined += 1
-        return await super().join(key, factory)
+        return await super().join(key, factory, then=then)
 
 
 class HeldUpstream:

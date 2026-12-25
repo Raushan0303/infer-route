@@ -104,6 +104,31 @@ async def test_a_stream_sends_the_output_cap_under_the_same_name():
     assert up.body["max_completion_tokens"] == 64 and "max_tokens" not in up.body
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stream", [False, True])
+async def test_a_request_without_a_cap_gets_the_adapters_default_and_one_with_a_cap_keeps_its_own(stream):
+    # MON-10: the budget bound assumes an output cap; without one sent, a model
+    # that can write more than that could cost more than its hold.
+    async def send(adapter, request):
+        if not stream:
+            return await adapter.complete(request)
+        try:
+            async for _ in adapter.stream(request):
+                pass
+        except ProviderError:
+            pass  # the empty stream is not the point; the request body is
+
+    sse = httpx.Response(200, headers={"content-type": "text/event-stream"}, content=b"data: [DONE]\n\n")
+    up = Upstream(sse if stream else _ok())
+    adapter = _adapter(up, output_cap_field="max_completion_tokens", default_max_tokens=16384)
+    await send(adapter, _req())
+    assert up.body["max_completion_tokens"] == 16384 and "max_tokens" not in up.body
+    await send(adapter, _req(max_tokens=64))
+    assert up.body["max_completion_tokens"] == 64
+    await send(_adapter(up), _req())  # no default: no cap, as before
+    assert not [name for name in OUTPUT_CAP_FIELDS if name in up.body]
+
+
 def test_an_unknown_output_cap_name_is_refused_at_startup():
     with pytest.raises(ValueError):
         OpenAIAdapter("https://api.openai.test/v1", "k", output_cap_field="max_output_tokens")

@@ -25,6 +25,23 @@ Sources (USD per 1M tokens):
   Dated snapshots: SNAPSHOTS below, each with its own source.
   Groq: https://groq.com/pricing (checked 8 Oct 2026); no prompt caching on these models.
   claude-3-5-haiku-20241022, claude-sonnet-4-20250514: https://www.anthropic.com/pricing (8 Oct 2026).
+  Added 25 Dec 2026 (MON-04), each read that day:
+    claude-opus-4-7, claude-opus-4-6, claude-opus-4-5 ($5 / $25), claude-sonnet-4-6
+      ($3 / $15; also shared/model-migration.md line 1194), claude-opus-5-6 and
+      claude-sonnet-5-6 (as Opus 5.5 and Sonnet 5.5, cache reads 0.05x; the
+      reference predates them): https://platform.claude.com/docs/en/about-claude/pricing,
+      "Model pricing". Every cache rate there is the 0.1x / 1.25x rule unless a row says otherwise.
+    gpt-4.1, gpt-4.1-mini: https://developers.openai.com/api/docs/pricing, "legacy and older models".
+    gpt-5, gpt-5-mini, o1, o3, o3-mini, o4-mini, chatgpt-4o-latest: not on that
+      page any more; each from its own model page,
+      https://developers.openai.com/api/docs/models/<model>, which lists the
+      model as shut down. Priced so that a reply from one (an account still
+      served, an old row re-priced) is never unknown.
+    openai/gpt-oss-120b: https://console.groq.com/docs/models.
+  Left unpriced on purpose: qwen/qwen3-32b and moonshotai/kimi-k2-instruct.
+    Groq shut both down (https://console.groq.com/docs/deprecations, read 25 Dec
+    2026) and publishes no price for them, so none is guessed: a capped tenant is
+    refused them, an uncapped one gets cost_usd null.
   Inference geography: US-only inference (usage.inference_geo "us") bills
     1.1x every rate on the Claude API (shared/google-cloud-anthropic-managed.md
     line 72: "the same 1.1x multiplier as on the Claude API"); "global" is the
@@ -110,12 +127,30 @@ MODEL_PRICES: dict[str, ModelPrice] = {
     "claude-haiku-4-5": _claude(1.00, 5.00),
     "claude-3-5-haiku-20241022": _claude(0.80, 4.00),
     "claude-sonnet-4-20250514": _claude(3.00, 15.00),
+    # Claude, added 25 Dec 2026 (platform.claude.com pricing page; sources above)
+    "claude-opus-5-6": _claude(4.00, 20.00, cache_read=0.20, cache_write=5.00),
+    "claude-sonnet-5-6": _claude(2.00, 10.00, cache_read=0.10, cache_write=2.50),
+    "claude-opus-4-7": _claude(5.00, 25.00),
+    "claude-opus-4-6": _claude(5.00, 25.00),
+    "claude-opus-4-5": _claude(5.00, 25.00),
+    "claude-sonnet-4-6": _claude(3.00, 15.00),
     # OpenAI
     "gpt-4o-mini": ModelPrice(Rates(input=0.15, output=0.60, cache_read=0.075)),
     "gpt-4o": ModelPrice(Rates(input=2.50, output=10.00, cache_read=1.25)),
+    "gpt-4.1": ModelPrice(Rates(input=2.00, output=8.00, cache_read=0.50)),
+    "gpt-4.1-mini": ModelPrice(Rates(input=0.40, output=1.60, cache_read=0.10)),
+    # Shut down per their model pages (25 Dec 2026), priced from them.
+    "gpt-5": ModelPrice(Rates(input=1.25, output=10.00, cache_read=0.125)),
+    "gpt-5-mini": ModelPrice(Rates(input=0.25, output=2.00, cache_read=0.025)),
+    "o1": ModelPrice(Rates(input=15.00, output=60.00, cache_read=7.50)),
+    "o3": ModelPrice(Rates(input=2.00, output=8.00, cache_read=0.50)),
+    "o3-mini": ModelPrice(Rates(input=1.10, output=4.40, cache_read=0.55)),
+    "o4-mini": ModelPrice(Rates(input=1.10, output=4.40, cache_read=0.275)),
+    "chatgpt-4o-latest": ModelPrice(Rates(input=5.00, output=15.00)),  # no cached-input rate published
     # Groq
     "llama-3.3-70b-versatile": ModelPrice(Rates(input=0.59, output=0.79)),
     "llama-3.1-8b-instant": ModelPrice(Rates(input=0.05, output=0.08)),
+    "openai/gpt-oss-120b": ModelPrice(Rates(input=0.33, output=0.71)),  # no cached-input rate published
 }
 
 # Embedding models (input only), for metering /v1/embeddings and /v1/rag/*.
@@ -152,11 +187,24 @@ class Snapshot:
 #     its default and only snapshot.
 #   claude-haiku-4-5-20251001: the full ID of claude-haiku-4-5, the claude-api
 #     skill reference, shared/models.md line 75.
+#   claude-opus-4-5-20251101: the full ID of claude-opus-4-5, shared/models.md line 100.
+#   The OpenAI rows added 25 Dec 2026: each model's page
+#     (https://developers.openai.com/api/docs/models/<model>) lists one snapshot,
+#     its default, at the model's one price.
 SNAPSHOTS: dict[str, Snapshot] = {
     "gpt-4o-2024-11-20": Snapshot("gpt-4o"),
     "gpt-4o-2024-08-06": Snapshot("gpt-4o"),
     "gpt-4o-mini-2024-07-18": Snapshot("gpt-4o-mini"),
+    "gpt-4.1-2025-04-14": Snapshot("gpt-4.1"),
+    "gpt-4.1-mini-2025-04-14": Snapshot("gpt-4.1-mini"),
+    "gpt-5-2025-08-07": Snapshot("gpt-5"),
+    "gpt-5-mini-2025-08-07": Snapshot("gpt-5-mini"),
+    "o1-2024-12-17": Snapshot("o1"),
+    "o3-2025-04-16": Snapshot("o3"),
+    "o3-mini-2025-01-31": Snapshot("o3-mini"),
+    "o4-mini-2025-04-16": Snapshot("o4-mini"),
     "claude-haiku-4-5-20251001": Snapshot("claude-haiku-4-5"),
+    "claude-opus-4-5-20251101": Snapshot("claude-opus-4-5"),
 }
 
 

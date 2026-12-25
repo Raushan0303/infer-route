@@ -11,6 +11,11 @@ rest back.
   at the most one image can bill on the candidate's model (the catalog's
   max_image_tokens, app/routing/model_catalog.py; for a model it lacks, the
   largest it lists), or at the budget_tokens_per_image setting when higher.
+  The setting is 1 (and may not be more): a byte-level tokenizer never makes
+  more tokens than the text has bytes, so this is a ceiling for every such
+  model, dense text (base64, CJK, emoji) included. The total is capped at the
+  model's context window where the catalog knows it: a longer prompt is
+  refused, not billed.
 - Cache writes are priced pessimistically: every input token at the higher
   of the uncached and the cache-write rate (writes cost 1.25x input on Claude),
   in the dearest region the model can run in (US-only Claude is 1.1x).
@@ -30,7 +35,7 @@ import math
 from dataclasses import dataclass
 
 from app.gateway.models import ImagePart, InferRouteMessage, InferRouteRequest, TextPart
-from app.routing.model_catalog import max_image_tokens
+from app.routing.model_catalog import context_window, max_image_tokens
 from app.routing.model_pinning import ModelTarget, parse_model, serving_providers
 from app.routing.pricing import ModelPrice, price_for
 from app.routing.strategies import ProviderHealth
@@ -86,8 +91,13 @@ class InputBound:
     tokens_per_image: int  # the least one image is held at (the budget_tokens_per_image setting)
 
     def for_model(self, model: str) -> int:
-        """The estimate on `model`: each image at the most it can bill there, or the setting when higher."""
-        return self.tokens + self.images * max(self.tokens_per_image, max_image_tokens(model))
+        """The estimate on `model`: each image at the most it can bill there, or the setting when higher.
+
+        Never more than the model's context window, when the catalog knows it.
+        """
+        tokens = self.tokens + self.images * max(self.tokens_per_image, max_image_tokens(model))
+        window = context_window(model)
+        return min(tokens, window) if window else tokens
 
 
 def measure_input(request: InferRouteRequest, *, bytes_per_token: float, tokens_per_image: int) -> InputBound:
@@ -196,16 +206,46 @@ def call_bound(request: InferRouteRequest, providers: list[ProviderHealth], *, b
     return best
 
 
+def _window_tokens(measured: InputBound, model: str, output_tokens: int) -> int:
+    """Input and output of one attempt on `model`, never more than its context window where the catalog knows it.
+
+    The window holds what a model reads and what it writes, so no attempt
+    counts more tokens than it. Without this, a prompt near a 1M window plus
+    the output cap was held past the shipped daily quota of 1,000,000 tokens:
+    a 400 for a call that fits. A call can make two attempts (see
+    _candidate_tokens), so a call can count two windows.
+    """
+    tokens = measured.for_model(model) + output_tokens
+    window = context_window(model)
+    return min(tokens, window) if window else tokens
+
+
+def _candidate_tokens(provider: ProviderHealth, model: str, measured: InputBound, output_tokens: int) -> int:
+    """The tokens a call to `provider` serving `model` can count: _candidate_usd() in tokens.
+
+    A server-side refusal fallback adds its largest target's attempt: the
+    reply's usage sums every attempt that ran (anthropic._sum_usage), and the
+    quota settles to that sum.
+    """
+    tokens = _window_tokens(measured, model, output_tokens)
+    fallbacks = _fallback_models(provider, model)
+    if fallbacks:
+        tokens += max(_window_tokens(measured, m, output_tokens) for m in fallbacks)
+    return tokens
+
+
 def token_bound(request: InferRouteRequest, providers: list[ProviderHealth], *, bytes_per_token: float,
                 tokens_per_image: int, assumed_output_tokens: int) -> int:
     """The most tokens one call can count against a token quota: the largest candidate's input and output cap.
 
-    What a quota holds while the call is in flight. A model nobody serves is
-    bounded by the request's own cap (the router answers 404 and nothing is used).
+    What a quota holds while the call is in flight: one window-capped attempt
+    per candidate, and one more where a refusal fallback can run. A model
+    nobody serves is bounded by the request's own cap (the router answers 404
+    and nothing is used).
     """
     measured = measure_input(request, bytes_per_token=bytes_per_token, tokens_per_image=tokens_per_image)
     target = parse_model(request.model, providers)
-    bounds = [measured.for_model(_candidate_model(target, provider, request))
-              + output_token_bound(request, provider.adapter, assumed_output_tokens)
+    bounds = [_candidate_tokens(provider, _candidate_model(target, provider, request), measured,
+                                output_token_bound(request, provider.adapter, assumed_output_tokens))
               for provider in serving_providers(target, providers)]
-    return max(bounds, default=measured.for_model(request.model) + (request.output_cap or assumed_output_tokens))
+    return max(bounds, default=_window_tokens(measured, request.model, request.output_cap or assumed_output_tokens))

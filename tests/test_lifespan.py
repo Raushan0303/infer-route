@@ -89,6 +89,17 @@ def test_openai_gets_the_output_cap_its_reasoning_models_accept(client):
     assert providers["groq"].adapter._output_cap_field == "max_tokens"
 
 
+def test_openai_and_groq_enforce_the_output_cap_the_budget_bound_assumes(client):
+    # MON-10: the bound holds budget_assumed_output_tokens of output for a
+    # request without max_tokens; the provider must be told the same cap.
+    from app.budget.estimate import output_token_bound
+    for provider_id, field in (("openai", "max_completion_tokens"), ("groq", "max_tokens")):
+        adapter = registered()[provider_id].adapter
+        request = request_for(registered()[provider_id].default_model)
+        bound = output_token_bound(request, adapter, settings.budget_assumed_output_tokens)
+        assert adapter.payload_for(request)[field] == bound == settings.budget_assumed_output_tokens, provider_id
+
+
 def test_shutdown_with_mcp_off_runs_every_step(monkeypatch, production_keys):
     # mcp_gateway was only assigned when MCP was on: shutdown raised NameError
     # at its first line and skipped every close after it.

@@ -67,8 +67,12 @@ async def test_a_tenants_token_quota_comes_from_its_plan(harness):
     harness.quotas()
     await harness.keys.set_tenant_limits("acme", Limits(daily_tokens=1000))
     key = await harness.issue("acme")
-    assert await statuses(harness, key, 3) == [200, 200, 429]  # 700, 1400 (over): the third is refused
-    r = await harness.chat(key)
+    # Changed on purpose (MON-11): a call must fit its bound under the quota,
+    # so these calls cap their output; without it, the bound (16,384 output
+    # tokens) is larger than the whole quota (see the next test but one).
+    # 700, 1400 (over): the third is refused.
+    assert await statuses(harness, key, 3, max_tokens=100) == [200, 200, 429]
+    r = await harness.chat(key, max_tokens=100)
     assert r.json()["error"]["code"] == "quota_exceeded" and "tenant" in r.json()["error"]["message"]
 
 
@@ -79,8 +83,8 @@ async def test_a_keys_token_quota_is_its_own(harness):
     harness.quotas()
     capped = await harness.issue("acme", "capped", limits=Limits(monthly_tokens=500))
     other = await harness.issue("acme", "other")
-    assert await statuses(harness, capped, 2) == [200, 429]
-    r = await harness.chat(capped)
+    assert await statuses(harness, capped, 2, max_tokens=100) == [200, 429]  # max_tokens: see the test above
+    r = await harness.chat(capped, max_tokens=100)
     assert "API key" in r.json()["error"]["message"]
     assert await statuses(harness, other, 2) == [200, 200]
 
@@ -122,10 +126,13 @@ async def test_concurrent_calls_cannot_all_pass_a_token_quota(harness):
                         tokens_per_image=settings.budget_tokens_per_image,
                         assumed_output_tokens=settings.budget_assumed_output_tokens)
     admitted = statuses.count(200)
-    assert admitted == -(-1000 // bound)  # let in while under the limit, holds counted
+    # Changed on purpose (MON-11): let in only while a whole bound fits, holds
+    # counted, so the calls in flight never hold more than the limit. Before,
+    # a call was let in while the counter was under it, one bound over at most.
+    assert admitted == 1000 // bound
     assert statuses.count(429) == 30 - admitted
     daily, _ = await enforcer.used(tenant_id_for_name("acme"))
-    assert daily == admitted * 220 and daily <= 1000 + bound  # at most one call's bound over
+    assert daily == admitted * 220 and admitted * bound <= 1000
 
 
 @pytest.mark.asyncio

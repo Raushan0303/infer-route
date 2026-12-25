@@ -67,7 +67,9 @@ _UNANSWERED = (httpx.ReadTimeout, httpx.ReadError, httpx.RemoteProtocolError)
 _CLOSED = (httpx.ReadError, httpx.RemoteProtocolError)  # the connection closed under the request
 
 
-def build_payload(request: InferRouteRequest, model: str, output_cap_field: str = "max_tokens") -> dict:
+def build_payload(request: InferRouteRequest, model: str, output_cap_field: str = "max_tokens",
+                  default_output_cap: int | None = None) -> dict:
+    """The provider's request body. `default_output_cap` goes out when the caller sets no cap of its own."""
     payload: dict = {
         "model": model,
         "messages": [
@@ -86,9 +88,10 @@ def build_payload(request: InferRouteRequest, model: str, output_cap_field: str 
             value = [v.model_dump(mode="json", by_alias=True, exclude_none=True) if hasattr(v, "model_dump")
                      else v for v in value]
         payload[field] = value
-    if request.output_cap is not None:
+    output_cap = request.output_cap if request.output_cap is not None else default_output_cap
+    if output_cap is not None:
         # A client may send either name; the provider gets exactly one.
-        payload[output_cap_field] = request.output_cap
+        payload[output_cap_field] = output_cap
     return payload
 
 
@@ -134,6 +137,7 @@ class OpenAIAdapter:
         transport: httpx.AsyncBaseTransport | None = None,
         stream_usage: bool = True,
         output_cap_field: str = "max_tokens",
+        default_max_tokens: int | None = None,
     ):
         if output_cap_field not in OUTPUT_CAP_FIELDS:
             raise ValueError(f"output_cap_field must be one of {OUTPUT_CAP_FIELDS}")
@@ -141,6 +145,13 @@ class OpenAIAdapter:
         self._model_mapping = model_mapping or {}
         self._api_key = api_key
         self._output_cap_field = output_cap_field
+        # The output cap sent when the caller sets none. The budget bound
+        # (app/budget/estimate.py) reads it as this provider's output bound, so
+        # the cap the provider enforces is the cap the hold was sized for.
+        # None sends no cap: the provider's own default applies, and the bound
+        # assumes the budget_assumed_output_tokens setting, which the provider
+        # does not enforce.
+        self._default_max_tokens = default_max_tokens
         # Ask for the usage chunk on streams. Off only for a server that
         # rejects stream_options; its streams then have an unknown cost.
         self._stream_usage = stream_usage
@@ -159,6 +170,16 @@ class OpenAIAdapter:
     def default_model(self) -> str:
         return self._model_mapping.get("default") or self._model_mapping.get("auto", "")
 
+    @property
+    def default_max_tokens(self) -> int | None:
+        """The output cap sent when the caller sets none (None: none is sent)."""
+        return self._default_max_tokens
+
+    def payload_for(self, request: InferRouteRequest) -> dict:
+        """The body sent for `request`: its model resolved, its output cap under this provider's name."""
+        return build_payload(request, self.resolve_model(request.model), self._output_cap_field,
+                             self._default_max_tokens)
+
     def resolve_model(self, requested: str) -> str:
         """Aliases map to this provider's model; every other name passes through unchanged."""
         return self._model_mapping.get(requested, requested)
@@ -166,7 +187,7 @@ class OpenAIAdapter:
     async def complete(self, request: InferRouteRequest, extra_headers: dict = None) -> InferRouteResponse:
         start = time.monotonic()
         model = self.resolve_model(request.model)
-        payload = build_payload(request, model, self._output_cap_field)
+        payload = self.payload_for(request)
         resp = await self._send(payload, extra_headers, model, stream=False)
         if resp.status_code >= 400:
             raise self._status_error(resp)
@@ -284,7 +305,7 @@ class OpenAIAdapter:
         """
         start = time.monotonic()
         model = self.resolve_model(request.model)
-        payload = {**build_payload(request, model, self._output_cap_field), "stream": True}
+        payload = {**self.payload_for(request), "stream": True}
         if self._stream_usage:
             payload["stream_options"] = {"include_usage": True}
         reader = ChunkReader(self._provider_id, model, self._api_key)

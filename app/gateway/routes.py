@@ -8,7 +8,7 @@ from datetime import datetime, timezone
 import anyio
 import asyncpg
 from contextlib import asynccontextmanager
-from fastapi import APIRouter, Depends, Request, HTTPException
+from fastapi import APIRouter, Depends, Request, HTTPException, Response
 from pydantic import ValidationError
 from app.adapters.errors import ProviderError
 from app.auth.authenticator import Principal, default_tenant_limits
@@ -57,10 +57,10 @@ from app.core.database import USAGE_ROW_ID_INDEX, db
 from app.core.config import settings
 from app.rag.embeddings import EmbeddingCall
 from app.rag.store import DocumentIdTaken
-from app.ratelimit.quota import UNLIMITED, QuotaHold
+from app.ratelimit.quota import UNLIMITED, QuotaHold, QuotaResult
 from app.resilience.billable_attempts import collect_billable_attempts
 from app.routing.model_pinning import is_auto_model, parse_model
-from app.routing.pricing import CallCost, PricedPart, embedding_cost, priced_parts, total_cost
+from app.routing.pricing import CallCost, PricedPart, embedding_cost, price_for, priced_parts, total_cost
 
 logger = logging.getLogger("inferroute")
 router = APIRouter()
@@ -190,17 +190,39 @@ async def _reserve_quota(request: Request, principal: Principal, tokens: int) ->
             held.append(hold)
         if not result.allowed:
             await QuotaHolds(held).release()
+            if result.exceeds_limit:
+                raise _larger_than_quota(label, tokens)
             raise GatewayError(
-                429, f"Token quota exceeded for this {label}",
+                429, _quota_refusal_message(label, result),
                 error_type="rate_limit_error", code="quota_exceeded",
                 headers={"Retry-After": str(result.retry_after_s)},
                 extra={
                     "daily_remaining": result.daily_remaining,
                     "monthly_remaining": result.monthly_remaining,
                     "reset_at": result.reset_at,
+                    "retry_at": result.retry_at,
+                    "held_by_calls_in_flight": result.held_by_calls_in_flight,
                 },
             )
     return QuotaHolds(held)
+
+
+def _quota_refusal_message(label: str, result: QuotaResult) -> str:
+    if result.held_by_calls_in_flight:
+        return (f"Token quota for this {label} is held by calls still in flight; it fits once they finish. "
+                "Retry after the Retry-After seconds.")
+    return f"Token quota exceeded for this {label}"
+
+
+def _larger_than_quota(label: str, tokens: int) -> GatewayError:
+    """A call whose token bound is more than a whole quota window: a 400, since no reset makes room for it.
+
+    A 429 would have meshloop wait and retry a call that can never fit.
+    """
+    return GatewayError(
+        400, f"This call can count up to {tokens} tokens against this {label}'s token quota, more than its "
+             "whole daily or monthly limit. Send less input, or (on a chat call) a lower max_tokens.",
+        code="request_exceeds_quota", extra={"requested_tokens": tokens})
 
 
 def _chat_token_bound(request: Request, internal_request: InferRouteRequest) -> int:
@@ -574,6 +596,26 @@ def _routing_headers(request: Request, tenant_id: str) -> dict:
 # would otherwise hold the chunks back and deliver the reply all at once.
 _STREAM_HEADERS = {"Cache-Control": "no-cache", "X-Accel-Buffering": "no"}
 
+# On a reply whose cost the gateway cannot know (a model with no price): a
+# client that reads headers only, or a proxy, sees it without parsing the
+# body, whose cost_usd is null. Only an uncapped tenant gets such a reply: a
+# capped one is refused the model (400 model_price_unknown).
+COST_STATUS_HEADER = "X-InferRoute-Cost-Status"
+
+
+def _cost_unknown_headers(unknown: bool) -> dict[str, str]:
+    return {COST_STATUS_HEADER: "unknown"} if unknown else {}
+
+
+def _stream_cost_unknown(request: Request, opened) -> bool:
+    """Whether the model a stream started on has no price, known before its first byte goes out."""
+    return price_for(opened.start.model or "", _provider(request, opened.provider_id)) is None
+
+
+# Sizes the text a broken-off stream already sent, for its estimated cost. An
+# estimate, not a bound: the budget bound counts one token per byte instead.
+_RELAYED_BYTES_PER_TOKEN = 2.0
+
 
 class _StreamAccounting:
     """The books for one streamed call, kept as for a plain call, however the stream ended.
@@ -657,13 +699,13 @@ class _StreamAccounting:
         """The provider's usage; for a stream that broke off, an estimate of it.
 
         The input was counted when the reply started; the output is at least
-        what reached the client, sized as the budget sizes text. It is a
+        what reached the client, at two bytes a token. It is a
         floor: thinking and unsent tokens are billed too but cannot be seen.
         """
         if self._reported(result):
             return result.usage
         usage = result.usage
-        relayed = math.ceil(result.relayed_bytes / settings.budget_bytes_per_token)
+        relayed = math.ceil(result.relayed_bytes / _RELAYED_BYTES_PER_TOKEN)
         return usage.model_copy(update={"output_tokens": max(usage.output_tokens, relayed)})
 
     def _price(self, result: StreamResult) -> CallCost:
@@ -821,7 +863,8 @@ async def _stream_chat(request: Request, principal: Principal, internal_request:
     include_usage = bool(internal_request.stream_options and internal_request.stream_options.include_usage)
     stream = ChatCompletionStream(opened, accounting, include_usage=include_usage, started_at=started_at)
     request.state.stream_ends_trace_span = True  # the accounting ends it, once the usage is known
-    return EventStreamResponse(stream, headers=_STREAM_HEADERS)
+    headers = {**_STREAM_HEADERS, **_cost_unknown_headers(_stream_cost_unknown(request, opened))}
+    return EventStreamResponse(stream, headers=headers)
 
 
 async def _classify(request: Request, internal_request: InferRouteRequest) -> tuple[str, str]:
@@ -867,7 +910,7 @@ def _shadow_target(request: Request):
 
 
 @router.post("/v1/chat/completions")
-async def chat_completions(request: Request):
+async def chat_completions(request: Request, response_headers: Response):
     principal = require_tenant(request)
     internal_request = await _parse_chat_request(request)
     request.state.internal_request = internal_request
@@ -981,6 +1024,7 @@ async def chat_completions(request: Request):
     )
     if cached_from:
         routing["cached_from"] = cached_from
+    response_headers.headers.update(_cost_unknown_headers(cost.status == "unknown"))
     return chat_completion(response, cost=cost, routing=routing, rag=rag_used)
 
 
