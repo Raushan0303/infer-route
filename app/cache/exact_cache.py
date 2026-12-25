@@ -17,11 +17,17 @@ ANSWER_FIELDS = frozenset({
     "model", "messages", "max_tokens", "max_completion_tokens", "temperature", "top_p", "stop",
     "seed", "frequency_penalty", "presence_penalty", "tools", "tool_choice", "parallel_tool_calls",
     "response_format", "reasoning_effort", "n", "namespace",
+    # OpenAI's own (G8); left out of the key when unset, so keys made before they existed stay valid.
+    "verbosity", "logit_bias", "web_search_options",
 })
+_KEYED_ONLY_WHEN_SET = ("verbosity", "logit_bias", "web_search_options")
 
 
 def canonical_json(request: InferRouteRequest) -> str:
     fields = request.model_dump(mode="json", by_alias=True, include=set(ANSWER_FIELDS))
+    for name in _KEYED_ONLY_WHEN_SET:
+        if fields.get(name) is None:
+            fields.pop(name, None)
     # Message fields that are reply metadata, not input to the model.
     for message in fields["messages"]:
         message.pop("annotations", None)

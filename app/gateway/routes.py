@@ -3,7 +3,9 @@ import json
 import math
 import time
 import logging
+from dataclasses import dataclass
 from datetime import datetime, timezone
+from typing import Any
 
 import anyio
 import asyncpg
@@ -24,6 +26,7 @@ from app.gateway.access import (
     require_tenant,
 )
 from app.gateway.attribution import METADATA_HEADER, merged_metadata
+from app.gateway.embeddings import check_embedding_model_allowed, embeddings_reply, read_embedding_request
 from app.gateway.errors import (
     GatewayError,
     from_routing_failure,
@@ -1405,15 +1408,33 @@ def _check_rag_documents(documents: list[dict]) -> None:
 
 async def _metered_embedding(request: Request, principal: Principal, model: str, texts: list[str], *,
                              purpose: str, embed):
-    """Run `embed()` (embedding on the gateway's own key) metered like a chat call.
+    """Run `embed()` (embedding on the gateway's own key) metered like a chat call; its result.
+
+    See _charged_embedding(), which also says what the call was charged.
+    """
+    result, _ = await _charged_embedding(request, principal, model, texts, purpose=purpose, embed=embed)
+    return result
+
+
+@dataclass(frozen=True)
+class _EmbeddingCharge:
+    """What one embedding call was charged: its tokens (the bound when the provider gave none) and cost."""
+
+    tokens: int
+    cost: CallCost
+
+
+async def _charged_embedding(request: Request, principal: Principal, model: str, texts: list[str], *,
+                             purpose: str, embed) -> tuple[Any, _EmbeddingCharge | None]:
+    """Run `embed()` (embedding on the gateway's own key) metered like a chat call; its result and charge.
 
     The token quota and the USD budget are held before the call, at an upper
     bound of the texts, and settled to what it billed; the call gets a
     usage_log row. `embed()` returns the result and the EmbeddingCall it
     made; a call whose tokens are unknown is charged the bound. When it made
     no call (a retrieval its cache served), nothing was billed: both holds
-    are given back and no row is written. Raises the 429/402 before anything
-    is spent.
+    are given back, no row is written, and the charge is None. Raises the
+    429/402 before anything is spent.
     """
     tokens_bound = sum(math.ceil(len(t.encode()) / settings.budget_bytes_per_token) for t in texts)
     quota = await _reserve_quota(request, principal, tokens_bound)
@@ -1436,20 +1457,21 @@ async def _metered_embedding(request: Request, principal: Principal, model: str,
         raise
     if call is None:
         await quota.release()
-        return result
+        return result, None
     await quota.settle(usage)
+    charged = CallCost(cost.usd, cost.status if call.tokens is not None or cost.usd is None else "estimated")
     await _log_usage(
         principal.tenant_id, "openai", model, usage.input_tokens, 0, routing_decision=purpose,
         trace_id=getattr(request.state, "trace_id", ""), cost_usd=cost.usd,
         request_id=getattr(request.state, "request_id", None), key_id=principal.key_id, requested_model=model,
-        cost_status=cost.status if call.tokens is not None or cost.usd is None else "estimated",
+        cost_status=charged.status,
     )
-    return result
+    return result, _EmbeddingCharge(usage.input_tokens, charged)
 
 
-async def _embed_texts(embedding_service, texts: list[str]) -> tuple[list[list[float]], EmbeddingCall]:
-    """`texts` embedded in one call, and that call, as _metered_embedding() takes them."""
-    embeddings, tokens = await embedding_service.embed_with_usage(texts)
+async def _embed_texts(embedding_service, texts: list[str], **options) -> tuple[list[list[float]], EmbeddingCall]:
+    """`texts` embedded in one call (with the embeddings API's `options`), and that call, as _metered_embedding() takes them."""
+    embeddings, tokens = await embedding_service.embed_with_usage(texts, **options)
     return embeddings, EmbeddingCall(tokens)
 
 
@@ -1503,15 +1525,22 @@ async def _json_body(request: Request) -> dict:
 async def create_embeddings(request: Request):
     principal = require_tenant(request)
     body = await _json_body(request)
-    texts = _embedding_inputs(body.get("input"), "input")
-
     rag_embedding = getattr(request.app.state, "rag_embedding", None)
+    configured_model = settings.rag_embedding_model if rag_embedding is None else rag_embedding.model
+    asked = read_embedding_request(body, configured_model=configured_model)
+    check_embedding_model_allowed(principal, asked.model, configured_model=configured_model)
+    texts = _embedding_inputs(body.get("input"), "input")
     if rag_embedding is None:
-        raise HTTPException(status_code=503, detail="Embedding service not available")
+        raise GatewayError(503, "The embeddings service is not available on this gateway", error_type="server_error",
+                           code="embeddings_unavailable")
 
-    embeddings = await _metered_embedding(request, principal, rag_embedding.model, texts, purpose="embeddings",
-                                          embed=lambda: _embed_texts(rag_embedding, texts))
-    return {"data": [{"embedding": e, "index": i} for i, e in enumerate(embeddings)], "model": rag_embedding.model}
+    def embed():
+        return _embed_texts(rag_embedding, texts, model=asked.model, dimensions=asked.dimensions, user=asked.user)
+
+    vectors, charge = await _charged_embedding(request, principal, asked.model, texts, purpose="embeddings",
+                                               embed=embed)
+    assert charge is not None  # embed() always makes a call: only a cached retrieval makes none
+    return embeddings_reply(vectors, asked, prompt_tokens=charge.tokens, cost=charge.cost)
 
 
 def _body_namespace(body: dict) -> str:

@@ -85,6 +85,12 @@ def _attempt_count(outcome: str, provider: str = "anthropic", family: str = "cla
 
 
 def down() -> ProviderError:
+    # A plain server error: a 503 or 529 is an overload, which is its own 503
+    # provider_overloaded since package 16 (test below).
+    return ProviderError.unavailable("anthropic", "internal error", status=500)
+
+
+def overloaded() -> ProviderError:
     return ProviderError.unavailable("anthropic", "overloaded", status=503)
 
 
@@ -160,7 +166,7 @@ async def test_a_failed_provider_attempt_is_a_warning_with_the_provider_and_the_
     [attempt] = _attempts(lines)
     assert attempt["level"] == "WARNING" and attempt["request_id"] == r.headers["x-request-id"]
     assert (attempt["provider"], attempt["model"], attempt["outcome"], attempt["status"]) == \
-        ("anthropic", "claude-sonnet-5-5", "provider_error", 503)
+        ("anthropic", "claude-sonnet-5-5", "provider_error", 500)
     access = _access(lines)
     assert (access["level"], access["status"], access["cause"], access["provider"], access["error_code"]) == \
         ("WARNING", 502, "provider_error", "anthropic", "upstream_error")
@@ -392,7 +398,7 @@ async def test_a_502_is_an_error_span_naming_the_provider_with_a_failed_child_at
     assert attributes["inferroute.request_id"] == r.headers["x-request-id"]
     assert attempt.name == "chat claude-sonnet-5-5" and attempt.status.status_code == StatusCode.ERROR
     assert (attempt.attributes["error.type"], attempt.attributes["http.response.status_code"]) == \
-        ("provider_error", 503)
+        ("provider_error", 500)
     assert attempt.attributes["gen_ai.operation.name"] == "chat"
 
 
@@ -726,3 +732,15 @@ async def test_every_response_carries_x_request_id_errors_included(harness, case
     assert r.status_code >= 400
     assert r.headers["x-request-id"].startswith("req_")
     assert _access(log_lines())["request_id"] == r.headers["x-request-id"]
+
+
+@pytest.mark.asyncio
+async def test_an_overloaded_provider_is_counted_as_a_provider_failure_of_its_own_cause(harness, log_lines):
+    harness.open_mode()
+    harness.sonnet(overloaded())
+    counts = Counts(_responses(503, "provider_overloaded", "anthropic"))
+    r = await harness.chat(max_tokens=50)
+    assert (r.status_code, r.json()["error"]["code"]) == (503, "provider_overloaded")
+    assert counts.moved() == [1]
+    access = _access(log_lines())
+    assert (access["level"], access["cause"], access["provider"]) == ("WARNING", "provider_overloaded", "anthropic")

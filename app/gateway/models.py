@@ -7,8 +7,13 @@ through the gateway. Two rules decide what happens to a field:
 - A field that would change the answer but cannot be honoured is rejected with
   a 400 naming it (unknown fields included). A dropped field would quietly
   change what the caller gets back.
-- A field that cannot change the answer (store, service_tier, ...) is accepted
-  so stock OpenAI clients work, and is never forwarded.
+- OpenAI's own fields (service_tier, safety_identifier, verbosity, ...) go to
+  OpenAI as they came. A provider without one refuses it if it would change
+  the answer, and otherwise leaves it out and names it in dropped_params
+  (app/adapters/openai.py OPENAI_FIELDS).
+- service_tier changes the price, so only a tier the price table prices is
+  taken: "auto" and "default". Any other is a 400.
+- store is accepted so stock OpenAI clients work, and is never forwarded.
 
 InferRoute's own fields (metadata, namespace) stay in the gateway; adapters
 build upstream payloads from an allow-list, never from a dump of the request.
@@ -44,9 +49,26 @@ class _Strict(BaseModel):
 # --------------------------------------------------------------------------
 
 
+class CacheControl(_Strict):
+    """A Claude prompt-cache breakpoint (Anthropic's cache_control): the prefix up to here is cached.
+
+    ttl is the entry's lifetime: "5m" (the default) or "1h", whose writes cost
+    more (app/routing/pricing.py). Only the Claude adapter reads it.
+    """
+
+    type: Literal["ephemeral"]
+    ttl: Literal["5m", "1h"] | None = None
+
+
 class TextPart(_Strict):
     type: Literal["text"]
     text: str
+    # A client-placed Claude cache breakpoint (the convention OpenRouter and
+    # LiteLLM use), read by the Claude adapter alone. Never dumped
+    # (exclude=True), so it reaches no OpenAI-compatible provider, splits no
+    # response cache and changes no question digest: it changes what the call
+    # costs, never the answer.
+    cache_control: CacheControl | None = Field(default=None, exclude=True)
 
 
 class ImageURL(_Strict):
@@ -178,6 +200,7 @@ class FunctionDefinition(_Strict):
 class Tool(_Strict):
     type: Literal["function"]
     function: FunctionDefinition
+    cache_control: CacheControl | None = Field(default=None, exclude=True)  # as on TextPart
 
 
 class NamedFunction(_Strict):
@@ -227,6 +250,12 @@ class StreamOptions(_Strict):
     include_usage: bool | None = None
     # OpenAI pads chunks against length side channels; accepted, not applied.
     include_obfuscation: bool | None = None
+
+# The service tiers a call may ask for: the ones billed at the standard rates
+# the price table holds (app/routing/pricing.py STANDARD_SERVICE_TIERS). "auto"
+# leaves the tier to the provider; its reply says which ran, and a tier with
+# no price there makes the cost unknown.
+PRICED_SERVICE_TIERS = ("auto", "default")
 
 # OpenAI's limits on `metadata`, so metadata that works there works here.
 MAX_METADATA_KEYS = 16
@@ -328,12 +357,26 @@ class InferRouteRequest(_Strict):
     # metadata attributes the call in usage_log (campaign, run_id, ...).
     metadata: dict[str, Any] | None = None
     namespace: str | None = None
+    # The lifetime of the Claude cache breakpoints the gateway adds (after the
+    # system prompt, and automatic caching for the tail), or "off" for none.
+    # None is the default, "5m". Calls OpenAI-compatible providers serve ignore it.
+    prompt_cache: Literal["5m", "1h", "off"] | None = None
 
-    # Answer-neutral OpenAI fields: accepted so stock clients work, never forwarded.
+    # Accepted so stock clients work, never forwarded: it would keep the
+    # tenant's completions in the gateway's own OpenAI account.
     store: bool | None = None
+
+    # OpenAI's own fields, sent only when OpenAI serves the call (OPENAI_FIELDS
+    # in app/adapters/openai.py says what other providers do with each).
     service_tier: str | None = None
     safety_identifier: str | None = None
     prompt_cache_key: str | None = None
+    prompt_cache_retention: Literal["in_memory", "24h"] | None = None
+    verbosity: Literal["low", "medium", "high"] | None = None
+    logit_bias: dict[str, int] | None = None
+    prediction: dict[str, Any] | None = None
+    web_search_options: dict[str, Any] | None = None
+    modalities: list[str] | None = None
 
     @field_validator("model")
     @classmethod
@@ -346,6 +389,23 @@ class InferRouteRequest(_Strict):
         if len(model) > MAX_MODEL_CHARS:
             raise UnsupportedValue("", f"model is longer than {MAX_MODEL_CHARS} characters", code="invalid_value")
         return model
+
+    @field_validator("service_tier")
+    @classmethod
+    def _priced_service_tier(cls, value: str | None) -> str | None:
+        # The tier sets the price (OpenAI's "flex" is half the standard rate),
+        # so a tier the price table has no rates for would be billed wrong.
+        if value is not None and value not in PRICED_SERVICE_TIERS:
+            raise UnsupportedValue("", f"service_tier {value[:64]!r} is not supported: the gateway has no price for "
+                                       f"it, so it could not bill the call. Use one of {list(PRICED_SERVICE_TIERS)}")
+        return value
+
+    @field_validator("modalities")
+    @classmethod
+    def _text_only(cls, value: list[str] | None) -> list[str] | None:
+        if value is not None and value != ["text"]:
+            raise UnsupportedValue("", "only text replies are supported: modalities must be [\"text\"]")
+        return value
 
     @field_validator("stop", mode="before")
     @classmethod
@@ -410,6 +470,17 @@ class InferRouteRequest(_Strict):
     def wants_structured_output(self) -> bool:
         return self.response_format is not None and self.response_format.type != "text"
 
+    @property
+    def may_write_one_hour_cache(self) -> bool:
+        """True when a Claude call for this request may write 1-hour cache entries, billed at their own rate."""
+        if self.prompt_cache == "1h":
+            return True
+        placed = [tool.cache_control for tool in self.tools or ()]
+        for message in self.messages:
+            if isinstance(message.content, list):
+                placed += [part.cache_control for part in message.content if isinstance(part, TextPart)]
+        return any(mark is not None and mark.ttl == "1h" for mark in placed)
+
 
 # --------------------------------------------------------------------------
 # What adapters return
@@ -425,9 +496,15 @@ class InferRouteUsage(BaseModel):
     output_tokens: int
     cache_read_tokens: int = 0
     cache_write_tokens: int = 0
+    # The part of cache_write_tokens written to 1-hour entries (Claude), billed
+    # at their own rate; the rest are 5-minute writes.
+    cache_write_1h_tokens: int = 0
     # Where the provider ran the call, when it says ("global", "us"): some
     # regions are billed at a premium (app/routing/pricing.py).
     inference_geo: str | None = None
+    # The service tier that served the call, when the provider says (OpenAI's
+    # "default", Claude's "standard"): the price table prices only standard ones.
+    service_tier: str | None = None
 
 
 class ModelUsage(InferRouteUsage):
@@ -459,6 +536,10 @@ class InferRouteResponse(BaseModel):
     adjusted_params: dict[str, str] = Field(default_factory=dict)
     # The reply's reasoning (Claude's thinking blocks), for the client to send back.
     reasoning_details: list[ReasoningDetail] | None = None
+    # OpenAI's own reply fields, passed on as OpenAI sent them.
+    system_fingerprint: str | None = None
+    service_tier: str | None = None
+    completion_tokens_details: dict[str, Any] | None = None
 
 
 class OpenAIChatCompletionResponse(BaseModel):

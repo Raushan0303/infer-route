@@ -138,7 +138,7 @@ def test_an_unknown_output_cap_name_is_refused_at_startup():
 async def test_gateway_fields_and_unset_fields_are_not_sent():
     up = Upstream()
     await _adapter(up).complete(_req(metadata={"run": "r"}, namespace="docs", store=True,
-                                     service_tier="flex", prompt_cache_key="k"),
+                                     service_tier="auto", prompt_cache_key="k"),  # "flex" is a 400 now (G8)
                                 extra_headers={"x-tenant-id": "t_1", "traceparent": "00-a-b-01"})
     body = up.body
     assert set(body) == {"model", "messages"}  # nothing the caller did not set; no gateway fields

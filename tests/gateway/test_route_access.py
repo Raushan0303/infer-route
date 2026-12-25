@@ -174,7 +174,7 @@ class InMemoryConfigs:
 class FakeEmbedder:
     model = settings.rag_embedding_model
 
-    async def embed_with_usage(self, texts: list[str]) -> tuple[list[list[float]], int]:
+    async def embed_with_usage(self, texts: list[str], **options) -> tuple[list[list[float]], int]:
         return [[float(len(text)), 1.0] for text in texts], len(texts)
 
 

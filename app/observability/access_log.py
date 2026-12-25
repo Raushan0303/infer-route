@@ -50,6 +50,7 @@ _CAUSE_BY_CODE = {
     "limits_unavailable": "limits_unavailable",  # package 7: a limit Redis could not check
     "key_registry_unavailable": "key_store_unavailable",
     "no_provider_available": "no_provider",
+    "provider_overloaded": "provider_overloaded",  # package 16: every provider tried was overloaded
     "schema_validation_failed": "unusable_reply",
     "schema_enforcement_failed": "unusable_reply",
     "streamed_text_withdrawn": "unusable_reply",
@@ -57,7 +58,7 @@ _CAUSE_BY_CODE = {
     "internal_error": "internal",
 }
 # The causes that are a provider's failure, whatever status the caller got for it.
-PROVIDER_CAUSES = frozenset({"provider_error", "provider_timeout", "provider_rate_limited"})
+PROVIDER_CAUSES = frozenset({"provider_error", "provider_timeout", "provider_rate_limited", "provider_overloaded"})
 
 
 def error_cause(status: int, code: str | None, *, provider_tried: bool) -> str:

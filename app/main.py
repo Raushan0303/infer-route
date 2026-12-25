@@ -14,7 +14,7 @@ from app.gateway.admin import admin_router
 from app.gateway.catalog import catalog_router
 from app.gateway.routes import router as gateway_router, start_usage_replay, stop_usage_replay
 from app.gateway.usage import usage_router
-from app.gateway.errors import GatewayError, gateway_error_handler
+from app.gateway.errors import GatewayError, add_framework_error_handlers, gateway_error_handler
 from app.gateway.in_flight import InFlightLimitMiddleware
 from app.gateway.middleware import (
     BodySizeLimitMiddleware,
@@ -188,6 +188,7 @@ async def lifespan(app: FastAPI):
                 output_cap_field="max_completion_tokens",
                 # The budget bound's output cap, enforced upstream (MON-10).
                 default_max_tokens=settings.budget_assumed_output_tokens,
+                openai_fields=True,  # OpenAI itself: its own fields go out (G8)
             ),
             base_url="https://api.openai.com/v1",
             weight=1.0,
@@ -515,6 +516,7 @@ app = FastAPI(
 )
 
 app.add_exception_handler(GatewayError, gateway_error_handler)
+add_framework_error_handlers(app)  # FastAPI's own errors in OpenAI's shape too
 
 # Starlette runs the LAST registered middleware FIRST (outermost). Register
 # innermost → outermost so a request flows access-log → request-id → CORS → trace-context

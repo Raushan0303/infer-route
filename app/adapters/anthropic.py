@@ -33,7 +33,14 @@ from anthropic._constants import ANTHROPIC_API_VERSION as SDK_API_VERSION
 from anthropic.lib.streaming import BetaAsyncMessageStream
 
 from app.adapters.base import upstream_headers
-from app.adapters.errors import ProviderError, ProviderUnreachable, parse_retry_after, redact, status_for_error_type
+from app.adapters.errors import (
+    OVERLOADED_STATUSES,
+    ProviderError,
+    ProviderUnreachable,
+    parse_retry_after,
+    redact,
+    status_for_error_type,
+)
 from app.adapters.exchange import Exchange, note_resent, observe_answer_bytes
 from app.resilience.billable_attempts import report_cancelled_attempt
 from app.adapters.stream_events import (
@@ -47,6 +54,7 @@ from app.adapters.stream_events import (
 )
 from app.gateway.models import (
     CLAUDE_REASONING_FORMAT,
+    CacheControl,
     FunctionCall,
     ImagePart,
     InferRouteMessage,
@@ -309,6 +317,55 @@ def _after_tool_results(blocks: list[dict]) -> int:
     return len(blocks)
 
 
+# OpenAI's service tiers, as Claude's (the SDK's service_tier: "auto" or
+# "standard_only"). "default" is OpenAI's standard processing at standard
+# rates: on Claude, standard capacity only, which the price table prices.
+_SERVICE_TIERS = {"auto": "auto", "default": "standard_only"}
+
+# OpenAI's own request fields Claude has no equivalent for (app/adapters/openai.py):
+# those that would change the answer are refused, the rest left out and named.
+_OPENAI_ANSWER_FIELDS = ("verbosity", "logit_bias", "web_search_options")
+_OPENAI_NEUTRAL_FIELDS = ("prompt_cache_key", "prompt_cache_retention", "prediction")
+
+# Prompt-cache breakpoints (shared/prompt-caching.md, "API reference" and
+# "Automatic vs explicit breakpoints"): at most 4 per request, the top-level
+# automatic one included; an entry with the longer lifetime must come before
+# any shorter one.
+_MAX_BREAKPOINTS = 4
+
+
+def _gateway_mark(ttl: str) -> dict:
+    """The gateway's own breakpoint at `ttl`: 5 minutes is the API's default, so it is sent bare."""
+    return {"type": "ephemeral"} if ttl == "5m" else {"type": "ephemeral", "ttl": ttl}
+
+
+def _dump_mark(mark: CacheControl) -> dict:
+    """A client's breakpoint, as it sent it."""
+    return mark.model_dump(exclude_none=True)
+
+
+def _breakpoints(message: InferRouteMessage) -> list[tuple[int, CacheControl]]:
+    """The breakpoints a client placed in `message`, with the index of the part each is on."""
+    if not isinstance(message.content, list):
+        return []
+    return [(index, part.cache_control) for index, part in enumerate(message.content)
+            if isinstance(part, TextPart) and part.cache_control is not None]
+
+
+def _placed_breakpoints(params: dict, system: list[dict]) -> list[str]:
+    """The lifetime of each breakpoint in the request, in the order Claude reads them: tools, system, messages."""
+    blocks = [*(params.get("tools") or ()), *system]
+    for turn in params["messages"]:
+        if isinstance(turn["content"], list):
+            blocks += turn["content"]
+    return [block["cache_control"].get("ttl", "5m") for block in blocks if "cache_control" in block]
+
+
+def _ends_on_a_breakpoint(turns: list[dict]) -> bool:
+    content = turns[-1]["content"] if turns else None
+    return isinstance(content, list) and bool(content) and "cache_control" in content[-1]
+
+
 class AnthropicAdapter:
 
     def __init__(
@@ -395,12 +452,14 @@ class AnthropicAdapter:
             "max_tokens": request.output_cap or self._default_max_tokens,
             "messages": messages,
         }
-        if system:
-            params["system"] = system
         if request.stop:
             params["stop_sequences"] = request.stop
-        if request.user:
-            params["metadata"] = {"user_id": request.user}
+        # safety_identifier is OpenAI's successor to `user`: both name the end user.
+        user_id = request.safety_identifier or request.user
+        if user_id:
+            params["metadata"] = {"user_id": user_id}
+        if request.service_tier is not None:
+            params["service_tier"] = _SERVICE_TIERS[request.service_tier]
         self._add_tools(params, request, model)
         thinking, effort = self._thinking_and_effort(request, model)
         if thinking is not None:
@@ -412,17 +471,16 @@ class AnthropicAdapter:
         dropped = self._add_sampling(params, request, model)
         if any(m.name for m in request.messages):
             dropped.append("messages.name")
-        if self._prompt_caching:
-            # Automatic caching: the API places the breakpoint on the last
-            # cacheable block, so every agent turn reuses the previous prefix.
-            params["cache_control"] = {"type": "ephemeral"}
+        dropped += [field for field in _OPENAI_NEUTRAL_FIELDS if getattr(request, field) is not None]
+        self._add_cache_breakpoints(params, system, request)
         if self._refusal_fallbacks and offers_server_fallback(model):
             params["fallbacks"] = "default"
             params["betas"] = [FALLBACK_BETA]
         return params, dropped
 
-    def _translate_messages(self, messages: list[InferRouteMessage], model: str) -> tuple[str, list[dict]]:
-        system_parts: list[str] = []
+    def _translate_messages(self, messages: list[InferRouteMessage], model: str) -> tuple[list[dict], list[dict]]:
+        """Claude's system blocks and turns for `messages`."""
+        system_messages: list[tuple[int, InferRouteMessage]] = []
         translated: list[dict] = []
         leading = True  # system/developer messages before the first turn become `system`
         tool_results: list[dict] | None = None  # the open user message of tool_result blocks
@@ -431,8 +489,11 @@ class AnthropicAdapter:
         for index, message in enumerate(messages):
             if message.role in ("system", "developer"):
                 if leading:
-                    system_parts.append(message.text)
-                elif message.text:
+                    system_messages.append((index, message))
+                    continue
+                self._refuse_breakpoints(message, index, "on a system message after the first turn; place it "
+                                         "on the user turn before it")
+                if message.text:
                     # A later system message keeps its place for now;
                     # _place_system_messages() decides how Claude gets it. It
                     # does not close the open tool results: a system message
@@ -442,9 +503,13 @@ class AnthropicAdapter:
             leading = False
 
             if message.role == "tool":
-                block = {"type": "tool_result", "tool_use_id": message.tool_call_id}
+                block: dict = {"type": "tool_result", "tool_use_id": message.tool_call_id}
                 if message.text:
                     block["content"] = message.text
+                # A tool result is one block, so a breakpoint in it goes at its end.
+                marks = _breakpoints(message)
+                if marks:
+                    block["cache_control"] = _dump_mark(marks[-1][1])
                 if tool_results is None:
                     # Consecutive tool messages answer one assistant turn:
                     # Claude wants all their results in one user message.
@@ -455,6 +520,8 @@ class AnthropicAdapter:
             tool_results = None
 
             if message.role == "assistant":
+                self._refuse_breakpoints(message, index, "on an assistant turn; place it on the user or tool turn "
+                                         "after it")
                 blocks = self._assistant_blocks(message, index, question)
                 if blocks:  # an empty assistant turn is a 400 upstream and carries nothing
                     translated.append({"role": "assistant", "content": blocks})
@@ -463,7 +530,90 @@ class AnthropicAdapter:
                 question = question_digest(message)
         turns = _place_system_messages(translated, native=accepts_mid_conversation_system(model))
         self._check_turns(turns, model)
-        return "\n\n".join(p for p in system_parts if p), turns
+        return self._system_blocks(system_messages), turns
+
+    def _system_blocks(self, messages: list[tuple[int, InferRouteMessage]]) -> list[dict]:
+        """The leading system and developer messages as Claude's system text blocks, by index.
+
+        Their text is joined as one prompt ("\n\n" between messages), and cut
+        into another block only after a part that carries a client's
+        breakpoint, so the breakpoint caches exactly the text before it.
+        Without one, the whole prompt is a single block.
+        """
+        blocks: list[dict] = []
+        pending = ""  # text since the last cut
+        written = False  # text seen in an earlier message: the next one is set apart from it
+        for index, message in messages:
+            parts = message.content if isinstance(message.content, list) else [TextPart(type="text",
+                                                                                         text=message.content or "")]
+            if not message.text and not _breakpoints(message):
+                continue  # an empty message adds nothing to the prompt
+            pending += "\n\n" if written else ""
+            for part_index, part in enumerate(parts):
+                if not isinstance(part, TextPart):
+                    continue
+                pending += part.text
+                if part.cache_control is not None:
+                    if not pending.strip():
+                        raise ProviderError.unsupported(
+                            self._provider_id, "a cache breakpoint needs text before it in the system prompt",
+                            param=f"messages[{index}].content[{part_index}].cache_control", code="invalid_value")
+                    blocks.append({"type": "text", "text": pending, "cache_control": _dump_mark(part.cache_control)})
+                    pending = ""
+            written = True
+        if pending:
+            blocks.append({"type": "text", "text": pending})
+        return blocks
+
+    def _refuse_breakpoints(self, message: InferRouteMessage, index: int, where: str) -> None:
+        marks = _breakpoints(message)
+        if marks:
+            raise ProviderError.unsupported(
+                self._provider_id, f"Claude cannot take a cache breakpoint {where}",
+                param=f"messages[{index}].content[{marks[0][0]}].cache_control")
+
+    def _add_cache_breakpoints(self, params: dict, system: list[dict], request: InferRouteRequest) -> None:
+        """`system` into params, with the gateway's cache breakpoints, after checking every breakpoint.
+
+        The gateway's own (none with prompt_cache "off" or the operator's
+        switch off), at the request's lifetime: one after the system prompt
+        (or the last tool, without one), as Claude's guide advises for agent
+        loops, so the shared prefix has a read point whatever the
+        conversation does; and top-level automatic caching for the growing
+        tail. A client that placed breakpoints chose where they go, so only
+        the tail is added, and not even that when the client's last
+        breakpoint is on the very last block (Claude refuses the pair when
+        their lifetimes differ, and the automatic one would add nothing).
+        """
+        ttl = None if not self._prompt_caching or request.prompt_cache == "off" else request.prompt_cache or "5m"
+        placed = bool(_placed_breakpoints(params, system))
+        if ttl is not None and not placed:
+            target = system[-1] if system else (params.get("tools") or [None])[-1]
+            if target is not None:
+                target["cache_control"] = _gateway_mark(ttl)
+        if system:
+            # One plain block goes as a string, as it always did.
+            params["system"] = system if len(system) > 1 or "cache_control" in system[0] else system[0]["text"]
+        automatic = ttl if ttl is not None and not _ends_on_a_breakpoint(params["messages"]) else None
+        if automatic is not None:
+            params["cache_control"] = _gateway_mark(automatic)
+        self._check_breakpoints(_placed_breakpoints(params, system), automatic)
+
+    def _check_breakpoints(self, lifetimes: list[str], automatic: str | None) -> None:
+        """Refuse, before a paid call, the breakpoints Claude would refuse: more than 4, or 1h after 5m."""
+        count = len(lifetimes) + (automatic is not None)
+        if count > _MAX_BREAKPOINTS:
+            raise ProviderError.unsupported(
+                self._provider_id, f"Claude takes at most {_MAX_BREAKPOINTS} cache breakpoints per request, the "
+                f"gateway's automatic one for the conversation tail included; this request has {count}. Place "
+                "fewer, or send prompt_cache \"off\" to leave out the automatic one", param="cache_control")
+        ordered = lifetimes + ([automatic] if automatic is not None else [])
+        for position, lifetime in enumerate(ordered):
+            if lifetime == "1h" and "5m" in ordered[:position]:
+                automatic_one = automatic is not None and position == len(ordered) - 1
+                raise ProviderError.unsupported(
+                    self._provider_id, "a 1-hour cache breakpoint must come before every 5-minute one (Claude's "
+                    "rule: longer lifetimes first)", param="prompt_cache" if automatic_one else "cache_control")
 
     def _check_turns(self, turns: list[dict], model: str) -> None:
         """Refuse conversation shapes Claude returns a 400 for (OpenAI takes all of them)."""
@@ -489,7 +639,14 @@ class AnthropicAdapter:
             for part_index, part in enumerate(message.content or []):
                 if isinstance(part, TextPart):
                     if part.text.strip():  # Claude refuses a text block with no visible text
-                        content.append({"type": "text", "text": part.text})
+                        text_block: dict = {"type": "text", "text": part.text}
+                        if part.cache_control is not None:
+                            text_block["cache_control"] = _dump_mark(part.cache_control)
+                        content.append(text_block)
+                    elif part.cache_control is not None:
+                        raise ProviderError.unsupported(
+                            self._provider_id, "a cache breakpoint needs a text part with visible text",
+                            param=f"messages[{index}].content[{part_index}].cache_control", code="invalid_value")
                 elif isinstance(part, ImagePart):
                     content.append(self._image_block(part.image_url.url, f"messages[{index}].content[{part_index}]"))
             has_text = bool(content)
@@ -577,6 +734,8 @@ class AnthropicAdapter:
                 spec["description"] = tool.function.description
             if tool.function.strict is not None:
                 spec["strict"] = tool.function.strict
+            if tool.cache_control is not None:
+                spec["cache_control"] = _dump_mark(tool.cache_control)
             tools.append(spec)
         params["tools"] = tools
 
@@ -674,7 +833,7 @@ class AnthropicAdapter:
                 "and was discarded", code="schema_validation_failed", billed=reply)
 
     def _reject_unsupported(self, request: InferRouteRequest) -> None:
-        for field in ("seed", "frequency_penalty", "presence_penalty"):
+        for field in ("seed", "frequency_penalty", "presence_penalty", *_OPENAI_ANSWER_FIELDS):
             if getattr(request, field) is not None:
                 raise ProviderError.unsupported(self._provider_id, f"{field} is not supported for Claude models",
                                            param=field)
@@ -802,7 +961,9 @@ class AnthropicAdapter:
                 # An error event inside a 200 stream: its type carries the status.
                 status = status_for_error_type(exc.type)
             message = redact(exc.api_message or str(exc), self._api_key)
-            retry_after = parse_retry_after(exc.response.headers.get("retry-after")) if status == 429 else None
+            # Claude may say when to come back on a 429 and on an overload (529, 503).
+            retry_after = parse_retry_after(exc.response.headers.get("retry-after")) \
+                if status in (429, *OVERLOADED_STATUSES) else None
             return ProviderError.from_status(self._provider_id, status, message, error_type=exc.type,
                                              code=exc.error_code, retry_after_s=retry_after)
         if isinstance(exc, anthropic.APIConnectionError) and _caused_by(exc, (httpx2.PoolTimeout,)):
@@ -963,9 +1124,12 @@ def _reasoning_details(blocks: list, last_fallback: int, question: str | None) -
     return details or None
 
 
-def _usage(model: str, entry, inference_geo: str | None = None) -> ModelUsage:
+def _usage(model: str, entry, inference_geo: str | None = None, service_tier: str | None = None) -> ModelUsage:
     cache_read = getattr(entry, "cache_read_input_tokens", None) or 0
     cache_write = getattr(entry, "cache_creation_input_tokens", None) or 0
+    # The writes by lifetime: 1-hour entries are billed at their own rate.
+    by_ttl = getattr(entry, "cache_creation", None)
+    cache_write_1h = getattr(by_ttl, "ephemeral_1h_input_tokens", None) or 0
     return ModelUsage(
         model=model,
         # Claude's input_tokens excludes cached tokens; OpenAI's prompt_tokens
@@ -974,9 +1138,12 @@ def _usage(model: str, entry, inference_geo: str | None = None) -> ModelUsage:
         output_tokens=entry.output_tokens or 0,
         cache_read_tokens=cache_read,
         cache_write_tokens=cache_write,
+        cache_write_1h_tokens=cache_write_1h,
         # Where the call ran: US-only inference is billed at a premium. Only
         # the top-level usage says; it covers every attempt of the request.
         inference_geo=inference_geo or getattr(entry, "inference_geo", None),
+        # The tier that served it ("standard", "priority"), likewise top-level only.
+        service_tier=service_tier or getattr(entry, "service_tier", None),
     )
 
 
@@ -991,8 +1158,9 @@ def _billed_usage(message, requested_model: str) -> list[ModelUsage] | None:
     if not any(entry.type == "fallback_message" for entry in iterations):
         return None
     geo = getattr(message.usage, "inference_geo", None)
+    tier = getattr(message.usage, "service_tier", None)
     return [
-        _usage(getattr(entry, "model", None) or requested_model, entry, geo)
+        _usage(getattr(entry, "model", None) or requested_model, entry, geo, tier)
         for entry in iterations
         if entry.type in ("message", "fallback_message")
     ]
@@ -1004,7 +1172,9 @@ def _sum_usage(parts: list[ModelUsage]) -> InferRouteUsage:
         output_tokens=sum(p.output_tokens for p in parts),
         cache_read_tokens=sum(p.cache_read_tokens for p in parts),
         cache_write_tokens=sum(p.cache_write_tokens for p in parts),
+        cache_write_1h_tokens=sum(p.cache_write_1h_tokens for p in parts),
         inference_geo=parts[0].inference_geo if parts else None,
+        service_tier=parts[0].service_tier if parts else None,
     )
 
 

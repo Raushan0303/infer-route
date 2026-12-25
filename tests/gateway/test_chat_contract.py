@@ -255,7 +255,8 @@ async def test_rate_limit_then_success_fails_over():
 
 @pytest.mark.asyncio
 async def test_all_providers_down_is_502_with_the_last_reason_and_no_key():
-    down = ProviderError("anthropic", FailureKind.PROVIDER, 503, f"upstream said {SECRET}")
+    # A 500: a provider's 503 (like Claude's 529) is an overload now, a 503 with Retry-After (G7).
+    down = ProviderError("anthropic", FailureKind.PROVIDER, 500, f"upstream said {SECRET}")
     install({"anthropic": (*CLAUDE, FakeAdapter(down))})
     from app.core.config import settings
     original = settings.anthropic_api_key
@@ -265,7 +266,7 @@ async def test_all_providers_down_is_502_with_the_last_reason_and_no_key():
     finally:
         settings.anthropic_api_key = original
     assert r.status_code == 502
-    assert "503" in r.json()["error"]["message"]
+    assert "500" in r.json()["error"]["message"]
     assert SECRET not in r.text
 
 
@@ -426,7 +427,8 @@ async def test_a_meshloop_tool_turn_round_trips_through_the_real_anthropic_adapt
     assert r.status_code == 200, r.text
     body = r.json()
     sent = fake.last_body
-    assert sent["system"] == "You are a file agent."
+    # The gateway's default cache breakpoint follows the system prompt (G5).
+    assert sent["system"] == [{"type": "text", "text": "You are a file agent.", "cache_control": {"type": "ephemeral"}}]
     assert "metadata" not in sent  # InferRoute's metadata stays in the gateway (no `user` was sent)
     assert sent["messages"][2]["content"][0]["type"] == "tool_result"
     assert body["choices"][0]["finish_reason"] == "tool_calls"

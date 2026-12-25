@@ -37,6 +37,24 @@ from app.gateway.models import InferRouteResponse
 # Upstream statuses that describe the request, not the provider.
 CALLER_STATUSES = frozenset({400, 404, 413, 422})
 
+# Upstream statuses that mean the provider is too busy right now: Claude's
+# 529 overloaded_error, and a 503. The caller gets a 503 with Retry-After
+# (app/gateway/errors.py), which clients retry; a 529 they do not know.
+OVERLOADED_STATUSES = frozenset({503, 529})
+
+# How providers word a prompt over the model's context window, lower-cased.
+# Claude gives such a 400 no error code (anthropic 2.25.0 has none for it),
+# nor do OpenAI-compatible servers such as vLLM; OpenAI itself sends
+# context_length_exceeded, the code OpenAI clients look for. Matching words
+# is a last resort: if a provider rewords its message, the 400 still comes
+# back as a 400, only without the code.
+_CONTEXT_OVERFLOW_PHRASES = (
+    "prompt is too long",  # Claude: the prompt alone is over the window
+    "exceed context limit",  # Claude: the prompt and max_tokens together are
+    "maximum context length",  # OpenAI's wording, which vLLM and others copy
+)
+CONTEXT_LENGTH_EXCEEDED = "context_length_exceeded"
+
 # Anthropic's error types, for errors that arrive inside a 200 stream.
 _ANTHROPIC_TYPE_STATUS = {
     "invalid_request_error": 400,
@@ -84,6 +102,12 @@ def classify_status(status: int, error_code: str | None = None, error_type: str 
         spend_cap = error_code in _SPEND_CAP_CODES or error_type in _SPEND_CAP_CODES
         return FailureKind.PROVIDER if spend_cap else FailureKind.RATE_LIMITED
     return FailureKind.PROVIDER
+
+
+def is_context_overflow(status: int, message: str) -> bool:
+    """True for a provider's 400 that says the prompt does not fit the model's context window."""
+    lowered = message.lower()
+    return status == 400 and any(phrase in lowered for phrase in _CONTEXT_OVERFLOW_PHRASES)
 
 
 def status_for_error_type(error_type: str | None, default: int = 502) -> int:
@@ -177,9 +201,19 @@ class ProviderError(Exception):
         code: str | None = None,
         param: str | None = None,
         retry_after_s: float | None = None,
+        overflow_param: str = "messages",
     ) -> "ProviderError":
+        # `overflow_param` is the request field that held the text too long for
+        # the model: messages on chat, input on embeddings.
+        if code is None and is_context_overflow(status, message):
+            code, param = CONTEXT_LENGTH_EXCEEDED, param or overflow_param
         return cls(provider_id, classify_status(status, code, error_type), status, message,
                    error_type=error_type, code=code, param=param, retry_after_s=retry_after_s)
+
+    @property
+    def overloaded(self) -> bool:
+        """The provider said it is too busy right now (a 529 or a 503): asking again later can succeed."""
+        return self.status in OVERLOADED_STATUSES or self.error_type == "overloaded_error"
 
     @classmethod
     def unsupported(cls, provider_id: str, message: str, *, param: str | None = None,

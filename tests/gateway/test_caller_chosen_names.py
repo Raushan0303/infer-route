@@ -189,16 +189,28 @@ def _upsert_body_with_metadata_nested(levels: int) -> bytes:
     return ('{"documents":[{"id":"d1","content":"text","metadata":' + metadata + "}]}").encode()
 
 
+def _this_python_parses(body: bytes) -> bool:
+    try:
+        json.loads(body)
+    except RecursionError:
+        return False
+    return True
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize("levels, code, param", [(90_000, "invalid_value", "documents[0].metadata"),
                                                  (200_000, "invalid_json", None)])
 async def test_rag_upsert_refuses_metadata_nested_past_what_json_dumps_can_write_with_a_400(
         harness, levels, code, param):
     """90,000 levels parse but json.dumps raised RecursionError on them; 200,000 do not even parse."""
+    body = _upsert_body_with_metadata_nested(levels)
+    if code == "invalid_value" and not _this_python_parses(body):
+        # Python 3.14's json parses 90,000 levels; 3.11's stops near 1,000 with RecursionError,
+        # so there the body is refused one step sooner, as not valid JSON. Both are a 400.
+        code, param = "invalid_json", None
     harness.open_mode()
     harness.set_state(rag_embedding=NoEmbeddingsExpected())  # rag_service stays None: never reached
-    r = await harness.request("POST", "/v1/rag/upsert", content=_upsert_body_with_metadata_nested(levels),
-                              headers={"Content-Type": "application/json"})
+    r = await harness.request("POST", "/v1/rag/upsert", content=body, headers={"Content-Type": "application/json"})
     assert r.status_code == 400
     assert (r.json()["error"]["code"], r.json()["error"]["param"]) == (code, param)
 

@@ -348,7 +348,9 @@ async def test_a_tool_using_run_on_claude_finishes_with_its_tool_call_ids_intact
     assert sent[3] == {"role": "tool", "tool_call_id": "toolu_01PLAN", "content": PLAN}
     # ... and InferRoute handed both to Claude under that same id.
     to_claude = gateway.claude.bodies[1]
-    assert to_claude["system"] == "You manage a project."
+    # The gateway's default cache breakpoint follows the system prompt (G5).
+    assert to_claude["system"] == [{"type": "text", "text": "You manage a project.",
+                                    "cache_control": {"type": "ephemeral"}}]
     assert to_claude["messages"][1] == {"role": "assistant", "content": [
         {"type": "text", "text": "Let me read it."},
         {"type": "tool_use", "id": "toolu_01PLAN", "name": "read_file", "input": {"path": "plan.txt"}}]}

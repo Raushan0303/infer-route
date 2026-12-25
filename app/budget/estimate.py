@@ -18,6 +18,7 @@ rest back.
   refused, not billed.
 - Cache writes are priced pessimistically: every input token at the higher
   of the uncached and the cache-write rate (writes cost 1.25x input on Claude),
+  or the 1-hour write rate (2x) when the request may write 1-hour entries,
   in the dearest region the model can run in (US-only Claude is 1.1x).
 - Output: the request's max_tokens, else the provider's own default (the
   Anthropic adapter's), else a setting.
@@ -91,6 +92,7 @@ class InputBound:
     tokens: int  # everything but the images
     images: int
     tokens_per_image: int  # the least one image is held at (the budget_tokens_per_image setting)
+    one_hour_cache_writes: bool = False  # the request may write 1-hour cache entries (Claude)
 
     def for_model(self, model: str) -> int:
         """The estimate on `model`: each image at the most it can bill there, or the setting when higher.
@@ -113,7 +115,8 @@ def measure_input(request: InferRouteRequest, *, bytes_per_token: float, tokens_
     if request.response_format is not None and request.response_format.type == "json_schema":
         size += _utf8(json.dumps(request.response_format.model_dump(mode="json", by_alias=True, exclude_none=True)))
     tokens = math.ceil(size / bytes_per_token) + _TOKENS_PER_REQUEST + _TOKENS_PER_MESSAGE * len(request.messages)
-    return InputBound(tokens + (_TOKENS_FOR_TOOLS if request.tools else 0), images, tokens_per_image)
+    return InputBound(tokens + (_TOKENS_FOR_TOOLS if request.tools else 0), images, tokens_per_image,
+                      one_hour_cache_writes=request.may_write_one_hour_cache)
 
 
 def input_token_bound(request: InferRouteRequest, *, bytes_per_token: float, tokens_per_image: int) -> int:
@@ -136,14 +139,17 @@ def output_token_bound(request: InferRouteRequest, adapter: object, assumed_outp
     return default if isinstance(default, int) and default > 0 else assumed_output_tokens
 
 
-def attempt_usd(price: ModelPrice, input_tokens: int, output_tokens: int) -> float:
-    """One attempt at `price`, every input token at the dearer of the uncached and cache-write rates.
+def attempt_usd(price: ModelPrice, input_tokens: int, output_tokens: int, *,
+                one_hour_cache_writes: bool = False) -> float:
+    """One attempt at `price`, every input token at the dearest of the uncached and cache-write rates.
 
-    In the dearest region the model bills in: the region a call runs in is
-    known only from its reply.
+    The 1-hour write rate counts only when the request may write 1-hour
+    entries. In the dearest region the model bills in: the region a call
+    runs in is known only from its reply.
     """
     rates = price.rates_for(input_tokens)
-    input_rate = max(rates.input, rates.cache_write or 0.0)
+    input_rate = max(rates.input, rates.cache_write or 0.0,
+                     (rates.cache_write_1h or 0.0) if one_hour_cache_writes else 0.0)
     usd = (input_tokens * input_rate + output_tokens * rates.output) / 1_000_000
     return usd * price.dearest_geo_multiplier
 
@@ -162,11 +168,14 @@ def _fallback_models(provider: ProviderHealth, model: str) -> tuple[str, ...]:
 
 
 def _candidate_usd(provider: ProviderHealth, model: str, measured: InputBound, output_tokens: int) -> float:
-    usd = attempt_usd(_priced(model, provider), measured.for_model(model), output_tokens)
+    one_hour = measured.one_hour_cache_writes
+    usd = attempt_usd(_priced(model, provider), measured.for_model(model), output_tokens,
+                      one_hour_cache_writes=one_hour)
     fallbacks = _fallback_models(provider, model)
     if fallbacks:
         # A declined attempt can bill, and then the fallback model bills too.
-        usd += max(attempt_usd(_priced(m, provider), measured.for_model(m), output_tokens) for m in fallbacks)
+        usd += max(attempt_usd(_priced(m, provider), measured.for_model(m), output_tokens,
+                               one_hour_cache_writes=one_hour) for m in fallbacks)
     return usd
 
 

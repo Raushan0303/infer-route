@@ -232,8 +232,10 @@ async def test_one_models_overload_leaves_another_model_at_the_same_provider_ser
 
     harness.providers(anthropic=(*SONNET, Opus529(reply())))
     for _ in range(5):
-        assert (await harness.chat(model="claude-opus-5")).status_code == 502
-    assert (await harness.chat(model="claude-opus-5")).status_code == 503  # its own breaker is open
+        r = await harness.chat(model="claude-opus-5")
+        assert (r.status_code, r.json()["error"]["code"]) == (503, "provider_overloaded")
+    r = await harness.chat(model="claude-opus-5")  # its own breaker is open: nothing is tried
+    assert (r.status_code, r.json()["error"]["code"]) == (503, "no_provider_available")
     assert (await harness.chat(model="claude-sonnet-5-5")).status_code == 200
     assert (await harness.chat(model="auto")).status_code == 200
 
