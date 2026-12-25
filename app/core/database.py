@@ -1,4 +1,7 @@
+import asyncio
 import logging
+import time
+
 import asyncpg
 from app.core.config import settings
 
@@ -74,30 +77,68 @@ CREATE UNIQUE INDEX IF NOT EXISTS idx_routing_configs_lookup ON routing_configs(
 """
 
 
-class Database:
-    """Async Postgres connection pool with schema auto-initialization."""
+class DatabaseUnavailable(RuntimeError):
+    """Postgres is down and the reconnect backoff has not expired yet."""
 
-    _pool: asyncpg.Pool | None = None
+
+class Database:
+    """Async Postgres connection pool with schema auto-initialization.
+
+    If Postgres is unreachable, a failed connect starts a backoff window.
+    Inside that window get_pool() raises DatabaseUnavailable immediately
+    instead of reconnecting, so a missing database costs each request
+    microseconds rather than a full connect attempt.
+    """
+
+    def __init__(self, reconnect_backoff_s: float = 30.0):
+        self._pool: asyncpg.Pool | None = None
+        self._lock: asyncio.Lock | None = None
+        self._next_attempt_at = 0.0
+        self.reconnect_backoff_s = reconnect_backoff_s
 
     async def init(self, dsn: str = None, min_size: int = 2, max_size: int = 10):
         dsn = dsn or settings.postgres_dsn
-        self._pool = await asyncpg.create_pool(
-            dsn=dsn,
-            min_size=min_size,
-            max_size=max_size,
-            command_timeout=30,
-        )
+        pool = None
+        try:
+            pool = await asyncpg.create_pool(
+                dsn=dsn,
+                min_size=min_size,
+                max_size=max_size,
+                command_timeout=30,
+            )
+            # Initialize schema
+            async with pool.acquire() as conn:
+                await conn.execute(SCHEMA_SQL)
+        except Exception:
+            if pool is not None:
+                await pool.close()
+            self._next_attempt_at = time.monotonic() + self.reconnect_backoff_s
+            raise
 
-        # Initialize schema
-        async with self._pool.acquire() as conn:
-            await conn.execute(SCHEMA_SQL)
-
+        self._pool = pool
+        self._next_attempt_at = 0.0
         logger.info("Postgres initialized: %s", dsn)
 
     async def get_pool(self) -> asyncpg.Pool:
-        if self._pool is None:
+        if self._pool is not None:
+            return self._pool
+        self._raise_if_backing_off()
+        if self._lock is None:
+            self._lock = asyncio.Lock()
+        async with self._lock:
+            # Another request may have connected, or failed, while we waited.
+            if self._pool is not None:
+                return self._pool
+            self._raise_if_backing_off()
             await self.init()
         return self._pool
+
+    def _raise_if_backing_off(self) -> None:
+        remaining = self._next_attempt_at - time.monotonic()
+        if remaining > 0:
+            raise DatabaseUnavailable(
+                f"Postgres unavailable; next reconnect attempt in {remaining:.0f}s"
+            )
 
     async def close(self):
         if self._pool:

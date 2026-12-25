@@ -1,0 +1,125 @@
+{
+  "items": 500,
+  "seed": 7,
+  "models": {
+    "cheap": "claude-haiku-5-5",
+    "strong": "claude-sonnet-5-5"
+  },
+  "always_cheap": {
+    "all": {
+      "n": 500,
+      "accuracy": 0.952,
+      "ci95": [
+        0.9296,
+        0.9675
+      ],
+      "cost_usd": 0.075781,
+      "errors": 0
+    },
+    "gsm8k": {
+      "n": 250,
+      "accuracy": 0.964,
+      "ci95": [
+        0.933,
+        0.9809
+      ],
+      "cost_usd": 0.029543,
+      "errors": 0
+    },
+    "mmlu": {
+      "n": 250,
+      "accuracy": 0.94,
+      "ci95": [
+        0.9034,
+        0.9633
+      ],
+      "cost_usd": 0.046238,
+      "errors": 0
+    }
+  },
+  "always_strong": {
+    "all": {
+      "n": 500,
+      "accuracy": 0.956,
+      "ci95": [
+        0.9343,
+        0.9708
+      ],
+      "cost_usd": 0.994596,
+      "errors": 0
+    },
+    "gsm8k": {
+      "n": 250,
+      "accuracy": 0.972,
+      "ci95": [
+        0.9433,
+        0.9864
+      ],
+      "cost_usd": 0.390472,
+      "errors": 0
+    },
+    "mmlu": {
+      "n": 250,
+      "accuracy": 0.94,
+      "ci95": [
+        0.9034,
+        0.9633
+      ],
+      "cost_usd": 0.604124,
+      "errors": 0
+    }
+  },
+  "routed": {
+    "all": {
+      "n": 500,
+      "accuracy": 0.956,
+      "ci95": [
+        0.9343,
+        0.9708
+      ],
+      "cost_usd": 0.99644,
+      "errors": 0
+    },
+    "gsm8k": {
+      "n": 250,
+      "accuracy": 0.976,
+      "ci95": [
+        0.9486,
+        0.989
+      ],
+      "cost_usd": 0.386437,
+      "errors": 0
+    },
+    "mmlu": {
+      "n": 250,
+      "accuracy": 0.936,
+      "ci95": [
+        0.8986,
+        0.9602
+      ],
+      "cost_usd": 0.610004,
+      "errors": 0
+    },
+    "routed_mix": {
+      "claude-sonnet-5-5": 493,
+      "claude-haiku-5-5": 7
+    }
+  },
+  "routed_saving_vs_strong_pct": -0.2,
+  "routed_minus_strong": {
+    "n": 500,
+    "diff_pts": 0.0,
+    "ci95_pts": [
+      -0.6,
+      0.6
+    ]
+  },
+  "routed_minus_cheap": {
+    "n": 500,
+    "diff_pts": 0.4,
+    "ci95_pts": [
+      -1.2,
+      2.0
+    ]
+  }
+}

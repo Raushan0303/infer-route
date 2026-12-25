@@ -19,6 +19,17 @@ class Settings(BaseSettings):
     gateway_host: str = "0.0.0.0"
     gateway_port: int = 8070
 
+    # HMAC secret for deriving opaque tenant IDs from API keys
+    # (app/gateway/tenancy.py). Set a real value per deployment.
+    tenant_id_secret: str = "dev-only-change-me"
+
+    # Several vLLM replicas behind the "vllm" provider (app/routing/replicas.py).
+    # Empty = the single vllm_base_url, exactly as before.
+    vllm_replica_urls: str = ""
+    vllm_routing_policy: str = "prefix_aware"  # round_robin | least_outstanding | prefix_aware
+    prefix_chars: int = 2048
+    bounded_load_eps: float = 0.25
+
     redis_url: str = "redis://localhost:6379/0"
 
     postgres_dsn: str = "postgresql://postgres:postgres@localhost:5432/inferroute"
@@ -26,6 +37,8 @@ class Settings(BaseSettings):
     default_strategy: str = "intelligence_aware"
 
     anthropic_api_key: str = ""
+    anthropic_model: str = "claude-sonnet-5-5"     # premium tier
+    anthropic_cheap_model: str = ""                # e.g. "claude-haiku-5-5"; empty = no cheap Anthropic tier
     openai_api_key: str = ""
     vllm_base_url: str = "http://localhost:11434/v1"
     groq_api_key: str = ""

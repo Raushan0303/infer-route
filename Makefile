@@ -26,7 +26,7 @@ dev: ## Start everything — infra + gateway
 	@echo ""
 	@echo "Then: curl http://localhost:8070/v1/health"
 
-test: ## Run the full test suite (142 tests)
+test: ## Run the full test suite
 	$(ACTIVATE) && $(PYTHON) -m pytest tests/ -v
 
 test-routing: ## Run only routing tests

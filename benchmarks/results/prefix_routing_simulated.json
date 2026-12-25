@@ -1,0 +1,81 @@
+{
+  "SIMULATED": true,
+  "prefix_aware_eps_sweep": {
+    "0.1": {
+      "hit_rate": 0.657,
+      "ttft_p50_ms": 92.729,
+      "ttft_p95_ms": 407.653,
+      "ttft_p99_ms": 585.018,
+      "max_share": 0.307
+    },
+    "0.25": {
+      "hit_rate": 0.671,
+      "ttft_p50_ms": 80.296,
+      "ttft_p95_ms": 415.577,
+      "ttft_p99_ms": 610.79,
+      "max_share": 0.31
+    },
+    "0.5": {
+      "hit_rate": 0.767,
+      "ttft_p50_ms": 59.187,
+      "ttft_p95_ms": 413.593,
+      "ttft_p99_ms": 609.523,
+      "max_share": 0.338
+    },
+    "1.0": {
+      "hit_rate": 0.797,
+      "ttft_p50_ms": 54.691,
+      "ttft_p95_ms": 489.256,
+      "ttft_p99_ms": 747.886,
+      "max_share": 0.347
+    },
+    "3.0": {
+      "hit_rate": 0.914,
+      "ttft_p50_ms": 27.947,
+      "ttft_p95_ms": 640.544,
+      "ttft_p99_ms": 1193.744,
+      "max_share": 0.396
+    }
+  },
+  "note": "Model, not a measurement: FIFO replicas, LRU block cache, prefill cost proportional to uncached tokens. Real numbers need vLLM replicas (--urls).",
+  "params": {
+    "replicas": 4,
+    "groups": 16,
+    "requests": 4000,
+    "prefix_tokens": 2500,
+    "user_tokens": 150,
+    "cache_tokens": 15000,
+    "prefill_ms_per_token": 0.08,
+    "decode_ms": 200.0,
+    "rate_rps": 8.0,
+    "zipf_s": 0.8
+  },
+  "seeds": [
+    1,
+    2,
+    3
+  ],
+  "results": {
+    "round_robin": {
+      "hit_rate": 0.435,
+      "ttft_p50_ms": 211.2,
+      "ttft_p95_ms": 465.002,
+      "ttft_p99_ms": 676.697,
+      "max_share": 0.25
+    },
+    "least_outstanding": {
+      "hit_rate": 0.429,
+      "ttft_p50_ms": 211.2,
+      "ttft_p95_ms": 494.067,
+      "ttft_p99_ms": 614.805,
+      "max_share": 0.321
+    },
+    "prefix_aware": {
+      "hit_rate": 0.671,
+      "ttft_p50_ms": 80.296,
+      "ttft_p95_ms": 415.577,
+      "ttft_p99_ms": 610.79,
+      "max_share": 0.31
+    }
+  }
+}

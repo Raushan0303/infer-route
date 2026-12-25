@@ -5,12 +5,12 @@
 ![Python](https://img.shields.io/badge/Python-3.11+-blue.svg)
 ![FastAPI](https://img.shields.io/badge/FastAPI-async-009688.svg)
 ![Redis](https://img.shields.io/badge/Redis-stack-red.svg)
-![Tests](https://img.shields.io/badge/tests-142-brightgreen.svg)
-![License](https://img.shields.io/badge/license-portfolio-lightgrey.svg)
+![Tests](https://img.shields.io/badge/tests-216-brightgreen.svg)
+![License](https://img.shields.io/badge/license-MIT-blue.svg)
 
 [Live Architecture Walkthrough →](https://uiagent-sigma.vercel.app/architecture) · [AgentMesh (sister project)](https://github.com/Raushan0303/agent-mesh)
 
-> Status: Weeks 1-13 complete. A 3-tier hybrid classifier (heuristic → Redis-cached LLM classification) routes prompts by complexity (simple → gpt-4o-mini, medium → Llama-3.3-70B, complex → GPT-4o); on a 60-prompt labeled mix that is an estimated 66.8% cheaper than sending everything to GPT-4o at list prices (`benchmarks/routing_cost.py`). A two-tier cache (exact-match + semantic cosine similarity with XFetch probabilistic TTL) plus request coalescing: exact hits measured at 0.3 ms p50 against Redis; semantic hits are an O(n) scan (≈4 ms at 10 entries, 33 ms at 100) plus the embedding call (`benchmarks/cache_latency.py`). Per-tenant Redis token buckets: in a noisy-neighbor benchmark, a quiet tenant's 429 rate went from 96% to 0% after fixing the middleware order (`benchmarks/tenant_spillover.py`). Per-call cost computation with split input/output token pricing returns `cost_usd` on every response.
+> Status: Weeks 1-13 complete. A 3-tier hybrid classifier (heuristic → Redis-cached LLM classification) routes prompts by complexity (simple → gpt-4o-mini, medium → Llama-3.3-70B, complex → GPT-4o); on a 60-prompt labeled mix that is an estimated 66.8% cheaper than sending everything to GPT-4o at list prices (`benchmarks/routing_cost.py`). That estimate ignores quality; the measured eval (`benchmarks/routing_quality.py`, n=500, Claude Haiku 5.5 vs Sonnet 5.5) found the heuristic router sends 98.6% of GSM8K/MMLU questions to the strong model and saves nothing, while the cheap model alone was within 0.4 points at 7.6% of the cost (docs/PLAN.md §2.1). A two-tier cache (exact-match + semantic cosine similarity with XFetch probabilistic TTL) plus request coalescing: exact hits measured at 0.3 ms p50 against Redis; semantic hits are an O(n) scan (≈4 ms at 10 entries, 33 ms at 100) plus the embedding call (`benchmarks/cache_latency.py`). Per-tenant Redis token buckets: in a noisy-neighbor benchmark, a quiet tenant's 429 rate went from 96% to 0% after fixing the middleware order (`benchmarks/tenant_spillover.py`). Per-call cost computation with split input/output token pricing returns `cost_usd` on every response. API keys never leave the auth layer: metrics, traces, logs and upstream headers carry an opaque HMAC-derived tenant ID. v1.1 (in progress): replica load balancing and prefix-aware routing across vLLM replicas; see [docs/PLAN.md](docs/PLAN.md).
 
 ### Three design decisions worth knowing before reading the code
 
@@ -81,7 +81,7 @@ curl -X POST http://localhost:8070/v1/chat/completions \
 ### Run tests
 
 ```bash
-# Full suite (142 tests)
+# Full suite (216 tests)
 make test
 # or: python -m pytest tests/ -v
 
@@ -315,7 +315,7 @@ infer-route/
 │       ├── constants.py                 #   Redis key prefixes, circuit breaker states
 │       └── database.py                  #   asyncpg pool + usage_log persistence
 │
-├── tests/                               # 142 tests across all modules
+├── tests/                               # 216 tests across all modules
 │   ├── routing/                         #   30 tests — strategies, dynamic scoring, cost, health
 │   ├── cache/                           #   25 tests — exact, semantic, coalescer, pipeline
 │   ├── resilience/                      #   11 tests — circuit breaker, failover, retry budget
@@ -457,6 +457,20 @@ Every number below has a script; results are saved under `benchmarks/results/`.
 | Semantic cache hit (excl. embedding call) | 3.9 / 33 / 327 ms p50 at 10 / 100 / 1000 entries | `python -m benchmarks.cache_latency` |
 | Complexity routing cost (estimate) | 66.8% cheaper than all-GPT-4o; 5.5× all-gpt-4o-mini | `python -m benchmarks.routing_cost` |
 | A/B provider swaps | logged per swap with the stats behind it | `GET /v1/experiments/swaps` |
+| Replica failover (kill test) | one of 3 replicas refusing connections: 200/200 requests served, every policy | `pytest tests/routing/test_replicas.py` |
+| Prefix-aware routing | **simulated only**: KV-cache hit rate 43.5% (round-robin) → 67.1% (prefix-aware), p50 TTFT 211 → 80 ms. Real vLLM numbers pending a GPU run | `python -m benchmarks.prefix_routing --simulate` / `--urls ...` |
+| Routing quality (accuracy + cost) | n=500 (GSM8K+MMLU): Haiku 5.5 95.2% vs Sonnet 5.5 95.6% (paired diff not significant) at 7.6% of the cost. The heuristic router sent 98.6% to Sonnet and **saved 0%**: a classifier bug the eval found. See docs/PLAN.md §2.1. | `python -m benchmarks.routing_quality` |
+| Gateway overhead | +7 ms p50 (6.7–9.5 ms at concurrency 1–8, median of 3 runs) against a 50 ms stub, cache/rate limit/quota off, laptop. p99 not reliable on a laptop. | `python -m benchmarks.gateway_overhead` |
+
+### Replica routing (new in v1.1)
+
+Several vLLM replicas can sit behind the `vllm` provider (`INFERROUTE_VLLM_REPLICA_URLS`, comma-separated). `INFERROUTE_VLLM_ROUTING_POLICY` picks how a request chooses a replica (`app/routing/replicas.py`):
+
+- `round_robin`: next replica in turn (baseline).
+- `least_outstanding`: fewest requests in flight.
+- `prefix_aware` (default): requests that share a prompt prefix go to the same replica, so it can reuse its KV cache for that prefix. Consistent hashing with bounded loads: a replica above `(1 + eps) ×` the average load passes the request to the next replica on the ring (`INFERROUTE_BOUNDED_LOAD_EPS`, default 0.25).
+
+A replica that refuses a connection is marked down for a cooldown and the request retries on another replica. Streams are never retried after the first chunk.
 
 ## API Reference
 
@@ -562,25 +576,28 @@ The response is OpenAI-compatible (same `choices` / `usage` shape) but adds:
 
 ## Test Results
 
-### Full suite: 142 tests
+### Full suite: 216 tests
 
 | Category | Tests | What they cover |
 |---|---|---|
-| **routing** | 30 | Round-robin, weighted, lowest-latency, dynamic scoring, cost computation, health checker |
-| **cache** | 25 | Exact cache hit/miss, semantic cache cosine similarity, coalescer dedup, pipeline integration |
-| **experiments** | 13 | A/B router hash distribution, shadow traffic, drift detection |
+| **routing** | 46 | Strategies, dynamic scoring, cost computation, health checker; replica policies, bounded load, ring stability, replica kill test |
+| **cache** | 27 | Exact cache hit/miss, semantic cache cosine similarity, coalescer dedup, pipeline integration |
+| **evals** | 30 | Feedback storage, side-by-side comparison, routing-quality answer extraction, Wilson and paired-bootstrap intervals, MMLU sampling spread |
+| **gateway** | 20 | Route handlers, RAG chat endpoint, error handling, tenant isolation, raw API key never exported |
+| **experiments** | 17 | A/B router hash distribution and end-to-end routing, shadow traffic, drift detection |
+| **mcp** | 13 | Tool registration, invocation, circuit breaker per tool replica |
 | **resilience** | 11 | Circuit breaker CLOSED→OPEN→HALF_OPEN, failover chain, retry budget |
 | **ratelimit** | 11 | Token bucket atomicity, quota enforcement, fair queue weighting |
 | **rag** | 11 | Vector store CRUD, hybrid retrieval (BM25 + dense + RRF), RAG service caching |
-| **mcp** | 11 | Tool registration, invocation, circuit breaker per tool replica |
-| **gateway** | 10 | Route handlers, RAG chat endpoint, error handling |
 | **observability** | 10 | W3C traceparent propagation, span creation, LLM trace attributes |
-| **evals** | 8 | Feedback storage, side-by-side comparison |
-| **adapters** | 2 | Provider translation |
+| **core** | 4 | Postgres reconnect backoff: a dead database is retried once per window, not on every request |
+| **adapters** | 16 | Provider translation; Anthropic model resolution, no sampling params on current Claude models, free health check |
+
+Two tests need Redis at `INFERROUTE_TEST_REDIS_URL` (default `redis://localhost:6390/0`) and skip without it. CI runs the whole suite on Python 3.11–3.13 with a Redis service (`.github/workflows/ci.yml`).
 
 ```bash
 $ make test
-========================= 142 passed in 3.42s =========================
+========================= 216 passed =========================
 ```
 
 ---
@@ -624,10 +641,10 @@ $ make test
 | LLM tracing | Langfuse | Prompt/completion/cost/tokens as first-class traces |
 | Schema | Pydantic v2 | Request/response validation, settings management |
 | DB driver | asyncpg | Fast async PostgreSQL access |
-| Testing | pytest + pytest-asyncio | 142 tests across all modules |
+| Testing | pytest + pytest-asyncio | 216 tests across all modules |
 
 ---
 
 ## License
 
-This project is part of a personal portfolio. See the repository for details.
+MIT. See [LICENSE](LICENSE).

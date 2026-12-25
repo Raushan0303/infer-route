@@ -4,22 +4,23 @@ from fastapi import Request, Response
 from starlette.responses import JSONResponse
 from app.observability.metrics import rate_limit_rejected_total
 from app.observability.tracing import TracingContext
+from app.gateway.tenancy import tenant_id_for_key
 
 logger = logging.getLogger("inferroute")
 
 
 def resolve_tenant(request: Request) -> str:
-    """Set request.state.api_key / tenant_id from the Authorization header (idempotent)."""
+    """Set request.state.tenant_id from the Authorization header (idempotent).
+
+    The raw key is never stored on the request: only its opaque tenant ID,
+    which is what metrics, traces, logs, Redis keys and upstream headers see.
+    """
     tenant_id = getattr(request.state, "tenant_id", None)
     if tenant_id is not None:
         return tenant_id
     auth = request.headers.get("Authorization", "")
-    if auth.startswith("Bearer "):
-        request.state.api_key = auth[7:]
-        request.state.tenant_id = auth[7:]
-    else:
-        request.state.api_key = None
-        request.state.tenant_id = "anonymous"
+    api_key = auth[7:] if auth.startswith("Bearer ") else ""
+    request.state.tenant_id = tenant_id_for_key(api_key)
     return request.state.tenant_id
 
 

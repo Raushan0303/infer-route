@@ -8,7 +8,9 @@ from app.gateway.middleware import auth_middleware, metrics_middleware, rate_lim
 from app.core.config import settings
 from app.adapters.openai import OpenAIAdapter
 from app.adapters.anthropic import AnthropicAdapter
+from app.routing.pricing import prices_for
 from app.adapters.vllm import VLLMAdapter
+from app.routing.replicas import Replica, ReplicaPool, VLLMReplicaAdapter
 from app.routing.provider_registry import ProviderRegistry
 from app.routing.health_checker import HealthChecker
 from app.routing.routing_service import RoutingService
@@ -117,33 +119,75 @@ async def lifespan(app: FastAPI):
         )
 
     if settings.anthropic_api_key:
+        in_price, out_price = prices_for(settings.anthropic_model)
         registry.register(
             provider_id="anthropic",
             adapter=AnthropicAdapter(
                 base_url="https://api.anthropic.com/v1",
                 api_key=settings.anthropic_api_key,
+                provider_id="anthropic",
+                model=settings.anthropic_model,
             ),
             base_url="https://api.anthropic.com/v1",
             weight=1.0,
-            cost_per_1m_input=3.00,
-            cost_per_1m_output=15.00,
+            cost_per_1m_input=in_price,
+            cost_per_1m_output=out_price,
             tier="premium",
+        )
+        # Optional second Anthropic model as the cheap tier, so the router can
+        # choose between two Claude models with one key (e.g. Haiku vs Sonnet).
+        if settings.anthropic_cheap_model:
+            in_price, out_price = prices_for(settings.anthropic_cheap_model)
+            registry.register(
+                provider_id="anthropic-cheap",
+                adapter=AnthropicAdapter(
+                    base_url="https://api.anthropic.com/v1",
+                    api_key=settings.anthropic_api_key,
+                    provider_id="anthropic-cheap",
+                    model=settings.anthropic_cheap_model,
+                ),
+                base_url="https://api.anthropic.com/v1",
+                weight=1.0,
+                cost_per_1m_input=in_price,
+                cost_per_1m_output=out_price,
+                tier="cheap",
+            )
+
+    vllm_model_mapping = {
+        "gpt-4o-mini": "email-classifier:latest",
+        "gpt-4o": "email-classifier:latest",
+        "gpt-4-turbo": "email-classifier:latest",
+        "auto": "email-classifier:latest",
+        "default": "email-classifier:latest",
+    }
+    replica_urls = [u.strip() for u in settings.vllm_replica_urls.split(",") if u.strip()]
+    if replica_urls:
+        # Several vLLM replicas behind one provider (app/routing/replicas.py).
+        vllm_adapter = VLLMReplicaAdapter(
+            ReplicaPool(
+                replicas=[
+                    Replica(replica_id=url, adapter=VLLMAdapter(
+                        base_url=url, provider_id="vllm", model_mapping=vllm_model_mapping))
+                    for url in replica_urls
+                ],
+                policy=settings.vllm_routing_policy,
+                prefix_chars=settings.prefix_chars,
+                bounded_load_eps=settings.bounded_load_eps,
+            ),
+            provider_id="vllm",
+        )
+        logger.info("vLLM: %d replicas, policy=%s", len(replica_urls), settings.vllm_routing_policy)
+    else:
+        vllm_adapter = VLLMAdapter(
+            base_url=settings.vllm_base_url,
+            provider_id="vllm",
+            model_mapping=vllm_model_mapping,
         )
 
     registry.register(
         provider_id="vllm",
-        adapter=VLLMAdapter(
-            base_url=settings.vllm_base_url,
-            provider_id="vllm",
-            model_mapping={
-                "gpt-4o-mini": "email-classifier:latest",
-                "gpt-4o": "email-classifier:latest",
-                "gpt-4-turbo": "email-classifier:latest",
-                "auto": "email-classifier:latest",
-                "default": "email-classifier:latest",
-            },
-        ),
-        base_url=settings.vllm_base_url,
+        adapter=vllm_adapter,
+        base_url=replica_urls[0] if replica_urls else settings.vllm_base_url,
         weight=1.0,
         cost_per_1m_input=0.0,
         cost_per_1m_output=0.0,

@@ -15,6 +15,7 @@ from app.cache.coalescer import RequestCoalescer
 from app.cache.pipeline import CachePipeline
 from app.experiments.ab_router import ABRouter
 from app.gateway.models import InferRouteResponse, InferRouteUsage
+from app.gateway.tenancy import tenant_id_for_key
 from app.main import app
 from app.routing.provider_registry import ProviderRegistry
 from app.routing.routing_service import RoutingService
@@ -71,7 +72,8 @@ async def test_each_request_is_served_by_its_variants_provider(with_cache):
     served = {"A": set(), "B": set()}
     for i in range(40):
         user = f"user-{i}"
-        variant = ab.assign_variant("tenant-x", user)
+        # The gateway buckets by the opaque tenant ID, never the raw key.
+        variant = ab.assign_variant(tenant_id_for_key("tenant-x"), user)
         body = await _chat(user)
         served[variant].add(body["x_routing"]["provider"])
     assert served == {"A": {"control"}, "B": {"challenger"}}, f"variant -> providers that served it: {served}"

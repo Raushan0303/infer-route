@@ -1,0 +1,61 @@
+{
+  "label": "defaults except: response cache, rate limit, quota and tracing OFF; Postgres down (fail-fast backoff); A/B experiments, shadow traffic (10%) and drift detection left ON (defaults). Stub backend 50 ms. Laptop (Apple Silicon); stub, gateway and load generator on one machine, so p99 is noisy.",
+  "runs": 3,
+  "requests_per_level": 500,
+  "rows": [
+    {
+      "concurrency": 1,
+      "added_p50_ms_each_run": [
+        14.13,
+        4.63,
+        7.33
+      ],
+      "added_p50_ms_median": 7.33,
+      "added_p99_ms_each_run": [
+        202.47,
+        15.52,
+        47.0
+      ],
+      "added_p99_ms_median": 47.0,
+      "direct_p50_ms_median": 53.09,
+      "gateway_p50_ms_median": 60.42,
+      "gateway_errors": 1
+    },
+    {
+      "concurrency": 4,
+      "added_p50_ms_each_run": [
+        8.24,
+        6.7,
+        6.51
+      ],
+      "added_p50_ms_median": 6.7,
+      "added_p99_ms_each_run": [
+        14.49,
+        -28.04,
+        18.91
+      ],
+      "added_p99_ms_median": 14.49,
+      "direct_p50_ms_median": 54.7,
+      "gateway_p50_ms_median": 61.4,
+      "gateway_errors": 0
+    },
+    {
+      "concurrency": 8,
+      "added_p50_ms_each_run": [
+        9.5,
+        9.56,
+        8.25
+      ],
+      "added_p50_ms_median": 9.5,
+      "added_p99_ms_each_run": [
+        45.95,
+        41.84,
+        40.55
+      ],
+      "added_p99_ms_median": 41.84,
+      "direct_p50_ms_median": 54.61,
+      "gateway_p50_ms_median": 63.61,
+      "gateway_errors": 0
+    }
+  ]
+}
