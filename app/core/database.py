@@ -79,6 +79,11 @@ CREATE TABLE IF NOT EXISTS feedback (
     created_at TIMESTAMPTZ DEFAULT NOW()
 );
 
+-- The tenant that gave the feedback: a tenant's stats count only its own
+-- rows (GET /v1/feedback/stats). NULL on rows written before it, which only
+-- the admin token's every-tenant count includes.
+ALTER TABLE feedback ADD COLUMN IF NOT EXISTS tenant_id VARCHAR(128);
+
 -- Usage tracking table. `model` is the model that served the call.
 CREATE TABLE IF NOT EXISTS usage_log (
     id SERIAL PRIMARY KEY,

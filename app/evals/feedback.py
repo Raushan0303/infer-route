@@ -14,9 +14,15 @@ class FeedbackEntry:
     model: str = ""
     provider: str = ""
     variant: str = ""
+    tenant_id: str = ""
 
 
 class FeedbackStore:
+    """Thumbs up and down on traces, each kept with the tenant that gave it.
+
+    A tenant's stats count its own feedback only; tenant_id=None counts every
+    tenant's (the admin token's view, GET /v1/feedback/stats).
+    """
 
     def __init__(self):
         self._entries: list[FeedbackEntry] = []
@@ -30,6 +36,7 @@ class FeedbackStore:
         model: str = "",
         provider: str = "",
         variant: str = "",
+        tenant_id: str = "",
     ) -> None:
         entry = FeedbackEntry(
             trace_id=trace_id,
@@ -38,6 +45,7 @@ class FeedbackStore:
             model=model,
             provider=provider,
             variant=variant,
+            tenant_id=tenant_id,
         )
         self._entries.append(entry)
         feedback_total.labels(thumbs=thumbs).inc()
@@ -47,34 +55,28 @@ class FeedbackStore:
             pool = await self._db.get_pool()
             async with pool.acquire() as conn:
                 await conn.execute(
-                    """INSERT INTO feedback (trace_id, thumbs, comment, model, provider, variant)
-                    VALUES ($1, $2, $3, $4, $5, $6)""",
-                    trace_id, thumbs, comment, model, provider, variant,
+                    """INSERT INTO feedback (trace_id, thumbs, comment, model, provider, variant, tenant_id)
+                    VALUES ($1, $2, $3, $4, $5, $6, $7)""",
+                    trace_id, thumbs, comment, model, provider, variant, tenant_id,
                 )
         except Exception as e:
             logger.warning("Failed to persist feedback to Postgres (in-memory only): %s", e)
 
-    async def get_stats(self, model: str = None) -> dict:
+    async def get_stats(self, model: str = None, tenant_id: str | None = None) -> dict:
+        """Counts of the feedback on `model` (any model when None) given by `tenant_id` (every tenant when None)."""
+        model = model or None
         try:
             pool = await self._db.get_pool()
             async with pool.acquire() as conn:
-                if model:
-                    row = await conn.fetchrow(
-                        """SELECT
-                            COUNT(*) as total,
-                            COUNT(*) FILTER (WHERE thumbs = 'up') as thumbs_up,
-                            COUNT(*) FILTER (WHERE thumbs = 'down') as thumbs_down
-                        FROM feedback WHERE model = $1""",
-                        model,
-                    )
-                else:
-                    row = await conn.fetchrow(
-                        """SELECT
-                            COUNT(*) as total,
-                            COUNT(*) FILTER (WHERE thumbs = 'up') as thumbs_up,
-                            COUNT(*) FILTER (WHERE thumbs = 'down') as thumbs_down
-                        FROM feedback"""
-                    )
+                row = await conn.fetchrow(
+                    """SELECT
+                        COUNT(*) as total,
+                        COUNT(*) FILTER (WHERE thumbs = 'up') as thumbs_up,
+                        COUNT(*) FILTER (WHERE thumbs = 'down') as thumbs_down
+                    FROM feedback
+                    WHERE ($1::text IS NULL OR model = $1) AND ($2::text IS NULL OR tenant_id = $2)""",
+                    model, tenant_id,
+                )
 
                 if row is None or row["total"] == 0:
                     return {"total": 0, "thumbs_up": 0, "thumbs_down": 0, "up_rate": 0.0}
@@ -87,7 +89,8 @@ class FeedbackStore:
                 }
         except Exception as e:
             logger.warning("Failed to query feedback from Postgres (using in-memory): %s", e)
-            filtered = [e for e in self._entries if model is None or e.model == model]
+            filtered = [e for e in self._entries
+                        if model in (None, e.model) and tenant_id in (None, e.tenant_id)]
             total = len(filtered)
             if total == 0:
                 return {"total": 0, "thumbs_up": 0, "thumbs_down": 0, "up_rate": 0.0}

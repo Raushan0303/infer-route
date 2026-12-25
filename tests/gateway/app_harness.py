@@ -194,13 +194,19 @@ class Harness:
     # -- requests ---------------------------------------------------------------
 
     async def request(self, method: str, path: str, *, key: str | None = None, headers: dict | None = None,
-                      base_url: str = "http://test", **kwargs) -> httpx.Response:
+                      base_url: str = "http://test", root_path: str = "", **kwargs) -> httpx.Response:
+        """One request to the app at `path`.
+
+        root_path: serve as uvicorn --root-path does. uvicorn puts the prefix
+        in front of the path it receives and also passes it as scope["root_path"],
+        so the app sees "/api/v1/usage" with root_path "/api".
+        """
         headers = dict(headers or {})
         if key is not None:
             headers["Authorization"] = f"Bearer {key}"
-        transport = httpx.ASGITransport(app=app)
+        transport = httpx.ASGITransport(app=app, root_path=root_path)
         async with httpx.AsyncClient(transport=transport, base_url=base_url) as client:
-            return await client.request(method, path, headers=headers, **kwargs)
+            return await client.request(method, root_path + path, headers=headers, **kwargs)
 
     async def chat(self, key: str | None = None, *, model: str = "claude-sonnet-5-5", headers: dict | None = None,
                    **fields) -> httpx.Response:

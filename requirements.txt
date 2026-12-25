@@ -12,6 +12,8 @@ opentelemetry-exporter-otlp-proto-http>=1.20.0
 langfuse>=2.0.0
 pytest>=7.4.0
 pytest-asyncio>=0.23.0
+# tests/test_compose_file.py reads docker-compose.yml (it came only through uvicorn[standard]).
+pyyaml>=6.0
 mcp>=2.3
 anthropic>=2.25.0,<3
 # Checks a reply against a strict JSON schema the grammar could not enforce in full.
