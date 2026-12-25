@@ -57,3 +57,10 @@ def test_no_service_sets_a_password_of_its_own():
         for variable, value in _environment(service).items():
             if "PASSWORD" in variable or "requirepass" in value:
                 assert REQUIRED_VARIABLE.search(value), f"{name} sets {variable} to a fixed value"
+
+
+def test_the_redis_that_holds_the_ledger_keeps_an_append_only_file_and_never_evicts():
+    # Keys mode refuses to start on a ledger Redis without both (app/budget/startup.py).
+    args = _environment(SERVICES["redis"])["REDIS_ARGS"].split()
+    assert args[args.index("--appendonly") + 1] == "yes"
+    assert args[args.index("--maxmemory-policy") + 1] == "noeviction"

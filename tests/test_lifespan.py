@@ -115,6 +115,23 @@ def test_every_redis_user_waits_for_a_free_connection(monkeypatch, production_ke
         assert redis.connection_pool.max_connections == settings.redis_max_connections, name
 
 
+def test_money_and_caches_have_clients_of_their_own(monkeypatch, production_keys):
+    # One client served the ledger, the quotas, the rate limits and every
+    # cache (PERF-06): a burst of cache traffic took the connections a cap is
+    # checked with, and the ledger could not have a Redis of its own.
+    monkeypatch.setattr(settings, "budget_enabled", True)
+    monkeypatch.setattr(settings, "ledger_redis_url", "redis://127.0.0.1:2/3")
+    with TestClient(app, base_url="http://127.0.0.1"):
+        state = app.state
+        money = {state.rate_limiter._redis, state.quota_enforcer._redis, state.budget_ledger._redis}
+        cache, classifier = state.redis, state.registry.strategy_instance._classifier._redis
+    assert len(money) == 1 and money != {cache} and cache is not classifier
+    ledger = money.pop()
+    assert ledger.connection_pool.connection_kwargs["port"] == 2 and ledger.connection_pool.connection_kwargs["db"] == 3
+    assert cache.connection_pool.breaker is not ledger.connection_pool.breaker
+    assert (ledger.connection_pool.breaker.name, cache.connection_pool.breaker.name) == ("ledger", "cache")
+
+
 def test_shutdown_with_mcp_off_runs_every_step(monkeypatch, production_keys):
     # mcp_gateway was only assigned when MCP was on: shutdown raised NameError
     # at its first line and skipped every close after it.

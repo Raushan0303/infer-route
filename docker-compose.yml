@@ -14,8 +14,10 @@ services:
       - "127.0.0.1:6379:6379"
       - "127.0.0.1:8001:8001"
     environment:
-      # redis-stack passes REDIS_ARGS on to redis-server.
-      - REDIS_ARGS=--requirepass ${REDIS_PASSWORD:?set REDIS_PASSWORD (README, Quick Start)}
+      # redis-stack passes REDIS_ARGS on to redis-server. The budget ledger
+      # lives here too, so Redis keeps an append-only file and never evicts:
+      # keys mode refuses to start otherwise (app/budget/startup.py).
+      - REDIS_ARGS=--requirepass ${REDIS_PASSWORD:?set REDIS_PASSWORD (README, Quick Start)} --appendonly yes --maxmemory-policy noeviction
     volumes:
       - redis_data:/data
 

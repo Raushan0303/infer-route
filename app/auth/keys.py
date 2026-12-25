@@ -90,6 +90,8 @@ def _format_time(value: datetime | None) -> str | None:
 
 _INT_LIMITS = ("requests_per_minute", "daily_tokens", "monthly_tokens")
 _USD_LIMITS = ("daily_usd", "monthly_usd")
+# What a limit does while Redis cannot be asked: "local" or "closed" (app/ratelimit/outage.py).
+_OUTAGE_CHOICES = ("rate_limit_on_outage", "quota_on_outage")
 
 
 @dataclass(frozen=True)
@@ -101,6 +103,8 @@ class Limits:
     monthly_tokens: int | None = None
     daily_usd: float | None = None
     monthly_usd: float | None = None
+    rate_limit_on_outage: str | None = None  # None: INFERROUTE_RATE_LIMIT_ON_STORE_OUTAGE
+    quota_on_outage: str | None = None  # None: INFERROUTE_QUOTA_ON_STORE_OUTAGE
 
     @classmethod
     def from_dict(cls, data: dict | None) -> "Limits":
@@ -109,12 +113,15 @@ class Limits:
         unknown = set(data) - {f.name for f in fields(cls)}
         if unknown:
             raise ValueError(f"unknown limit(s): {', '.join(sorted(unknown))}")
-        values = {}
+        values: dict[str, int | float | str] = {}
         for name, value in data.items():
             if value is None:
                 continue
-            values[name] = _int_limit(name, value) if name in _INT_LIMITS else _usd_limit(name, value)
-        return cls(**values)
+            if name in _OUTAGE_CHOICES:
+                values[name] = _outage_choice(name, value)
+            else:
+                values[name] = _int_limit(name, value) if name in _INT_LIMITS else _usd_limit(name, value)
+        return cls(**values)  # type: ignore[arg-type]  # each value was checked for its field above
 
     def to_dict(self) -> dict:
         """Only the limits that are set."""
@@ -135,6 +142,12 @@ class Limits:
 def _int_limit(name: str, value) -> int:
     if isinstance(value, bool) or not isinstance(value, int) or value < 1:
         raise ValueError(f"{name} must be a whole number of at least 1")
+    return value
+
+
+def _outage_choice(name: str, value) -> str:
+    if value not in ("local", "closed"):
+        raise ValueError(f'{name} must be "local" or "closed"')
     return value
 
 

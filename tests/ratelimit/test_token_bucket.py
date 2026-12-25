@@ -33,18 +33,19 @@ async def test_rate_limit_rejects_over_capacity():
 
 
 @pytest.mark.asyncio
-async def test_rate_limit_fails_open_on_redis_error():
+async def test_rate_limit_counts_locally_on_redis_error():
+    # Changed on purpose (package 7): it failed open; now this process's own bucket decides.
     mock_redis = _redis_running_script(Exception("Redis down"))
 
     limiter = TokenBucketRateLimiter(mock_redis)
     result = await limiter.check("tenant_a")
-    assert result.allowed is True  # fail-open
+    assert result.allowed is True
 
 
 @pytest.mark.asyncio
-async def test_a_fail_open_result_says_its_remaining_count_is_unknown():
+async def test_a_locally_counted_result_says_so():
     mock_redis = _redis_running_script(Exception("Redis down"))
     result = await TokenBucketRateLimiter(mock_redis).check("tenant_a")
-    assert result.failed_open is True
+    assert result.counted_locally is True and result.failed_open is False
     ok = _redis_running_script([1, 99, 0])
-    assert (await TokenBucketRateLimiter(ok).check("tenant_a")).failed_open is False
+    assert (await TokenBucketRateLimiter(ok).check("tenant_a")).counted_locally is False

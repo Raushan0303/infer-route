@@ -20,6 +20,7 @@ import anyio
 from app.budget.estimate import CallBound, UnpricedModel, attempt_bound_usd, call_bound
 from app.budget.ledger import BudgetLedger, BudgetScope, BudgetStoreUnavailable, Reservation, budget_scopes
 from app.gateway.models import InferRouteRequest
+from app.observability.metrics import limit_checks_without_store_total
 from app.routing.strategies import ProviderHealth
 
 logger = logging.getLogger("inferroute")
@@ -241,6 +242,7 @@ async def _reserve_or_fail_closed(ledger: BudgetLedger, scopes: list[BudgetScope
     try:
         return await ledger.reserve(scopes, amount_usd)
     except BudgetStoreUnavailable as e:
+        limit_checks_without_store_total.labels(limit="budget", outcome="refused").inc()
         logger.error("Budget store unavailable: tenant %s has a USD cap, so the request is refused "
                      "(failing closed, 503). (%s)", tenant_id, e)
         raise

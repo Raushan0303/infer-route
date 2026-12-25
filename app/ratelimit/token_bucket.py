@@ -3,7 +3,9 @@ import logging
 from dataclasses import dataclass
 from app.core.config import settings
 from app.core.constants import RATE_LIMIT_KEY_PREFIX
-from app.observability.metrics import limit_checks_failed_open_total
+from app.core.redis_store import retry_after_s
+from app.observability.metrics import limit_checks_without_store_total
+from app.ratelimit.outage import LimitsUnavailable, LocalTokenBuckets, OutageMode
 
 logger = logging.getLogger("inferroute")
 
@@ -49,6 +51,9 @@ class RateLimitResult:
     # Redis could not be asked: the request is let through, and `remaining`
     # is not known (0 here would tell a client to back off for nothing).
     failed_open: bool = False
+    # Redis could not be asked, and this process's own bucket decided:
+    # `remaining` is this process's, not the tenant's.
+    counted_locally: bool = False
 
 
 @dataclass(frozen=True)
@@ -75,13 +80,20 @@ class TokenBucketRateLimiter:
         # kept made every check after that fail open, for every tenant, until
         # the gateway restarted (X-NOSCRIPT). Quotas and budgets already work so.
         self._bucket = redis.register_script(LUA_SCRIPT)
+        self._local = LocalTokenBuckets()  # while Redis cannot be asked (app/ratelimit/outage.py)
 
-    async def check(self, tenant_id: str, cost: int = None, *, size: BucketSize | None = None) -> RateLimitResult:
-        """Take `cost` from the bucket. `size` sizes it per tenant; None = the gateway-wide default."""
+    async def check(self, tenant_id: str, cost: int = None, *, size: BucketSize | None = None,
+                    on_outage: OutageMode | None = None) -> RateLimitResult:
+        """Take `cost` from the bucket. `size` sizes it per tenant; None = the gateway-wide default.
+
+        While Redis cannot be asked, `on_outage` (None: the gateway-wide
+        setting) decides: "local" takes it from this process's own bucket,
+        "closed" raises LimitsUnavailable.
+        """
         capacity = size.capacity if size else self._capacity
         refill_rate = size.refill_per_s if size else self._refill_rate
+        key = f"{RATE_LIMIT_KEY_PREFIX}:{tenant_id}"
         try:
-            key = f"{RATE_LIMIT_KEY_PREFIX}:{tenant_id}"
             now = time.time()
             result = await self._bucket(keys=[key], args=[capacity, refill_rate, cost or self._cost, now])
             allowed = bool(result[0])
@@ -89,6 +101,16 @@ class TokenBucketRateLimiter:
             retry_after = int(result[2])
             return RateLimitResult(allowed=allowed, remaining=remaining, retry_after=retry_after)
         except Exception as e:
-            limit_checks_failed_open_total.labels(limit="rate").inc()
-            logger.warning("Rate limiter Redis error (fail-open): %s", e)
-            return RateLimitResult(allowed=True, remaining=0, retry_after=0, failed_open=True)
+            return self._without_store(key, capacity, refill_rate, cost or self._cost,
+                                       on_outage or settings.rate_limit_on_store_outage, e)
+
+    def _without_store(self, key: str, capacity: float, refill_rate: float, cost: float, mode: OutageMode,
+                       error: Exception) -> RateLimitResult:
+        if mode == "closed":
+            limit_checks_without_store_total.labels(limit="rate", outcome="refused").inc()
+            logger.warning("Rate limiter Redis error, refusing (the plan's choice): %s", error)
+            raise LimitsUnavailable("rate limit", retry_after_s(error)) from None
+        limit_checks_without_store_total.labels(limit="rate", outcome="counted_locally").inc()
+        logger.warning("Rate limiter Redis error, counting in this process: %s", error)
+        allowed, remaining, retry_after = self._local.take(key, capacity, refill_rate, cost)
+        return RateLimitResult(allowed=allowed, remaining=remaining, retry_after=retry_after, counted_locally=True)

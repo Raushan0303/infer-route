@@ -96,6 +96,20 @@ class Settings(BaseSettings):
     # Output assumed when a request sets no max_tokens and its provider has no
     # default of its own (the Anthropic adapter has one).
     budget_assumed_output_tokens: int = 16384
+    # The ledger's own Redis (app/budget/ledger.py): it also holds the token
+    # quotas and the rate buckets, every counter that limits a tenant. Empty =
+    # redis_url, beside the caches, with a warning at startup. Give it a Redis
+    # with appendonly yes and maxmemory-policy noeviction: in keys mode the
+    # gateway refuses to start on one without them (app/budget/startup.py).
+    ledger_redis_url: str = ""
+    # For a managed Redis that refuses CONFIG GET: the operator vouches for
+    # its persistence and its eviction policy, and the check is skipped.
+    ledger_redis_skip_config_check: bool = False
+    # Once a night at this hour (UTC), one instance compares each tenant's and
+    # key's ledger with usage_log and raises a ledger that is below it
+    # (app/budget/rebuild.py). Off: no reconcile.
+    budget_reconcile_enabled: bool = True
+    budget_reconcile_hour_utc: int = Field(default=3, ge=0, le=23)
 
     # Several vLLM replicas behind the "vllm" provider (app/routing/replicas.py).
     # Empty = the single vllm_base_url, exactly as before.
@@ -111,6 +125,14 @@ class Settings(BaseSettings):
     # limit and the quota failed open on it.
     redis_max_connections: int = Field(default=100, gt=0)
     redis_pool_timeout_s: float = Field(default=5.0, gt=0)
+    # Each Redis connect and each read waits at most this long (app/core/redis_store.py):
+    # redis-py's default made each step of a request wait 5 s on a Redis that hangs.
+    redis_connect_timeout_s: float = Field(default=0.5, gt=0)
+    redis_socket_timeout_s: float = Field(default=1.0, gt=0)
+    # After this many failures in a row a client stops asking Redis for the
+    # cooldown, then lets one command through to test it.
+    redis_breaker_failures: int = Field(default=3, gt=0)
+    redis_breaker_cooldown_s: float = Field(default=5.0, gt=0)
 
     postgres_dsn: str = "postgresql://postgres:postgres@localhost:5432/inferroute"
 
@@ -165,6 +187,13 @@ class Settings(BaseSettings):
     quota_enabled: bool = True
     quota_daily_token_limit: int = 1_000_000
     quota_monthly_token_limit: int = 10_000_000
+    # While Redis cannot be asked: "local" counts in this process (a limit
+    # then holds per process, so up to N times looser with N processes);
+    # "closed" refuses with a 503 limits_unavailable and a Retry-After. A
+    # plan's rate_limit_on_outage and quota_on_outage choose for its tenant.
+    # USD budgets always refuse (app/ratelimit/outage.py).
+    rate_limit_on_store_outage: Literal["local", "closed"] = "local"
+    quota_on_store_outage: Literal["local", "closed"] = "closed"
 
     fair_queue_enabled: bool = True
 

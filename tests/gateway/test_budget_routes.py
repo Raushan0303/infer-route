@@ -7,6 +7,7 @@ import asyncio
 import logging
 
 import pytest
+from prometheus_client import REGISTRY
 
 from app.auth.keys import Limits
 from app.budget.estimate import call_bound
@@ -179,8 +180,15 @@ async def test_store_down_fails_closed_for_a_capped_tenant(harness, caplog):
     adapter = harness.sonnet()
     api_key = await capped_tenant(harness, monthly_usd=5.0)
     harness.budgets(DownRedis())
+    refused_before = REGISTRY.get_sample_value(
+        "inferroute_limit_checks_without_store_total", {"limit": "budget", "outcome": "refused"}) or 0.0
     r = await harness.chat(api_key)
-    assert r.status_code == 503 and r.json()["error"]["code"] == "budget_store_unavailable"
+    # Changed on purpose (package 7): the one code for a limit that cannot be
+    # checked, and a Retry-After for meshloop to wait out.
+    assert r.status_code == 503 and r.json()["error"]["code"] == "limits_unavailable"
+    assert r.headers["Retry-After"] == "1"
+    assert REGISTRY.get_sample_value("inferroute_limit_checks_without_store_total",
+                                     {"limit": "budget", "outcome": "refused"}) == refused_before + 1
     assert not adapter.requests
     assert "failing closed" in caplog.text
 

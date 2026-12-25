@@ -7,6 +7,9 @@ from fastapi.middleware.cors import CORSMiddleware
 
 from app.auth.setup import build_authenticator, build_key_registry, check_auth_settings
 from app.budget.ledger import BudgetLedger
+from app.budget.rebuild import NightlyReconcile, spent_in_log
+from app.budget.startup import check_ledger_redis
+from app.core.redis_store import redis_client as _breaker_redis_client
 from app.gateway.admin import admin_router
 from app.gateway.catalog import catalog_router
 from app.gateway.routes import router as gateway_router, start_usage_replay, stop_usage_replay
@@ -99,21 +102,23 @@ def _semantic_cache_embeddings() -> EmbeddingService | None:
     return None
 
 
-def _redis_client():
-    """A client for the gateway's Redis whose callers wait for a free connection, never fail for want of one.
+def _redis_client(url: str | None = None, *, name: str = "cache"):
+    """A client for `url` (default: the gateway's Redis) whose callers wait for a free connection, never fail for want of one.
 
     redis-py's default pool raises at once for a connection past its size
-    (100). The rate limiter and the quota fail open on any Redis error, so a
-    burst of more than 100 checks at once let every request through: a probe
-    sent 1,000 at a 100-token bucket and all 1,000 passed. Here a caller past
-    INFERROUTE_REDIS_MAX_CONNECTIONS waits up to INFERROUTE_REDIS_POOL_TIMEOUT_S
-    for a connection, and only then fails (open, counted, for the limits).
+    (100). The rate limiter and the quota failed open on any Redis error, so
+    a burst of more than 100 checks at once let every request through: a
+    probe sent 1,000 at a 100-token bucket and all 1,000 passed. Here a caller
+    past INFERROUTE_REDIS_MAX_CONNECTIONS waits up to INFERROUTE_REDIS_POOL_TIMEOUT_S
+    for a connection. Each client also has short timeouts and a breaker of its
+    own (app/core/redis_store.py); `name` labels it.
     """
-    import redis.asyncio as aioredis
-    pool = aioredis.BlockingConnectionPool.from_url(
-        settings.redis_url, max_connections=settings.redis_max_connections,
-        timeout=settings.redis_pool_timeout_s, decode_responses=True)
-    return aioredis.Redis.from_pool(pool)  # the client owns the pool: aclose() closes its connections
+    return _breaker_redis_client(url or settings.redis_url, name=name)
+
+
+def _limits_redis_client():
+    """The ledger's Redis: USD budgets, token quotas and rate buckets, apart from the caches (PERF-06)."""
+    return _redis_client(settings.ledger_redis_url or settings.redis_url, name="ledger")
 
 
 @asynccontextmanager
@@ -125,6 +130,21 @@ async def lifespan(app: FastAPI):
     # sees, so open mode also refuses, per request, every request that did
     # not come from this machine (app/gateway/middleware.py open_mode_refusal).
     check_auth_settings(settings)
+
+    # Every counter that limits a tenant lives here, on a client of its own:
+    # a burst of cache traffic cannot take the connections a cap is checked
+    # with. Checked before anything starts: keys mode refuses a Redis that
+    # may evict or forget them (app/budget/startup.py).
+    limits_redis = _limits_redis_client()
+    app.state.limits_redis = limits_redis
+    if settings.budget_enabled or settings.quota_enabled:
+        try:
+            await check_ledger_redis(limits_redis, auth_mode=settings.auth_mode,
+                                     shares_main_redis=not settings.ledger_redis_url,
+                                     skip_config_check=settings.ledger_redis_skip_config_check)
+        except BaseException:
+            await limits_redis.aclose()
+            raise
 
     # Build classifier adapter (use Groq if available — fast + cheap)
     classifier_adapter = None
@@ -139,7 +159,7 @@ async def lifespan(app: FastAPI):
         )
 
     # Redis client for classifier cache
-    redis_client = _redis_client()
+    redis_client = _redis_client(name="classifier")
 
     classifier = ComplexityClassifier(
         classifier_adapter=classifier_adapter,
@@ -301,25 +321,32 @@ async def lifespan(app: FastAPI):
     app.state.health_checker = health_checker
     app.state.registry = registry
 
-    # Rate limiting + quota
+    # Caches, RAG and routing configs; limits are on limits_redis.
     redis_client = _redis_client()
 
     if settings.rate_limit_enabled:
-        app.state.rate_limiter = TokenBucketRateLimiter(redis_client)
+        app.state.rate_limiter = TokenBucketRateLimiter(limits_redis)
     else:
         app.state.rate_limiter = None
 
     if settings.quota_enabled:
-        app.state.quota_enforcer = QuotaEnforcer(redis_client)
+        app.state.quota_enforcer = QuotaEnforcer(limits_redis)
     else:
         app.state.quota_enforcer = None
 
-    # USD budgets: reserve-then-settle in Redis (app/budget/ledger.py).
+    # USD budgets: reserve-then-settle in Redis (app/budget/ledger.py), rebuilt
+    # from usage_log when Redis lost them, and reconciled with it each night.
     app.state.budget_ledger = (
-        BudgetLedger(redis_client, reservation_ttl_s=settings.budget_reservation_ttl_s,
-                     timeout_s=settings.budget_store_timeout_s)
+        BudgetLedger(limits_redis, reservation_ttl_s=settings.budget_reservation_ttl_s,
+                     timeout_s=settings.budget_store_timeout_s, spend_log=spent_in_log)
         if settings.budget_enabled else None
     )
+    reconcile = None
+    if app.state.budget_ledger is not None and settings.budget_reconcile_enabled:
+        reconcile = NightlyReconcile(app.state.budget_ledger, limits_redis,
+                                     hour_utc=settings.budget_reconcile_hour_utc,
+                                     settle_margin_s=settings.budget_reservation_ttl_s)
+        reconcile.start()
 
     # Cache pipeline
     if settings.cache_enabled:
@@ -380,8 +407,8 @@ async def lifespan(app: FastAPI):
     app.state.feedback_store = FeedbackStore()
 
     # Quota enforcement
-    if settings.quota_enabled and redis_client:
-        quota_enforcer = QuotaEnforcer(redis_client)
+    if settings.quota_enabled and limits_redis:
+        quota_enforcer = QuotaEnforcer(limits_redis)
         app.state.quota_enforcer = quota_enforcer
         logger.info("Quota enforcement enabled: daily=%d monthly=%d", settings.quota_daily_token_limit, settings.quota_monthly_token_limit)
     else:
@@ -447,8 +474,10 @@ async def lifespan(app: FastAPI):
         ("health checker", health_checker.stop),
         ("provider clients", app.state.routing_service.close),
         ("tracing flush", tracing_ctx and tracing_ctx.flush),
+        ("budget reconcile", reconcile.stop if reconcile else None),  # before the ledger Redis closes
         ("semantic cache writes", cache_pipeline and cache_pipeline.drain),  # before Redis closes
         ("Redis", redis and redis.aclose),
+        ("ledger Redis", limits_redis.aclose),
         ("semantic cache embeddings", embedding_service and embedding_service.close),
         ("usage outbox replay", stop_usage_replay),  # before the pool it writes through closes
         ("Postgres", db.close),

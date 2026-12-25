@@ -810,6 +810,95 @@ A skeptic's review of this pass proved four problems. Each was reproduced first,
 - Default taken 2026-12-25, owner to confirm: a lone surrogate anywhere in a chat body is a 400 `invalid_value`, `user` and tool schemas included (`user` used to get a 200, and the fake adapter never encoded it; a real provider's body cannot carry it). `metadata` keeps its own check and message, and RAG and embeddings keep theirs.
 - Default taken 2026-12-25, owner to confirm: a chat body `json.loads` refuses with a `ValueError` or a `RecursionError` is a 400 `invalid_json`, as on the other JSON routes.
 
+## Package 7 (CAPS-THAT-HOLD): what changed and why
+
+A cap must hold through anything Redis does: a FLUSHALL, a restart without persistence, an evicted key, a Redis that hangs, one that is down, and a burst. Each item below was reproduced at abdea11 first (the probes are in the lane's notes), and each fix has a test that fails with the fix taken out and passes once the file is put back byte for byte (40 bite checks).
+
+**The ledger is rebuilt from usage_log, and reconciled with it each night (MON-01, OP-01)**
+
+- Reproduced: a tenant with $9 of a $10 monthly cap spent and one $1 call in flight lost its ledger to a flush. The in-flight call's settle took its whole hold back out of a spend that no longer had it (spent -$0.99), and the tenant got 10 more $1 calls.
+- usage_log is the record of truth. Each tenant now has an epoch record in the ledger Redis (one hash, `budget:{<tenant_id>}:epoch`): `since`, Redis's time when the tenant was first seen, from which on that Redis has every charge of the tenant, and one field per scope it has seen since then, noted by every reservation and every settle (a key with no cap is charged by settles alone). A flush or a restart without the append-only file takes the whole record with it. A scope (tenant or key, month or day) is rebuilt before its cap is read when its period began before `since`, or when its ledger is gone although the record has seen it (the ledger alone was evicted: an idle key's ledger goes first under a `volatile-*` policy, while every reservation touches the record). Its spend becomes the larger of the ledger's and usage_log's sum for that tenant (or key) and period. A scope first seen in a period that began after `since` was seen whole, so Postgres is read only after a loss, once for a tenant this Redis has never seen, and once per capped tenant after this upgrade. A reservation or settle that records a new scope drops, at most once an hour, the fields of scopes whose ledgers have expired, so the record stays as small as the tenant's live scopes. Rebuilt scopes count in `inferroute_budget_ledger_rebuilds_total{reason="missing"}` and log a warning when the log had more.
+- What no key shows is a rollback: a restore from an older snapshot, or a failover to a replica that lagged, brings keys back older, not missing. Only the nightly reconcile raises those. (The first version of this package also missed a ledger evicted alone while its tenant's epoch survived: a key with $9 of a $10 cap spent then got 10 more $1 calls. The per-scope fields above close that; `probes/skeptic/probe_ledger_lost_epoch_kept.py` in the lane's notes. A second recheck found the same hole for a key that spent with no cap: only reservations noted scopes, so once its ledger was evicted and a $10 cap set on its $9 of spend, it again got 10 more $1 calls. Settles now note their scopes too, and mark a scope seen whole exactly as a reservation does, so a cap set mid-period on an intact ledger still costs no read of the log; `probes/recheck-1/probe_sk7_01.py`, variant C.)
+- A hold that expired unsettled is charged in full, as before, and now kept in the scope's `:expired` set for a day, so its late settle still swaps that charge for the true cost. A hold Redis lost with the ledger is in neither set, so its settle adds the true cost and takes nothing back: spend no longer goes negative.
+- When usage_log cannot be read for a rebuild, the capped call is refused (503 `limits_unavailable`), and nothing is held: neither store can say what was spent.
+- Each night at `INFERROUTE_BUDGET_RECONCILE_HOUR_UTC` (3) one instance (a Redis lock per night) sums usage_log for this month and today per tenant and key, leaving out rows newer than `INFERROUTE_BUDGET_RESERVATION_TTL_S` (their holds may not have settled, and raising for them would charge them twice). A ledger below the log by more than rounding (a nano-dollar per row) is raised to it, never lowered. `inferroute_budget_ledger_drift_usd{direction="ledger_below_log"|"ledger_above_log"}` reports both, `inferroute_budget_reconcile_last_success_timestamp_seconds` says when it last ran, and a warning names the largest corrections. The ledger above the log is expected: unknown costs are charged at their bound, and rows wait in the outbox. Before comparing, the reconcile charges each scope's expired, unsettled holds as the next reservation would: a call whose settle was lost and whose row is in the log used to be raised for and then charged its bound as well ($2.50 for a $2 hold and a $0.50 row); it now counts once, at its bound.
+- Code: `app/budget/ledger.py` (scripts and `raise_to_log`), `app/budget/rebuild.py` (new: `spent_in_log`, `reconcile`, `NightlyReconcile`).
+
+**The ledger has a Redis of its own, checked at startup (OP-01, PERF-06)**
+
+- `INFERROUTE_LEDGER_REDIS_URL` names it; unset, it is `INFERROUTE_REDIS_URL`, with a warning at startup. It holds every counter that limits a tenant: the USD ledger, the token quotas and the rate buckets. The caches, RAG and routing configs stay on `INFERROUTE_REDIS_URL`. Each is its own client with its own pool, so a burst of cache traffic cannot take the connections a cap is checked with (at abdea11 one client served all of them).
+- With budgets or quotas on, the lifespan asks the ledger Redis for `appendonly` and `maxmemory-policy`. In keys mode it refuses to start (`UnsafeLedgerRedis`) unless they are `yes` and `noeviction`, or the operator sets `INFERROUTE_LEDGER_REDIS_SKIP_CONFIG_CHECK=true` for a managed Redis that refuses `CONFIG GET`. A Redis that cannot be asked at startup is refused too. Open mode warns and starts. The error names the settings, never the URL. `app/budget/startup.py` (new).
+- docker-compose.yml runs its Redis with `--appendonly yes --maxmemory-policy noeviction`, so the development setup starts in keys mode.
+
+**Every Redis client has short timeouts and a small breaker (RR-7)**
+
+- Reproduced: on a Redis that accepts connections and never answers, each step waited redis-py's 5 s socket timeout, and nothing remembered it. Three rate-limit checks at rpm=1 took 15 s and let all three through; three quota reserves did the same; a budget reserve was a 503 after its own 2 s.
+- `app/core/redis_store.py` (new) builds every client: connect and read timeouts (`INFERROUTE_REDIS_CONNECT_TIMEOUT_S` 0.5, `INFERROUTE_REDIS_SOCKET_TIMEOUT_S` 1.0), the waiting pool from after the merge, and a breaker per client. After `INFERROUTE_REDIS_BREAKER_FAILURES` (3) failed commands in a row (a refused connect, a timeout, a dropped connection; a handshake that times out is one failure, where it first counted twice and opened the breaker after 2 commands) every command fails at once for `INFERROUTE_REDIS_BREAKER_COOLDOWN_S` (5), then one test command goes through, and its answer closes the breaker or its failure opens it again. An error reply (NOSCRIPT, a script error) is an answer and never counts. `inferroute_redis_breaker_open{client="ledger"|"cache"|"classifier"}` is 1 while open. The breaker hooks the connection class the URL picks (TCP, TLS or Unix socket), so every command and pipeline reports to it. `app/main.py`'s `_redis_client` delegates to it.
+- The same probe now, with the default settings: the three rpm=1 checks take 2.0 s in all and let 1 through; after them the breaker is open, the three quota reserves are refused and the budget reserve is a 503 at once, with `Retry-After` 5. On Redis down, everything answers at once with the same outcomes.
+- A refusal carries `Retry-After`: the breaker's cooldown left, else 1 s.
+
+**What limits do while Redis cannot be asked (SEC-G2, RR-7)**
+
+- Reproduced: with Redis down, a key with rpm=1 and a 1-token daily quota got 3 of 3 calls through, uncounted.
+- A rate limit now counts in the gateway process (`app/ratelimit/outage.py`: the same bucket arithmetic as the Lua script), so it still holds, per process. A token quota refuses with a 503 `limits_unavailable` and a `Retry-After`. A USD budget refuses as before, now with the same code and a `Retry-After`. A plan (a tenant's limits, or a key's, which win) may choose with `rate_limit_on_outage` and `quota_on_outage`, `"local"` or `"closed"`; the gateway-wide defaults are `INFERROUTE_RATE_LIMIT_ON_STORE_OUTAGE` (`local`) and `INFERROUTE_QUOTA_ON_STORE_OUTAGE` (`closed`).
+- A quota counted locally starts from the last count Redis gave this process for that counter, not from zero, and what its calls used is added to Redis on the scope's next call that Redis answers: every counter it used, a past day's included when the outage spans midnight. If that sync fails, the use is kept for the next one. Use not yet synced is kept for the 100,000 most recent scopes per process; one that never calls again past those loses its outage use from the counters (usage_log still has it).
+- Each such check counts in `inferroute_limit_checks_without_store_total{limit="rate"|"quota"|"budget", outcome="counted_locally"|"refused"}`. `inferroute_limit_checks_failed_open_total` stays, and now moves only for the read-only `QuotaEnforcer.check`, which no route calls: no rate-limit or quota check is let through uncounted any more.
+- A model no provider serves is still a 404 while the quota cannot be checked: nothing can run, so the caller is told its mistake instead of being sent to retry.
+
+**Under a burst (MON-06)**
+
+- Not reproduced at abdea11: the waiting pool from after the merge already holds. 1,000 budget reserves at once against a cap that fits 100 got 100 held and 900 402s, and 1,000 quota reserves got 100 held. Not changed; a test now runs both bursts through the ledger's own client.
+
+**What a caller will notice**
+
+- 503 `budget_store_unavailable` is now 503 `limits_unavailable`, with a `Retry-After` (meshloop waits it out and retries, as it did a 503 before). The same 503 answers a token quota Redis cannot check, and a rate limit whose plan says `"closed"`. Where Redis is down or hung, a tenant with a token quota (every tenant, by default) is refused until it answers, where it was let through uncounted; a rate limit counts per gateway process, where it let everything through.
+- A request no longer waits seconds on a Redis that hangs: at most a few 1 s timeouts, then answers at once.
+- In keys mode the gateway will not start on a ledger Redis without `appendonly yes` and `maxmemory-policy noeviction`, or one it cannot reach.
+- A plan may carry `rate_limit_on_outage` and `quota_on_outage` (`"local"` or `"closed"`); any other value is a 400 on the admin API.
+- Right after a Redis loss (and on the first capped call per tenant after this upgrade), a capped tenant's first call reads usage_log once, and is a 503 if Postgres is down then.
+
+**Settings to add (all optional, for .env.example)**
+
+- `INFERROUTE_LEDGER_REDIS_URL` (empty: `INFERROUTE_REDIS_URL`), `INFERROUTE_LEDGER_REDIS_SKIP_CONFIG_CHECK` (`false`).
+- `INFERROUTE_REDIS_CONNECT_TIMEOUT_S` (`0.5`), `INFERROUTE_REDIS_SOCKET_TIMEOUT_S` (`1.0`), `INFERROUTE_REDIS_BREAKER_FAILURES` (`3`), `INFERROUTE_REDIS_BREAKER_COOLDOWN_S` (`5`).
+- `INFERROUTE_RATE_LIMIT_ON_STORE_OUTAGE` (`local`), `INFERROUTE_QUOTA_ON_STORE_OUTAGE` (`closed`).
+- `INFERROUTE_BUDGET_RECONCILE_ENABLED` (`true`), `INFERROUTE_BUDGET_RECONCILE_HOUR_UTC` (`3`).
+- Tests only: the FLUSHALL test runs with `INFERROUTE_TEST_REDIS_FLUSHABLE=1`, as the restart test does.
+
+**Tests**
+
+- New: `tests/budget/test_ledger_rebuild.py` (FLUSH mid-month, a lost hold, one read per scope, the larger of ledger and log, many requests after a flush, usage_log down, a key's own rows, a ledger evicted alone, a key's ledger evicted before it had a cap, a cap set on an intact uncapped key without a read of the log, the epoch record's pruning (by settles alone, and by a reservation that rebuilds), a slow rebuild landing after another's, a reconcile with an expired hold), `tests/budget/test_rebuild_postgres.py` (sums on a real usage_log, the nightly reconcile and its lock, and a real FLUSHALL through the app: the capped tenant stays at its cap), `tests/budget/test_ledger_redis_check.py`, `tests/core/test_redis_store.py` (the breaker, the timeouts, a hung Redis, one failure per failed command, error replies), `tests/ratelimit/test_outage_modes.py` (with a failed sync kept for the next, an outage across midnight, the bound on unsynced use, and no `X-RateLimit-Remaining` from a local count), `tests/gateway/test_redis_outage.py` (the real app on a hung Redis: rpm holds, caps refuse, nothing waits), the 1,000-call budget and quota burst in `tests/ratelimit/test_gateway_redis_pool.py`, `test_money_and_caches_have_clients_of_their_own` in `tests/test_lifespan.py`, and the compose Redis's AOF and eviction policy in `tests/test_compose_file.py`.
+- Changed on purpose: `tests/gateway/test_budget_routes.py::test_store_down_fails_closed_for_a_capped_tenant` (code `limits_unavailable`, `Retry-After`, the metric); in `tests/ratelimit/test_token_bucket.py` the two fail-open tests are now `test_rate_limit_counts_locally_on_redis_error` and `test_a_locally_counted_result_says_so`; in `tests/ratelimit/test_limits_after_redis_restart.py` the two "let through uncounted" tests now expect a local count and a refusal, each counted, and the third checks the new metric too.
+- Counts: 1956 tests (abdea11 collects 1893; this package adds 63). Plain run (`INFERROUTE_TEST_REDIS_URL` at a closed port, no Postgres): 1853 passed, 102 skipped, 1 xfailed. With Redis, both Postgres servers and `INFERROUTE_TEST_REDIS_FLUSHABLE=1`: 1955 passed, 1 xfailed (without the flag, the restart test and the FLUSHALL test skip).
+- `make lint` passes: ruff clean, no new mypy errors. One baseline entry no longer occurs (`app/auth/keys.py`, `Limits(**values)`, now typed and ignored with its reason): `python ci/mypy_baseline.py --write` drops it.
+
+**Files other packages own, touched minimally**
+
+- `app/auth/keys.py` (package 17): two optional fields on `Limits` and their check. `app/gateway/routes.py` (16 owns the embeddings route): only `_reserve_quota`, `_chat_model_served` and the chat call to it. `app/gateway/errors.py` (16): `limits_unavailable` and the budget mapping. `app/gateway/middleware.py`: the rate-limit middleware. `app/observability/metrics.py` (10): five metrics after `limit_checks_failed_open_total`. `docker-compose.yml` (12): the Redis arguments. README: the 503 row, Budgets step 4 and "While Redis is away", the Limits line and three settings rows.
+- For package 17's tenant deletion: a tenant's ledger keys are all under `budget:{<tenant_id>}:`, the new `:epoch` and `:expired` keys included.
+
+**Defaults taken**
+
+- Default taken 2026-12-25, owner to confirm: usage_log is the record of truth for money. A lost ledger is rebuilt from it as the larger of the two, and the nightly reconcile raises a ledger below the log and only reports one above it.
+- Default taken 2026-12-25, owner to confirm: the ledger Redis is `INFERROUTE_LEDGER_REDIS_URL`, defaulting to the main Redis with a startup warning. With budgets or quotas on, keys mode refuses to start unless it has `appendonly yes` and `maxmemory-policy noeviction`, or `INFERROUTE_LEDGER_REDIS_SKIP_CONFIG_CHECK=true`. A ledger Redis that cannot be reached at startup is refused too (it cannot show it is safe). Open mode warns.
+- Default taken 2026-12-25, owner to confirm: the ledger Redis also holds the token quotas and the rate buckets, every counter that limits a tenant, apart from the caches.
+- Default taken 2026-12-25, owner to confirm: during a Redis outage rate limits count per process (every plan, by default), token quotas refuse with 503 `limits_unavailable` and `Retry-After`, and a plan may choose otherwise for either. USD budgets always refuse: no plan setting counts dollars locally, since each process would count a cap from zero.
+- Default taken 2026-12-25, owner to confirm: `limits_unavailable` replaces `budget_store_unavailable`, one code for every limit that cannot be checked.
+- Default taken 2026-12-25, owner to confirm: a capped call whose ledger must be rebuilt while Postgres is down is refused (503), not served on what Redis has.
+- Default taken 2026-12-25, owner to confirm: Redis timeouts of 0.5 s to connect and 1 s to answer; a breaker of 3 failures in a row and a 5 s cooldown, per client; `Retry-After` is the cooldown left, else 1 s.
+- Default taken 2026-12-25, owner to confirm: the reconcile runs at 03:00 UTC on the current month and day, leaves out the last 900 s of rows, and allows a nano-dollar of rounding per row.
+- Default taken 2026-12-25, owner to confirm: a quota counted locally starts from the last count Redis gave the process and hands its calls' use back to Redis when it answers; local buckets and counters keep at most 100,000 entries per process (the least recently used go, which loosens and never tightens).
+- Default taken 2026-12-25, owner to confirm: a tenant's epoch record lives 62 days past its last reservation and keeps one field per scope seen, pruned at most hourly once a scope's ledger has expired; an expired hold is remembered for a day after its expiry.
+- Default taken 2026-12-25, owner to confirm: a rollback of the ledger Redis (an older snapshot, a lagging replica) is not detected on the request path; the nightly reconcile raises what it lost.
+- Default taken 2026-12-25, owner to confirm: a model no provider serves is a 404 even while its quota cannot be checked.
+
+**Left for later**
+
+- Concurrent first calls of one tenant after a loss each read usage_log (the result is the same, by the larger-of rule); a per-process single flight would make it one read.
+- The token quota and rate counters are not rebuilt from usage_log after a loss: they start again from zero for the day and month (the USD ledger is). usage_log has the tokens to do it.
+- The admin CLI has no flags for `rate_limit_on_outage` and `quota_on_outage` (package 17's file); the admin API takes them.
+- The startup check runs once: a ledger Redis reconfigured later (a failover to a replica set otherwise) is not noticed until the next start.
+
 ## What an existing caller will notice (changed on purpose)
 
 1. A call without an `ir_` key gets a 401. For local use, `INFERROUTE_AUTH_MODE=open`.

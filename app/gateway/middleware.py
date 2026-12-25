@@ -10,9 +10,10 @@ from starlette.types import ASGIApp, Message, Receive, Scope, Send
 from app.auth.authenticator import Authenticator, Principal, bearer_token, is_loopback_host
 from app.core.config import settings
 from app.gateway.attribution import REQUEST_ID_HEADER, new_request_id
-from app.gateway.errors import GatewayError
+from app.gateway.errors import GatewayError, limits_unavailable
 from app.observability.metrics import rate_limit_rejected_total
 from app.observability.trace_context import TraceContext
+from app.ratelimit.outage import LimitsUnavailable, outage_mode
 from app.ratelimit.token_bucket import BucketSize
 
 logger = logging.getLogger("inferroute")
@@ -381,12 +382,20 @@ async def rate_limit_middleware(request: Request, call_next):
         return await call_next(request)
 
     remaining, known = None, True
+    # The plan's choice for a Redis outage, if it made one; None leaves it to the setting.
+    on_outage = outage_mode("rate_limit_on_outage", None, principal.key_limits, principal.tenant_limits)
     for bucket, size in _buckets(principal):
-        # The default-sized call keeps its old shape: check(tenant_id).
-        result = await (rate_limiter.check(bucket, size=size) if size else rate_limiter.check(bucket))
+        # A default-sized call by a plan without a choice keeps its old shape: check(tenant_id).
+        options = {name: value for name, value in (("size", size), ("on_outage", on_outage)) if value}
+        try:
+            result = await rate_limiter.check(bucket, **options)
+        except LimitsUnavailable as e:
+            error = limits_unavailable(e)
+            return JSONResponse(status_code=error.status, content=error.body(), headers=error.headers)
         if not result.allowed:
             return _rate_limited(principal, result)
-        known = known and not getattr(result, "failed_open", False)
+        # A limiter that could not reach Redis does not know what the tenant has left.
+        known = known and not getattr(result, "failed_open", False) and not getattr(result, "counted_locally", False)
         remaining = result.remaining if remaining is None else min(remaining, result.remaining)
 
     response = await call_next(request)
