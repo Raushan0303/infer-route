@@ -207,6 +207,7 @@ _IMAGE_TYPES = frozenset({"image/jpeg", "image/png", "image/gif", "image/webp"})
 # not still running).
 _UNANSWERED = (httpx2.ReadTimeout, httpx2.ReadError, httpx2.RemoteProtocolError)
 _CLOSED = (httpx2.ReadError, httpx2.RemoteProtocolError)  # the connection closed under the request
+_NOT_CONNECTED = (httpx2.ConnectError, httpx2.ConnectTimeout)  # no connection: the request never left
 
 # The call's Exchange, for the request hook to attach to the request the SDK
 # builds: the SDK takes no request extensions of its own.
@@ -804,6 +805,14 @@ class AnthropicAdapter:
             retry_after = parse_retry_after(exc.response.headers.get("retry-after")) if status == 429 else None
             return ProviderError.from_status(self._provider_id, status, message, error_type=exc.type,
                                              code=exc.error_code, retry_after_s=retry_after)
+        if isinstance(exc, anthropic.APIConnectionError) and _caused_by(exc, (httpx2.PoolTimeout,)):
+            return ProviderError.pool_full(self._provider_id)  # no connection came free: nothing was sent
+        if isinstance(exc, anthropic.APIConnectionError) and _caused_by(exc, _NOT_CONNECTED):
+            # Refused, or no connection within the connect timeout: nothing
+            # reached Anthropic, for anyone. A connect timeout used to be a 504
+            # like a read timeout, which counts against the calling tenant
+            # only, so a black-holed Anthropic never opened the shared breaker.
+            return ProviderUnreachable(self._provider_id, "could not reach Anthropic")
         if isinstance(exc, anthropic.APIConnectionError) and _went_unanswered(exc):
             if isinstance(exc, anthropic.APITimeoutError):
                 return ProviderError.no_answer(self._provider_id, "timed out waiting for Anthropic", model=model)

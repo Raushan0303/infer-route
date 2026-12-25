@@ -106,6 +106,30 @@ rate_limit_rejected_total = Counter(
     ["tenant_id"],
 )
 
+tenant_concurrency_rejected_total = Counter(
+    "inferroute_tenant_concurrency_rejected_total",
+    "Requests refused because their tenant already had its plan's calls in flight (429 tenant_concurrency_limit)",
+    ["tenant_id"],
+)
+
+gateway_overloaded_total = Counter(
+    "inferroute_gateway_overloaded_total",
+    "Calls refused because the gateway itself was full (503 gateway_overloaded), by the limit that was reached",
+    ["cause"],  # "calls_in_flight", "attempts_in_flight" or "connection_pool"
+)
+
+gateway_calls_in_flight = Gauge(
+    "inferroute_gateway_calls_in_flight",
+    "Calls to a model route in flight in this process, every tenant's together",
+)
+
+upstream_share_refused_total = Counter(
+    "inferroute_upstream_share_refused_total",
+    "Calls held back because their tenant had used its share of the provider account's rate limit "
+    "and none was left to borrow (429 upstream_share_exhausted)",
+    ["provider"],
+)
+
 circuit_breaker_state = Gauge(
     METRIC_CIRCUIT_BREAKER_STATE,
     "Circuit breaker state (0=closed, 1=open, 2=half_open)",

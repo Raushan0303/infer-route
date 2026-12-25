@@ -192,6 +192,15 @@ def _from_budget_failure(exc: Exception) -> GatewayError | None:
     return None
 
 
+def _from_held_back(held: list[ProviderError]) -> GatewayError:
+    """The refusal of a call the gateway kept back everywhere: the one the caller may retry soonest."""
+    soonest = min(held, key=lambda e: e.retry_after_s or 0)
+    seconds = max(1, math.ceil(soonest.retry_after_s or 1))
+    return GatewayError(soonest.status, f"{soonest.message} ({soonest.provider_id})",
+                        error_type=soonest.error_type or "server_error", code=soonest.code,
+                        headers={"Retry-After": str(seconds)})
+
+
 def from_routing_failure(exc: Exception) -> GatewayError:
     """The client-facing error for a request no provider answered."""
     if isinstance(exc, GatewayError):
@@ -213,6 +222,9 @@ def from_routing_failure(exc: Exception) -> GatewayError:
         return GatewayError(400, str(exc), code="unsupported_content", param=exc.param)
     if isinstance(exc, ProvidersExhausted):
         made = exc.upstream_errors
+        if not made and exc.held_back:
+            # Nothing was sent, and some provider could take it later: the gateway was busy, or the tenant's share was used.
+            return _from_held_back(exc.held_back)
         if not made:
             # No provider could take the request as written: the caller's 400.
             return _from_provider_error(exc.errors[-1])

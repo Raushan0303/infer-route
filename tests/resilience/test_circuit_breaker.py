@@ -101,7 +101,7 @@ async def test_the_state_gauge_follows_every_state_change(monkeypatch):
     assert breaker_gauge("cb_gauge") == 2  # moved by the read that found the cooldown over
     await cb.record_failure()
     assert breaker_gauge("cb_gauge") == 1  # the trial call failed: OPEN again
-    now[0] += 10
+    now[0] += 20  # for twice the cooldown, since it opened again
     assert await cb.can_execute()
     await cb.record_success()
     assert breaker_gauge("cb_gauge") == 0  # CLOSED

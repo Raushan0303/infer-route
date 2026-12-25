@@ -1,0 +1,78 @@
+"""Hold each call to a model route to its tenant's in-flight limit, and the process to its ceiling.
+
+Pure ASGI, just inside authentication: it needs the caller, and it runs
+before the route reads the body, so a refused call costs no parsing (PERF-13).
+A call holds its place until its response has been sent in full: a stream
+counts for its whole life, not only until its first event (PERF-02).
+"""
+from starlette.responses import JSONResponse
+from starlette.routing import get_route_path
+from starlette.types import ASGIApp, Receive, Scope, Send
+
+from app.auth.authenticator import Principal
+from app.core.config import settings
+from app.gateway.errors import GatewayError
+from app.observability.metrics import (
+    gateway_calls_in_flight,
+    gateway_overloaded_total,
+    tenant_concurrency_rejected_total,
+)
+from app.resilience.in_flight import GATEWAY, InFlight, default_requests_per_minute, tenant_in_flight_limit
+
+# The routes that call a model, and so hold the provider's and the gateway's capacity.
+MODEL_ROUTES = frozenset({"/v1/chat/completions", "/v1/embeddings", "/v1/rag/query", "/v1/rag/upsert"})
+
+# A call in flight ends within seconds, so a second is a fair first wait.
+RETRY_AFTER_S = 1
+
+
+def _scopes(principal: Principal) -> list[tuple[str, int]]:
+    """The counts this caller's call takes a place in: its tenant's, and its key's when the key has a limit."""
+    if principal.is_admin:
+        return []  # the operator, not a tenant: held only to the gateway's ceiling
+    scopes = [(principal.tenant_id, tenant_in_flight_limit(principal.tenant_limits, default_requests_per_minute()))]
+    if principal.key_id and principal.key_limits.max_in_flight is not None:
+        scopes.append((f"{principal.tenant_id}:key:{principal.key_id}", principal.key_limits.max_in_flight))
+    return scopes
+
+
+def _refusal(principal: Principal, full: str, scopes: list[tuple[str, int]]) -> JSONResponse:
+    headers = {"Retry-After": str(RETRY_AFTER_S)}
+    if full == GATEWAY:
+        gateway_overloaded_total.labels(cause="calls_in_flight").inc()
+        error = GatewayError(503, "The gateway is at its limit of calls in flight; try again shortly",
+                             error_type="server_error", code="gateway_overloaded", headers=headers)
+    else:
+        limit = dict(scopes)[full]
+        tenant_concurrency_rejected_total.labels(tenant_id=principal.tenant_id).inc()
+        whose = "this key" if ":key:" in full else "this tenant"
+        error = GatewayError(429, f"{whose.capitalize()} already has {limit} calls in flight, its plan's limit; "
+                                  "send the next when one ends", error_type="rate_limit_error",
+                             code="tenant_concurrency_limit", headers=headers, extra={"limit": limit})
+    return JSONResponse(status_code=error.status, content=error.body(), headers=error.headers)
+
+
+class InFlightLimitMiddleware:
+
+    def __init__(self, app: ASGIApp, in_flight: InFlight | None = None):
+        self.app = app
+        self.in_flight = in_flight or InFlight()
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        principal: Principal | None = scope.get("state", {}).get("principal") if scope["type"] == "http" else None
+        if principal is None or get_route_path(scope) not in MODEL_ROUTES:
+            await self.app(scope, receive, send)
+            return
+        scopes = _scopes(principal)
+        full = self.in_flight.enter(scopes, settings.gateway_max_in_flight)
+        if full is not None:
+            await _refusal(principal, full, scopes)(scope, receive, send)
+            return
+        gateway_calls_in_flight.inc()
+        try:
+            await self.app(scope, receive, send)
+        finally:
+            # Also on a cancel (the client went away): a place never given
+            # back would shrink the tenant's limit until a restart.
+            self.in_flight.leave(scopes)
+            gateway_calls_in_flight.dec()

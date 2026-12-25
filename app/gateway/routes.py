@@ -36,6 +36,7 @@ from app.gateway.models import (
     message_text,
 )
 from app.gateway.openai_format import chat_completion, routing_block
+from app.gateway.request_caps import check_chat_counts
 from app.gateway.streaming import ChatCompletionStream, EventStreamResponse, StreamResult
 from app.gateway.usage_outbox import UsageOutbox
 from app.gateway.usage_row import UsageRow
@@ -63,6 +64,8 @@ from app.rag.embeddings import EmbeddingCall
 from app.rag.store import DocumentIdTaken
 from app.ratelimit.quota import UNLIMITED, QuotaHold, QuotaResult
 from app.resilience.billable_attempts import collect_billable_attempts
+from app.resilience.in_flight import default_requests_per_minute
+from app.resilience.upstream_share import WEIGHT_HEADER, plan_weight
 from app.routing.model_pinning import is_auto_model, parse_model
 from app.routing.pricing import CallCost, PricedPart, embedding_cost, price_for, priced_parts, total_cost
 
@@ -620,6 +623,7 @@ async def _parse_chat_request(request: Request) -> InferRouteRequest:
         raise GatewayError(400, "The request body is not valid JSON", code="invalid_json") from None
     if not isinstance(body, dict):
         raise GatewayError(400, "The request body must be a JSON object", code="invalid_json")
+    check_chat_counts(body)  # before any walk over the body: what it costs grows with the counts
     # metadata has its own check, whose 400 says everything metadata may not hold.
     _refuse_lone_surrogates(body, skip=("metadata",))
     try:
@@ -636,6 +640,9 @@ def _routing_headers(request: Request, tenant_id: str) -> dict:
     if config_id:
         extra_headers["x-config-id"] = config_id
     extra_headers["x-tenant-id"] = tenant_id
+    principal = getattr(request.state, "principal", None)
+    if principal is not None:  # its plan's weight in a provider account's shared rate limit
+        extra_headers[WEIGHT_HEADER] = str(plan_weight(principal.tenant_limits, default_requests_per_minute()))
     return extra_headers
 
 

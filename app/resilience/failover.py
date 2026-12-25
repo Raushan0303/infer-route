@@ -1,15 +1,18 @@
 import logging
+from collections.abc import Callable, Mapping
+from typing import Any
 from app.adapters.errors import FailureKind, ProviderError
+from app.resilience.breakers import BreakerBoard
 from app.resilience.circuit_breaker import CircuitBreaker
 from app.resilience.retry_budget import RetryBudget
 from app.resilience.billable_attempts import report_billable_attempt
-from app.observability.metrics import failover_total
+from app.observability.metrics import failover_total, gateway_overloaded_total
 
 logger = logging.getLogger("inferroute")
 
 
 class NoProviderAvailable(RuntimeError):
-    """No provider was tried: none healthy, every breaker open, or no retry budget left."""
+    """No provider was tried: none healthy, or every breaker open."""
 
 
 class ProvidersExhausted(RuntimeError):
@@ -22,8 +25,13 @@ class ProvidersExhausted(RuntimeError):
 
     @property
     def upstream_errors(self) -> list[Exception]:
-        """Failures of calls that were made (UNSUPPORTED ones never left the gateway)."""
-        return [e for e in self.errors if _kind(e) != FailureKind.UNSUPPORTED]
+        """Failures of calls that were made (UNSUPPORTED and HELD_BACK ones never left the gateway)."""
+        return [e for e in self.errors if _kind(e) not in _NOT_SENT]
+
+    @property
+    def held_back(self) -> list[ProviderError]:
+        """The calls the gateway kept back (a full pool, no attempt left, a used-up upstream share)."""
+        return [e for e in self.errors if isinstance(e, ProviderError) and e.kind == FailureKind.HELD_BACK]
 
     @property
     def all_rate_limited(self) -> bool:
@@ -44,6 +52,16 @@ class ProvidersExhausted(RuntimeError):
         return next((e for e in reversed(made) if e.status != 404), made[-1])
 
 
+# Failures found before anything was sent: the provider proved nothing.
+_NOT_SENT = frozenset({FailureKind.UNSUPPORTED, FailureKind.HELD_BACK})
+
+
+def _attempts_full(provider_id: str) -> ProviderError:
+    gateway_overloaded_total.labels(cause="attempts_in_flight").inc()
+    return ProviderError.held_back(provider_id, 503, "the gateway is at its limit of attempts in flight",
+                                   code="gateway_overloaded", retry_after_s=1)
+
+
 def _kind(error: Exception) -> FailureKind:
     # Anything that is not a ProviderError (a bug, a fake raising RuntimeError)
     # counts against the provider, as every failure did before.
@@ -52,11 +70,13 @@ def _kind(error: Exception) -> FailureKind:
 
 class FailoverChain:
 
-    def __init__(self, circuit_breakers: dict[str, CircuitBreaker], retry_budget: RetryBudget):
-        self._breakers = circuit_breakers
+    def __init__(self, circuit_breakers: Mapping[str, CircuitBreaker] | BreakerBoard, retry_budget: RetryBudget):
+        self._breakers = (circuit_breakers if isinstance(circuit_breakers, BreakerBoard)
+                          else BreakerBoard(circuit_breakers))
         self._retry_budget = retry_budget
 
-    async def execute(self, providers: list, action, *, caller_errors_fail_over: bool = False):
+    async def execute(self, providers: list, action, *, caller_errors_fail_over: bool = False,
+                      model_for: Callable[[Any], str | None] | None = None, tenant: str | None = None):
         """The first success of `action` over `providers`, in order.
 
         caller_errors_fail_over: the gateway chose the provider and its model
@@ -69,23 +89,29 @@ class FailoverChain:
         .billable: an answer that must not be used, or none at all), is final
         too: it is raised as it is, and reported to the request that made it
         (app/resilience/billable_attempts.py), which pays for it.
+
+        model_for: the model an attempt at a provider runs on, None for the
+        provider's default; each model has its own breaker. tenant: whose
+        call it is; a timeout counts against that tenant's own breaker only
+        (app/resilience/breakers.py).
         """
         tried: list[str] = []
         errors: list[Exception] = []
+        refused_for_tenant = False
 
         for index, provider in enumerate(providers):
             provider_id = provider.provider_id
-            breaker = self._breakers.get(provider_id)
+            gate = self._breakers.gate(provider_id, model_for(provider) if model_for else None, tenant)
 
-            admission = await breaker.admit() if breaker else None
-            if breaker and admission is None:
+            if not await gate.admit():
                 logger.debug("Skipping %s — circuit breaker OPEN", provider_id)
+                refused_for_tenant = refused_for_tenant or gate.refused_for_tenant
                 continue
 
             if not await self._retry_budget.acquire():
-                logger.warning("Retry budget exhausted — cannot try %s", provider_id)
-                if breaker and admission is not None:
-                    await breaker.record_no_verdict(admission)  # admitted, never made
+                logger.warning("Attempts in flight at their limit — cannot try %s", provider_id)
+                await gate.no_verdict()  # admitted, never made
+                errors.append(_attempts_full(provider_id))
                 break
             tried.append(provider_id)
 
@@ -98,8 +124,7 @@ class FailoverChain:
                 # Cancelled (shutdown, a caller's deadline): the attempt says
                 # nothing about the provider, and a half-open breaker's test
                 # slot must not go with it (RR-1).
-                if breaker and admission is not None:
-                    await breaker.record_no_verdict(admission)
+                await gate.no_verdict()
                 raise
             finally:
                 # Also on cancellation (a caller's timeout): a slot that is
@@ -107,24 +132,26 @@ class FailoverChain:
                 await self._retry_budget.release()
 
             if failure is None:
-                if breaker:
-                    await breaker.record_success()
+                await gate.succeeded()
                 return result
 
             kind = _kind(failure)
-            if kind == FailureKind.UNSUPPORTED:
-                if breaker and admission is not None:  # nothing was sent: the breaker has nothing to learn, and gets its test slot back
-                    await breaker.record_no_verdict(admission)
+            if kind in _NOT_SENT:
+                # Nothing was sent: the breaker has nothing to learn, and gets
+                # its test slot back. A full connection pool is the gateway's
+                # load, not the provider's failure (PERF-01).
+                await gate.no_verdict()
+                if isinstance(failure, ProviderError) and failure.code == "gateway_overloaded":
+                    gateway_overloaded_total.labels(cause="connection_pool").inc()
             elif kind != FailureKind.PROVIDER or getattr(failure, "provider_answered", False):
                 # The provider answered: a 4xx about the request, a 429 or a
                 # reply it must not hand over proves it is up, so its breaker
                 # is not charged.
-                if breaker:
-                    await breaker.record_success()
+                await gate.succeeded()
                 if kind == FailureKind.CALLER and not caller_errors_fail_over:
                     raise failure  # every candidate serves this model: each would refuse it
-            elif breaker:
-                await breaker.record_failure()
+            else:
+                await gate.failed(failure)
             errors.append(failure)
             if getattr(failure, "billable", False):
                 # The provider billed this attempt (an answer that must not be
@@ -147,4 +174,7 @@ class FailoverChain:
 
         if errors:
             raise ProvidersExhausted(tried, errors)
+        if refused_for_tenant:
+            raise NoProviderAvailable("No providers available (all circuit breakers open; for this tenant's calls, "
+                                      "after its own calls timed out repeatedly)")
         raise NoProviderAvailable("No providers available (all circuit breakers open)")

@@ -33,6 +33,7 @@ _LIMIT_FLAGS = (
     ("--monthly-tokens", "monthly_tokens", int),
     ("--daily-usd", "daily_usd", float),
     ("--monthly-usd", "monthly_usd", float),
+    ("--max-in-flight", "max_in_flight", int),
 )
 
 

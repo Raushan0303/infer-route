@@ -227,6 +227,8 @@ class OpenAIAdapter:
                                               "before reading the request") from None
                 resent = True
                 note_resent(self._provider_id)
+            except httpx.PoolTimeout:  # no connection came free: nothing was sent
+                raise ProviderError.pool_full(self._provider_id) from None
             except httpx.TimeoutException:
                 raise ProviderError.unavailable(self._provider_id, "timed out waiting for the provider",
                                                 status=504) from None
