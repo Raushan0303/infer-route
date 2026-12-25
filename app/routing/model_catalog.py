@@ -18,6 +18,13 @@ Sources:
     OpenAI's model docs. Their limits are not in the reference used here.
   Groq llama-3.x: tool use per Groq's docs; text-only models. Whether Groq
     enforces json_schema on them is not established here, so it is None.
+  Rows added 25 Dec 2026 (MON-04), limits read that day from the page each
+    price came from (app/routing/pricing.py): Claude Opus 4.7 / 4.6 and Sonnet
+    4.6 from shared/models.md lines 69-73; Claude Opus 4.5, Opus 5.6 and Sonnet
+    5.6 have no limits in the reference, so they are None. OpenAI's from each
+    model's page (developers.openai.com/api/docs/models/<model>); gpt-oss-120b
+    from https://console.groq.com/docs/models (text only). The OpenAI models
+    those pages list as shut down are retired here: priced, never listed.
   The most one image can bill (max_image_tokens): see the figures below.
 """
 from dataclasses import asdict, dataclass
@@ -60,11 +67,18 @@ _CLAUDE_STANDARD_IMAGE_TOKENS = 1568
 _OPENAI_MAX_TILES = 8
 _GPT_4O_IMAGE_TOKENS = 85 + _OPENAI_MAX_TILES * 170  # 1445
 _GPT_4O_MINI_IMAGE_TOKENS = 2833 + _OPENAI_MAX_TILES * 5667  # 48,169
+# The OpenAI rows added 25 Dec 2026: their own image figures were not read, so
+# each is held at gpt-4o-mini's, the largest above (the same guide's tile and
+# patch figures for them are all smaller).
+_OPENAI_UNREAD_IMAGE_TOKENS = _GPT_4O_MINI_IMAGE_TOKENS
 
 _CLAUDE = Capabilities(tools=True, json_schema=True, vision=True)
 _CLAUDE_1M = ModelSpec(1_000_000, 128_000, _CLAUDE, max_image_tokens=_CLAUDE_HIGH_RES_IMAGE_TOKENS)
 _GPT = Capabilities(tools=True, json_schema=True, vision=True)
 _GROQ_LLAMA = ModelSpec(None, None, Capabilities(tools=True, json_schema=None, vision=False))
+_CLAUDE_4_6 = ModelSpec(1_000_000, 128_000, _CLAUDE, max_image_tokens=_CLAUDE_STANDARD_IMAGE_TOKENS)
+_OPENAI_REASONING_RETIRED = ModelSpec(200_000, 100_000, _GPT, retired=True,
+                                      max_image_tokens=_OPENAI_UNREAD_IMAGE_TOKENS)
 
 MODEL_SPECS: dict[str, ModelSpec] = {
     "claude-fable-5-2": _CLAUDE_1M,
@@ -85,10 +99,27 @@ MODEL_SPECS: dict[str, ModelSpec] = {
                                            max_image_tokens=_CLAUDE_STANDARD_IMAGE_TOKENS),
     "claude-sonnet-4-20250514": ModelSpec(None, None, _CLAUDE, retired=True,
                                           max_image_tokens=_CLAUDE_STANDARD_IMAGE_TOKENS),
+    "claude-opus-5-6": ModelSpec(None, None, _CLAUDE, max_image_tokens=_CLAUDE_HIGH_RES_IMAGE_TOKENS),
+    "claude-sonnet-5-6": ModelSpec(None, None, _CLAUDE, max_image_tokens=_CLAUDE_HIGH_RES_IMAGE_TOKENS),
+    "claude-opus-4-7": _CLAUDE_1M,  # 4.7 and later: the high-resolution image tier
+    "claude-opus-4-6": _CLAUDE_4_6,
+    "claude-sonnet-4-6": _CLAUDE_4_6,
+    "claude-opus-4-5": ModelSpec(None, None, _CLAUDE, max_image_tokens=_CLAUDE_STANDARD_IMAGE_TOKENS),
     "gpt-4o-mini": ModelSpec(None, None, _GPT, max_image_tokens=_GPT_4O_MINI_IMAGE_TOKENS),
     "gpt-4o": ModelSpec(None, None, _GPT, max_image_tokens=_GPT_4O_IMAGE_TOKENS),
+    "gpt-4.1": ModelSpec(1_047_576, 32_768, _GPT, max_image_tokens=_OPENAI_UNREAD_IMAGE_TOKENS),
+    "gpt-4.1-mini": ModelSpec(1_047_576, 32_768, _GPT, max_image_tokens=_OPENAI_UNREAD_IMAGE_TOKENS),
+    "gpt-5": ModelSpec(400_000, 128_000, _GPT, retired=True, max_image_tokens=_OPENAI_UNREAD_IMAGE_TOKENS),
+    "gpt-5-mini": ModelSpec(400_000, 128_000, _GPT, retired=True, max_image_tokens=_OPENAI_UNREAD_IMAGE_TOKENS),
+    "o1": _OPENAI_REASONING_RETIRED,
+    "o3": _OPENAI_REASONING_RETIRED,
+    "o3-mini": ModelSpec(200_000, 100_000, Capabilities(tools=True, json_schema=True, vision=False), retired=True),
+    "o4-mini": _OPENAI_REASONING_RETIRED,
+    "chatgpt-4o-latest": ModelSpec(128_000, 16_384, Capabilities(tools=None, json_schema=None, vision=True),
+                                   retired=True, max_image_tokens=_OPENAI_UNREAD_IMAGE_TOKENS),
     "llama-3.3-70b-versatile": _GROQ_LLAMA,
     "llama-3.1-8b-instant": _GROQ_LLAMA,
+    "openai/gpt-oss-120b": ModelSpec(131_072, 65_536, Capabilities(tools=True, json_schema=None, vision=False)),
 }
 
 UNKNOWN_SPEC = ModelSpec(None, None, Capabilities(tools=None, json_schema=None, vision=None))
@@ -104,6 +135,16 @@ def max_image_tokens(model: str) -> int:
     if spec is None or spec.max_image_tokens is None:
         return LARGEST_IMAGE_TOKENS
     return spec.max_image_tokens
+
+
+def context_window(model: str) -> int | None:
+    """The most tokens `model` reads in one call, or None when the catalog does not know it.
+
+    A prompt past the window is refused by the provider and never billed, so
+    it is also the most input one call can bill (app/budget/estimate.py).
+    """
+    spec = MODEL_SPECS.get(family_of(model))
+    return spec.context_window if spec is not None else None
 
 
 def _rates(rates: Rates) -> dict:

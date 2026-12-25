@@ -1,7 +1,7 @@
 from typing import Literal
 
 from pydantic_settings import BaseSettings
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 
 
 class ProviderConfig(BaseModel):
@@ -83,9 +83,12 @@ class Settings(BaseSettings):
     # forgotten after this long. Longer than any request can run.
     budget_reservation_ttl_s: int = 900
     budget_store_timeout_s: float = 2.0
-    # The input estimate counts this many UTF-8 bytes per token. English and
-    # code run about 4 on current tokenizers, so 2 leaves room for denser text.
-    budget_bytes_per_token: float = 2.0
+    # The input bound counts this many UTF-8 bytes per token. 1 is a true
+    # upper bound: a byte-level tokenizer never makes more tokens than bytes,
+    # and dense text (base64, CJK, emoji) runs well past one token per two
+    # bytes, which the old default of 2 assumed. A value above 1 would make the
+    # budget hold an under-estimate again, so it is refused at startup.
+    budget_bytes_per_token: float = Field(1.0, gt=0, le=1.0)
     # The least one image is held at. Each model is held at the most one image
     # can bill on it (the catalog's max_image_tokens: gpt-4o-mini 48,169, and
     # a model the catalog lacks the same) when that is higher.

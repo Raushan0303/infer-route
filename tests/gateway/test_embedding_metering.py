@@ -127,8 +127,9 @@ async def test_rag_query_is_metered_at_its_bound(harness, embeddings):
     r = await harness.request("POST", "/v1/rag/query", json={"query": "where is it", "namespace": "docs"})
     assert r.status_code == 200 and r.json()["count"] == 1
     row = harness.usage_rows[0]
-    # The service does not say what the query embedding billed: its 11 bytes at 2 bytes per token.
-    assert (row["routing_decision"], row["input_tokens"]) == ("rag:query", 6)
+    # The service does not say what the query embedding billed: its bound, 11 bytes at one token per
+    # byte. Changed on purpose (MON-02): the bound was 2 bytes per token, 6 tokens.
+    assert (row["routing_decision"], row["input_tokens"]) == ("rag:query", 11)
 
 
 @pytest.mark.asyncio

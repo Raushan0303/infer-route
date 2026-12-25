@@ -14,11 +14,39 @@ class QuotaResult:
     daily_remaining: int
     monthly_remaining: int
     reset_at: int  # unix time when the exhausted window resets
+    # Refused because the call alone is larger than a limit: no reset makes
+    # room for it, so asking again later cannot help.
+    exceeds_limit: bool = False
+    # Refused only for the tokens calls still in flight hold: the call fits
+    # once they settle, which they do in seconds, to what they used.
+    held_by_calls_in_flight: bool = False
 
     @property
     def retry_after_s(self) -> int:
-        """Seconds until reset, for a Retry-After header (a delay, never a timestamp)."""
-        return max(1, self.reset_at - int(time.time()))
+        """Seconds to wait, for a Retry-After header (a delay, never a timestamp).
+
+        Until the window resets, or (when only calls in flight are in the way)
+        about the length of one call, whichever is sooner.
+        """
+        until_reset = max(1, self.reset_at - int(time.time()))
+        return min(HELD_RETRY_AFTER_S, until_reset) if self.held_by_calls_in_flight else until_reset
+
+    @property
+    def retry_at(self) -> int:
+        """Unix time to ask again: Retry-After as a timestamp, for a client that reads the body.
+
+        It equals reset_at unless only calls in flight are in the way: then
+        reset_at still says when the window resets, hours away, while the room
+        is back in seconds.
+        """
+        return int(time.time()) + self.retry_after_s
+
+
+# How long a call refused only for the holds of calls in flight waits: about
+# the length of one long call. A hold is pessimistic (a token per input byte,
+# plus the whole output cap) and settles to what its call used, so the room
+# is usually back by then; meshloop's two retries wait 30 s in all.
+HELD_RETRY_AFTER_S = 15
 
 
 # Counters outlive their window by a margin, then expire: an idle tenant's
@@ -29,23 +57,51 @@ _MONTHLY_TTL_S = 35 * 86_400
 # A limit no counter reaches: for a scope that caps only one of its windows.
 UNLIMITED = 2**62
 
-# KEYS: daily counter, monthly counter
+# KEYS: daily counter, monthly counter, the tokens of each held by calls in flight (daily, monthly)
 # ARGV: tokens to hold, daily limit, monthly limit, daily ttl_s, monthly ttl_s
-# Returns {1, daily_used, monthly_used} with the tokens held, or {0, daily_used, monthly_used}.
-# A call is let in while the scope is under its limits, counting the tokens
-# held by calls still in flight, and holds its own upper bound at once: two
-# concurrent calls cannot both see the same room.
+# Returns {allowed, daily_used, monthly_used, daily_held, monthly_held}; when
+# allowed, the counts include the tokens just held. A counter counts used and
+# held tokens together (that is what a call must fit under); the held keys
+# say how much of it calls in flight hold, so a refusal can tell whether
+# waiting for them is enough (_refusal).
+# A call is let in only when its upper bound fits under both limits, counting
+# the tokens held by calls still in flight, and holds that bound at once: two
+# concurrent calls cannot both see the same room, and no call can take a
+# scope past its limit. (Checking only that the scope was under its limit let
+# one call through with room for a token, to spend its whole bound past it.)
 RESERVE_SCRIPT = """
 local daily = tonumber(redis.call('GET', KEYS[1]) or '0')
 local monthly = tonumber(redis.call('GET', KEYS[2]) or '0')
-if daily >= tonumber(ARGV[2]) or monthly >= tonumber(ARGV[3]) then
-  return {0, daily, monthly}
+local tokens = tonumber(ARGV[1])
+local daily_limit, monthly_limit = tonumber(ARGV[2]), tonumber(ARGV[3])
+local daily_held = math.max(0, tonumber(redis.call('GET', KEYS[3]) or '0'))
+local monthly_held = math.max(0, tonumber(redis.call('GET', KEYS[4]) or '0'))
+if daily >= daily_limit or monthly >= monthly_limit
+    or daily + tokens > daily_limit or monthly + tokens > monthly_limit then
+  return {0, daily, monthly, daily_held, monthly_held}
 end
 daily = redis.call('INCRBY', KEYS[1], ARGV[1])
 monthly = redis.call('INCRBY', KEYS[2], ARGV[1])
+daily_held = redis.call('INCRBY', KEYS[3], ARGV[1])
+monthly_held = redis.call('INCRBY', KEYS[4], ARGV[1])
 redis.call('EXPIRE', KEYS[1], ARGV[4])
 redis.call('EXPIRE', KEYS[2], ARGV[5])
-return {1, daily, monthly}
+redis.call('EXPIRE', KEYS[3], ARGV[4])
+redis.call('EXPIRE', KEYS[4], ARGV[5])
+return {1, daily, monthly, daily_held, monthly_held}
+"""
+
+# Gives a settled hold's tokens back to the held keys of the day and month it
+# was taken in, never below zero.
+# KEYS: daily held, monthly held. ARGV: tokens.
+UNHOLD_SCRIPT = """
+for _, key in ipairs(KEYS) do
+  local held = tonumber(redis.call('GET', key) or '0')
+  if held > 0 then
+    redis.call('SET', key, math.max(0, held - tonumber(ARGV[1])), 'KEEPTTL')
+  end
+end
+return 1
 """
 
 
@@ -57,6 +113,9 @@ class QuotaHold:
     scope: str
     tokens: int
     _done: bool = False
+    # The keys that count this hold as in flight, fixed when it was taken, so
+    # that a hold settled after midnight gives back the day it was taken in.
+    held_keys: tuple[str, ...] = ()
 
     async def settle(self, used_tokens: int) -> None:
         """Replace the held tokens with the ones used. Never raises: the reply is already paid for."""
@@ -64,9 +123,26 @@ class QuotaHold:
             return
         self._done = True
         await self.enforcer.adjust(self.scope, used_tokens - self.tokens)
+        if self.held_keys:
+            await self.enforcer.unhold(self.held_keys, self.tokens)
 
     async def release(self) -> None:
         await self.settle(0)
+
+
+def _held_key(counter_key: str) -> str:
+    """The key counting how much of `counter_key` calls in flight hold. A counter key ends in a date, never this."""
+    return f"{counter_key}:held"
+
+
+def _fits_once_holds_settle(tokens: int, *, used: tuple[int, int], limits: tuple[int, int]) -> bool:
+    """Would the call fit in every window if the calls in flight gave back all they hold?
+
+    `used` excludes held tokens. A hold that settles keeps what its call used,
+    so this can be wrong for a call that fits only if they used nothing; the
+    short Retry-After then costs one more refusal, not hours of waiting.
+    """
+    return all(window_used + tokens <= limit for window_used, limit in zip(used, limits))
 
 
 class QuotaEnforcer:
@@ -77,6 +153,7 @@ class QuotaEnforcer:
         self._daily_limit = settings.quota_daily_token_limit
         self._monthly_limit = settings.quota_monthly_token_limit
         self._reserve = redis.register_script(RESERVE_SCRIPT)
+        self._unhold = redis.register_script(UNHOLD_SCRIPT)
 
     def _daily_key(self, tenant_id: str) -> str:
         today = datetime.now(timezone.utc).strftime("%Y%m%d")
@@ -146,9 +223,11 @@ class QuotaEnforcer:
         daily_limit = self._daily_limit if daily_limit is None else daily_limit
         monthly_limit = self._monthly_limit if monthly_limit is None else monthly_limit
         tokens = max(0, tokens)
+        daily_key, monthly_key = self._daily_key(tenant_id), self._monthly_key(tenant_id)
+        held_keys = (_held_key(daily_key), _held_key(monthly_key))
         try:
-            allowed, daily_used, monthly_used = await self._reserve(
-                keys=[self._daily_key(tenant_id), self._monthly_key(tenant_id)],
+            allowed, daily_used, monthly_used, daily_held, monthly_held = await self._reserve(
+                keys=[daily_key, monthly_key, *held_keys],
                 args=[tokens, daily_limit, monthly_limit, _DAILY_TTL_S, _MONTHLY_TTL_S])
         except Exception as e:
             logger.warning("Quota enforcer Redis error (fail-open): %s", e)
@@ -157,7 +236,30 @@ class QuotaEnforcer:
         before_daily = int(daily_used) - (tokens if held else 0)
         before_monthly = int(monthly_used) - (tokens if held else 0)
         result = self._result(daily_limit - before_daily, monthly_limit - before_monthly)
-        return result, (QuotaHold(self, tenant_id, tokens) if held else None)
+        if held:
+            return result, QuotaHold(self, tenant_id, tokens, held_keys=held_keys)
+        refusal = self._refusal(result, tokens, before_monthly, daily_limit, monthly_limit)
+        refusal.held_by_calls_in_flight = not refusal.exceeds_limit and _fits_once_holds_settle(
+            tokens, used=(before_daily - int(daily_held), before_monthly - int(monthly_held)),
+            limits=(daily_limit, monthly_limit))
+        return refusal, None
+
+    def _refusal(self, room: QuotaResult, tokens: int, monthly_used: int, daily_limit: int,
+                 monthly_limit: int) -> QuotaResult:
+        """Why a call that does not fit was refused, and when its window resets: the one short of room."""
+        now = int(time.time())
+        month_short = monthly_used + tokens > monthly_limit or monthly_used >= monthly_limit
+        reset_at = now + (self._seconds_until_next_month_utc() if month_short else self._seconds_until_midnight_utc())
+        return QuotaResult(allowed=False, daily_remaining=room.daily_remaining,
+                           monthly_remaining=room.monthly_remaining, reset_at=reset_at,
+                           exceeds_limit=tokens > daily_limit or tokens > monthly_limit)
+
+    async def unhold(self, held_keys: tuple[str, ...], tokens: int) -> None:
+        """A settled hold is no longer in flight: take its tokens off `held_keys`. Never raises."""
+        try:
+            await self._unhold(keys=list(held_keys), args=[tokens])
+        except Exception as e:
+            logger.warning("Quota unhold failed (a later refusal may wait less than it should): %s", e)
 
     async def adjust(self, tenant_id: str, delta: int) -> None:
         """Add `delta` tokens (negative gives held tokens back). Never raises."""

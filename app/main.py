@@ -145,6 +145,8 @@ async def lifespan(app: FastAPI):
                 model_mapping=_aliases(settings.openai_default_model),
                 # Every OpenAI chat model takes this name; its reasoning models refuse max_tokens.
                 output_cap_field="max_completion_tokens",
+                # The budget bound's output cap, enforced upstream (MON-10).
+                default_max_tokens=settings.budget_assumed_output_tokens,
             ),
             base_url="https://api.openai.com/v1",
             weight=1.0,
@@ -165,6 +167,7 @@ async def lifespan(app: FastAPI):
                 api_key=settings.groq_api_key,
                 provider_id="groq",
                 model_mapping=_aliases(settings.groq_default_model),
+                default_max_tokens=settings.budget_assumed_output_tokens,  # as for OpenAI
             ),
             base_url=settings.groq_base_url,
             weight=1.0,

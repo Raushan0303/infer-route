@@ -534,7 +534,7 @@ cost_usd = (uncached * input + cache_read_tokens * cache_read
             + cache_write_tokens * cache_write + completion_tokens * output) / 1_000_000
 ```
 
-When a server-side fallback answered, each attempt is billed at its own model's rates. A model with no price in the table gets `cost_usd: null` (and `x_routing.cost_status: "unknown"`), never another model's rate. This `cost_usd` is returned in every response and persisted to the `usage_log` table. Callers (like AgentMesh and meshloop's `budget_usd`) use it to enforce per-run cost ceilings — "stop the run if total cost exceeds $5" — without maintaining their own pricing table.
+When a server-side fallback answered, each attempt is billed at its own model's rates. A model with no price in the table gets `cost_usd: null` (and `x_routing.cost_status: "unknown"`, and the response header `X-InferRoute-Cost-Status: unknown`), never another model's rate. This `cost_usd` is returned in every response and persisted to the `usage_log` table. Callers (like AgentMesh and meshloop's `budget_usd`) use it to enforce per-run cost ceilings — "stop the run if total cost exceeds $5" — without maintaining their own pricing table.
 
 ---
 
@@ -652,7 +652,7 @@ curl -X POST http://localhost:8070/v1/chat/completions \
 |---|---|
 | `model` (required) | `"auto"` (also `"default"` or `""`) lets the router choose by complexity tier. Any other name **pins** the request: exactly that model answers, failing over only among providers that serve it, else 404 `model_not_found`. `"provider/model"` picks the provider too (`"anthropic/claude-haiku-5-5"`; `"openai/auto"` means that provider's default model). |
 | `messages` (required) | Roles `system`, `developer`, `user`, `assistant`, `tool`. Content is a string or `text` / `image_url` parts. An assistant turn may carry `tool_calls` with `content: null`; a `tool` message needs the `tool_call_id` it answers. Tool-call ids round-trip unchanged. |
-| `max_tokens` or `max_completion_tokens` | The output cap (send one, or both with the same value). Unset on Claude: 16000 (`INFERROUTE_ANTHROPIC_DEFAULT_MAX_TOKENS`). |
+| `max_tokens` or `max_completion_tokens` | The output cap (send one, or both with the same value). Unset on Claude: 16000 (`INFERROUTE_ANTHROPIC_DEFAULT_MAX_TOKENS`); on OpenAI and Groq: 16384 (`INFERROUTE_BUDGET_ASSUMED_OUTPUT_TOKENS`), the output the budget bound holds. |
 | `tools`, `tool_choice`, `parallel_tool_calls` | Function tools, translated for each provider. |
 | `response_format` | `text`, `json_object` or `json_schema` (Claude takes `json_schema` only). |
 | `reasoning_effort` | Passed to OpenAI; on Claude, `low` to `max` become its effort setting (`none` and `minimal` have no Claude equivalent). |
@@ -748,6 +748,7 @@ The status says whose fault a failure was, so a client knows whether a retry can
 | 400 | `invalid_json`, `unsupported_parameter`, `invalid_value`, `missing_required_parameter`, `unsupported_value` | The request is malformed, or asks for something InferRoute cannot honour; `param` names the field |
 | 400 | `unsupported_content` | No provider serving the model can read the input (an image for a text-only model) |
 | 400 | `model_price_unknown` | The tenant has a USD cap and the model has no known price, so the cap cannot be enforced |
+| 400 | `request_exceeds_quota` | The call's token bound (input plus output cap, at most the model's context window, twice where a Claude server-side fallback may also answer) is larger than the tenant's or key's whole daily or monthly token quota, so no reset makes room; `requested_tokens` gives the bound. Lower `max_tokens` or send less input |
 | 400, 404, 413, 422 | the provider's | A provider refused the request itself: its status and message, with `error.provider`. A pinned request stops there; an `"auto"` request tries the next provider first, and gets this error only when every provider refused it |
 | 400 | `invalid_value` (`param` `tool_choice`, `messages`, ...) | A shape the chosen Claude model rejects, found before any call: forced `tool_choice` on Sonnet 5.5, Opus 5.5, Fable/Mythos 5.1-5.2; a conversation that does not start with a user turn; an assistant prefill on a model without prefill; a JSON schema that cannot be enforced |
 | 401 | `missing_api_key`, `invalid_api_key` | No key, an unknown key, or a revoked one |
@@ -758,7 +759,7 @@ The status says whose fault a failure was, so a client knows whether a retry can
 | 413 | `request_too_large` | The body is larger than the endpoint takes (chat 32 MiB, embeddings and RAG 8 MiB, others 1 MiB; `INFERROUTE_MAX_BODY_BYTES_*`) |
 | 429 | `too_many_failed_authentications` | This address failed authentication `INFERROUTE_AUTH_FAILURE_LIMIT` times (20) within the window (60 s); until it ends, only `ir_` keys are checked from it. `Retry-After` gives the seconds |
 | 429 | `rate_limit_exceeded` | The tenant's (or key's) request rate; `Retry-After` gives the seconds to wait |
-| 429 | `quota_exceeded` | The tenant's or key's daily or monthly token quota is used up; `Retry-After` is the seconds until it resets |
+| 429 | `quota_exceeded` | The tenant's or key's daily or monthly token quota has no room left for the call's token bound; `Retry-After` is the seconds until the window short of room resets, or 15 when only the holds of calls still in flight are in the way (`held_by_calls_in_flight: true`: they settle to what they used within seconds). In the body, `retry_at` is that wait as a unix time (read it, or the header); `reset_at` is when the window resets |
 | 429 | `rate_limit_exceeded` | Every provider for the request is rate-limited; `Retry-After` is the soonest wait one of them gave |
 | 500 | `internal_error` | The gateway itself failed: a bug, or a component it depends on (the RAG store's Redis, say). The message is generic, since the exception's text can name internal hosts; its `X-Request-Id` finds the detail in the logs |
 | 502 | `upstream_error`, `schema_validation_failed`, `schema_enforcement_failed` | Every provider tried failed (5xx, timeouts, refused connections, an account out of credit, an answer that is not HTTP). Or a reply broke the caller's strict schema, or Claude's own enforcement: the provider billed that reply, so the caller is charged it, a usage row `attempt:unusable` records it, and it is not sent to another provider. The message names the broken rule by its place in the schema, never the value |
@@ -868,7 +869,7 @@ curl -X POST http://localhost:8070/v1/admin/keys \
 
 A tenant or key with a USD cap cannot spend past it, however many calls are in flight:
 
-1. Before any provider is called, InferRoute reserves an upper bound of what the call can cost: its input, estimated from its size, plus its output cap (`max_tokens`, else the provider's default), priced at the dearest model that might answer, in the dearest region it might run in (Claude's `inference_geo: "us"` costs 1.1x), with a Claude server-side fallback counted as a second attempt. One Redis Lua script checks every cap the call falls under (tenant and key, month and day) and holds the amount in all of them, or in none. Context that RAG adds is covered by a second hold before the call, and is capped at `INFERROUTE_RAG_MAX_CONTEXT_BYTES` (64 KiB).
+1. Before any provider is called, InferRoute reserves an upper bound of what the call can cost: its input at one token per UTF-8 byte (no byte-level tokenizer makes more, whatever the text: base64, CJK, emoji), capped at the model's context window, plus its output cap (`max_tokens`, else the cap InferRoute sends the provider), priced at the dearest model that might answer, in the dearest region it might run in (Claude's `inference_geo: "us"` costs 1.1x), with a Claude server-side fallback counted as a second attempt. One Redis Lua script checks every cap the call falls under (tenant and key, month and day) and holds the amount in all of them, or in none. Context that RAG adds is covered by a second hold before the call, and is capped at `INFERROUTE_RAG_MAX_CONTEXT_BYTES` (64 KiB).
 2. After the call, the hold settles at the true cost and gives the rest back. An error or a cancellation releases all of it. A stream the client left part-way is charged an estimate from the bytes it relayed, never nothing.
 3. A hold whose settle never arrives (the instance crashed, or Redis was unreachable at the end) is charged in full when it expires (`INFERROUTE_BUDGET_RESERVATION_TTL_S`), not forgotten: the call may well have been billed, and forgetting it would let the next calls past the cap.
 
@@ -949,7 +950,7 @@ Every setting is an environment variable with the `INFERROUTE_` prefix (or a lin
 | Providers | `ANTHROPIC_API_KEY`, `ANTHROPIC_MODEL` (`claude-sonnet-5-5`, the premium tier), `ANTHROPIC_CHEAP_MODEL` (empty: no cheap Claude tier), `OPENAI_API_KEY`, `GROQ_API_KEY`, `VLLM_BASE_URL`, `VLLM_REPLICA_URLS`. A hosted provider is registered only when its key is set; vLLM always is |
 | Models served | `OPENAI_DEFAULT_MODEL` (`gpt-4o-mini`) and `OPENAI_MODELS` (`gpt-*,chatgpt-*,o1*,o3*,o4*`), likewise `GROQ_*` and `VLLM_*`. Anthropic serves `claude-*` |
 | Claude requests | `ANTHROPIC_PROMPT_CACHING` (`true`), `ANTHROPIC_REFUSAL_FALLBACKS` (`true`: server-side fallbacks on the models that offer them), `ANTHROPIC_DEFAULT_MAX_TOKENS` (`16000`) |
-| USD budgets | `BUDGET_ENABLED` (`true`), `BUDGET_DEFAULT_MONTHLY_USD` and `BUDGET_DEFAULT_DAILY_USD` (none), `BUDGET_RESERVATION_TTL_S` (`900`), `BUDGET_STORE_TIMEOUT_S` (`2.0`), `BUDGET_BYTES_PER_TOKEN` (`2.0`), `BUDGET_TOKENS_PER_IMAGE` (`5000`), `BUDGET_ASSUMED_OUTPUT_TOKENS` (`16384`) |
+| USD budgets | `BUDGET_ENABLED` (`true`), `BUDGET_DEFAULT_MONTHLY_USD` and `BUDGET_DEFAULT_DAILY_USD` (none), `BUDGET_RESERVATION_TTL_S` (`900`), `BUDGET_STORE_TIMEOUT_S` (`2.0`), `BUDGET_BYTES_PER_TOKEN` (`1.0`, and no more), `BUDGET_TOKENS_PER_IMAGE` (`5000`), `BUDGET_ASSUMED_OUTPUT_TOKENS` (`16384`) |
 | Rate limits and quotas | `RATE_LIMIT_ENABLED` (`true`), `RATE_LIMIT_CAPACITY` (`100`), `RATE_LIMIT_REFILL_RATE` (`10.0` per second), `QUOTA_ENABLED` (`true`), `QUOTA_DAILY_TOKEN_LIMIT` (`1000000`), `QUOTA_MONTHLY_TOKEN_LIMIT` (`10000000`) |
 | Cache | `CACHE_ENABLED` (`true`), `CACHE_TTL_SECONDS` (`3600`), `CACHE_SIMILARITY_THRESHOLD` (`0.95`), `CACHE_EMBEDDING_MODEL` (`text-embedding-3-small`). The semantic cache embeds with OpenAI when `OPENAI_API_KEY` is set, or with `CACHE_EMBEDDING_BASE_URL` (and its own `CACHE_EMBEDDING_API_KEY`); with neither it is off and the exact cache stays on. An embedding waits at most `CACHE_EMBEDDING_TIMEOUT_S` (`2.0`), and the write after a reply runs in the background |
 | Usage and RAG | `USAGE_OUTBOX_PATH` (`.inferroute/usage_outbox.jsonl`), `RAG_MAX_CONTEXT_BYTES` (64 KiB), `EMBEDDING_MAX_INPUTS` (`2048`), `EMBEDDING_MAX_INPUT_BYTES` (32 KiB) |
@@ -1065,7 +1066,7 @@ The xfail is the meshloop gap described in [Use it from meshloop](#use-it-from-m
 
 **Model pinning** — A request that names a model (anything but `"auto"`) is served by exactly that model, failing over only among the providers that serve it, or fails with 404 `model_not_found`. An agent's turns never silently change model.
 
-**Budget hold** — The USD a call might cost, reserved against the tenant's caps before any provider is called and settled at the true cost after it. A call that does not fit gets a 402, so concurrent calls cannot overspend.
+**Budget hold** — The most a call can cost, reserved against the tenant's caps before any provider is called and settled at the true cost after it: input at one token per byte (a ceiling for every byte-level tokenizer; Claude's is not public, so for Claude it is assumed, not measured), capped at the context window, and output at the cap the provider is sent. A call that does not fit gets a 402, so concurrent calls cannot spend past the cap.
 
 **Weighted fair queue** — A concurrency limiter that gives each tenant a weighted share of concurrent request slots (`app/ratelimit/fair_queue.py`; not wired into the request path).
 

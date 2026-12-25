@@ -50,8 +50,11 @@ def test_unknown_model_has_unknown_cost_never_another_models_rate():
 def test_a_listed_snapshot_is_priced_as_its_family_and_a_near_name_is_not():
     assert price_for("claude-haiku-4-5-20251001") is price_for("claude-haiku-4-5")
     assert price_for("gpt-4o-mini-2024-07-18") is price_for("gpt-4o-mini")
-    assert price_for("claude-opus-5-6") is None  # not Opus 5's price
-    assert price_for("claude-opus-4-6") is None  # not in the reference: unknown
+    # Changed on purpose (MON-04): claude-opus-5-6 and claude-opus-4-6 are
+    # priced now, from the Claude pricing page; a name no row lists still is not.
+    assert price_for("claude-opus-5-9") is None  # not Opus 5's price
+    assert price_for("claude-opus-4-4") is None  # in no price list: unknown
+    assert price_for("claude-opus-4-5-20251101") is price_for("claude-opus-4-5")
 
 
 def test_cached_tokens_without_a_published_cache_rate_make_the_cost_unknown():
