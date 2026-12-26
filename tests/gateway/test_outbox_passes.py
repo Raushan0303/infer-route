@@ -265,6 +265,26 @@ async def test_a_pass_says_when_another_pass_held_a_replay_lock(tmp_path):
 
 
 @pytest.mark.asyncio
+async def test_an_outage_is_not_busy_though_another_pass_holds_the_other_file(tmp_path):
+    """"Busy" makes the writer look again after the batch window: with Postgres away that is a failing pass 4 times a second."""
+    outbox = UsageOutbox(tmp_path / "outbox.jsonl.v2", earlier=[tmp_path / "outbox.jsonl"])
+    older = UsageOutbox(tmp_path / "outbox.jsonl")
+
+    async def refuses(batch):
+        raise DatabaseUnavailable("Postgres away")
+
+    outbox.append({"n": 1})
+    older.append({"n": 0})
+    for held in (outbox.path, older.path):
+        lock = _another_workers_pass(held)
+        try:
+            result = await outbox.replay_batches(refuses, 10)
+        finally:
+            lock.close()
+        assert (result.finished, result.busy) == (False, False), held.name
+
+
+@pytest.mark.asyncio
 async def test_a_row_waiting_on_another_workers_pass_is_written_soon_after_that_pass_ends(monkeypatch):
     # The other worker's pass claimed the outbox before this row came in, so it will not write it,
     # and nothing is down: waiting out the outage retry (5 s by default) would leave the row behind.

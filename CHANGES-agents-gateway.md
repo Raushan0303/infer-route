@@ -1953,7 +1953,12 @@ Built side by side from 720cead, these packages needed more than a textual merge
 - The outbox alert read "any bytes waiting for 10 minutes". Since package 11 every row goes through the outbox, so on a busy gateway some row waits at every scrape, and the alert would have paged on a healthy one. UsageOutboxNotDraining now reads the age of the oldest row (over 300 s for 5 minutes). `inferroute_usage_outbox_oldest_row_age_seconds` is measured on disk at each scrape, as `_pending_bytes` is, so it is right while the writer is stuck too, and both count an earlier build's outbox file.
 - A ledger Redis lost is rebuilt from usage_log, and since package 11 a row waits in the outbox for a batch first, so a FLUSHALL right after a tenant spent its cap rebuilt it at $0 of $0.048 spent. The existing test for it needs `INFERROUTE_TEST_REDIS_FLUSHABLE=1` and was skipped in package 11's runs. A rebuild now writes this instance's waiting rows first (`routes.spent_on_record`), and refuses the call (503 `limits_unavailable`) when they cannot be written, as when usage_log cannot be read. Another instance's rows of the last batch window (250 ms) are still missed until the nightly reconcile.
 - `DELETE /v1/mcp/replicas/{replica_id}` answers 404 `mcp_disabled` with MCP off, as the other MCP routes do (it was a 503, which clients retry).
+- Package 11's last review left two low findings, closed here. RC2-01: a pass that found one outbox file held by another pass while Postgres refused the other file's rows reported "busy", so the writer tried again every batch window (28 failing passes in 1.5 s in the probe) instead of after `INFERROUTE_USAGE_WRITER_RETRY_S`; it now says busy only when no write failed. RC2-02: its two unwritten defaults are below.
 - `INFERROUTE_BENCH_` names belong to `benchmarks/rerun_routing_quality.sh`, which starts a gateway in its own environment: they do not stop the start.
+
+- Default taken 2026-12-26, owner to confirm: an attempt journal is compacted at the larger of 256 KiB and twice its size after the last compaction.
+- Default taken 2026-12-26, owner to confirm: a writer whose pass found another pass holding the replay lock looks again after the batch window, not after `INFERROUTE_USAGE_WRITER_RETRY_S`.
+- Default taken 2026-12-26, owner to confirm: after a Redis loss, a budget whose waiting usage rows cannot be written to usage_log is refused (503), not rebuilt from a log known to be short.
 
 ## What an existing caller will notice (changed on purpose)
 

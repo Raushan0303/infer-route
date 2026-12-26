@@ -67,7 +67,7 @@ class ReplayResult:
     written: int  # rows handed to the writer and taken by it
     finished: bool  # every claim this replay took is written (False: another replay runs, or Postgres stopped it)
     # Another replay held a replay lock, so this one skipped that file: not an outage, the rows wait only
-    # for that pass to end.
+    # for that pass to end. False when a write failed too: that outage decides when to try again.
     busy: bool = False
 
 
@@ -186,16 +186,17 @@ class UsageOutbox:
         so each dead process's rows are in usage_log before its open
         attempts are billed. It returns the rows it wrote.
         """
-        written, finished, busy = 0, True, False
+        written, finished, busy, stopped = 0, True, False, False  # stopped: a write failed (Postgres is away)
         # Most passes: nothing there, not even a lock taken.
         for older in (o for o in self._earlier if o.pending() or (settle_orphans is not None and o.has_journals())):
             # Their dead processes' open attempts too: a build of an older
             # format may have died mid-call, and none of its kind may be left.
             theirs = await older.replay_batches(write_batch, batch_rows, settle_orphans=settle_orphans)
             written, finished, busy = written + theirs.written, finished and theirs.finished, busy or theirs.busy
+            stopped = stopped or not (theirs.finished or theirs.busy)
         lock = self._replay_lock()
         if lock is None:
-            return ReplayResult(written, False, busy=True)
+            return ReplayResult(written, False, busy=not stopped)
         orphans = take_orphans(self._path, self.attempts.path) if settle_orphans is not None else []
         try:
             taken, mine_finished = await self._write_claims(write_batch, batch_rows)
@@ -203,7 +204,7 @@ class UsageOutbox:
             # Only once this file's rows are all in: a dead process's rows are here, not in an earlier build's file.
             if mine_finished and orphans and settle_orphans is not None:
                 written += await settle_orphans(orphans)
-            return ReplayResult(written, finished and mine_finished, busy=busy)
+            return ReplayResult(written, finished and mine_finished, busy=busy and mine_finished and not stopped)
         finally:
             for orphan in orphans:
                 orphan.release()  # a removed one is released already; closing twice is harmless

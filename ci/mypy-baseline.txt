@@ -59,8 +59,6 @@ app/gateway/routes.py: error: Item "None" of "InferRouteResponse | None" has no 
 app/gateway/routes.py: error: Item "None" of "InferRouteResponse | None" has no attribute "provider"  [union-attr]
 app/gateway/routes.py: error: Item "None" of "InferRouteResponse | None" has no attribute "usage"  [union-attr]
 app/gateway/routes.py: error: Item "None" of "InferRouteResponse | None" has no attribute "usage"  [union-attr]
-app/gateway/routes.py: error: Item "None" of "InferRouteResponse | None" has no attribute "usage"  [union-attr]
-app/gateway/routes.py: error: Item "None" of "InferRouteResponse | None" has no attribute "usage"  [union-attr]
 app/gateway/routes.py: error: Skipping analyzing "asyncpg": module is installed, but missing library stubs or py.typed marker  [import-untyped]
 app/gateway/routes.py: error: Unsupported target for indexed assignment ("Any | None")  [index]
 app/gateway/streaming.py: error: "AsyncIterable[str | bytes | memoryview[int]]" has no attribute "aclose"  [attr-defined]
