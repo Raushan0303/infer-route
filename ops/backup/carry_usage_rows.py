@@ -20,6 +20,14 @@ such row fails on usage_log's primary key, which the gateway treats as a row
 Postgres refuses, and drops: billing rows lost after the rollback, one per
 carried row. So:
 
+- first, if the id sequence stands behind the largest id (someone already
+  copied `id`s in), it is set to that id, so neither the carried rows nor a
+  gateway's next ones take an id already used. That is done with gateway
+  inserts held back (LOCK TABLE, for milliseconds): an id a gateway took
+  between reading where the sequence stands and setting it would be handed
+  out again, and the second row dropped on usage_log_pkey. A sequence that is
+  not behind is not set at all, and nothing is locked. Gaps in the ids cost
+  nothing;
 - each row goes in without its `id` and takes the next one from the restored
   sequence;
 - `ON CONFLICT (row_id) DO NOTHING`: a row the backup already holds (every
@@ -28,17 +36,11 @@ carried row. So:
   (every release since the row_id column writes one, and older rows are in
   any backup taken since);
 - the columns carried are those both databases have, so an older schema
-  restored under a newer release's rows takes what it knows;
-- last, the id sequence is set past the largest id, so a database someone
-  already copied `id`s into is safe to point a gateway at too. It is never
-  moved back: a gateway insert in flight has taken its id from the sequence
-  but is not committed, so max(id) cannot see it, and a sequence set to
-  max(id) would hand the same id to the gateway's next insert (a row
-  dropped on usage_log_pkey). Gaps in the ids cost nothing.
+  restored under a newer release's rows takes what it knows.
 
-Everything after the read runs in one transaction on the restored database:
-it carries every row or none. The password, if any, belongs in PGPASSWORD or
-~/.pgpass, not the DSN; the report names row counts, never a DSN.
+The rows go in as one transaction on the restored database: every row or
+none. The password, if any, belongs in PGPASSWORD or ~/.pgpass, not the DSN;
+the report names row counts, never a DSN.
 """
 from __future__ import annotations
 
@@ -59,10 +61,11 @@ _COLUMNS = ("SELECT attname FROM pg_attribute WHERE attrelid = 'usage_log'::regc
 
 
 _SEQUENCE = "pg_get_serial_sequence('usage_log', 'id')::regclass"
-# GREATEST skips NULL: pg_sequence_last_value is NULL until the sequence has handed out an id.
-_MOVE_FORWARD_ONLY = (f"SELECT setval({_SEQUENCE}, GREATEST(max(id), pg_sequence_last_value({_SEQUENCE}))) "
-                      "FROM usage_log HAVING max(id) IS NOT NULL")
-_NEXT_ID = f"SELECT coalesce(pg_sequence_last_value({_SEQUENCE}), 0) + 1"
+# NULL until the sequence has handed out an id.
+_LAST_VALUE = f"coalesce(pg_sequence_last_value({_SEQUENCE}), 0)"
+_IS_BEHIND = f"SELECT max(id) > {_LAST_VALUE} FROM usage_log"  # NULL (no) for an empty table
+_MOVE_FORWARD = f"SELECT setval({_SEQUENCE}, max(id)) FROM usage_log HAVING max(id) > {_LAST_VALUE}"
+_NEXT_ID = f"SELECT {_LAST_VALUE} + 1"
 
 
 @dataclass
@@ -77,8 +80,20 @@ async def _columns(conn: asyncpg.Connection) -> list[str]:
 
 
 async def _move_sequence_past_every_id(conn: asyncpg.Connection) -> None:
-    """Set the id sequence past the largest id, never below where it stands (gateway ids in flight)."""
-    await conn.execute(_MOVE_FORWARD_ONLY)
+    """Set the id sequence to the largest id if it stands behind it, with no gateway insert running.
+
+    setval undoes any nextval made since the sequence was read, so the lock
+    keeps gateways' inserts out while it is read and set. A transaction of its
+    own: taken after the carry's INSERT, the lock could deadlock with a gateway
+    insert waiting on a carried row_id. When it cannot be had in 5 s the carry
+    fails with nothing carried, and can be run again.
+    """
+    if not await conn.fetchval(_IS_BEHIND):
+        return
+    async with conn.transaction():
+        await conn.execute("SET LOCAL lock_timeout = '5s'")
+        await conn.execute("LOCK TABLE usage_log IN EXCLUSIVE MODE")  # reads go on; inserts wait
+        await conn.execute(_MOVE_FORWARD)
 
 
 def _quoted(columns: list[str]) -> str:
@@ -100,6 +115,7 @@ async def carry_usage_rows(source_dsn: str, target_dsn: str, *, since: datetime)
                 f"SELECT {cols} FROM usage_log WHERE row_id IS NOT NULL AND created_at >= $1 ORDER BY id",
                 since, output=str(rows_file), format="csv")
             report.read = int(status.split()[-1])
+            await _move_sequence_past_every_id(target)
             async with target.transaction():
                 # No defaults (LIKE ... INCLUDING DEFAULTS would give each staged row an id from the real sequence).
                 await target.execute(f"CREATE TEMP TABLE carried ON COMMIT DROP AS SELECT {cols} FROM usage_log "
@@ -108,7 +124,6 @@ async def carry_usage_rows(source_dsn: str, target_dsn: str, *, since: datetime)
                 status = await target.execute(f"INSERT INTO usage_log ({cols}) SELECT {cols} FROM carried "
                                               "ORDER BY created_at ON CONFLICT (row_id) DO NOTHING")
                 report.inserted = int(status.split()[-1])
-                await _move_sequence_past_every_id(target)
         report.next_id = await target.fetchval(_NEXT_ID)
         return report
     finally:

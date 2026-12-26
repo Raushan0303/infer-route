@@ -17,7 +17,7 @@ import asyncio
 import pytest
 
 from app.auth.authenticator import Authenticator, FailedAuthThrottle
-from app.auth.keys import new_api_key
+from app.auth.keys import Limits, new_api_key
 from app.auth.registry import KeyRegistry
 from app.auth.setup import build_authenticator
 from app.auth.store import JsonFileKeyStore, KeyStoreError
@@ -58,6 +58,7 @@ def authenticator(registry, clock, *, limit=5, max_cached=10_000):
 
 
 async def status(auth, key, address):
+    """200, or (status, code, Retry-After): compare the whole of it, since a 200 is not a tuple to slice."""
     try:
         await auth.authenticate(f"Bearer {key}", address=address)
         return 200
@@ -251,7 +252,7 @@ async def test_a_call_after_forget_starts_its_own_lookup(tmp_path, clock):
     await asyncio.sleep(0)
     registry.gate.set()
     assert await before == 200  # it read the key before the revocation
-    assert (await after)[:2] == (401, "invalid_api_key")
+    assert await after == (401, "invalid_api_key", None)
     assert registry.lookups == 2
 
 
@@ -267,4 +268,74 @@ async def test_a_lookup_under_way_when_forget_runs_is_not_cached(tmp_path, clock
     registry.gate.set()
     assert await before == 200
     # Cached, the answer read before the revocation would serve the key for the cache's TTL.
-    assert (await status(auth, real, FLOODER))[:2] == (401, "invalid_api_key")
+    assert await status(auth, real, FLOODER) == (401, "invalid_api_key", None)
+
+
+async def until(condition):
+    for _ in range(2_000):
+        if condition():
+            return
+        await asyncio.sleep(0.001)
+    raise AssertionError("the lookup this test waits for never started")
+
+
+@pytest.mark.asyncio
+async def test_a_plan_change_applies_to_every_call_after_it_with_an_older_lookup_under_way(tmp_path, clock):
+    class SlowFirstPlanRegistry(CountingRegistry):
+        """The first call's lookup reads the plan, then waits at the gate with it."""
+        plans_read = 0
+        gate = asyncio.Event()
+
+        async def tenant_policy(self, tenant):
+            policy = await super().tenant_policy(tenant)
+            self.plans_read += 1
+            if self.plans_read == 1:
+                await self.gate.wait()
+            return policy
+
+    async def limit(key):
+        return (await auth.authenticate(f"Bearer {key}", address=ELSEWHERE)).tenant_limits.requests_per_minute
+
+    registry = SlowFirstPlanRegistry(JsonFileKeyStore(tmp_path / "keys.json"))
+    auth = authenticator(registry, clock)
+    real, _ = await registry.issue("ws-a", "agent")
+    await registry.set_tenant_limits("ws-a", Limits(requests_per_minute=10))
+    before = asyncio.create_task(limit(real))
+    await until(lambda: registry.plans_read == 1)
+    await registry.set_tenant_limits("ws-a", Limits(requests_per_minute=99))
+    auth.forget()  # what PUT /v1/admin/tenants/{tenant} does: no argument
+    after = asyncio.create_task(limit(real))
+    await asyncio.wait({after}, timeout=0.5)  # done at once, unless it waits on the older lookup
+    registry.gate.set()
+    assert (await before, await after) == (10, 99)
+    assert await limit(real) == 99  # from the cache: the older lookup, which ended last, is not what it holds
+    assert registry.lookups == 2
+
+
+@pytest.mark.asyncio
+async def test_an_older_lookup_ending_does_not_let_go_of_the_one_that_replaced_it(tmp_path, clock):
+    class GatePerLookupRegistry(CountingRegistry):
+        gates = [asyncio.Event() for _ in range(3)]
+
+        async def lookup(self, key_hash):
+            gate = self.gates[self.lookups]
+            record = await super().lookup(key_hash)
+            await gate.wait()
+            return record
+
+    registry = GatePerLookupRegistry(JsonFileKeyStore(tmp_path / "keys.json"))
+    auth = authenticator(registry, clock)
+    real, record = await registry.issue("ws-a", "agent")
+    older = asyncio.create_task(status(auth, real, ELSEWHERE))
+    await until(lambda: registry.lookups == 1)
+    auth.forget(record.key_hash)
+    newer = asyncio.create_task(status(auth, real, ELSEWHERE))
+    await until(lambda: registry.lookups == 2)
+    registry.gates[0].set()
+    assert await older == 200
+    third = asyncio.create_task(status(auth, real, ELSEWHERE))
+    await asyncio.wait({third}, timeout=0.05)  # long enough to start a lookup of its own, if it is going to
+    for gate in registry.gates:
+        gate.set()
+    assert await asyncio.gather(newer, third) == [200, 200]
+    assert registry.lookups == 2  # the third call shared the newer lookup, still under way

@@ -25,7 +25,7 @@ set -euo pipefail
 PYTHON=${PYTHON:-.venv/bin/python}
 PORT=${INFERROUTE_BENCH_PORT:-8079}
 MAX_COST_USD=${MAX_COST_USD:-2.50}
-LOG=$(mktemp -t inferroute-routing-quality.XXXXXX)
+LOG=$(mktemp "${TMPDIR:-/tmp}/inferroute-routing-quality.XXXXXX")  # not -t: macOS's ignores TMPDIR
 
 # The gateway: the Claude pair only (empty OpenAI and Groq keys override any .env), vLLM at a
 # closed port so it is unhealthy, and nothing that would change or skip calls: no response
@@ -44,11 +44,21 @@ GATEWAY=$!
 # never lost; it does not change the script's exit status.
 trap 'kill "$GATEWAY" 2>/dev/null || true; echo "gateway log: $LOG" >&2' EXIT
 
+# /v1/health/live, not /v1/health: that one is 503 without Postgres and Redis, which the eval
+# does not need (budgets and quotas are off, the rate limit counts in the process, usage rows
+# wait in the outbox).
+healthy=
 for _ in $(seq 60); do
-    if curl -fsS "http://127.0.0.1:$PORT/v1/health" >/dev/null 2>&1; then break; fi
+    if curl -fsS --max-time 5 "http://127.0.0.1:$PORT/v1/health/live" >/dev/null 2>&1; then healthy=1; break; fi
     if ! kill -0 "$GATEWAY" 2>/dev/null; then echo "the gateway exited before it was healthy" >&2; exit 1; fi
     sleep 1
 done
+# The cheap and strong arms call Anthropic directly, so without this they would be paid for
+# although the routed arm has no gateway to ask.
+if [ -z "$healthy" ]; then
+    echo "the gateway was not healthy after 60 tries, so the paid eval was not started" >&2
+    exit 1
+fi
 
 "$PYTHON" -m benchmarks.routing_quality \
     --cheap https://api.anthropic.com/v1 claude-haiku-5-5 INFERROUTE_ANTHROPIC_API_KEY \

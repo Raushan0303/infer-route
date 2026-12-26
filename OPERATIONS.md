@@ -171,9 +171,10 @@ moves the key, an old one's RAG writes reach its memory only (`app/core/database
      python ops/backup/carry_usage_rows.py --since <when the backup was taken, less a day>
    ```
 
-   It inserts each row without its `id`, skips a `row_id` the restored database already holds
-   (so reading from before the backup is safe; the day covers rows an outbox kept, which carry
-   the time their call was made), and then sets the id sequence past the largest id. Never copy
+   It first sets the id sequence to the largest id, if the sequence stands behind it, then inserts
+   each row without its `id` and skips a `row_id` the restored database already holds (so reading
+   from before the backup is safe; the day covers rows an outbox kept, which carry the time their
+   call was made). Never copy
    the rows with `COPY (SELECT * ...)`: that carries their ids while the restored sequence stays
    where the backup left it, and the gateway's next inserts collide with them on the primary key
    and are dropped as rows Postgres refuses (UsageRowsDropped), one billing row lost for each row
@@ -184,8 +185,10 @@ moves the key, an old one's RAG writes reach its memory only (`app/core/database
    moved go on writing usage rows to the database being replaced, and the first carry has not
    seen them: once every gateway points at the restored database, **run the same command again**
    (same `--since`). It brings those rows over and skips every row already carried, and it is
-   safe with gateways writing meanwhile: it never moves the id sequence backwards, so an insert a
-   gateway has in flight keeps its id. Check that its `inserted` count is what the replaced
+   safe with gateways writing meanwhile: it leaves an id sequence that is not behind alone (the
+   usual case), and moves one that is behind with `usage_log` locked against inserts for the
+   milliseconds that takes, so no id is handed out twice. If it cannot get that lock within 5 s it
+   fails with nothing carried: run it again. Check that its `inserted` count is what the replaced
    database gained since the first run, and that the replaced database's newest `created_at` is
    older than the switch. If the gateways can be stopped for the switch instead, stop them,
    carry once, then start them on the restored database.
