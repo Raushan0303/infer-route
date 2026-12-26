@@ -544,6 +544,10 @@ class InferRouteResponse(BaseModel):
     system_fingerprint: str | None = None
     service_tier: str | None = None
     completion_tokens_details: dict[str, Any] | None = None
+    # The gateway's own tier label (cheap | standard | premium) for the provider
+    # and model that answered, set by routing; not OpenAI's service_tier. It
+    # is stored with a cached reply, so a hit reports the tier that answered.
+    routing_tier: str | None = None
 
 
 class OpenAIChatCompletionResponse(BaseModel):

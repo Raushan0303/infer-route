@@ -50,7 +50,7 @@ class Redis:
 
 
 class Routing:
-    async def route(self, request, extra_headers=None, preferred_provider=None):
+    async def route(self, request, extra_headers=None, preferred_provider=None, inputs=None):
         return answer()
 
 

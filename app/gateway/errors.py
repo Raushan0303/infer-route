@@ -41,6 +41,7 @@ from app.gateway import models as gateway_models
 from app.gateway.models import UnsupportedValue
 from app.ratelimit.outage import LimitsUnavailable
 from app.resilience.failover import NoProviderAvailable, ProvidersExhausted
+from app.routing.config_registry import ConfigLookupFailed, RoutingConfigNotFound, RoutingConfigUnusable
 from app.routing.model_pinning import ModelNotServed, UnsupportedInput
 
 logger = logging.getLogger("inferroute")
@@ -67,11 +68,16 @@ class GatewayError(Exception):
         self.param = param
         self.headers = headers or {}
         self.extra = extra or {}
+        # The request's x_routing (its attempts trail), on an error routing reached: set by the route.
+        self.routing: dict | None = None
 
     def body(self) -> dict:
         error = {"message": self.message, "type": self.error_type, "param": self.param, "code": self.code}
         error.update(self.extra)
-        return {"error": error, "detail": self.message}
+        body = {"error": error, "detail": self.message}
+        if self.routing:
+            body["x_routing"] = self.routing
+        return body
 
 
 async def gateway_error_handler(request: Request, exc: GatewayError) -> JSONResponse:
@@ -435,7 +441,40 @@ def _from_held_back(held: list[ProviderError]) -> GatewayError:
 
 
 def from_routing_failure(exc: Exception) -> GatewayError:
-    """The client-facing error for a request no provider answered."""
+    """The client-facing error for a request no provider answered, with a Retry-After wherever there is a wait to give."""
+    return _with_retry_after(_routing_error(exc), exc)
+
+
+def _with_retry_after(error: GatewayError, exc: Exception) -> GatewayError:
+    """A 503 always says when to try again; a 502 does when an upstream said (RR-9).
+
+    A 503 means nothing could take the call now: the wait is the soonest
+    breaker test, or the next health check, or 1 s when nothing says. A 502
+    means providers were tried and failed: a client is told to wait only
+    when one of them gave a wait. A 502 with nothing to say keeps the
+    client's own backoff, with its jitter, rather than a made-up second:
+    an account out of credit is a 502 that waiting does not fix.
+    """
+    if "Retry-After" in error.headers or error.status not in (502, 503):
+        return error
+    seconds = _wait_from(exc)
+    if seconds is None and error.status == 503:
+        seconds = 1.0
+    if seconds is not None:
+        error.headers["Retry-After"] = str(max(1, math.ceil(seconds)))
+    return error
+
+
+def _wait_from(exc: Exception) -> float | None:
+    """The wait the failure itself carries, if any: a breaker's or health check's, or an upstream's own."""
+    if isinstance(exc, (NoProviderAvailable, ConfigLookupFailed)):
+        return exc.retry_after_s
+    errors = exc.errors if isinstance(exc, ProvidersExhausted) else [exc]
+    waits = [e.retry_after_s for e in errors if isinstance(e, ProviderError) and e.retry_after_s is not None]
+    return min(waits) if waits else None
+
+
+def _routing_error(exc: Exception) -> GatewayError:
     if isinstance(exc, GatewayError):
         return exc
     budget_error = _from_budget_failure(exc)
@@ -451,6 +490,14 @@ def from_routing_failure(exc: Exception) -> GatewayError:
         exc = ProvidersExhausted([exc.provider_id], [exc])
     if isinstance(exc, ModelNotServed):
         return GatewayError(404, str(exc), code="model_not_found", param="model")
+    if isinstance(exc, RoutingConfigNotFound):
+        return GatewayError(404, str(exc), code="routing_config_not_found")
+    if isinstance(exc, RoutingConfigUnusable):
+        return GatewayError(422, str(exc), code="routing_config_unusable")
+    if isinstance(exc, ConfigLookupFailed):
+        return GatewayError(503, "The tenant's routing config (X-Config-Id) could not be read, so the request was "
+                                 "not routed without it. Retry after the Retry-After seconds.",
+                            error_type="server_error", code="routing_config_unavailable")
     if isinstance(exc, UnsupportedInput):
         return GatewayError(400, str(exc), code="unsupported_content", param=exc.param)
     if isinstance(exc, ProvidersExhausted):

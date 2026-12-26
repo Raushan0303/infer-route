@@ -14,3 +14,5 @@ docs-infer-route/
 rebuild_git.sh
 # Local key store (INFERROUTE_KEY_STORE=json): key hashes, never commit
 .inferroute/
+# A paid eval run that left questions unanswered: kept for debugging, never evidence
+benchmarks/results/*.incomplete.json

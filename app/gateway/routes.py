@@ -89,11 +89,20 @@ from app.rag.fencing import context_prefix, fenced_documents
 from app.rag.store import DocumentIdTaken
 from app.ratelimit.outage import LimitsUnavailable, outage_mode
 from app.ratelimit.quota import UNLIMITED, QuotaHold, QuotaResult
+from app.resilience.attempts_trail import collect_attempts
 from app.resilience.billable_attempts import collect_billable_attempts
 from app.resilience.in_flight import default_requests_per_minute
 from app.resilience.upstream_share import WEIGHT_HEADER, plan_weight
+from app.routing.config_registry import (
+    ConfigLookupFailed,
+    InvalidRoutingConfig,
+    RoutingConfig,
+    config_from_body,
+)
 from app.routing.model_pinning import is_auto_model, parse_model, serving_providers
 from app.routing.pricing import CallCost, PricedPart, embedding_cost, price_for, priced_parts, total_cost
+from app.routing.routing_service import RouteInputs
+from app.routing.strategies import ProviderHealth
 
 logger = logging.getLogger("inferroute")
 router = APIRouter()
@@ -297,21 +306,32 @@ def _larger_than_quota(label: str, tokens: int, *, fallback_counted: bool = Fals
         code="request_exceeds_quota", extra={"requested_tokens": tokens})
 
 
-def _chat_bound_counts_a_fallback(request: Request, internal_request: InferRouteRequest) -> bool:
+def _bound_candidates(request: Request) -> list[ProviderHealth]:
+    """The providers a chat call's budget and quota bounds cover: its routing config's targets, else every one.
+
+    A config target asks for its own model, which can cost more than any
+    provider's default, so the bound over the defaults alone would not
+    cover it (set by _resolve_routing_config).
+    """
+    targets = getattr(request.state, "config_targets", None)
+    if targets is not None:
+        return targets
     registry = getattr(request.app.state, "registry", None)
-    return bound_counts_a_fallback(internal_request, registry.get_all() if registry else [])
+    return registry.get_all() if registry else []
+
+
+def _chat_bound_counts_a_fallback(request: Request, internal_request: InferRouteRequest) -> bool:
+    return bound_counts_a_fallback(internal_request, _bound_candidates(request))
 
 
 def _chat_model_served(request: Request, internal_request: InferRouteRequest) -> bool:
-    registry = getattr(request.app.state, "registry", None)
-    providers = registry.get_all() if registry else []
+    providers = _bound_candidates(request)
     return bool(serving_providers(parse_model(internal_request.model, providers), providers))
 
 
 def _chat_token_bound(request: Request, internal_request: InferRouteRequest) -> int:
-    registry = getattr(request.app.state, "registry", None)
     return token_bound(
-        internal_request, registry.get_all() if registry else [],
+        internal_request, _bound_candidates(request),
         bytes_per_token=settings.budget_bytes_per_token,
         tokens_per_image=settings.budget_tokens_per_image,
         assumed_output_tokens=settings.budget_assumed_output_tokens,
@@ -530,12 +550,11 @@ def _tenant_caps(principal: Principal) -> Limits:
 
 async def _open_budget(request: Request, principal: Principal, internal_request: InferRouteRequest) -> BudgetHold:
     """Reserve the call's upper bound in the tenant's (and key's) budgets. 402/503/400 are raised here."""
-    registry = getattr(request.app.state, "registry", None)
     return await open_hold(
         getattr(request.app.state, "budget_ledger", None),
         tenant_id=principal.tenant_id, key_id=principal.key_id,
         tenant_limits=_tenant_caps(principal), key_limits=principal.key_limits,
-        request=internal_request, providers=registry.get_all() if registry else [],
+        request=internal_request, providers=_bound_candidates(request),
         bound_settings=_bound_settings(),
     )
 
@@ -683,9 +702,6 @@ def _routing_headers(request: Request, tenant_id: str) -> dict:
     # Trace context plus InferRoute's own routing inputs. Adapters forward
     # only the trace headers upstream (app/adapters/base.py).
     extra_headers = _build_trace_headers(request) or {}
-    config_id = request.headers.get("x-config-id")
-    if config_id:
-        extra_headers["x-config-id"] = config_id
     extra_headers["x-tenant-id"] = tenant_id
     principal = getattr(request.state, "principal", None)
     if principal is not None:  # its plan's weight in a provider account's shared rate limit
@@ -735,25 +751,34 @@ class _StreamAccounting:
     """
 
     def __init__(self, request: Request, principal: Principal, internal_request: InferRouteRequest,
-                 hold: BudgetHold, metadata: dict[str, str], quota: QuotaHolds):
+                 hold: BudgetHold, metadata: dict[str, str], quota: QuotaHolds, *,
+                 complexity: str | None = None, attempts: list[dict] | None = None,
+                 served_tier: str | None = None):
         self._request = request
         self._principal = principal
         self._internal_request = internal_request
         self._hold = hold
         self._metadata = metadata
         self._quota = quota
+        self._complexity = complexity  # the classifier's verdict, for "auto" without a routing config only
+        self._served_tier = served_tier  # the streaming provider's and model's tier, for "auto" only
+        self._attempts = attempts if attempts is not None else []
         self._cost: CallCost | None = None
         self._parts: list[PricedPart] = []
 
     def summary(self, result: StreamResult) -> tuple[CallCost, dict]:
         cost = self._price(result)
+        auto = is_auto_model(self._internal_request.model)
         routing = routing_block(
             self._internal_request, result.reply, cost=cost, cache_status="bypass",  # streams skip the cache
             strategy=getattr(self._request.app.state, "strategy_name", "intelligence_aware"),
-            latency_ms=(time.monotonic() - result.started_at) * 1000, complexity=None, tier=None, ab_variant=None,
+            latency_ms=(time.monotonic() - result.started_at) * 1000, complexity=self._complexity,
+            tier=_served_tier(self._request, result.provider_id, self._served_tier) if auto else None,
+            ab_variant=None,
         )
         ttft = result.time_to_first_token_s
         routing["time_to_first_token_ms"] = round(ttft * 1000, 1) if ttft is not None else None
+        routing["attempts"] = self._attempts
         return cost, routing
 
     async def settle(self, result: StreamResult) -> None:
@@ -965,7 +990,7 @@ def _covered(transform, hold: BudgetHold):
 
 async def _stream_chat(request: Request, principal: Principal, internal_request: InferRouteRequest,
                        extra_headers: dict, metadata: dict[str, str], transform,
-                       quota: QuotaHolds) -> EventStreamResponse:
+                       quota: QuotaHolds, config: RoutingConfig | None) -> EventStreamResponse:
     """stream: true. Every failure before the reply starts is raised here, with its normal HTTP status."""
     started_at = time.monotonic()
     tenant_id = principal.tenant_id
@@ -975,14 +1000,18 @@ async def _stream_chat(request: Request, principal: Principal, internal_request:
         raise GatewayError(503, "No providers available", error_type="server_error",
                            code="no_provider_available")
     hold = BudgetHold.inactive()
+    complexity: str | None = None
     try:
         # Reserved before any provider is called, as for a plain call: 402/503/400 here.
         hold = await _open_budget(request, principal, internal_request)
+        # Inside the hold, as for a plain call: the classifier can be a paid call.
+        complexity = await _classify(request, internal_request) if _classified(internal_request, config) else None
         covered = _covered(transform, hold)
         route_request = await covered(internal_request) if covered is not None else internal_request
         # Failover happens inside, until a provider's reply has started.
         async with _billable_attempts_paid_for(request, principal, internal_request, hold, quota, metadata):
-            opened = await routing_service.open_stream(route_request, extra_headers=extra_headers)
+            opened = await routing_service.open_stream(route_request, extra_headers=extra_headers,
+                                                       inputs=RouteInputs(complexity=complexity, config=config))
     except BaseException as e:
         await hold.release()
         await quota.release()
@@ -990,7 +1019,9 @@ async def _stream_chat(request: Request, principal: Principal, internal_request:
             request_total.labels(provider=noted().get("provider", "unknown"), status="error", tenant_id=tenant_id).inc()
             raise from_routing_failure(e) from None
         raise
-    accounting = _StreamAccounting(request, principal, internal_request, hold, metadata, quota)
+    accounting = _StreamAccounting(request, principal, internal_request, hold, metadata, quota,
+                                   complexity=complexity, attempts=getattr(request.state, "attempts", None),
+                                   served_tier=opened.tier)
     include_usage = bool(internal_request.stream_options and internal_request.stream_options.include_usage)
     stream = ChatCompletionStream(opened, accounting, include_usage=include_usage, started_at=started_at)
     request.state.stream_ends_trace_span = True  # the accounting ends it, once the usage is known
@@ -998,27 +1029,69 @@ async def _stream_chat(request: Request, principal: Principal, internal_request:
     return EventStreamResponse(stream, headers=headers)
 
 
-async def _classify(request: Request, internal_request: InferRouteRequest) -> tuple[str, str]:
-    complexity, tier = "medium", "standard"
+async def _classify(request: Request, internal_request: InferRouteRequest) -> str:
+    """The classifier's verdict on the prompt as the caller sent it: worked out once, and handed to routing."""
+    complexity = "medium"
     try:
         registry = getattr(request.app.state, "registry", None)
         if registry and hasattr(registry.strategy_instance, "classify_complexity"):
             complexity, _ = await registry.strategy_instance.classify_complexity(internal_request)
-            tier = {"simple": "cheap", "medium": "standard", "complex": "premium"}.get(complexity, "standard")
     except Exception:
         pass
-    return complexity, tier
+    return complexity
+
+
+def _classified(internal_request: InferRouteRequest, config: RoutingConfig | None) -> bool:
+    """Whether the classifier runs: for "auto" only, and not under a routing config, whose plan never reads it.
+
+    The classifier can be a paid call (Groq), and nobody is billed for it.
+    """
+    return is_auto_model(internal_request.model) and config is None
+
+
+def _served_tier(request: Request, provider_id: str, routing_tier: str | None) -> str | None:
+    """The tier of the provider and model that answered (routing set it), else the provider's registered tier.
+
+    x_routing.tier used to be the tier the classifier asked for, and then
+    the provider's registered tier, which is its default model's: a config
+    target asking it for another model (Haiku at a Sonnet provider) said
+    premium. A reply cached before routing set it falls back to the provider's.
+    """
+    if routing_tier is not None:
+        return routing_tier
+    provider = _provider(request, provider_id)
+    return provider.tier if provider is not None else None
+
+
+async def _resolve_routing_config(request: Request, principal: Principal,
+                                  internal_request: InferRouteRequest) -> RoutingConfig | None:
+    """The tenant routing config X-Config-Id names, looked up once: None without the header.
+
+    Raises the 404 (no such config) or the 503 (its store cannot be read).
+    For "auto" its targets become what the budget and quota bounds cover.
+    """
+    config_id = request.headers.get("x-config-id")
+    routing_service = getattr(request.app.state, "routing_service", None)
+    if not config_id or routing_service is None:
+        return None
+    try:
+        config = await routing_service.resolve_config(principal.tenant_id, config_id)
+    except Exception as e:
+        raise from_routing_failure(e) from None
+    if is_auto_model(internal_request.model):
+        request.state.config_targets = routing_service.config_targets(config)
+    return config
 
 
 async def _serve(request: Request, tenant_id: str, internal_request: InferRouteRequest, *, transform,
                  extra_headers: dict, preferred_provider: str | None,
-                 policy: CachePolicy) -> tuple[InferRouteResponse, str]:
+                 policy: CachePolicy, inputs: RouteInputs) -> tuple[InferRouteResponse, str]:
     """The reply and where it came from: "exact" | "semantic" | "coalesced" | "upstream" | "miss"."""
     cache_pipeline = getattr(request.app.state, "cache_pipeline", None)
     if cache_pipeline is not None:
         return await cache_pipeline.process(
             tenant_id, internal_request, transform=transform,
-            extra_headers=extra_headers, preferred_provider=preferred_provider, policy=policy,
+            extra_headers=extra_headers, preferred_provider=preferred_provider, policy=policy, inputs=inputs,
         )
     routing_service = getattr(request.app.state, "routing_service", None)
     if routing_service is None:
@@ -1026,7 +1099,7 @@ async def _serve(request: Request, tenant_id: str, internal_request: InferRouteR
                            code="no_provider_available")
     route_request = await transform(internal_request) if transform is not None else internal_request
     response = await routing_service.route(
-        route_request, extra_headers=extra_headers, preferred_provider=preferred_provider,
+        route_request, extra_headers=extra_headers, preferred_provider=preferred_provider, inputs=inputs,
     )
     return response, "miss"
 
@@ -1042,6 +1115,18 @@ def _shadow_target(request: Request):
 
 @router.post("/v1/chat/completions")
 async def chat_completions(request: Request, response_headers: Response):
+    """A chat call, with what routing tried in x_routing.attempts: on the reply, and on an error routing reached."""
+    with collect_attempts() as attempts:
+        request.state.attempts = attempts
+        try:
+            return await _chat_completions(request, response_headers)
+        except GatewayError as error:
+            if attempts:
+                error.routing = {"attempts": attempts}
+            raise
+
+
+async def _chat_completions(request: Request, response_headers: Response):
     principal = require_tenant(request, "chat")
     internal_request = await _parse_chat_request(request)
     caller_user = internal_request.user  # the caller's own end-user id: A/B stickiness, never sent upstream
@@ -1063,12 +1148,13 @@ async def chat_completions(request: Request, response_headers: Response):
             retrieval = _MeteredRetrieval(request, principal, rag_service)
             rag_transform, rag_metadata = _build_rag_transform(retrieval, tenant_id, namespace)
 
+    config = await _resolve_routing_config(request, principal, internal_request)  # before the bounds: they cover it
     quota = await _reserve_quota(request, principal, _chat_token_bound(request, internal_request),
                                  fallback_counted=_chat_bound_counts_a_fallback(request, internal_request),
                                  served=_chat_model_served(request, internal_request))
     if internal_request.stream:
         return await _stream_chat(request, principal, internal_request, extra_headers, metadata, rag_transform,
-                                  quota)
+                                  quota, config)
 
     # A named model is served by exactly that model: complexity tiers, A/B
     # variants and shadow traffic apply only when the router chooses ("auto").
@@ -1085,12 +1171,13 @@ async def chat_completions(request: Request, response_headers: Response):
         async with await _open_budget(request, principal, internal_request) as hold:
             # Inside the hold: the classifier can be a paid call, and a request
             # refused for its budget must not cost the gateway one.
-            complexity, tier = await _classify(request, internal_request) if auto else (None, None)
+            complexity = await _classify(request, internal_request) if _classified(internal_request, config) else None
             async with _billable_attempts_paid_for(request, principal, internal_request, hold, quota, metadata):
                 response, source = await _serve(
                     request, tenant_id, internal_request, transform=_covered(rag_transform, hold),
                     extra_headers=extra_headers, preferred_provider=preferred_provider,
                     policy=CachePolicy.from_header(request.headers.get("cache-control")),
+                    inputs=RouteInputs(complexity=complexity, config=config),
                 )
             # Only an upstream call is billed. Cache hits ("exact", "semantic")
             # and coalesced followers reuse a reply that was already paid for.
@@ -1147,7 +1234,7 @@ async def chat_completions(request: Request, response_headers: Response):
         ab_router.record_outcome(variant, cost=cost.usd or 0.0, latency_ms=duration * 1000,
                                  provider=response.provider)
 
-    if auto:
+    if auto and config is None:  # a config lists where its prompts may go: a shadow copy goes elsewhere
         shadow_mgr, shadow_provider = _shadow_target(request)
         if shadow_provider is not None:
             await shadow_mgr.maybe_shadow(internal_request, shadow_provider.adapter)
@@ -1161,8 +1248,11 @@ async def chat_completions(request: Request, response_headers: Response):
     routing = routing_block(
         internal_request, response, cost=cost, cache_status=source,
         strategy=getattr(request.app.state, "strategy_name", "intelligence_aware"),
-        latency_ms=duration * 1000, complexity=complexity, tier=tier, ab_variant=variant,
+        latency_ms=duration * 1000, complexity=complexity,
+        tier=_served_tier(request, response.provider, response.routing_tier) if auto else None,
+        ab_variant=variant,
     )
+    routing["attempts"] = request.state.attempts  # empty for a cache hit or a coalesced follower: nothing was tried
     if cached_from:
         routing["cached_from"] = cached_from
     response_headers.headers.update(_cost_unknown_headers(cost.status == "unknown"))
@@ -1891,19 +1981,10 @@ async def create_routing_config(request: Request):
     if not isinstance(body, dict) or not body.get("config_id"):
         raise HTTPException(status_code=400, detail="A JSON object with a config_id is required")
     tenant_id = admin_named_tenant_id(body.get("tenant"), body.get("tenant_id"))
-
-    from app.routing.config_registry import RoutingConfig, RoutingTarget
-
-    config = RoutingConfig(
-        config_id=body["config_id"],
-        tenant_id=tenant_id,
-        name=body.get("name", ""),
-        targets=[RoutingTarget(**t) for t in body.get("targets", [])],
-        fallback_targets=[RoutingTarget(**t) for t in body.get("fallback_targets", [])],
-        latency_budget_ms=body.get("latency_budget_ms"),
-        cost_ceiling=body.get("cost_ceiling"),
-        retry_attempts=body.get("retry_attempts", 3),
-    )
+    try:
+        config = config_from_body(body, tenant_id)
+    except InvalidRoutingConfig as e:
+        raise GatewayError(400, str(e), code="invalid_value", param=e.param) from None
 
     success = await deadline.run(lambda: config_registry.create(config))
     if not success:
@@ -1917,10 +1998,13 @@ async def get_routing_config(config_id: str, request: Request):
     """Get a specific routing config."""
     config_registry = _config_registry(request)
     tenant_id = _config_reader_tenant_id(request)
-    config = await config_registry.get(tenant_id, config_id)
+    try:
+        config = await config_registry.get(tenant_id, config_id)
+    except ConfigLookupFailed as e:
+        raise from_routing_failure(e) from None
     if config is None:
         raise HTTPException(status_code=404, detail="Config not found")
-    return config.to_json()
+    return json.loads(config.to_json())  # the config as an object: to_json() alone went out as one JSON string
 
 
 @router.delete("/v1/routing/configs/{config_id}", dependencies=[Depends(require_admin)])

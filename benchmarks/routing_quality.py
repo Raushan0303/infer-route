@@ -41,7 +41,23 @@ The headline is the PAIRED difference: every question is answered by every
 arm, so "routed minus strong" is computed per question and bootstrapped.
 That interval is much tighter than comparing two separate Wilson intervals.
 
-This calls paid APIs. Writes benchmarks/results/routing_quality.json
+The run also says which tier "medium" prompts should go to
+(INFERROUTE_ROUTING_MEDIUM_TIER): the cheap tier passes when strong minus
+cheap, paired, has a 95% upper bound of at most --margin-pts points.
+Pairs use only questions both arms answered; when the cheap or strong arm
+left any unanswered (a failed call, the cost cap) there is no verdict
+(cheapest_passing null), and a run with any unanswered question exits 1.
+
+The recorded run (Claude Haiku 5.5 as cheap, Sonnet 5.5 as strong) and its
+rerun are scripted in benchmarks/rerun_routing_quality.sh, which starts the
+gateway with the Claude pair and runs this with a cost cap.
+
+--max-cost-usd stops new calls once the arms together have spent that much
+(by each reply's tokens at list prices); calls already in flight finish, so
+the total can pass it by at most --concurrency calls.
+
+This calls paid APIs. Writes benchmarks/results/routing_quality.json, or, when any
+question went unanswered, routing_quality.incomplete.json (and exits 1).
 """
 import argparse
 import asyncio
@@ -51,6 +67,7 @@ import os
 import pathlib
 import random
 import re
+import sys
 
 import httpx
 
@@ -219,12 +236,32 @@ async def ask_anthropic(url, model, key, prompt):
                       "completion_tokens": resp.usage.output_tokens}}
 
 
-async def run_arm(name, items, url, model, key, concurrency, routed=False, gateway_key=None):
+class CostCap:
+    """What the run has spent across its arms, and whether it may make another call."""
+
+    def __init__(self, limit_usd: float | None):
+        self.limit_usd = limit_usd
+        self.spent_usd = 0.0
+
+    @property
+    def reached(self) -> bool:
+        return self.limit_usd is not None and self.spent_usd >= self.limit_usd
+
+    def add(self, cost_usd: float | None) -> None:
+        self.spent_usd += cost_usd or 0.0
+
+
+async def run_arm(name, items, url, model, key, concurrency, routed=False, gateway_key=None, cap=None):
     sem = asyncio.Semaphore(concurrency)
     rows = []
+    cap = cap or CostCap(None)
     async with httpx.AsyncClient(timeout=300) as client:
         async def one(item):
             async with sem:
+                if cap.reached:
+                    rows.append({"id": item["id"], "source": item["source"], "correct": False,
+                                 "error": f"cost cap ${cap.limit_usd:.2f} reached", "cost": 0.0})
+                    return
                 try:
                     if not routed and "anthropic.com" in url:
                         data = await ask_anthropic(url, model, key, item["prompt"])
@@ -243,6 +280,7 @@ async def run_arm(name, items, url, model, key, concurrency, routed=False, gatew
                     cin, cout = prices_for(model)
                     cost = compute_call_cost(cin, cout, usage.get("prompt_tokens", 0), usage.get("completion_tokens", 0))
                     served_by = model
+                cap.add(cost)
                 rows.append({"id": item["id"], "source": item["source"], "correct": is_correct(item, text),
                              "cost": cost, "model": served_by})
         await asyncio.gather(*(one(it) for it in items))
@@ -263,9 +301,51 @@ async def run_arm(name, items, url, model, key, concurrency, routed=False, gatew
         for r in rows:
             mix[r.get("model", "")] = mix.get(r.get("model", ""), 0) + 1
         out["routed_mix"] = mix
-    out["per_item"] = {r["id"]: r["correct"] for r in rows}
+    # Only the questions this arm answered: a failed call or one the cost cap
+    # skipped is not a wrong answer, and scored as one it made a capped strong
+    # arm look 90 points worse than the cheap one.
+    out["per_item"] = {r["id"]: r["correct"] for r in rows if "error" not in r}
     print(name, json.dumps(out["all"]))
     return out
+
+
+def cheapest_passing_tier(strong_minus_cheap: dict, margin_pts: float) -> str:
+    """The tier "medium" prompts should go to, by this run's own data.
+
+    "cheap" when the strong model's paired lead over the cheap one is, at the
+    95% upper bound, at most margin_pts points; otherwise "premium" (the
+    strong arm is the premium tier). No data is no pass.
+    """
+    upper = (strong_minus_cheap.get("ci95_pts") or [None, None])[1]
+    return "cheap" if upper is not None and upper <= margin_pts else "premium"
+
+
+def medium_tier_verdict(cheap: dict, strong: dict, strong_minus_cheap: dict, margin_pts: float) -> dict:
+    """The medium-tier verdict, or none when the cheap or strong arm left questions unanswered.
+
+    A verdict is the evidence the owner confirms INFERROUTE_ROUTING_MEDIUM_TIER
+    with, so it is given only on the full set: questions one arm failed
+    (a 429, the cost cap) are often not a random sample of the rest.
+    """
+    unanswered = {name: arm["all"]["errors"] for name, arm in (("cheap", cheap), ("strong", strong))
+                  if arm["all"]["errors"]}
+    verdict: dict = {"margin_pts": margin_pts, "cheapest_passing": None}
+    if unanswered:
+        verdict["inconclusive"] = f"unanswered questions by arm: {unanswered}; rerun for a verdict"
+    else:
+        verdict["cheapest_passing"] = cheapest_passing_tier(strong_minus_cheap, margin_pts)
+    return verdict
+
+
+def results_path(incomplete: bool) -> pathlib.Path:
+    """Where this run's results go.
+
+    The recorded run is evidence for the README and the medium-tier setting, so
+    a run that left questions unanswered (a 429, the cost cap) must not replace
+    it; it goes beside it for whoever debugs the run.
+    """
+    name = "routing_quality.incomplete.json" if incomplete else "routing_quality.json"
+    return HERE / "results" / name
 
 
 async def main():
@@ -278,15 +358,20 @@ async def main():
     ap.add_argument("--n-mmlu", type=int, default=250)
     ap.add_argument("--seed", type=int, default=7)
     ap.add_argument("--concurrency", type=int, default=8)
+    ap.add_argument("--max-cost-usd", type=float, default=None,
+                    help="stop new calls once the arms together have spent this much")
+    ap.add_argument("--margin-pts", type=float, default=2.0,
+                    help="how far behind strong (95%% upper bound, points) the cheap tier may be and still pass")
     args = ap.parse_args()
 
+    cap = CostCap(args.max_cost_usd)
     items = await load_items(args.n_gsm8k, args.n_mmlu, args.seed)
     cheap = await run_arm("always-cheap", items, args.cheap[0], args.cheap[1],
-                          os.environ[args.cheap[2]], args.concurrency)
+                          os.environ[args.cheap[2]], args.concurrency, cap=cap)
     strong = await run_arm("always-strong", items, args.strong[0], args.strong[1],
-                           os.environ[args.strong[2]], args.concurrency)
+                           os.environ[args.strong[2]], args.concurrency, cap=cap)
     routed = await run_arm("routed", items, args.gateway, "auto", None, args.concurrency,
-                           routed=True, gateway_key=args.gateway_key)
+                           routed=True, gateway_key=args.gateway_key, cap=cap)
 
     result = {"items": len(items), "seed": args.seed,
               "models": {"cheap": args.cheap[1], "strong": args.strong[1]},
@@ -295,15 +380,25 @@ async def main():
                   100 * (1 - routed["all"]["cost_usd"] / strong["all"]["cost_usd"]), 1)
               if strong["all"]["cost_usd"] else None,
               "routed_minus_strong": paired_diff_ci(routed["per_item"], strong["per_item"]),
-              "routed_minus_cheap": paired_diff_ci(routed["per_item"], cheap["per_item"])}
+              "routed_minus_cheap": paired_diff_ci(routed["per_item"], cheap["per_item"]),
+              "strong_minus_cheap": paired_diff_ci(strong["per_item"], cheap["per_item"]),
+              "max_cost_usd": args.max_cost_usd, "spent_usd": round(cap.spent_usd, 6)}
+    result["medium_tier"] = medium_tier_verdict(cheap, strong, result["strong_minus_cheap"], args.margin_pts)
+    incomplete = any(arm["all"]["errors"] for arm in (cheap, strong, routed))
     for arm in (cheap, strong, routed):
         arm.pop("per_item")
     print("routed - strong:", result["routed_minus_strong"])
     print("routed - cheap: ", result["routed_minus_cheap"])
-    out = HERE / "results" / "routing_quality.json"
+    print("strong - cheap: ", result["strong_minus_cheap"])
+    print("medium tier:    ", result["medium_tier"], f"(spent ${cap.spent_usd:.4f})")
+    out = results_path(incomplete)
     out.write_text(json.dumps(result, indent=2))
     print(f"wrote {out}")
+    if incomplete:
+        print("INCOMPLETE: some questions went unanswered (see each arm's errors); the run is not evidence,"
+              " so the recorded results file was left as it was")
+    return 1 if incomplete else 0
 
 
 if __name__ == "__main__":
-    asyncio.run(main())
+    sys.exit(asyncio.run(main()))

@@ -1,7 +1,16 @@
 """Scoring code of benchmarks/routing_quality.py (no API calls)."""
+import os
+import pathlib
+import shutil
+import subprocess
+
 import pytest
 
+import benchmarks.routing_quality as routing_quality
 from benchmarks.routing_quality import (
+    CostCap,
+    cheapest_passing_tier,
+    medium_tier_verdict,
     paired_diff_ci,
     _sample_mmlu,
     extract_letter,
@@ -121,3 +130,118 @@ async def test_mmlu_sample_spans_whole_split():
     assert len({r["i"] for r in rows}) == 200  # no duplicates
     # 14 subjects in the fake split; the old first-1,500-rows reader saw only 2
     assert len({r["subject"] for r in rows}) >= 12
+
+
+@pytest.mark.parametrize("ci95,tier", [
+    ([-1.0, 1.8], "cheap"),  # strong at most 1.8 points ahead: cheap passes the 2-point margin
+    ([0.5, 3.0], "premium"),
+    ([None, None], "premium"),  # no paired data is no pass
+])
+def test_the_medium_tier_is_the_cheapest_that_passes(ci95, tier):
+    assert cheapest_passing_tier({"ci95_pts": ci95}, margin_pts=2.0) == tier
+
+
+@pytest.mark.asyncio
+async def test_the_cost_cap_stops_new_calls_across_arms(monkeypatch):
+    calls = []
+
+    async def ask(client, url, model, key, prompt, gateway_key=None):
+        calls.append(prompt)
+        return {"choices": [{"message": {"content": "Answer: 1"}}], "cost_usd": 1.0,
+                "x_routing": {"model": "claude-haiku-5-5"}}
+
+    monkeypatch.setattr(routing_quality, "ask", ask)
+    items = [{"id": i, "source": "gsm8k", "prompt": f"q{i}", "answer": "1"} for i in range(5)]
+    cap = CostCap(2.5)
+    out = await routing_quality.run_arm("routed", items, "http://gateway.invalid/v1", "auto", None, 1,
+                                        routed=True, gateway_key="k", cap=cap)
+    assert len(calls) == 3 and cap.spent_usd == 3.0  # the third call took it past the cap
+    assert out["all"]["errors"] == 2
+    again = await routing_quality.run_arm("routed", items, "http://gateway.invalid/v1", "auto", None, 1,
+                                          routed=True, gateway_key="k", cap=cap)
+    assert len(calls) == 3 and again["all"]["errors"] == 5  # a later arm makes none
+
+
+@pytest.mark.asyncio
+async def test_a_question_an_arm_did_not_answer_is_left_out_of_the_pairs():
+    # The cap was reached before the strong arm began: nothing is sent, and no question is scored.
+    # Each used to be scored wrong, so strong minus cheap came out at -90 points.
+    items = [{"id": i, "source": "gsm8k", "prompt": "1+1?", "answer": "2"} for i in range(20)]
+    cap = CostCap(2.5)
+    cap.spent_usd = 2.5
+    strong = await routing_quality.run_arm("always-strong", items, "http://strong.invalid/v1", "claude-sonnet-5-5",
+                                           "k", 4, cap=cap)
+    assert strong["all"]["errors"] == 20 and strong["per_item"] == {}
+    assert paired_diff_ci(strong["per_item"], {i: i >= 2 for i in range(20)})["n"] == 0
+
+
+@pytest.mark.parametrize("cheap_errors,strong_errors", [(0, 3), (5, 0)])
+def test_no_medium_tier_verdict_from_an_arm_with_unanswered_questions(cheap_errors, strong_errors):
+    passing = {"n": 497, "ci95_pts": [-1.0, 1.0]}  # would pass the 2-point margin
+    verdict = medium_tier_verdict({"all": {"errors": cheap_errors}}, {"all": {"errors": strong_errors}}, passing,
+                                  margin_pts=2.0)
+    assert verdict["cheapest_passing"] is None and "inconclusive" in verdict
+
+
+def test_a_complete_run_gives_its_medium_tier_verdict():
+    verdict = medium_tier_verdict({"all": {"errors": 0}}, {"all": {"errors": 0}}, {"ci95_pts": [-1.0, 1.0]},
+                                  margin_pts=2.0)
+    assert verdict == {"margin_pts": 2.0, "cheapest_passing": "cheap"}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("errors,code,written", [(0, 0, "routing_quality.json"),
+                                                  (1, 1, "routing_quality.incomplete.json")])
+async def test_a_run_with_unanswered_questions_exits_non_zero(monkeypatch, tmp_path, errors, code, written):
+    async def load_items(n_gsm8k, n_mmlu, seed):
+        return [{"id": 0, "source": "gsm8k", "prompt": "q", "answer": "1"}]
+
+    async def run_arm(name, items, *args, **kwargs):
+        return {"all": {"n": 1, "accuracy": 1.0, "cost_usd": 0.01, "errors": errors if name == "routed" else 0},
+                "per_item": {0: True}}
+
+    (tmp_path / "results").mkdir()
+    recorded = tmp_path / "results" / "routing_quality.json"
+    recorded.write_text('{"recorded": "run"}')
+    monkeypatch.setattr(routing_quality, "HERE", tmp_path)  # not the recorded results file
+    monkeypatch.setattr(routing_quality, "load_items", load_items)
+    monkeypatch.setattr(routing_quality, "run_arm", run_arm)
+    monkeypatch.setenv("BENCH_TEST_KEY", "k")
+    monkeypatch.setattr("sys.argv", ["routing_quality", "--cheap", "u", "cheap", "BENCH_TEST_KEY", "--strong", "u",
+                                     "strong", "BENCH_TEST_KEY", "--gateway", "http://gateway.invalid/v1"])
+    assert await routing_quality.main() == code
+    assert sorted(p.name for p in (tmp_path / "results").iterdir()) == sorted({"routing_quality.json", written})
+    # A run that is not evidence never replaces the recorded one.
+    assert (recorded.read_text() == '{"recorded": "run"}') == bool(errors)
+
+
+RERUN_SCRIPT = pathlib.Path(__file__).resolve().parents[2] / "benchmarks" / "rerun_routing_quality.sh"
+
+
+def _fake_tool(path: pathlib.Path, body: str) -> None:
+    path.write_text("#!/usr/bin/env bash\n" + body)
+    path.chmod(0o755)
+
+
+@pytest.mark.skipif(shutil.which("bash") is None, reason="needs bash")
+@pytest.mark.parametrize("eval_exit", [0, 1])
+def test_the_rerun_script_names_the_gateway_log_however_the_eval_ends(tmp_path, eval_exit):
+    """An incomplete run (exit 1 under set -e) is the one whose gateway log matters most.
+
+    Fakes stand in for everything the script would reach: the gateway is a sleep, curl
+    answers the health check, the eval only exits. Nothing leaves the machine.
+    """
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    _fake_tool(bin_dir / "curl", "exit 0\n")
+    fake_python = bin_dir / "python"
+    _fake_tool(fake_python, 'if [ "$2" = uvicorn ]; then exec sleep 30; fi\nexit "$FAKE_EVAL_EXIT"\n')
+    env = {"PATH": f"{bin_dir}{os.pathsep}{os.environ.get('PATH', '')}", "TMPDIR": str(tmp_path),
+           "PYTHON": str(fake_python), "FAKE_EVAL_EXIT": str(eval_exit),
+           "INFERROUTE_ANTHROPIC_API_KEY": "not-a-real-key", "INFERROUTE_BENCH_PORT": "9"}
+    done = subprocess.run(["bash", str(RERUN_SCRIPT)], cwd=tmp_path, env=env, capture_output=True, text=True,
+                          timeout=30)
+    assert done.returncode == eval_exit
+    log_lines = [line for line in done.stderr.splitlines() if line.startswith("gateway log: ")]
+    assert len(log_lines) == 1, done.stderr
+    assert pathlib.Path(log_lines[0].removeprefix("gateway log: ")).is_file()  # the path is the real log

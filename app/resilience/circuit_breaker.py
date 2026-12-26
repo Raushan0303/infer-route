@@ -171,6 +171,20 @@ class CircuitBreaker:
                            self.provider_id, self._half_open_timeout)
         return self._state
 
+    @property
+    def seconds_until_test(self) -> float:
+        """How long until this breaker may let a call through: a client's Retry-After when it refuses every one.
+
+        Open: the rest of its cooldown. Half-open with its test call out: 1 s,
+        since that call can close it at any moment. Otherwise 0.
+        """
+        state = self.state
+        if state == CircuitBreakerState.OPEN:
+            return max(0.0, self._open_for - (self._clock() - self._last_failure_time))
+        if state == CircuitBreakerState.HALF_OPEN and self._half_open_calls >= self._half_open_max:
+            return 1.0
+        return 0.0
+
     def _test_overdue(self) -> bool:
         return self._half_open_calls > 0 and self._clock() - self._test_started_at >= self._half_open_timeout
 

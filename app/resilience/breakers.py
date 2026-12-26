@@ -125,6 +125,11 @@ class Gate:
                 return False
         return True
 
+    def seconds_until_admitted(self) -> float:
+        """How long until both breakers can let an attempt through: the longer of their waits."""
+        return max((breaker.seconds_until_test for breaker in (self._shared, self._own) if breaker is not None),
+                   default=0.0)
+
     async def no_verdict(self) -> None:
         """The attempt showed nothing: it was never sent, or was cancelled."""
         await self._give_back(self._shared, self._shared_admission)

@@ -8,6 +8,7 @@ from app.routing.strategies import (
     IntelligenceAware,
     ProviderHealth,
 )
+from app.core.config import settings
 from app.gateway.models import InferRouteRequest, InferRouteMessage
 
 
@@ -150,7 +151,10 @@ class TestIntelligenceAware:
         assert selected.provider_id == "openai"
 
     @pytest.mark.asyncio
-    async def test_medium_task_routes_to_standard(self):
+    @pytest.mark.parametrize("medium_tier", ["cheap", "standard", "premium"])
+    async def test_a_medium_task_routes_to_the_tier_the_setting_names(self, monkeypatch, medium_tier):
+        # RR-5: medium was fixed at standard, then premium; it is now INFERROUTE_ROUTING_MEDIUM_TIER (cheap).
+        monkeypatch.setattr(settings, "routing_medium_tier", medium_tier)
         providers = [
             ProviderHealth(provider_id="openai", adapter=None, base_url="", tier="premium", cost_per_1m_input=0.150, cost_per_1m_output=0.600, weight=1.0),
             ProviderHealth(provider_id="groq", adapter=None, base_url="", tier="standard", cost_per_1m_input=0.059, cost_per_1m_output=0.079, weight=1.0),
@@ -162,7 +166,7 @@ class TestIntelligenceAware:
         )
         strategy = IntelligenceAware()
         selected = await strategy.select(providers, request=request)
-        assert selected.tier == "standard"
+        assert selected.tier == medium_tier
 
     @pytest.mark.asyncio
     async def test_classify_complexity_simple(self):

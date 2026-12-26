@@ -10,7 +10,7 @@
 
 [Live Architecture Walkthrough →](https://uiagent-sigma.vercel.app/architecture) · [AgentMesh (sister project)](https://github.com/Raushan0303/agent-mesh)
 
-> Status: Weeks 1-13 complete. A 3-tier hybrid classifier (heuristic → Redis-cached LLM classification) routes `"auto"` prompts by complexity to a cheap, standard or premium provider (by default gpt-4o-mini, Llama-3.3-70B on Groq, Claude Sonnet 5.5); on a 60-prompt labeled mix, with GPT-4o as the premium tier, that is an estimated 66.8% cheaper than sending everything to GPT-4o at list prices (`benchmarks/routing_cost.py`). That estimate ignores quality; the measured eval (`benchmarks/routing_quality.py`, n=500, Claude Haiku 5.5 vs Sonnet 5.5) found the heuristic router sends 98.6% of GSM8K/MMLU questions to the strong model and saves nothing, while the cheap model alone was within 0.4 points at 7.6% of the cost (docs/PLAN.md §2.1). A two-tier cache (exact-match + semantic cosine similarity with XFetch probabilistic TTL) plus request coalescing: exact hits measured at 0.3 ms p50 against Redis; semantic hits are an O(n) scan (≈4 ms at 10 entries, 33 ms at 100) plus the embedding call (`benchmarks/cache_latency.py`). Per-tenant Redis token buckets: in a noisy-neighbor benchmark, a quiet tenant's 429 rate went from 96% to 0% after fixing the middleware order (`benchmarks/tenant_spillover.py`). Every response carries `cost_usd`, priced per model from a table of input, output, cache-read and cache-write rates, and `null` when no price is known. It is built for agents to run through in production: per-tenant `ir_` keys, USD budgets enforced before a provider is called, exact model pinning, OpenAI-format streaming, and attribution metadata in `/v1/usage` (a [meshloop](#use-it-from-meshloop) contract suite runs real agents through the real app). API keys never leave the auth layer: metrics, traces, logs and the usage table carry an opaque HMAC-derived tenant ID, and providers receive only W3C trace headers. v1.1 (in progress): replica load balancing and prefix-aware routing across vLLM replicas; see [docs/PLAN.md](docs/PLAN.md).
+> Status: Weeks 1-13 complete. A 3-tier hybrid classifier (heuristic → Redis-cached LLM classification) routes `"auto"` prompts by complexity to a cheap, standard or premium provider (by default gpt-4o-mini, Llama-3.3-70B on Groq, Claude Sonnet 5.5); on a 60-prompt labeled mix, with GPT-4o as the premium tier, that is an estimated 66.8% cheaper than sending everything to GPT-4o at list prices (`benchmarks/routing_cost.py`). That estimate ignores quality; the measured eval (`benchmarks/routing_quality.py`, n=500, Claude Haiku 5.5 vs Sonnet 5.5) found the heuristic router sent 98.6% of GSM8K/MMLU questions to the strong model and saved nothing, while the cheap model alone was within 0.4 points at 7.6% of the cost (docs/PLAN.md §2.1); "medium" prompts now go to the cheap tier (`INFERROUTE_ROUTING_MEDIUM_TIER`), and the paid rerun is pending. A two-tier cache (exact-match + semantic cosine similarity with XFetch probabilistic TTL) plus request coalescing: exact hits measured at 0.3 ms p50 against Redis; semantic hits are an O(n) scan (≈4 ms at 10 entries, 33 ms at 100) plus the embedding call (`benchmarks/cache_latency.py`). Per-tenant Redis token buckets: in a noisy-neighbor benchmark, a quiet tenant's 429 rate went from 96% to 0% after fixing the middleware order (`benchmarks/tenant_spillover.py`). Every response carries `cost_usd`, priced per model from a table of input, output, cache-read and cache-write rates, and `null` when no price is known. It is built for agents to run through in production: per-tenant `ir_` keys, USD budgets enforced before a provider is called, exact model pinning, OpenAI-format streaming, and attribution metadata in `/v1/usage` (a [meshloop](#use-it-from-meshloop) contract suite runs real agents through the real app). API keys never leave the auth layer: metrics, traces, logs and the usage table carry an opaque HMAC-derived tenant ID, and providers receive only W3C trace headers. v1.1 (in progress): replica load balancing and prefix-aware routing across vLLM replicas; see [docs/PLAN.md](docs/PLAN.md).
 
 ### Three design decisions worth knowing before reading the code
 
@@ -198,12 +198,14 @@ Routing Service ─────────────────── app/ro
     │     only providers serving exactly that model, else 404
     │
     ├── "auto", Mode 1: Config-based (a tenant routing config, X-Config-Id)
+    │     Only the config's targets, each asked for its own model
     │     DynamicRouter weighted score: 0.35 latency + 0.25 load
-    │       + 0.20 cost + 0.20 weight
-    │     Returns ordered list, best provider first
+    │       + 0.20 cost + 0.20 weight; then the fallback targets
+    │     Returns ordered list, best target first; none healthy → 503
     │
     └── "auto", Mode 2: Strategy-based (the default)
-          IntelligenceAware: complexity tier → provider
+          IntelligenceAware: complexity tier → provider, failover
+          by the tier order, then by price
           (strategies.py also has round-robin, least-connections,
            weighted, latency- and cost-aware)
     │
@@ -510,7 +512,7 @@ For the agent SDK's side of the connection (meshloop, in the AgentMesh repo), se
 
 The complexity classifier has two tiers:
 
-1. **Heuristic** (regex + rules) — instant, no LLM call. Catches obvious cases: greetings, basic math, yes/no questions → "simple". Code generation, system design → "complex". Everything else → "medium".
+1. **Heuristic** (regex + rules) — instant, no LLM call. Catches obvious cases: greetings, basic math, yes/no questions → "simple". Code generation, system design → "complex". Everything else → "medium", which goes to the tier `INFERROUTE_ROUTING_MEDIUM_TIER` names (`cheap` by default: the eval found the cheap model as good on GSM8K and MMLU), then up towards premium.
 2. **LLM fallback** (cached in Redis for 1 hour) — for ambiguous prompts the heuristic can't classify confidently. The LLM classifier returns `{"complexity": "simple|medium|complex", "confidence": 0.0-1.0}`. If confidence < 0.7, we fall back to "medium".
 
 **Why not just use the LLM classifier for everything?** Because it costs money and adds latency. The heuristic settles the obvious prompts; the LLM classifier fires only for the ones it can't handle (the share has not been measured on real traffic). And those LLM classifications are cached — the same prompt never gets classified twice.
@@ -549,7 +551,7 @@ score = 0.35 × latency_score + 0.25 × load_score + 0.20 × cost_score + 0.20 �
 - **Cost** — price per 1M tokens, against the config's cost ceiling. Cheap providers score higher.
 - **Weight** — manual override for business preferences (e.g., "prefer OpenAI 2x over Anthropic").
 
-The providers are ordered by score, and the failover chain tries them in that order. If the top provider's circuit breaker is OPEN, it's skipped and the next provider is tried. Without a routing config, `"auto"` requests go through the IntelligenceAware strategy (complexity tier → provider), and a named model is served only by the providers that serve that exact model.
+The providers are ordered by score, then the config's fallback targets in their order (health-checked like the rest), and the failover chain sends at most the config's `retry_attempts` calls, in that order. If the top provider's circuit breaker is OPEN, it's skipped (without using up an attempt) and the next provider is tried. Each target is asked for the model it names. A config never sends the request anywhere it does not list: with none of its targets healthy the answer is a 503 `no_provider_available`; with none of its targets on this gateway (no targets, or only providers or models it does not have) a 422 `routing_config_unusable`; no shadow copy is sent; and a pinned model goes only to the listed providers that serve it (404 `model_not_found` when none does). A config the tenant does not have is a 404 `routing_config_not_found`; one that cannot be read (Postgres down) is a 503 `routing_config_unavailable`, never default routing. Each process keeps a copy for at most 5 minutes, read only while Redis cannot answer. Without a routing config, `"auto"` requests go through the IntelligenceAware strategy (complexity tier → provider, failing over by tier and then price), and a named model is served only by the providers that serve that exact model.
 
 ### 4. Why per-provider circuit breakers?
 
@@ -598,7 +600,7 @@ Every number below has a script; results are saved under `benchmarks/results/`.
 | A/B provider swaps | logged per swap with the stats behind it | `GET /v1/experiments/swaps` |
 | Replica failover (kill test) | one of 3 replicas refusing connections: 200/200 requests served, every policy | `pytest tests/routing/test_replicas.py` |
 | Prefix-aware routing | **simulated only**: KV-cache hit rate 43.5% (round-robin) → 67.1% (prefix-aware), p50 TTFT 211 → 80 ms. Real vLLM numbers pending a GPU run | `python -m benchmarks.prefix_routing --simulate` / `--urls ...` |
-| Routing quality (accuracy + cost) | n=500 (GSM8K+MMLU): Haiku 5.5 95.2% vs Sonnet 5.5 95.6% (paired diff not significant) at 7.6% of the cost. The heuristic router sent 98.6% to Sonnet and **saved 0%**: a classifier bug the eval found. See docs/PLAN.md §2.1. | `python -m benchmarks.routing_quality` |
+| Routing quality (accuracy + cost) | n=500 (GSM8K+MMLU): Haiku 5.5 95.2% vs Sonnet 5.5 95.6% (paired diff not significant) at 7.6% of the cost. The heuristic router sent 98.6% to Sonnet and **saved 0%**: "medium" prompts went to the standard tier, then premium, and the Claude pair has no standard tier. "medium" now goes to `INFERROUTE_ROUTING_MEDIUM_TIER` (cheap); the rerun that measures it is `benchmarks/rerun_routing_quality.sh` (paid, about $1.5, capped at $2.50), not yet run. See docs/PLAN.md §2.1. | `python -m benchmarks.routing_quality` |
 | Gateway overhead | +7 ms p50 (6.7–9.5 ms at concurrency 1–8, median of 3 runs) against a 50 ms stub, cache/rate limit/quota off, laptop. p99 not reliable on a laptop. | `python -m benchmarks.gateway_overhead` |
 
 ### Replica routing (new in v1.1)
@@ -676,7 +678,7 @@ MCP tools are off unless `INFERROUTE_MCP_ENABLED=true`; while off, these routes 
 | `GET` | `/v1/routing/configs/{id}` | Get a specific routing config |
 | `DELETE` | `/v1/routing/configs/{id}` | Delete a routing config (admin token) |
 
-A request uses a config by naming it in the `X-Config-Id` header.
+A request uses a config by naming it in the `X-Config-Id` header. A `POST` body names its `targets` (and `fallback_targets`) as `{"provider", "model", "tier", "weight"}`, at most 16 each, and `retry_attempts` (1-10, default 3: the most calls one request sends); a field the gateway cannot honour is a 400 naming it.
 
 ### Experiment endpoints
 
@@ -773,12 +775,15 @@ Request headers InferRoute reads: `Authorization`; `Cache-Control` (`no-store`: 
     "ab_variant": null,
     "cost_status": "priced",
     "stop_reason": "end_turn",
-    "dropped_params": []
+    "dropped_params": [],
+    "attempts": [
+      {"provider": "anthropic", "model": "claude-sonnet-5-5", "outcome": "success"}
+    ]
   }
 }
 ```
 
-Response headers: `X-Request-Id` on every response, errors included (the same id is the usage row's `request_id`); `X-Trace-Id` and `X-Span-Id`; `X-RateLimit-Remaining`; `Retry-After` on a 429 and on a 503 `provider_overloaded`.
+Response headers: `X-Request-Id` on every response, errors included (the same id is the usage row's `request_id`); `X-Trace-Id` and `X-Span-Id`; `X-RateLimit-Remaining`; `Retry-After` on a 429, on every 503, and on a 502 when a provider tried gave a wait.
 
 - `choices[0].message`: `content` is a string, or `null` for a reply that is only tool calls; `tool_calls` as OpenAI sends them; `refusal` when the model declined; `reasoning_details` when Claude thought (OpenRouter's shape: `reasoning.text` items with the thinking and its `signature`, `reasoning.encrypted` for redacted thinking). Send them back unchanged with the assistant turn: Claude checks them, and they keep its reasoning and its prompt cache across a tool loop. The gateway stores none of it.
 - `finish_reason`: `stop`, `length` (cut off by the output cap or the context window), `tool_calls`, or `content_filter` (a refusal). The provider's own value is `x_routing.stop_reason`.
@@ -787,7 +792,8 @@ Response headers: `X-Request-Id` on every response, errors included (the same id
 - `cost_usd`: what the call cost, at the rates of the model that answered: 42 × $2.00 + 1200 × $0.10 (cache read) + 87 × $10.00 per 1M = $0.001074 on Claude Sonnet 5.5. `null` when InferRoute has no price for that model (`cost_status: "unknown"`); `0.0` for a reply served from the cache (`"not_billed"`).
 - `x_routing` (InferRoute's addition):
   - `model`: the model that actually answered. It can differ from `requested_model`: the dated snapshot a provider reports (`gpt-4o-mini-2024-07-18`), the router's pick for `"auto"`, or a Claude server-side fallback, when `fallback_from` names the model that declined.
-  - `complexity`, `tier`: the classifier's verdict, for `"auto"` only.
+  - `complexity`, `tier`: for `"auto"` only, the classifier's verdict (`null` under a routing config, which is not classified) and the tier of the provider and model that answered.
+  - `attempts`: each provider routing considered, in order, with the model asked for and the `outcome`: `success`, `provider_error`, `overloaded`, `rate_limited`, `refused` (a 4xx about the request), `unanswered`, `unusable_reply`, `unsupported`, `held_back` (the gateway kept it back), `breaker_open` (skipped: nothing sent) or `gateway_error`. Empty for a cache hit. An error routing reached carries the same list as `x_routing.attempts` beside `error`. The provider's own error text is never in it.
   - `cache_status`: `upstream` (the cache missed and a provider answered), `exact`, `semantic`, `coalesced` (an identical call in flight was shared), `miss` (the response cache is off), `bypass` (streams skip the cache).
   - `cost_status`: `priced`, `unknown` or `not_billed`.
   - `stop_reason` (the provider's own), `dropped_params`, `adjusted_params` when a field was sent as another value (`{"reasoning_effort": "low"}`), and `refusal_category` when the model refused.
@@ -826,8 +832,10 @@ The status says whose fault a failure was, so a client knows whether a retry can
 | 403 | `model_not_allowed` | The key's model allowlist does not include the model (a chat's, or the embedding model on `/v1/embeddings`) |
 | 403 | `admin_not_a_tenant`, `admin_required`, `admin_disabled`, `other_tenant`, `open_mode_loopback_only` | An admin or operator token tried a model call; a tenant key called an admin endpoint; no admin token is configured; a tenant asked for another tenant's data (or a provisioning token for a tenant outside its prefix); open mode was reached from off the machine |
 | 403 | `insufficient_scope` | A key's scopes do not include the route (`chat`, `embeddings`, `rag`, `mcp`; a chat with a `namespace` needs `rag` too), or an operator token called what it may not |
-| 404 | `model_not_found` | No provider here serves the named model |
+| 404 | `model_not_found` | No provider here serves the named model (or, under `X-Config-Id`, none the config lists does) |
 | 404 | `tool_not_found`, `mcp_disabled` | No MCP tool of that name is registered or granted to the caller's plan; MCP tools are off on this gateway |
+| 404 | `routing_config_not_found` | The tenant has no routing config by the `X-Config-Id` name |
+| 422 | `routing_config_unusable` | The `X-Config-Id` config lists no target this gateway has (no targets, or only providers or models it does not have): an admin must fix it, so no `Retry-After` |
 | 400 | `too_many_messages`, `too_many_tools`, `too_many_content_parts`, `too_many_tool_calls`, `too_many_reasoning_details` | The chat body holds more messages (`INFERROUTE_MAX_CHAT_MESSAGES`, 4,096) or tools (`INFERROUTE_MAX_CHAT_TOOLS`, 1,024), or more content parts, tool calls or reasoning details in all its messages (`INFERROUTE_MAX_CHAT_CONTENT_PARTS`, `_TOOL_CALLS`, `_REASONING_DETAILS`, 4,096 each), than a request may; checked before the body is validated |
 | 408 | `request_timeout` | A write's body (RAG upsert, feedback, routing config) had not arrived within `INFERROUTE_TENANT_WRITE_DEADLINE_S` (90 s) of the key check; nothing was stored. `Retry-After: 1` |
 | 413 | `request_too_large` | The body is larger than the endpoint takes (chat 32 MiB, embeddings and RAG 8 MiB, others 1 MiB; `INFERROUTE_MAX_BODY_BYTES_*`) |
@@ -839,9 +847,9 @@ The status says whose fault a failure was, so a client knows whether a retry can
 | 429 | `tenant_concurrency_limit` | The tenant (or key) already has its plan's calls in flight (`max_in_flight`; unset, one per 20 requests a minute of its rate limit, at least 2: 30 for the default plan), on a model route; `Retry-After: 1`. A stream counts until it ends |
 | 429 | `upstream_share_exhausted` | The tenant has used its share of the provider account's rate limit (`INFERROUTE_UPSTREAM_REQUESTS_PER_MINUTE`, shared by plan rate limit) and none is free to borrow; `Retry-After` is when room frees up |
 | 500 | `internal_error` | The gateway itself failed: a bug, or a component it depends on (the RAG store's Redis, say). The message is generic, since the exception's text can name internal hosts; its `X-Request-Id` finds the detail in the logs |
-| 502 | `upstream_error`, `schema_validation_failed`, `schema_enforcement_failed` | Every provider tried failed (5xx other than an overload, timeouts, refused connections, an account out of credit, an answer that is not HTTP). Or a reply broke the caller's strict schema, or Claude's own enforcement: the provider billed that reply, so the caller is charged it, a usage row `attempt:unusable` records it, and it is not sent to another provider. The message names the broken rule by its place in the schema, never the value |
+| 502 | `upstream_error`, `schema_validation_failed`, `schema_enforcement_failed` | Every provider tried failed (5xx other than an overload, timeouts, refused connections, an account out of credit, an answer that is not HTTP); `Retry-After` when one of them gave a wait. Or a reply broke the caller's strict schema, or Claude's own enforcement: the provider billed that reply, so the caller is charged it, a usage row `attempt:unusable` records it, and it is not sent to another provider. The message names the broken rule by its place in the schema, never the value |
 | 503 | `provider_overloaded` | Every provider tried is overloaded (Claude's 529, a 503), or overloaded or rate-limited: `Retry-After` is the soonest wait one of them gave, else 1 |
-| 503 | `no_provider_available`, `key_registry_unavailable`, `limits_unavailable` | Nothing could be tried: no healthy provider, every circuit breaker for the request open (for a tenant whose own calls kept timing out, its own breaker), or a store the request depends on is down. `limits_unavailable`: a USD cap, a token quota (by default) or a rate limit (when the plan says so) could not be checked, so the call is refused rather than run unmetered; `Retry-After` gives the seconds until Redis is tried again |
+| 503 | `no_provider_available`, `key_registry_unavailable`, `limits_unavailable`, `routing_config_unavailable` | Nothing could be tried: no healthy provider (`Retry-After`: the health-check interval), every circuit breaker for the request open (for a tenant whose own calls kept timing out, its own breaker; `Retry-After`: the soonest breaker test), or a store the request depends on is down (`routing_config_unavailable`: the `X-Config-Id` config could not be read, so the request was not routed without it). `limits_unavailable`: a USD cap, a token quota (by default) or a rate limit (when the plan says so) could not be checked, so the call is refused rather than run unmetered; `Retry-After` gives the seconds until Redis is tried again |
 | 503 | `gateway_overloaded` | The gateway itself is full: `INFERROUTE_GATEWAY_MAX_IN_FLIGHT` (512) calls in flight in this process, or no connection to the provider came free in time. Nothing was sent; `Retry-After: 1`. Counted in `inferroute_gateway_overloaded_total` by cause |
 | 504 | `write_deadline_exceeded` | A write (RAG upsert, feedback, routing config) had not finished its embedding call and store write within `INFERROUTE_TENANT_WRITE_DEADLINE_S` (90 s) of the key check. It was abandoned and its transaction rolled back (a COMMIT already sent in the last instant may still have landed; an upsert retried replaces by id). `Retry-After: 5` |
 | 504 | `upstream_error` | The provider took the request and did not answer before its read timeout (a connection dropped while waiting is a 502). It may still run the call and bill it, so the request is not sent to another provider. A capped tenant is charged the attempt's cost bound, a token quota counts the tokens the attempt held, and the attempt leaves a usage row with `cost_status: "unknown"`. A kept connection that the server closed as the request arrived (before any byte of answer, head included, and within 0.25 s of the request going out) never had its request read, so the request is sent again, once (`inferroute_requests_resent_total`). A later close may follow a run: it is a 502, charged and recorded the same way |
@@ -1038,7 +1046,7 @@ Every setting is an environment variable with the `INFERROUTE_` prefix (or a lin
 |---|---|
 | Serving | `GATEWAY_HOST` (`127.0.0.1`), `GATEWAY_PORT` (`8070`), `SHUTDOWN_DRAIN_S` (`5`: after SIGTERM, health is a 503 while requests are still served) and `GRACEFUL_SHUTDOWN_TIMEOUT_S` (`30`: then, for requests in flight), both for `python -m app.serve`, `CORS_ALLOW_ORIGINS` (empty: no browser origin may call), `TENANT_ID_SECRET` (keys mode refuses the default; set it once, before issuing keys), `MAX_BODY_BYTES_CHAT` (32 MiB), `MAX_BODY_BYTES_EMBEDDINGS` (8 MiB), `MAX_BODY_BYTES_DEFAULT` (1 MiB) |
 | Auth | `AUTH_MODE` (`keys`), `ADMIN_TOKEN` (empty: admin endpoints off; at least 32 characters), `METRICS_TOKEN` (empty: only the admin token may scrape), `AUTH_FAILURE_LIMIT` (`20`) per `AUTH_FAILURE_WINDOW_S` (`60`), `UNKNOWN_KEY_LIMIT` (`300` per that window), `UPSTREAM_ID_SECRET` (empty: derived from the tenant secret), `OPEN_MODE_ALLOWED_HOSTS` (`localhost,127.0.0.1,::1`), `KEY_STORE` (`json`; `postgres` in production), `KEY_STORE_PATH` (`.inferroute/keys.json`), `KEY_CACHE_TTL_S` (`30`), `TENANT_WRITE_DEADLINE_S` (`90`: the most a write a key lets in may take, body included), `ADMIN_READONLY_TOKEN` (empty: no read-only admin), `KEY_ROTATION_GRACE_S` (`86400`), `USAGE_RETENTION_DAYS` (`400`; `0` keeps every usage row; otherwise at least `62`) |
-| Providers | `ANTHROPIC_API_KEY`, `ANTHROPIC_MODEL` (`claude-sonnet-5-5`, the premium tier), `ANTHROPIC_CHEAP_MODEL` (empty: no cheap Claude tier), `OPENAI_API_KEY`, `GROQ_API_KEY`, `VLLM_BASE_URL`, `VLLM_REPLICA_URLS`. A hosted provider is registered only when its key is set; vLLM always is |
+| Providers | `ANTHROPIC_API_KEY`, `ANTHROPIC_MODEL` (`claude-sonnet-5-5`, the premium tier), `ANTHROPIC_CHEAP_MODEL` (empty: no cheap Claude tier), `OPENAI_API_KEY`, `GROQ_API_KEY`, `VLLM_BASE_URL`, `VLLM_REPLICA_URLS`. A hosted provider is registered only when its key is set; vLLM always is. `ROUTING_MEDIUM_TIER` (`cheap`; or `standard`, `premium`): where `"auto"` sends a prompt the classifier calls medium |
 | Models served | `OPENAI_DEFAULT_MODEL` (`gpt-4o-mini`) and `OPENAI_MODELS` (`gpt-*,chatgpt-*,o1*,o3*,o4*`), likewise `GROQ_*` and `VLLM_*`. Anthropic serves `claude-*` |
 | Claude requests | `ANTHROPIC_PROMPT_CACHING` (`true`), `ANTHROPIC_CACHE_PER_TENANT` (`false`: tenants share cache entries), `ANTHROPIC_REFUSAL_FALLBACKS` (`true`: server-side fallbacks on the models that offer them), `ANTHROPIC_DEFAULT_MAX_TOKENS` (`16000`) |
 | USD budgets | `BUDGET_ENABLED` (`true`), `BUDGET_DEFAULT_MONTHLY_USD` and `BUDGET_DEFAULT_DAILY_USD` (none), `BUDGET_RESERVATION_TTL_S` (`900`), `BUDGET_STORE_TIMEOUT_S` (`2.0`), `BUDGET_BYTES_PER_TOKEN` (`1.0`, and no more), `BUDGET_TOKENS_PER_IMAGE` (`5000`), `BUDGET_ASSUMED_OUTPUT_TOKENS` (`16384`), `LEDGER_REDIS_URL` (empty: `REDIS_URL`), `LEDGER_REDIS_SKIP_CONFIG_CHECK` (`false`), `BUDGET_RECONCILE_ENABLED` (`true`) at `BUDGET_RECONCILE_HOUR_UTC` (`3`) |
@@ -1144,7 +1152,7 @@ The xfail is the meshloop gap described in [Use it from meshloop](#use-it-from-m
 
 ## Glossary
 
-**Intelligence-aware routing** — Classifying a prompt's complexity before routing it, for requests that name `"auto"`. Simple prompts go to cheap models (GPT-4o-mini, or Claude Haiku 5.5 when `INFERROUTE_ANTHROPIC_CHEAP_MODEL` sets it). Complex prompts go to the premium model (Claude Sonnet 5.5 by default). The aim is to cut cost without cutting quality — a greeting doesn't need a premium model (the measured eval in [Measured results](#measured-results) shows how far the heuristic is from that today).
+**Intelligence-aware routing** — Classifying a prompt's complexity before routing it, for requests that name `"auto"`. Simple prompts go to cheap models (GPT-4o-mini, or Claude Haiku 5.5 when `INFERROUTE_ANTHROPIC_CHEAP_MODEL` sets it). Complex prompts go to the premium model (Claude Sonnet 5.5 by default), and the rest ("medium") to the tier `INFERROUTE_ROUTING_MEDIUM_TIER` names (cheap by default). The aim is to cut cost without cutting quality — a greeting doesn't need a premium model (the measured eval in [Measured results](#measured-results) shows how far the heuristic is from that today).
 
 **Exact cache** — Redis string lookup keyed by the tenant and a hash of every request field that can change the answer (model, messages, tools, output format, sampling). O(1), sub-millisecond. Catches identical repeated queries.
 

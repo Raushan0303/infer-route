@@ -193,6 +193,11 @@ class Settings(BaseSettings):
     postgres_dsn: str = "postgresql://postgres:postgres@localhost:5432/inferroute"
 
     default_strategy: str = "intelligence_aware"
+    # The tier "auto" sends a prompt the classifier calls "medium" (most real
+    # prompts). "cheap": the last eval (benchmarks/results/routing_quality.json,
+    # n=500) found the cheap tier within 0.4 points of the premium one at 7.6%
+    # of the cost, where "standard" (falling to premium) sent 98.6% to premium.
+    routing_medium_tier: Literal["cheap", "standard", "premium"] = "cheap"
 
     anthropic_api_key: str = ""
     anthropic_model: str = "claude-sonnet-5-5"     # premium tier
