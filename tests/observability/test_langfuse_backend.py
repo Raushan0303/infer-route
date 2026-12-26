@@ -160,10 +160,12 @@ def test_every_provider_rate_limited_is_an_error_observation_though_its_status_i
     assert attributes["langfuse.observation.status_message"] == "rate_limit_exceeded"
 
 
-def test_the_gateway_s_own_rate_limit_stays_a_warning_observation(real_langfuse):
+def test_a_tenant_s_spent_quota_stays_a_warning_observation_though_its_status_is_a_429(real_langfuse):
+    # The caller's own 429 that reaches tracing. The gateway's limiter refuses outside
+    # tracing_middleware, so its 429 has no observation at all (R2-N2).
     backend, exporter = real_langfuse
-    attributes = _recorded(backend, exporter, "generation", status_code=429, error_type="rate_limit_exceeded",
-                           error_cause="rate_limited")
+    attributes = _recorded(backend, exporter, "generation", status_code=429, error_type="quota_exceeded",
+                           error_cause="quota")
     assert attributes["langfuse.observation.level"] == "WARNING"
 
 

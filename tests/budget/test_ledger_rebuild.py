@@ -319,3 +319,71 @@ async def test_a_reservation_that_must_rebuild_still_prunes_the_epoch_record(red
     fields = set(await redis.hkeys(epoch))
     assert f"budget:{{{name}}}:old:day:20000101" not in fields
     assert {first[2].ledger_key, second[2].ledger_key} <= fields
+
+
+async def reserved_usd(ledger, scopes) -> float:
+    return (await ledger.balances(scopes))[0].reserved_usd
+
+
+@pytest.mark.asyncio
+async def test_a_ledger_evicted_under_a_live_hold_does_not_open_the_cap_when_the_hold_settles(redis, log):
+    # An LRU eviction takes the ledger hash and leaves its :pending set. The live $5 hold's settle
+    # found it still pending and gave it back out of a fresh hash: reserved -$5, which no rebuild or
+    # reconcile touched, so $4 spent + $5 settled left $6 of room under a $10 cap (NEW-R2-01).
+    ledger = BudgetLedger(redis, spend_log=log.spent)
+    scopes = tenant("t-evicted-hold")
+    await spend(ledger, log, scopes, 4.0)
+    in_flight = await ledger.reserve(scopes, 5.0)
+    await redis.delete(scopes[0].ledger_key)  # the month's hash alone is evicted
+    await ledger.settle(scopes, in_flight, 5.0)
+    assert await reserved_usd(ledger, scopes) == 0.0  # /v1/usage never shows room the cap has not got
+    log.record(scopes, 5.0)
+    with pytest.raises(BudgetExceeded) as refused:
+        await ledger.reserve(scopes, 1.5)  # $9 + $1.50 does not fit in $10
+    assert (refused.value.spent_usd, refused.value.reserved_usd) == (9.0, 0.0)
+    await ledger.reserve(scopes, 1.0)  # the last dollar is still there
+
+
+@pytest.mark.asyncio
+async def test_a_rebuild_counts_the_holds_still_pending_as_reserved(redis, log):
+    # The same eviction, but another request rebuilds the scope while the $5 hold is still out:
+    # the rebuild restored the spend and left reserved at $0, so the live hold no longer took room.
+    ledger = BudgetLedger(redis, spend_log=log.spent)
+    scopes = tenant("t-evicted-live")
+    await spend(ledger, log, scopes, 4.0)
+    in_flight = await ledger.reserve(scopes, 5.0)
+    await redis.delete(scopes[0].ledger_key)
+    with pytest.raises(BudgetExceeded) as refused:
+        await ledger.reserve(scopes, 1.5)  # $4 spent + $5 held + $1.50 does not fit in $10
+    assert (refused.value.spent_usd, refused.value.reserved_usd) == (4.0, 5.0)
+    await ledger.settle(scopes, in_flight, 5.0)
+    assert await reserved_usd(ledger, scopes) == 0.0  # given back once, never below zero
+    assert await spent_usd(ledger, scopes) == 9.0
+
+
+@pytest.mark.asyncio
+async def test_the_reconcile_leaves_an_evicted_ledgers_expired_holds_to_the_rebuild(redis, log, monkeypatch):
+    # The eviction again, but the $5 hold's holder crashed and the hold expired before the nightly
+    # reconcile. Its charge_expired moved the hold out of :pending into the fresh hash (reserved -$5,
+    # spent $5), and the next rebuild's max($5, the log's $4) dropped the $5 presumed charge: $1.50
+    # fitted under the $10 cap after $4 + $5 (SK-AM-1). The rebuild counts and charges it instead.
+    from app.budget import rebuild
+
+    ledger = BudgetLedger(redis, spend_log=log.spent, reservation_ttl_s=0.05)
+    scopes = tenant("t-evicted-expired")
+    await spend(ledger, log, scopes, 4.0)
+    await ledger.reserve(scopes, 5.0)  # never settles: its holder crashed
+    await redis.delete(scopes[0].ledger_key)  # the month's hash alone is evicted
+    await asyncio.sleep(0.15)  # the hold expires; the tenant is idle until the reconcile
+
+    async def logged(now, cutoff):
+        return [(scopes[0], rebuild._Logged(nanos=log.nanos[scopes[0].ledger_key], rows=1))]
+
+    monkeypatch.setattr(rebuild, "_logged_by_scope", logged)
+    report = await rebuild.reconcile(ledger, settle_margin_s=0)
+    assert report.raised == [(scopes[0].ledger_key, to_nanos(4.0))]  # the lost ledger shows as raised
+    assert await reserved_usd(ledger, scopes) == 0.0  # /v1/usage never shows a negative hold
+    with pytest.raises(BudgetExceeded) as refused:
+        await ledger.reserve(scopes, 1.5)  # $4 spent + the $5 presumed charge + $1.50 does not fit
+    assert (refused.value.spent_usd, refused.value.reserved_usd) == (9.0, 0.0)
+    await ledger.reserve(scopes, 1.0)  # the last dollar is still there

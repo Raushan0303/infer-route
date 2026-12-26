@@ -52,7 +52,7 @@ from app.gateway.request_caps import check_chat_counts
 from app.gateway.streaming import ChatCompletionStream, EventStreamResponse, StreamResult
 from app.gateway.usage_outbox import UsageOutbox
 from app.gateway.usage_row import UsageRow
-from app.observability.access_log import note, noted
+from app.observability.access_log import error_cause, note, noted
 from app.observability.logs import start_outside_request
 from app.gateway.write_deadline import WriteDeadline
 from app.observability.metrics import (
@@ -835,7 +835,10 @@ class _StreamAccounting:
              error_status=error.status if error else None)
         tracing_ctx, span = _get_tracing_ctx(self._request), _get_trace_span(self._request)
         if error is not None and tracing_ctx is not None and span is not None:
-            tracing_ctx.set_llm_attributes(span, error_type=error.code or str(error.status))
+            # The access line's cause too: the span's status said 200, so the middleware names none (R2-N3).
+            tracing_ctx.set_llm_attributes(span, error_type=error.code or str(error.status),
+                                           error_cause=error_cause(error.status, error.code,
+                                                                   provider_tried=bool(result.provider_id)))
         end_span = getattr(self._request.state, "end_trace_span", None)
         if end_span is not None:
             end_span()

@@ -102,6 +102,12 @@ async def reconcile(ledger: BudgetLedger, *, now: datetime | None = None,
     would charge it twice once it settles. For the same reason a hold that
     expired unsettled is charged before the ledger is read, as the tenant's
     next reservation would charge it: its call counts at its bound, once.
+    That holds while Redis still has the scope's ledger hash. An evicted
+    ledger's holds are left in :pending for the next reservation's rebuild,
+    which counts them at their bound on top of the log it raises to: a call
+    whose row was written but whose settle was lost counts twice then. That
+    errs safe (it refuses early, by at most the hold's bound), and telling a
+    held call with a row from one without would need more than the log's sums.
     """
     now = (now or datetime.now(timezone.utc)).astimezone(timezone.utc)
     logged = await _logged_by_scope(now, now - timedelta(seconds=settle_margin_s))

@@ -453,6 +453,24 @@ async def test_a_stream_that_breaks_off_is_an_error_span(harness, exported):
 
 
 @pytest.mark.asyncio
+async def test_a_stream_that_breaks_off_names_the_access_line_s_cause_on_its_span(harness, exported, log_lines):
+    # Under its 200 the span had error.type and no cause, so a trace tool grouping failures by
+    # inferroute.error.cause missed the one failure class that only shows under a 200 (R2-N3).
+    backend = EndRecordingBackend()
+    harness.set_state(tracing_ctx=TracingContext(backend=backend))
+    harness.open_mode()
+    harness.sonnet([StreamStart("chatcmpl-1", "claude-sonnet-5-5"), TextDelta("half"),
+                    ProviderError.from_status("anthropic", status=429, message="rate limited")])
+    r = await harness.chat(max_tokens=50, stream=True)
+    assert r.status_code == 200 and "upstream_error" in r.text
+    request_span, _ = _spans(exported)
+    [ended] = backend.ended
+    cause = _access(log_lines())["cause"]
+    assert cause == "provider_error"
+    assert request_span.attributes["inferroute.error.cause"] == ended.error_cause == cause
+
+
+@pytest.mark.asyncio
 async def test_a_crash_inside_the_gateway_is_an_error_span(harness, exported):
     class BrokenRAG:
         async def query_with_usage(self, tenant_id, namespace, query, top_k=None):
@@ -563,6 +581,19 @@ async def test_every_provider_rate_limited_is_a_429_whose_span_names_the_provide
     assert attempt.status.status_code == StatusCode.ERROR
     [ended] = backend.ended
     assert ended.error_cause == "provider_rate_limited" and _langfuse_level(ended) == "ERROR"
+
+
+@pytest.mark.asyncio
+async def test_every_provider_rate_limited_is_a_warning_access_line_as_it_is_an_error_in_langfuse(harness,
+                                                                                                log_lines):
+    # The access line said INFO for this 429 while Langfuse said ERROR: a log alert on WARNING
+    # missed a provider rate-limit outage (R2-N1). It is the provider's failure, not the caller's.
+    harness.open_mode()
+    harness.sonnet(ProviderError.from_status("anthropic", status=429, message="rate limited"))
+    r = await harness.chat(max_tokens=50)
+    assert r.status_code == 429
+    access = _access(log_lines())
+    assert (access["level"], access["cause"]) == ("WARNING", "provider_rate_limited")
 
 
 @pytest.mark.asyncio

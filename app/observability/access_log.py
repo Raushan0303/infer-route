@@ -235,10 +235,12 @@ class AccessLogMiddleware:
         labels = {"route": fields["route"], "cause": fields["cause"]}
         http_responses_total.labels(status_code=str(fields["status"]), provider=fields["provider"], **labels).inc()
         http_request_duration.labels(**labels).observe(line.seconds)
-        level = logging.WARNING if fields["status"] >= 500 or fields["cause"] in _PROVIDER_CAUSES else logging.INFO
+        level = logging.WARNING if fields["status"] >= 500 or fields["cause"] in _WARNING_CAUSES else logging.INFO
         logger.log(level, "%s %s %s %.1fms", fields["method"], fields["path"], fields["status"],
                    fields["duration_ms"], extra={EVENT_FIELDS: {"event": "access", **fields}})
 
 
-# Causes that mean a provider, not the caller, failed: worth a WARNING even under a 200 stream.
-_PROVIDER_CAUSES = frozenset({"provider_error", "provider_timeout", "unusable_reply", "internal"})
+# The access line's WARNING causes, whatever the status: every provider failure (a provider's
+# rate limit is a 429, and Langfuse's ERROR, R2-N1), and what can break a stream under its 200:
+# a reply that must not be used, or a failure inside the gateway.
+_WARNING_CAUSES = PROVIDER_CAUSES | {"unusable_reply", "internal"}
