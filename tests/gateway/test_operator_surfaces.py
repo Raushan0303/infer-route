@@ -3,6 +3,7 @@ import httpx
 import pytest
 
 from app.auth.authenticator import Authenticator
+from app.auth.keys import Limits
 from app.main import app
 from app.mcp.registry import MCPRegistry
 from tests.gateway.app_harness import ADMIN_TOKEN, reply
@@ -56,6 +57,7 @@ async def test_health_tells_anyone_its_status_and_only_the_operator_its_details(
 async def test_a_tenant_lists_the_mcp_tools_without_their_endpoints(harness):
     harness.keys_mode()
     harness.set_state(mcp_registry=mcp_with_an_internal_replica())
+    await harness.keys.set_tenant_limits("acme", Limits(mcp_tools=("crm_lookup",)))  # a tenant lists what it is granted
     tenant_key = await harness.issue("acme")
     tenant = (await harness.request("GET", "/v1/mcp/tools", key=tenant_key)).json()
     assert tenant["tools"] == ["crm_lookup"]

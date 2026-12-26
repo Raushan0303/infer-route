@@ -7,6 +7,7 @@ import logging
 
 import pytest
 
+from app.auth.keys import Limits
 from app.gateway.middleware import SPAN_ID_HEADER, TRACE_ID_HEADER
 from app.main import app
 from app.mcp.registry import MCPRegistry
@@ -47,7 +48,7 @@ async def test_an_adapter_bug_behind_a_failover_names_no_exception_text(harness)
 
 
 class DeadReplicas:
-    async def invoke(self, tool_name, payload):
+    async def invoke(self, tool_name, payload, *, caller=None):
         raise RuntimeError(f"All replicas for tool '{tool_name}' failed. Tried: ['crm-1']. Last error: "
                            "connect to http://crm-mcp.internal:9000/mcp?token=s3cr3t refused")
 
@@ -55,6 +56,7 @@ class DeadReplicas:
 @pytest.mark.asyncio
 async def test_an_mcp_tool_whose_replicas_all_fail_does_not_show_their_endpoints(harness):
     harness.keys_mode()
+    await harness.keys.set_tenant_limits("acme", Limits(mcp_tools=("crm_*",)))
     key = await harness.issue("acme")
     harness.set_state(mcp_gateway=DeadReplicas())
     r = await harness.request("POST", "/v1/mcp/tools/crm_lookup/invoke", key=key, json={"payload": {}})

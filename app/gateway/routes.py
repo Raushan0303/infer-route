@@ -1,6 +1,7 @@
 import asyncio
 import json
 import math
+import re
 import time
 import logging
 from dataclasses import dataclass
@@ -29,6 +30,14 @@ from app.gateway.access import (
     tenant_with_scope,
 )
 from app.gateway.attribution import METADATA_HEADER, merged_metadata
+from app.gateway.bodies import (
+    McpRegisterBody,
+    PromoteBody,
+    RagQueryBody,
+    parse_body,
+    refuse_unknown_fields,
+    tool_arguments,
+)
 from app.gateway.embeddings import check_embedding_model_allowed, embeddings_reply, read_embedding_request
 from app.gateway.errors import (
     GatewayError,
@@ -50,8 +59,10 @@ from app.gateway.models import (
 from app.gateway.openai_format import chat_completion, routing_block
 from app.gateway.request_caps import check_chat_counts
 from app.gateway.streaming import ChatCompletionStream, EventStreamResponse, StreamResult
+from app.gateway.tenancy import upstream_id_for
 from app.gateway.usage_outbox import UsageOutbox
 from app.gateway.usage_row import UsageRow
+from app.mcp.grants import tool_granted
 from app.observability.access_log import note, noted
 from app.observability.logs import start_outside_request
 from app.gateway.write_deadline import WriteDeadline
@@ -74,6 +85,7 @@ from app.observability.usage_metrics import record_billed_usage
 from app.core.database import USAGE_ROW_ID_INDEX, db
 from app.core.config import settings
 from app.rag.embeddings import EmbeddingCall
+from app.rag.fencing import context_prefix, fenced_documents
 from app.rag.store import DocumentIdTaken
 from app.ratelimit.outage import LimitsUnavailable, outage_mode
 from app.ratelimit.quota import UNLIMITED, QuotaHold, QuotaResult
@@ -548,19 +560,11 @@ def _call_metadata(request: Request, internal_request: InferRouteRequest) -> dic
 
 
 def _augment(message, context: str):
-    """The last user message with retrieved context in front; images and other fields kept."""
+    """The last user message with the fenced documents in front (app/rag/fencing.py); images and other fields kept."""
+    prefix = context_prefix(context)
     if isinstance(message.content, list):
-        prefix = TextPart(type="text", text=f"Context:\n{context}\n\nQuestion: ")
-        return message.model_copy(update={"content": [prefix, *message.content]})
-    return message.model_copy(update={"content": f"Context:\n{context}\n\nQuestion: {message.content}"})
-
-
-def _within_bytes(text: str, limit: int) -> str:
-    """`text` cut to at most `limit` UTF-8 bytes, never inside a character."""
-    encoded = text.encode()
-    if len(encoded) <= limit:
-        return text
-    return encoded[:limit].decode(errors="ignore")
+        return message.model_copy(update={"content": [TextPart(type="text", text=prefix), *message.content]})
+    return message.model_copy(update={"content": prefix + message.content})
 
 
 def _last_user_message(messages) -> int | None:
@@ -600,17 +604,15 @@ def _build_rag_transform(rag_service, tenant_id: str, namespace: str, top_k: int
             return original_request
 
         # Build context block
-        context_parts = []
         sources = []
         for r in results:
-            context_parts.append(r["content"])
             sources.append({
                 "doc_id": r["doc_id"],
                 "score": r["score"],
                 "source": r["source"],
             })
 
-        context = _within_bytes("\n\n".join(context_parts), settings.rag_max_context_bytes)
+        context = fenced_documents([(r["doc_id"], r["content"]) for r in results], settings.rag_max_context_bytes)
         context_tokens = len(context) // 4  # rough estimate
 
         # A copy, not a mutation: the original keys the cache. Every other
@@ -661,6 +663,20 @@ async def _parse_chat_request(request: Request) -> InferRouteRequest:
         return InferRouteRequest.model_validate(body)
     except ValidationError as e:
         raise from_validation_error(e) from None
+
+
+def _named_upstream(internal_request: InferRouteRequest, tenant_id: str) -> InferRouteRequest:
+    """The request as providers get it: the tenant named by its opaque upstream ID (SEC-G12).
+
+    Every call went out on the gateway's one provider account, with the
+    caller's `user` as it was given, or none: the provider could act only on
+    the whole account, so one tenant breaking its usage rules could get every
+    tenant cut off. `user` is what OpenAI-compatible providers read and what
+    the Claude adapter sends as metadata.user_id; a caller's own `user` and
+    `safety_identifier` are not sent, so no tenant can pass for another.
+    Neither is part of a cache key, so cached replies stay valid.
+    """
+    return internal_request.model_copy(update={"user": upstream_id_for(tenant_id), "safety_identifier": None})
 
 
 def _routing_headers(request: Request, tenant_id: str) -> dict:
@@ -1025,6 +1041,8 @@ def _shadow_target(request: Request):
 async def chat_completions(request: Request, response_headers: Response):
     principal = require_tenant(request, "chat")
     internal_request = await _parse_chat_request(request)
+    caller_user = internal_request.user  # the caller's own end-user id: A/B stickiness, never sent upstream
+    internal_request = _named_upstream(internal_request, principal.tenant_id)
     request.state.internal_request = internal_request
     metadata = _call_metadata(request, internal_request)
     _check_model_allowed(request, principal, internal_request.model)
@@ -1055,7 +1073,7 @@ async def chat_completions(request: Request, response_headers: Response):
     ab_router = getattr(request.app.state, "ab_router", None) if auto else None
     variant = preferred_provider = None
     if ab_router is not None:
-        variant = ab_router.assign_variant(tenant_id, internal_request.user or "")
+        variant = ab_router.assign_variant(tenant_id, caller_user or "")
         preferred_provider = ab_router.get_provider_for_variant(variant)
     start = time.monotonic()
     try:
@@ -1154,6 +1172,7 @@ async def submit_feedback(request: Request):
     principal = require_tenant(request)
     deadline = WriteDeadline.of(request)  # the body and the write, within one deadline (write_deadline.py)
     body = await deadline.read_body(lambda: _json_body(request))
+    refuse_unknown_fields(body, ("trace_id", "thumbs", "comment"))
 
     trace_id = body.get("trace_id")
     thumbs = body.get("thumbs")
@@ -1182,6 +1201,7 @@ def _feedback_reader_tenant_id(request: Request) -> str | None:
 
 # feedback.trace_id is VARCHAR(64); a trace id is 32 hex characters.
 _MAX_FEEDBACK_TRACE_ID_CHARS = 64
+_CONTROL_CHARACTER = re.compile(r"[\x00-\x1f\x7f]")
 
 
 def _check_feedback_text(trace_id, comment) -> None:
@@ -1191,9 +1211,11 @@ def _check_feedback_text(trace_id, comment) -> None:
     echoing the trace id failed on it, a 500 after the feedback was recorded.
     """
     if (not isinstance(trace_id, str) or len(trace_id) > _MAX_FEEDBACK_TRACE_ID_CHARS
-            or not _is_unicode(trace_id)):
+            or not _is_unicode(trace_id) or _CONTROL_CHARACTER.search(trace_id)):
+        # A control character (a newline) would let the id forge a line of the text log.
         raise GatewayError(400, f"trace_id must be a string of at most {_MAX_FEEDBACK_TRACE_ID_CHARS} characters, "
-                                "with no lone surrogate", code="invalid_value", param="trace_id")
+                                "with no lone surrogate and no control character", code="invalid_value",
+                           param="trace_id")
     limit = settings.feedback_max_comment_chars
     if comment is not None and (not isinstance(comment, str) or len(comment) > limit or not _is_unicode(comment)):
         raise GatewayError(400, f"comment must be a string of at most {limit} characters, with no lone surrogate",
@@ -1220,12 +1242,12 @@ async def promote_challenger(request: Request):
     ab_router = getattr(request.app.state, "ab_router", None)
     if ab_router is None:
         raise HTTPException(status_code=503, detail="Experiments disabled")
-    body = await request.json()
+    body = parse_body(PromoteBody, await _json_body(request))
     try:
         swap = await ab_router.promote(
-            reason=body.get("reason", ""),
-            new_challenger=body.get("new_challenger"),
-            min_samples=int(body.get("min_samples", 0)),
+            reason=body.reason,
+            new_challenger=body.new_challenger,
+            min_samples=body.min_samples,
             redis=getattr(request.app.state, "redis", None),
         )
     except ValueError as e:
@@ -1542,7 +1564,8 @@ async def create_embeddings(request: Request):
                            code="embeddings_unavailable")
 
     def embed():
-        return _embed_texts(rag_embedding, texts, model=asked.model, dimensions=asked.dimensions, user=asked.user)
+        return _embed_texts(rag_embedding, texts, model=asked.model, dimensions=asked.dimensions,
+                            user=upstream_id_for(principal.tenant_id))  # the tenant's upstream ID, as on chat
 
     vectors, charge = await _charged_embedding(request, principal, asked.model, texts, purpose="embeddings",
                                                embed=embed)
@@ -1564,13 +1587,13 @@ async def rag_query(request: Request):
     body = await _json_body(request)
     tenant_id = principal.tenant_id
     namespace = _body_namespace(body)
-    query = body.get("query")
-    top_k = body.get("top_k")
+    if not isinstance(body.get("query"), str):  # a list reached retrieval, which takes one text, and failed there: a 500
+        raise GatewayError(400, "query must be a non-empty string", code="invalid_value", param="query")
+    asked = parse_body(RagQueryBody, body)  # unknown fields, and a top_k that is not a whole number from 1 to 100
+    query, top_k = asked.query, asked.top_k
 
     if not query:
         raise HTTPException(status_code=400, detail="query required")
-    if not isinstance(query, str):  # a list reached retrieval, which takes one text, and failed there: a 500
-        raise GatewayError(400, "query must be a non-empty string", code="invalid_value", param="query")
     texts = _embedding_inputs(query, "query")
 
     rag_service = getattr(request.app.state, "rag_service", None)
@@ -1589,6 +1612,7 @@ async def rag_upsert(request: Request):
     # relies on every upsert a cached key let in having ended by then.
     deadline = WriteDeadline.of(request)
     body = await deadline.read_body(lambda: _json_body(request))
+    refuse_unknown_fields(body, ("namespace", "documents"))
     tenant_id = principal.tenant_id
     namespace = _body_namespace(body)
     documents = body.get("documents", [])
@@ -1598,6 +1622,8 @@ async def rag_upsert(request: Request):
     if not isinstance(documents, list) or not all(isinstance(d, dict) and "id" in d for d in documents):
         raise GatewayError(400, "documents must be a list of objects with an id and a content",
                            code="invalid_value", param="documents")
+    for i, document in enumerate(documents):
+        refuse_unknown_fields(document, ("id", "content", "metadata"), where=f"documents[{i}].")
     _check_rag_documents(documents)
     texts = _embedding_inputs([d.get("content") for d in documents], "documents.content")
 
@@ -1610,7 +1636,8 @@ async def rag_upsert(request: Request):
     if rag_embedding:
         embeddings = await _metered_embedding(request, principal, rag_embedding.model, texts,
                                               purpose="rag:upsert",
-                                              embed=lambda: deadline.run(lambda: _embed_texts(rag_embedding, texts)))
+                                              embed=lambda: deadline.run(lambda: _embed_texts(
+                                                  rag_embedding, texts, user=upstream_id_for(tenant_id))))
 
     try:
         result = await deadline.run(lambda: rag_service.upsert(tenant_id, namespace, documents, embeddings))
@@ -1629,24 +1656,38 @@ async def rag_upsert(request: Request):
 
 # --- MCP Endpoints ---
 
+def _mcp_off() -> GatewayError:
+    # A 404, not a 503: the tools stay off until the operator turns them on,
+    # so a client's retry could never succeed (INFERROUTE_MCP_ENABLED).
+    return GatewayError(404, "MCP tools are turned off on this gateway", code="mcp_disabled")
+
+
+def _tool_not_found() -> GatewayError:
+    # The same answer for a tool nobody registered and one the caller's plan
+    # does not grant: a tenant cannot learn which tools other tenants have.
+    return GatewayError(404, "No MCP tool of this name is registered", code="tool_not_found", param="tool_name")
+
+
 @router.post("/v1/mcp/tools/{tool_name}/invoke", dependencies=[Depends(tenant_with_scope("mcp"))])
 async def mcp_invoke(tool_name: str, request: Request):
-    body = await request.json()
-    payload = body.get("payload", body)
+    principal = require_tenant(request, "mcp")
+    payload = tool_arguments(await _json_body(request))
 
     mcp_gateway = getattr(request.app.state, "mcp_gateway", None)
     if mcp_gateway is None:
-        raise HTTPException(status_code=503, detail="MCP gateway not available")
+        raise _mcp_off()
+    if not tool_granted(principal, tool_name):
+        logger.info("MCP tool %r refused for tenant %s: not granted by its plan", tool_name, principal.tenant_id)
+        raise _tool_not_found()
 
     from app.mcp.gateway import MCPToolError, MCPToolNotFound
     try:
-        result = await mcp_gateway.invoke(tool_name, payload)
+        result = await mcp_gateway.invoke(tool_name, payload, caller=upstream_id_for(principal.tenant_id))
         return {"status": "ok", "tool": tool_name, "result": result}
     except MCPToolNotFound:
         # A 404, not the 502 of an outage: a client retries a 502, and this
         # name will never be served until an operator registers it.
-        raise GatewayError(404, "No MCP tool of this name is registered", code="tool_not_found",
-                           param="tool_name") from None
+        raise _tool_not_found() from None
     except MCPToolError as e:
         raise HTTPException(status_code=422, detail=f"Tool error: {e}")
     except RuntimeError as e:
@@ -1662,13 +1703,11 @@ async def mcp_register_server(request: Request):
     """Register an MCP server: tools/list discovers its tools, and the server
     becomes a replica of each one. Admin only: the gateway connects to the
     endpoint it is given, so an open version is a server-side request forgery."""
-    body = await request.json()
-    replica_id, endpoint = body.get("replica_id"), body.get("endpoint")
-    if not replica_id or not endpoint:
-        raise HTTPException(status_code=400, detail="replica_id and endpoint required")
+    body = parse_body(McpRegisterBody, await _json_body(request))
+    replica_id, endpoint = body.replica_id, body.endpoint
     mcp_gateway = getattr(request.app.state, "mcp_gateway", None)
     if mcp_gateway is None:
-        raise HTTPException(status_code=503, detail="MCP gateway not available")
+        raise _mcp_off()
     try:
         tools = await mcp_gateway.discover(endpoint, replica_id)
     except Exception as e:
@@ -1678,16 +1717,12 @@ async def mcp_register_server(request: Request):
 
 @router.post("/v1/mcp/tools/{tool_name}/register", dependencies=[Depends(require_admin)])
 async def mcp_register(tool_name: str, request: Request):
-    body = await request.json()
-    replica_id = body.get("replica_id")
-    endpoint = body.get("endpoint")
-
-    if not replica_id or not endpoint:
-        raise HTTPException(status_code=400, detail="replica_id and endpoint required")
+    body = parse_body(McpRegisterBody, await _json_body(request))
+    replica_id, endpoint = body.replica_id, body.endpoint
 
     mcp_registry = getattr(request.app.state, "mcp_registry", None)
     if mcp_registry is None:
-        raise HTTPException(status_code=503, detail="MCP registry not available")
+        raise _mcp_off()
 
     mcp_registry.register(tool_name, replica_id, endpoint)
     return {"status": "registered", "tool": tool_name, "replica": replica_id}
@@ -1695,16 +1730,20 @@ async def mcp_register(tool_name: str, request: Request):
 
 @router.get("/v1/mcp/tools")
 async def mcp_list_tools(request: Request):
-    """The tools tenants may invoke. Only the operator sees where each replica lives: an endpoint
-    can name an internal host and carry its credentials."""
+    """The tools the caller may invoke: a tenant sees only those its plan grants. Only the operator
+    sees where each replica lives: an endpoint can name an internal host and carry its credentials."""
     mcp_registry = getattr(request.app.state, "mcp_registry", None)
     if mcp_registry is None:
         return {"tools": []}
     replicas = mcp_registry.get_status()
+    tools = mcp_registry.list_tools()
     principal = getattr(request.state, "principal", None)
     if not (principal and principal.is_admin):
         replicas = [{k: v for k, v in replica.items() if k != "endpoint"} for replica in replicas]
-    return {"tools": mcp_registry.list_tools(), "replicas": replicas}
+    if principal is None or principal.is_tenant:
+        tools = [tool for tool in tools if principal is not None and tool_granted(principal, tool)]
+        replicas = [replica for replica in replicas if replica["tool_name"] in tools]
+    return {"tools": tools, "replicas": replicas}
 
 
 # --- Enhanced Health ---

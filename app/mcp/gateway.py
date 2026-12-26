@@ -9,11 +9,22 @@ Error semantics:
   * transport / server failure  → breaker records a failure, fail over
   * tool error (is_error=True)  → MCPToolError to the caller, no failover
     and no breaker penalty: the replica is healthy, the arguments were bad
+
+A replica that failed is not dropped: the next call tries it after the
+replicas whose last call worked, and its circuit breaker alone stops calls
+to it (after mcp_circuit_breaker_threshold failures), then lets one through
+after mcp_circuit_breaker_cooldown seconds. One failed call used to mark it
+unhealthy for good, so one tenant's bad luck switched the tool off for all.
+
+The tool server is told which tenant called, as an opaque ID in the call's
+_meta (CALLER_META_KEY): the same ID providers see (tenancy.upstream_id_for).
 """
 import logging
 from collections.abc import Callable
+from typing import cast
 
 from mcp import Client
+from mcp_types import RequestParamsMeta
 
 from app.core.config import settings
 from app.mcp.registry import MCPRegistry
@@ -34,6 +45,10 @@ class MCPToolNotFound(LookupError):
 # The tool_name label of a call to a tool nobody registered. The caller
 # writes the name in the URL, so it must not become a series of its own.
 UNKNOWN_TOOL_LABEL = "unknown"
+
+# Where a tools/call names its caller: a _meta key under InferRoute's own
+# prefix (MCP reserves io.modelcontextprotocol/ for itself).
+CALLER_META_KEY = "inferroute/tenant"
 
 
 def _payload(result) -> dict:
@@ -74,7 +89,8 @@ class MCPGateway:
         logger.info("MCP discover endpoint=%s replica=%s tools=%s", endpoint, replica_id, names)
         return names
 
-    async def invoke(self, tool_name: str, arguments: dict) -> dict:
+    async def invoke(self, tool_name: str, arguments: dict, *, caller: str | None = None) -> dict:
+        """tools/call on the first replica that answers. `caller`: the tenant's opaque upstream ID."""
         tried = []
         last_error = None
 
@@ -82,10 +98,12 @@ class MCPGateway:
             mcp_tool_invoke_total.labels(tool_name=UNKNOWN_TOOL_LABEL, status="not_found").inc()
             raise MCPToolNotFound(tool_name)
 
-        replicas = self._registry.get_healthy(tool_name)
+        replicas = self._registry.in_call_order(tool_name)
         if not replicas:
             mcp_tool_invoke_total.labels(tool_name=tool_name, status="no_replicas").inc()
             raise RuntimeError(f"No healthy replicas for tool '{tool_name}'")
+        # _meta is an open map (extra_items): any key under the caller's own prefix is allowed.
+        meta = cast(RequestParamsMeta, {CALLER_META_KEY: caller}) if caller else None
 
         for replica in replicas:
             breaker = self._get_breaker(tool_name, replica.replica_id)
@@ -97,7 +115,7 @@ class MCPGateway:
             self._registry.increment_in_flight(tool_name, replica.replica_id)
             try:
                 async with self._client_factory(replica.endpoint) as client:
-                    result = await client.call_tool(tool_name, arguments)
+                    result = await client.call_tool(tool_name, arguments, meta=meta)
             except Exception as e:
                 last_error = e
                 await breaker.record_failure()
@@ -109,6 +127,7 @@ class MCPGateway:
                 self._registry.decrement_in_flight(tool_name, replica.replica_id)
 
             await breaker.record_success()
+            self._registry.mark_healthy(tool_name, replica.replica_id)
             if result.is_error:
                 mcp_tool_invoke_total.labels(tool_name=tool_name, status="tool_error").inc()
                 raise MCPToolError(" ".join(getattr(c, "text", "") for c in result.content))

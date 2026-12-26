@@ -201,7 +201,7 @@ async def test_what_another_instance_writes_from_a_cached_key_goes_with_the_repe
 class HangingEmbedder(FakeEmbedder):
     """An embedding call that never returns by itself: only the write's deadline ends it."""
 
-    async def embed_with_usage(self, texts):
+    async def embed_with_usage(self, texts, **options):
         await asyncio.Event().wait()
 
 

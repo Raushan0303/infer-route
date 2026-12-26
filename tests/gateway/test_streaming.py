@@ -21,6 +21,7 @@ from app.gateway.models import FunctionCall, InferRouteRequest, InferRouteUsage,
 from app.main import app
 from app.observability.tracing import TracingContext
 from app.observability.tracing_backend import NoopBackend
+from app.rag.fencing import PREAMBLE
 from app.rag.rag_service import RetrievedDocuments
 from tests.gateway.app_harness import SONNET, FakeAdapter, reply
 from tests.gateway.test_budget_routes import capped_tenant, month_ledger
@@ -375,7 +376,8 @@ async def test_a_stream_gets_the_rag_context_a_plain_call_gets(harness):
     adapter = harness.sonnet()
     harness.set_state(rag_service=Rag())
     await harness.chat(stream=True, namespace="geo")
-    assert adapter.requests[0].messages[-1].content.startswith("Context:\nParis is in France.")
+    assert adapter.requests[0].messages[-1].content.startswith(PREAMBLE)
+    assert "Paris is in France." in adapter.requests[0].messages[-1].content
 
 
 @pytest.mark.asyncio

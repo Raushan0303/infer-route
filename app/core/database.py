@@ -204,6 +204,12 @@ CREATE TABLE IF NOT EXISTS tenant_limits (
     updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
 
+-- The MCP tools a plan grants and a key narrows them to (app/mcp/grants.py),
+-- beside "limits", not in it: a version that predates them refuses a limit
+-- it does not know, and ignores a column. NULL = not set.
+ALTER TABLE tenant_limits ADD COLUMN IF NOT EXISTS mcp_tools TEXT[];
+ALTER TABLE api_keys ADD COLUMN IF NOT EXISTS mcp_tools TEXT[];
+
 -- Routing configs table (Portkey-style per-tenant config)
 CREATE TABLE IF NOT EXISTS routing_configs (
     id SERIAL PRIMARY KEY,

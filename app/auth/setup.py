@@ -83,4 +83,5 @@ def build_authenticator(settings=default_settings, registry: KeyRegistry | None 
         readonly_admin_token=settings.admin_readonly_token,
         cache_ttl_s=settings.key_cache_ttl_s,
         throttle=FailedAuthThrottle(settings.auth_failure_limit, settings.auth_failure_window_s),
+        unknown_key_throttle=FailedAuthThrottle(settings.unknown_key_limit, settings.auth_failure_window_s),
     )

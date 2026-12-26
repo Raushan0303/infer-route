@@ -16,6 +16,7 @@ import httpx2
 import openai
 import pytest
 
+from app.gateway.tenancy import ANONYMOUS, upstream_id_for
 from app.main import app
 from app.rag.embeddings import RAGEmbeddingService
 
@@ -138,10 +139,11 @@ async def test_an_unknown_field_is_a_400_that_names_it(harness, upstream):
 
 
 @pytest.mark.asyncio
-async def test_user_is_forwarded(harness, upstream):
+async def test_the_provider_is_sent_the_tenants_upstream_id_as_user_never_the_callers(harness, upstream):
+    # SEC-G12: the caller's `user` is accepted, as OpenAI's API takes it, and not sent on.
     fake = upstream()
     assert (await _embed(harness, input="hi", user="end-user-7")).status_code == 200
-    assert fake.bodies[0]["user"] == "end-user-7"
+    assert fake.bodies[0]["user"] == upstream_id_for(ANONYMOUS)
 
 
 @pytest.mark.asyncio
@@ -231,7 +233,8 @@ async def test_an_upstream_400_is_the_callers_400(harness, upstream):
         "param": "input", "code": None}))
     r = await _embed(harness, input="hello")
     assert r.status_code == 400
-    assert r.json()["error"]["message"].startswith("This model's maximum context length")
+    # The overflow is named by its code; the provider's own words stay in the log (SEC-G18).
+    assert r.json()["error"]["message"] == "the prompt is longer than the model's context window"
 
 
 @pytest.mark.asyncio

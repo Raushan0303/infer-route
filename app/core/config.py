@@ -45,6 +45,11 @@ class Settings(BaseSettings):
     # (a capped tenant's month-to-date spend no longer counts). auth_mode
     # "keys" refuses to start with this default.
     tenant_id_secret: str = "dev-only-change-me"
+    # HMAC secret for the ID each provider and MCP tool server is told for a
+    # tenant (app/gateway/tenancy.py upstream_id_for). Empty = derived from
+    # tenant_id_secret under a label of its own. Changing it gives every
+    # tenant a new upstream ID; nothing the gateway counts depends on it.
+    upstream_id_secret: str = ""
 
     # --- Who may call (app/auth) ---
     # "keys": every call needs an ir_ key from the key registry.
@@ -85,6 +90,11 @@ class Settings(BaseSettings):
     # so the admin and metrics tokens cannot be guessed at the gateway's speed.
     auth_failure_limit: int = 20
     auth_failure_window_s: float = 60.0
+    # Unknown ir_ keys one client address may present per window of the same
+    # length. Past that, until the window ends, a key this instance has not
+    # seen exist is a 429 with no key-store lookup (SEC-G10). Keys are 256
+    # random bits, so this guards the store's load, not against guessing.
+    unknown_key_limit: int = Field(default=300, ge=1)
     # Open mode trusts every caller, so it serves only requests that provably
     # come from this machine: a Host header naming it (a DNS-rebinding page
     # sends its own name), no Origin outside cors_allow_origins (a web page
@@ -190,6 +200,11 @@ class Settings(BaseSettings):
 
     # Anthropic request defaults (app/adapters/anthropic.py).
     anthropic_prompt_caching: bool = True       # request-level cache_control on every call
+    # Each tenant's Claude cache entries its own: a scope block holding the
+    # tenant's upstream ID opens every cached prefix (X-PROMPTCACHE-SIDECHANNEL).
+    # Off: tenants share entries for identical prefixes, and a reply's cache
+    # hits can tell one tenant that another sent the same prefix lately.
+    anthropic_cache_per_tenant: bool = False
     anthropic_refusal_fallbacks: bool = True    # fallbacks: "default" on models that offer it
     anthropic_default_max_tokens: int = 16000   # when the caller sets no output limit
 
@@ -340,7 +355,13 @@ class Settings(BaseSettings):
     rag_memory_max_documents_per_tenant: int = 2000
     rag_memory_max_bytes_per_tenant: int = 64 * 1024 * 1024
 
-    mcp_enabled: bool = True
+    # MCP tools, off unless the operator turns them on. With them on, a tenant
+    # may list and call only the tools its plan grants (the plan's limits
+    # "mcp_tools", globs; a key's own "mcp_tools" can only narrow them), and
+    # these globs, comma-separated, are the grant of a plan that sets none.
+    # Empty = no tool until granted; "*" = every registered tool.
+    mcp_enabled: bool = False
+    mcp_default_tools: str = ""
     mcp_health_check_interval: int = 30
     mcp_circuit_breaker_threshold: int = 3
     mcp_circuit_breaker_cooldown: int = 10

@@ -17,7 +17,8 @@ SERVER_PY = Path(__file__).resolve().parents[2] / "server.py"
 def config(**overrides):
     values = dict(auth_mode="keys", gateway_host="127.0.0.1", tenant_id_secret="a-real-secret",
                   admin_token="x" * 40, metrics_token="", admin_readonly_token="", key_store="json", key_store_path="/nonexistent/keys.json",
-                  key_cache_ttl_s=30.0, cors_allow_origins="", auth_failure_limit=20, auth_failure_window_s=60.0)
+                  key_cache_ttl_s=30.0, cors_allow_origins="", auth_failure_limit=20, auth_failure_window_s=60.0,
+                  unknown_key_limit=300)
     return SimpleNamespace(**{**values, **overrides})
 
 

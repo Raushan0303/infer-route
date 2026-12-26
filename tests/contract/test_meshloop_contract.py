@@ -58,7 +58,7 @@ from app.cache.exact_cache import ExactMatchCache  # noqa: E402
 from app.cache.pipeline import CachePipeline  # noqa: E402
 from app.cache.semantic_cache import SemanticCache  # noqa: E402
 from app.core.config import settings  # noqa: E402
-from app.gateway.tenancy import tenant_id_for_name  # noqa: E402
+from app.gateway.tenancy import tenant_id_for_name, upstream_id_for  # noqa: E402
 from app.main import app  # noqa: E402
 from app.ratelimit.quota import QuotaEnforcer  # noqa: E402
 from app.resilience.circuit_breaker import CircuitBreaker  # noqa: E402
@@ -603,7 +603,9 @@ async def test_an_upstream_400_reaches_meshloop_as_an_error_it_does_not_retry(ga
     result = await run(gateway.agent(model, tools=[read_file]), "What does plan.txt say?")
 
     assert result.stop_reason is StopReason.ERROR
-    assert "HTTP 400" in result.error and "schema" in result.error  # the provider's own words
+    # The status, and a fixed text: the provider's own words stay in the gateway's log (SEC-G18).
+    assert "HTTP 400" in result.error and "refused the request as invalid" in result.error
+    assert "JSON schema is invalid" not in result.error and "Invalid schema" not in result.error
     assert gateway.statuses == [400] and gateway.waits == []  # a 400 is never turned into a retryable 502
     assert len(fake.bodies) == 1  # and InferRoute did not fail over or retry it either
 
@@ -742,4 +744,5 @@ async def test_a_runs_metadata_is_logged_with_its_usage_and_never_sent_to_the_pr
     (row,) = gateway.harness.usage_rows
     assert row["metadata"] == {"step": "draft", "campaign": "launch", "run_id": "run-42"}  # the body wins a clash
     assert row["request_id"] == gateway.exchanges[0].headers["x-request-id"]  # one id joins reply and row
-    assert "metadata" not in gateway.claude.bodies[0]  # InferRoute's own field stays in the gateway
+    # InferRoute's own field stays in the gateway: Claude's metadata carries the tenant's upstream ID alone.
+    assert gateway.claude.bodies[0]["metadata"] == {"user_id": upstream_id_for(tenant_id_for_name(TENANT))}
