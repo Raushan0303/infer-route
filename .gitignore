@@ -14,3 +14,6 @@ docs-infer-route/
 rebuild_git.sh
 # Local key store (INFERROUTE_KEY_STORE=json): key hashes, never commit
 .inferroute/
+
+# ci/mutate.py --report (make mutate)
+mutation-report.json

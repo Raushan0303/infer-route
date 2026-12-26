@@ -141,6 +141,14 @@ make test
 make test-services TEST_ENV=path/to/test-services.env
 # Everything CI runs (the lock check, actionlint, ruff, mypy, then the suite with every service and meshloop):
 make ci TEST_ENV=path/to/test-services.env
+# Every row of the error and outage tables below, each thing broken on purpose (tests/chaos; in make test too):
+make test-chaos TEST_ENV=path/to/test-services.env
+# What CI runs each night (.github/workflows/nightly.yml): two gateway processes on one Redis and one Postgres,
+# the previous commit against today's schema, and mutation testing on the money and tenancy code (90% killed):
+make test-nightly TEST_ENV=path/to/test-services.env
+make mutate TEST_ENV=path/to/test-services.env
+# After a change to the wire made on purpose: record the golden replies meshloop's tests replay again
+make golden
 
 # By category
 make test-routing     # 99 routing tests
@@ -807,7 +815,7 @@ The status says whose fault a failure was, so a client knows whether a retry can
 | 400 | `model_price_unknown` | The tenant has a USD cap and the model has no known price, so the cap cannot be enforced |
 | 400 | `request_exceeds_quota` | The call's token bound (input plus output cap, at most the model's context window, twice where a Claude server-side fallback may also answer) is larger than the tenant's or key's whole daily or monthly token quota, so no reset makes room; `requested_tokens` gives the bound. Lower `max_tokens` or send less input. Where the bound counts a fallback attempt the message says so: the input and the output cap then both count twice. A lower `max_tokens` helps where the output cap is most of the bound (a short prompt, or no `max_tokens`, when each attempt counts the adapter's default cap of 16,000), less input where the prompt is. At the shipped 1,000,000-token day a prompt above about 484 KB without `max_tokens`, or about 500 KB with a small one (about 120,000 real tokens of English), is refused. Send less, or have the operator raise `INFERROUTE_QUOTA_DAILY_TOKEN_LIMIT` or turn `INFERROUTE_ANTHROPIC_REFUSAL_FALLBACKS` off |
 | 400, 404, 413, 422 | the provider's | A provider refused the request itself: its status and message, with `error.provider`. A pinned request stops there; an `"auto"` request tries the next provider first, and gets this error only when every provider refused it |
-| 400 | `invalid_value` (`param` `tool_choice`, `messages`, ...) | A shape the chosen Claude model rejects, found before any call: forced `tool_choice` on Sonnet 5.5, Opus 5.5, Fable/Mythos 5.1-5.2; a conversation that does not start with a user turn; an assistant prefill on a model without prefill; a JSON schema that cannot be enforced |
+| 400 | `unsupported_value`, `invalid_value` (`param` `tool_choice`, `messages`, `response_format`, ...) | A shape the chosen Claude model rejects, found before any call. `unsupported_value`: forced `tool_choice` on Sonnet 5.5, Opus 5.5, Fable/Mythos 5.1-5.2; a conversation that does not start with a user turn; an assistant prefill on a model without prefill. `invalid_value`: a JSON schema that cannot be enforced |
 | 401 | `missing_api_key`, `invalid_api_key` | No key, an unknown key, or a revoked or expired one |
 | 402 | `budget_exceeded` | The call might cost more than the tenant's or key's USD budget has left (see [Budgets](#budgets-402)) |
 | 403 | `model_not_allowed` | The key's model allowlist does not include the model (a chat's, or the embedding model on `/v1/embeddings`) |
@@ -830,6 +838,21 @@ The status says whose fault a failure was, so a client knows whether a retry can
 | 503 | `gateway_overloaded` | The gateway itself is full: `INFERROUTE_GATEWAY_MAX_IN_FLIGHT` (512) calls in flight in this process, or no connection to the provider came free in time. Nothing was sent; `Retry-After: 1`. Counted in `inferroute_gateway_overloaded_total` by cause |
 | 504 | `write_deadline_exceeded` | A write (RAG upsert, feedback, routing config) had not finished its embedding call and store write within `INFERROUTE_TENANT_WRITE_DEADLINE_S` (90 s) of the key check. It was abandoned and its transaction rolled back (a COMMIT already sent in the last instant may still have landed; an upsert retried replaces by id). `Retry-After: 5` |
 | 504 | `upstream_error` | The provider took the request and did not answer before its read timeout (a connection dropped while waiting is a 502). It may still run the call and bill it, so the request is not sent to another provider. A capped tenant is charged the attempt's cost bound, a token quota counts the tokens the attempt held, and the attempt leaves a usage row with `cost_status: "unknown"`. A kept connection that the server closed as the request arrived (before any byte of answer, head included, and within 0.25 s of the request going out) never had its request read, so the request is sent again, once (`inferroute_requests_resent_total`). A later close may follow a run: it is a 502, charged and recorded the same way |
+
+#### Outages
+
+What a caller gets while something the gateway depends on is away, slow or failing. Each row has a test that takes the thing away under real requests (`tests/chaos/`):
+
+| Outage | What a caller gets |
+|---|---|
+| Redis down | A tenant with a USD cap: 503 `limits_unavailable`, with `Retry-After` until Redis is tried again. A token quota refuses the same way (the default), unless the plan sets `"quota_on_outage": "local"`. A rate limit counts in each gateway process (the default), unless the plan sets `"rate_limit_on_outage": "closed"`, which refuses. Everything else is served |
+| Redis hung | The same answers as Redis down, but slower at first: until the breaker opens, each Redis step a request takes (the rate limit, the token quota, a cache read or write, then the USD cap or the quota's settle after the reply) waits the 1 s command timeout. The breaker is one per Redis server, shared by the limits and the caches, and opens after 3 failures in a row wherever they happen, so a request waits about 3 s at most. Then no request waits on that Redis until the 5 s cooldown ends; then the next call tries it again. A ledger Redis of its own (`INFERROUTE_LEDGER_REDIS_URL`) has a breaker of its own |
+| Redis flushed or restarted empty | A capped tenant's ledger is rebuilt from usage_log before its next call is checked, so the cap still holds: 402 `budget_exceeded` at the cap, with the spend usage_log records |
+| Postgres down | Calls are served. Each usage row waits in the local outbox and is written once when Postgres is back. With the Postgres key store, a key looked up in the last 30 s is served from the cache, and any other gets 503 `key_registry_unavailable` |
+| Postgres slow | A reply waits at most 5 s for its usage row; a row Postgres has not taken by then waits in the outbox, and is written once later |
+| A provider erroring | 502 `upstream_error` once every provider for the request failed. After 5 failures in a row the provider's breaker opens: 503 `no_provider_available`, with nothing sent to it, until its cooldown ends and one trial call closes it again |
+| A provider timing out | 504 `upstream_error` after the read timeout. The request is not sent to another provider; a capped tenant is charged the attempt's bound, and it leaves a usage row with `cost_status` `unknown` |
+| A provider cutting a stream off | The stream ends with an error event (code `upstream_error`) and no `[DONE]`; it is not sent again. The call is charged and leaves a usage row |
 
 #### Streaming
 
@@ -1029,7 +1052,7 @@ Every setting is an environment variable with the `INFERROUTE_` prefix (or a lin
 | Usage and RAG | `USAGE_OUTBOX_PATH` (`.inferroute/usage_outbox.jsonl`), `RAG_MAX_CONTEXT_BYTES` (64 KiB), `EMBEDDING_MAX_INPUTS` (`2048`), `EMBEDDING_MAX_INPUT_BYTES` (32 KiB), `RAG_MEMORY_MAX_DOCUMENTS_PER_TENANT` (`2000`) and `RAG_MEMORY_MAX_BYTES_PER_TENANT` (64 MiB) in each process's memory (per tenant: in open mode, which serves this machine only, each bearer string is a tenant of its own, so they bound a process only in keys mode), `FEEDBACK_MEMORY_MAX_ENTRIES` (`1000`), `FEEDBACK_MAX_COMMENT_CHARS` (`2000`) |
 | Resilience | `CIRCUIT_BREAKER_FAILURE_THRESHOLD` (`5` in a row), `CIRCUIT_BREAKER_FAILURE_RATE` (`0.5`) of at least `CIRCUIT_BREAKER_MINIMUM_CALLS` (`10`) in `CIRCUIT_BREAKER_WINDOW_S` (`60`), `CIRCUIT_BREAKER_COOLDOWN_SECONDS` (`15`, doubling on each opening again up to `CIRCUIT_BREAKER_MAX_COOLDOWN_SECONDS`, `300`), `HEALTH_CHECK_INTERVAL_S` (`10`), `HEALTH_CHECK_FAILURE_THRESHOLD` (`3`), `RETRY_BUDGET_MAX_CONCURRENT` (`512` attempts in flight) |
 | Fair share | `GATEWAY_MAX_IN_FLIGHT` (`512` calls in flight per process), `MAX_CHAT_MESSAGES` (`4096`), `MAX_CHAT_TOOLS` (`1024`), `MAX_CHAT_CONTENT_PARTS`, `MAX_CHAT_TOOL_CALLS`, `MAX_CHAT_REASONING_DETAILS` (`4096` each, over all messages), `UPSTREAM_REQUESTS_PER_MINUTE` (empty; `anthropic=4000,openai=5000`: each provider account's request limit as this process may use it). A tenant's in-flight limit is its plan's `max_in_flight` (`--max-in-flight`) |
-| Stores | `REDIS_URL` (`redis://localhost:6379/0`), `REDIS_MAX_CONNECTIONS` (`100` per client) and `REDIS_POOL_TIMEOUT_S` (`5`: how long a caller past them waits for a free connection; after that the check is one Redis could not answer, as below), `REDIS_CONNECT_TIMEOUT_S` (`0.5`), `REDIS_SOCKET_TIMEOUT_S` (`1.0`), `REDIS_BREAKER_FAILURES` (`3`) and `REDIS_BREAKER_COOLDOWN_S` (`5`): each client stops asking a Redis that failed that many times in a row, for that long (`inferroute_redis_breaker_open`); a check Redis could not answer is counted in `inferroute_limit_checks_without_store_total`. `POSTGRES_DSN` |
+| Stores | `REDIS_URL` (`redis://localhost:6379/0`), `REDIS_MAX_CONNECTIONS` (`100` per client) and `REDIS_POOL_TIMEOUT_S` (`5`: how long a caller past them waits for a free connection; after that the check is one Redis could not answer, as below), `REDIS_CONNECT_TIMEOUT_S` (`0.5`), `REDIS_SOCKET_TIMEOUT_S` (`1.0`), `REDIS_BREAKER_FAILURES` (`3`) and `REDIS_BREAKER_COOLDOWN_S` (`5`): the gateway stops asking a Redis server that failed that many times in a row, from any of its clients, for that long (`inferroute_redis_breaker_open`, one series per client); a check Redis could not answer is counted in `inferroute_limit_checks_without_store_total`. `POSTGRES_DSN` |
 | Off by default | `EXPERIMENTS_ENABLED` (an A/B test moves traffic to another model), `SHADOW_TRAFFIC_ENABLED` (every shadow call is billed) |
 | Tracing | `TRACING_ENABLED` (`true`), `OTLP_EXPORTER_ENDPOINT` (empty turns OTLP export off), `TRACE_CONTENT_TENANTS` (empty: no prompt or answer text on any trace; tenant names, comma-separated, or `*`), `LANGFUSE_*`, `LANGSMITH_*` |
 

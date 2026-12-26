@@ -1,0 +1,35 @@
+{
+  "case": "error_503_limits_unavailable",
+  "describes": "A USD cap could not be checked (Redis is away): wait Retry-After",
+  "client_should": "retry",
+  "request": {
+    "method": "POST",
+    "path": "/v1/chat/completions",
+    "body": {
+      "model": "claude-sonnet-5-5",
+      "messages": [
+        {
+          "role": "user",
+          "content": "hi"
+        }
+      ],
+      "max_tokens": 100
+    }
+  },
+  "response": {
+    "status": 503,
+    "headers": {
+      "content-type": "application/json",
+      "retry-after": "5"
+    },
+    "body": {
+      "error": {
+        "message": "The USD budget for this request could not be checked (its store is unavailable), so the request is refused rather than run unmetered. Retry after the Retry-After seconds.",
+        "type": "server_error",
+        "param": null,
+        "code": "limits_unavailable"
+      },
+      "detail": "The USD budget for this request could not be checked (its store is unavailable), so the request is refused rather than run unmetered. Retry after the Retry-After seconds."
+    }
+  }
+}

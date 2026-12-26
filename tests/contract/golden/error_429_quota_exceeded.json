@@ -1,0 +1,40 @@
+{
+  "case": "error_429_quota_exceeded",
+  "describes": "The tenant's token quota has no room for the call until it resets",
+  "client_should": "retry",
+  "request": {
+    "method": "POST",
+    "path": "/v1/chat/completions",
+    "body": {
+      "model": "claude-sonnet-5-5",
+      "messages": [
+        {
+          "role": "user",
+          "content": "hi"
+        }
+      ],
+      "max_tokens": 100
+    }
+  },
+  "response": {
+    "status": 429,
+    "headers": {
+      "content-type": "application/json",
+      "retry-after": "<seconds>"
+    },
+    "body": {
+      "error": {
+        "message": "Token quota exceeded for this tenant",
+        "type": "rate_limit_error",
+        "param": null,
+        "code": "quota_exceeded",
+        "daily_remaining": 50,
+        "monthly_remaining": 9998800,
+        "reset_at": "<time>",
+        "retry_at": "<time>",
+        "held_by_calls_in_flight": false
+      },
+      "detail": "Token quota exceeded for this tenant"
+    }
+  }
+}

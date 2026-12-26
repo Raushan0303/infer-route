@@ -1,0 +1,87 @@
+{
+  "case": "chat_completion_tool_call",
+  "describes": "A completion that calls a tool",
+  "client_should": "use",
+  "request": {
+    "method": "POST",
+    "path": "/v1/chat/completions",
+    "body": {
+      "model": "claude-sonnet-5-5",
+      "messages": [
+        {
+          "role": "user",
+          "content": "hi"
+        }
+      ],
+      "max_tokens": 100,
+      "tools": [
+        {
+          "type": "function",
+          "function": {
+            "name": "lookup",
+            "parameters": {
+              "type": "object",
+              "properties": {}
+            }
+          }
+        }
+      ]
+    }
+  },
+  "response": {
+    "status": 200,
+    "headers": {
+      "content-type": "application/json"
+    },
+    "body": {
+      "id": "<id>",
+      "object": "chat.completion",
+      "created": "<time>",
+      "model": "claude-sonnet-5-5",
+      "choices": [
+        {
+          "index": 0,
+          "message": {
+            "role": "assistant",
+            "content": null,
+            "tool_calls": [
+              {
+                "id": "<id>",
+                "type": "function",
+                "function": {
+                  "name": "lookup",
+                  "arguments": "{\"q\": \"tcp\"}"
+                }
+              }
+            ]
+          },
+          "finish_reason": "tool_calls"
+        }
+      ],
+      "usage": {
+        "prompt_tokens": 1000,
+        "completion_tokens": 200,
+        "total_tokens": 1200,
+        "prompt_tokens_details": {
+          "cached_tokens": 0,
+          "cache_write_tokens": 0
+        }
+      },
+      "cost_usd": 0.004,
+      "x_routing": {
+        "provider": "anthropic",
+        "model": "claude-sonnet-5-5",
+        "requested_model": "claude-sonnet-5-5",
+        "complexity": null,
+        "tier": null,
+        "cache_status": "miss",
+        "strategy": "intelligence_aware",
+        "latency_ms": "<ms>",
+        "ab_variant": null,
+        "cost_status": "priced",
+        "stop_reason": null,
+        "dropped_params": []
+      }
+    }
+  }
+}

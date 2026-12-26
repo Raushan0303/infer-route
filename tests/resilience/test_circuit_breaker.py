@@ -1,8 +1,8 @@
 import pytest
-import time
 from prometheus_client import REGISTRY
 
 from app.resilience.circuit_breaker import CircuitBreaker, CircuitBreakerState
+from tests.fake_clock import FakeClock
 
 
 @pytest.mark.asyncio
@@ -24,26 +24,27 @@ async def test_opens_after_threshold_failures():
 
 @pytest.mark.asyncio
 async def test_half_open_after_cooldown():
-    cb = CircuitBreaker("test_provider", failure_threshold=3, cooldown_seconds=1)
+    clock = FakeClock()
+    cb = CircuitBreaker("test_provider", failure_threshold=3, cooldown_seconds=1, clock=clock)
 
     for _ in range(3):
         await cb.record_failure()
     assert cb.state == CircuitBreakerState.OPEN
 
-    # Wait for cooldown
-    time.sleep(1.1)
+    clock.advance(1.1)  # past the cooldown, without waiting for it
     assert cb.state == CircuitBreakerState.HALF_OPEN
     assert await cb.can_execute() is True  # probe allowed
 
 
 @pytest.mark.asyncio
 async def test_half_open_closes_on_success():
-    cb = CircuitBreaker("test_provider", failure_threshold=3, cooldown_seconds=1)
+    clock = FakeClock()
+    cb = CircuitBreaker("test_provider", failure_threshold=3, cooldown_seconds=1, clock=clock)
 
     for _ in range(3):
         await cb.record_failure()
 
-    time.sleep(1.1)
+    clock.advance(1.1)  # past the cooldown, without waiting for it
     assert cb.state == CircuitBreakerState.HALF_OPEN
 
     await cb.can_execute()  # consume the probe call
@@ -53,12 +54,13 @@ async def test_half_open_closes_on_success():
 
 @pytest.mark.asyncio
 async def test_half_open_back_to_open_on_failure():
-    cb = CircuitBreaker("test_provider", failure_threshold=3, cooldown_seconds=1)
+    clock = FakeClock()
+    cb = CircuitBreaker("test_provider", failure_threshold=3, cooldown_seconds=1, clock=clock)
 
     for _ in range(3):
         await cb.record_failure()
 
-    time.sleep(1.1)
+    clock.advance(1.1)  # past the cooldown, without waiting for it
     assert cb.state == CircuitBreakerState.HALF_OPEN
 
     await cb.can_execute()
@@ -87,21 +89,20 @@ def breaker_gauge(provider_id):
 
 
 @pytest.mark.asyncio
-async def test_the_state_gauge_follows_every_state_change(monkeypatch):
-    now = [1000.0]
-    monkeypatch.setattr(time, "time", lambda: now[0])
-    cb = CircuitBreaker("cb_gauge", failure_threshold=2, cooldown_seconds=10)
+async def test_the_state_gauge_follows_every_state_change():
+    clock = FakeClock()
+    cb = CircuitBreaker("cb_gauge", failure_threshold=2, cooldown_seconds=10, clock=clock)
     assert breaker_gauge("cb_gauge") == 0  # CLOSED
     await cb.record_failure()
     assert breaker_gauge("cb_gauge") == 0
     await cb.record_failure()
     assert breaker_gauge("cb_gauge") == 1  # OPEN
-    now[0] += 10
+    clock.advance(10)
     assert cb.state == CircuitBreakerState.HALF_OPEN
     assert breaker_gauge("cb_gauge") == 2  # moved by the read that found the cooldown over
     await cb.record_failure()
     assert breaker_gauge("cb_gauge") == 1  # the trial call failed: OPEN again
-    now[0] += 20  # for twice the cooldown, since it opened again
+    clock.advance(20)  # for twice the cooldown, since it opened again
     assert await cb.can_execute()
     await cb.record_success()
     assert breaker_gauge("cb_gauge") == 0  # CLOSED

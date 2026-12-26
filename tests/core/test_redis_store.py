@@ -12,13 +12,14 @@ import socket
 import time
 
 import pytest
+from prometheus_client import REGISTRY
 from redis.exceptions import ConnectionError as RedisConnectionError
 from redis.exceptions import ResponseError
 from redis.exceptions import TimeoutError as RedisTimeoutError
 
 from app.budget.ledger import BudgetLedger, BudgetStoreUnavailable, budget_scopes
 from app.core.config import settings
-from app.core.redis_store import RedisBreaker, RedisUnavailable, redis_client, retry_after_s
+from app.core.redis_store import RedisBreaker, RedisBreakers, RedisUnavailable, redis_client, retry_after_s
 from app.ratelimit.outage import LimitsUnavailable
 from app.ratelimit.quota import QuotaEnforcer
 from app.ratelimit.token_bucket import BucketSize, TokenBucketRateLimiter
@@ -202,3 +203,88 @@ async def test_a_redis_that_is_down_opens_the_breaker_and_its_refusals_wait_out_
             await client.get("anything")
     finally:
         await client.aclose()
+
+
+# One breaker per Redis server (SK-P21-2). The gateway's clients (the limits, the caches, the classifier's cache)
+# share one Redis unless INFERROUTE_LEDGER_REDIS_URL names another. With a breaker each, a request on a hung Redis
+# met each breaker shut in turn: five timeouts for the first request, one more for the next.
+
+def breaker_gauge(client: str) -> float | None:
+    return REGISTRY.get_sample_value("inferroute_redis_breaker_open", {"client": client})
+
+
+def test_clients_of_one_redis_server_share_its_breaker_whatever_the_database_or_the_user(quick_breaker):
+    breakers = RedisBreakers()
+    clients = [redis_client("redis://127.0.0.1:6399/0", name="shared-ledger", breakers=breakers),
+               redis_client("redis://127.0.0.1:6399/3", name="shared-cache", breakers=breakers),
+               redis_client("redis://someone:secret@127.0.0.1:6399", name="shared-classifier", breakers=breakers)]
+    assert len({id(client.connection_pool.breaker) for client in clients}) == 1
+    assert clients[0].connection_pool.breaker.name == "shared-ledger, shared-cache, shared-classifier"
+    # Each keeps its own pool: cache traffic cannot take the connections a cap is checked with (PERF-06).
+    assert len({id(client.connection_pool) for client in clients}) == 3
+
+
+@pytest.mark.parametrize("url, other", [
+    ("redis://127.0.0.1:6399/0", "redis://127.0.0.1:6400/0"),  # another port
+    ("redis://127.0.0.1:6399/0", "redis://127.0.0.2:6399/0"),  # another host
+    ("unix:///tmp/one.sock", "unix:///tmp/two.sock"),  # another socket
+    ("redis://localhost/0", "redis://localhost:6380/0"),  # the default port is 6379
+])
+def test_clients_of_different_redis_servers_have_breakers_of_their_own(quick_breaker, url, other):
+    breakers = RedisBreakers()
+    one = redis_client(url, name="apart-one", breakers=breakers)
+    two = redis_client(other, name="apart-two", breakers=breakers)
+    assert one.connection_pool.breaker is not two.connection_pool.breaker
+
+
+def test_the_default_port_is_the_same_server_as_6379_named(quick_breaker):
+    breakers = RedisBreakers()
+    one = redis_client("redis://localhost/0", name="port-one", breakers=breakers)
+    two = redis_client("redis://localhost:6379/1", name="port-two", breakers=breakers)
+    assert one.connection_pool.breaker is two.connection_pool.breaker
+
+
+def test_without_a_registry_and_across_registries_no_breaker_is_shared(quick_breaker):
+    url = "redis://127.0.0.1:6399/0"
+    assert redis_client(url, name="alone").connection_pool.breaker is not \
+        redis_client(url, name="alone").connection_pool.breaker
+    assert redis_client(url, name="first", breakers=RedisBreakers()).connection_pool.breaker is not \
+        redis_client(url, name="second", breakers=RedisBreakers()).connection_pool.breaker
+
+
+@pytest.mark.asyncio
+async def test_failures_on_one_client_open_the_breaker_for_every_client_of_that_server(hung_redis, quick_breaker):
+    breakers = RedisBreakers()
+    limits = redis_client(hung_redis, name="gauge-ledger", breakers=breakers)
+    cache = redis_client(hung_redis, name="gauge-cache", breakers=breakers)
+    try:
+        with pytest.raises(RedisTimeoutError):
+            await limits.get("x")
+        with pytest.raises(RedisTimeoutError):
+            await cache.get("x")
+        assert breaker_gauge("gauge-ledger") == breaker_gauge("gauge-cache") == 0
+        with pytest.raises(RedisTimeoutError):
+            await cache.get("x")  # the third failure in a row, wherever it happens
+        for client in (limits, cache):
+            with pytest.raises(RedisUnavailable) as refused:
+                await client.get("x")  # at once: no client waits on this server now
+            assert "gauge-ledger, gauge-cache" in str(refused.value)
+        assert breaker_gauge("gauge-ledger") == breaker_gauge("gauge-cache") == 1
+        # A client that joins while the breaker is open shows it open too.
+        late = redis_client(hung_redis, name="gauge-late", breakers=breakers)
+        assert breaker_gauge("gauge-late") == 1
+        await late.aclose()
+    finally:
+        await limits.aclose()
+        await cache.aclose()
+
+
+def test_an_answer_on_any_client_closes_the_shared_breaker_for_all(quick_breaker):
+    breakers = RedisBreakers()
+    breaker = breakers.for_url("redis://127.0.0.1:6399/0", name="close-ledger")
+    assert breakers.for_url("redis://127.0.0.1:6399/1", name="close-cache") is breaker
+    for _ in range(3):
+        breaker.record_failure(TimeoutError("no answer"))
+    assert breaker.is_open and breaker_gauge("close-ledger") == breaker_gauge("close-cache") == 1
+    breaker.record_success()
+    assert not breaker.is_open and breaker_gauge("close-ledger") == breaker_gauge("close-cache") == 0

@@ -1,5 +1,5 @@
 .PHONY: help venv lock check-lock lint test test-services test-ci ci dev infra gateway serve stop clean \
-	test-routing test-cache test-resilience test-ratelimit test-rag test-mcp
+	test-routing test-cache test-resilience test-ratelimit test-rag test-mcp test-chaos test-nightly mutate golden
 
 # bash, not /bin/sh (dash on Ubuntu has no `source`), and a recipe stops at its first failing command.
 SHELL := bash
@@ -51,7 +51,7 @@ check-lock: ## Fail unless this environment has exactly the versions the locks (
 # actionlint's shellcheck and pyflakes passes are off: CI's runner has shellcheck and a laptop
 # may not, and the same workflow must get the same verdict in both places.
 lint: ## actionlint on the workflow, ruff, and mypy against its baseline (ci/mypy-baseline.txt)
-	$(ACTIONLINT) -shellcheck= -pyflakes= .github/workflows/ci.yml
+	$(ACTIONLINT) -shellcheck= -pyflakes= .github/workflows/ci.yml .github/workflows/nightly.yml
 	$(PYTHON) -m ruff check --no-cache .
 	$(PYTHON) ci/mypy_baseline.py
 
@@ -69,6 +69,19 @@ test-ci: ## CI's test step: every service and meshloop required (services from C
 	$(PYTHON) -m pytest tests/ -q -rs
 
 ci: check-lock lint test-ci ## The steps of .github/workflows/ci.yml after its installs, in its order, here
+
+test-chaos: ## The chaos suite: every row of README's error and outage tables, on the assembled app (tests/chaos)
+	@$(load_test_env); $(PYTHON) -m pytest tests/chaos -q -rs
+
+test-nightly: ## The nightly tests: two gateway processes on shared stores, and an upgrade from HEAD~1 (tests/smoke)
+	@$(load_test_env); export INFERROUTE_TEST_NIGHTLY=1 INFERROUTE_TEST_REQUIRE_SERVICES=1; \
+	$(PYTHON) -m pytest tests/smoke -q -rs
+
+mutate: ## Mutation testing on the money and tenancy modules: 90% killed, every survivor listed (ci/mutate.py)
+	@$(load_test_env); $(PYTHON) ci/mutate.py --report mutation-report.json
+
+golden: ## Record the golden replies meshloop's tests read again (tests/contract/golden), after a wire change
+	$(PYTHON) -m tests.contract.golden --write
 
 test-routing: ## Run only routing tests
 	$(PYTHON) -m pytest tests/routing/ -v

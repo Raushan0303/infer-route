@@ -9,6 +9,7 @@ from app.auth.setup import build_authenticator, build_key_registry, check_auth_s
 from app.budget.ledger import BudgetLedger
 from app.budget.rebuild import NightlyReconcile, spent_in_log
 from app.budget.startup import check_ledger_redis
+from app.core.redis_store import RedisBreakers
 from app.core.redis_store import redis_client as _breaker_redis_client
 from app.gateway.admin import admin_router
 from app.gateway.catalog import catalog_router
@@ -105,7 +106,7 @@ def _semantic_cache_embeddings() -> EmbeddingService | None:
     return None
 
 
-def _redis_client(url: str | None = None, *, name: str = "cache"):
+def _redis_client(url: str | None = None, *, name: str = "cache", breakers: RedisBreakers | None = None):
     """A client for `url` (default: the gateway's Redis) whose callers wait for a free connection, never fail for want of one.
 
     redis-py's default pool raises at once for a connection past its size
@@ -113,15 +114,17 @@ def _redis_client(url: str | None = None, *, name: str = "cache"):
     a burst of more than 100 checks at once let every request through: a
     probe sent 1,000 at a 100-token bucket and all 1,000 passed. Here a caller
     past INFERROUTE_REDIS_MAX_CONNECTIONS waits up to INFERROUTE_REDIS_POOL_TIMEOUT_S
-    for a connection. Each client also has short timeouts and a breaker of its
-    own (app/core/redis_store.py); `name` labels it.
+    for a connection. Each client also has short timeouts and a breaker
+    (app/core/redis_store.py), shared with every client of the same Redis
+    server built with `breakers` (the lifespan passes one for all); `name`
+    labels it.
     """
-    return _breaker_redis_client(url or settings.redis_url, name=name)
+    return _breaker_redis_client(url or settings.redis_url, name=name, breakers=breakers)
 
 
-def _limits_redis_client():
+def _limits_redis_client(breakers: RedisBreakers | None = None):
     """The ledger's Redis: USD budgets, token quotas and rate buckets, apart from the caches (PERF-06)."""
-    return _redis_client(settings.ledger_redis_url or settings.redis_url, name="ledger")
+    return _redis_client(settings.ledger_redis_url or settings.redis_url, name="ledger", breakers=breakers)
 
 
 @asynccontextmanager
@@ -141,7 +144,11 @@ async def lifespan(app: FastAPI):
     # a burst of cache traffic cannot take the connections a cap is checked
     # with. Checked before anything starts: keys mode refuses a Redis that
     # may evict or forget them (app/budget/startup.py).
-    limits_redis = _limits_redis_client()
+    # One breaker per Redis server, shared by every client of it (the limits,
+    # the caches, the classifier's cache): a hung Redis costs a request at most
+    # INFERROUTE_REDIS_BREAKER_FAILURES timeouts in all (SK-P21-2).
+    redis_breakers = RedisBreakers()
+    limits_redis = _limits_redis_client(redis_breakers)
     app.state.limits_redis = limits_redis
     if settings.budget_enabled or settings.quota_enabled:
         try:
@@ -165,7 +172,7 @@ async def lifespan(app: FastAPI):
         )
 
     # Redis client for classifier cache
-    redis_client = _redis_client(name="classifier")
+    redis_client = _redis_client(name="classifier", breakers=redis_breakers)
 
     classifier = ComplexityClassifier(
         classifier_adapter=classifier_adapter,
@@ -329,7 +336,7 @@ async def lifespan(app: FastAPI):
     app.state.registry = registry
 
     # Caches, RAG and routing configs; limits are on limits_redis.
-    redis_client = _redis_client()
+    redis_client = _redis_client(breakers=redis_breakers)
 
     if settings.rate_limit_enabled:
         app.state.rate_limiter = TokenBucketRateLimiter(limits_redis)

@@ -1,0 +1,34 @@
+{
+  "case": "error_401_invalid_api_key",
+  "describes": "An unknown key",
+  "client_should": "not retry",
+  "request": {
+    "method": "POST",
+    "path": "/v1/chat/completions",
+    "body": {
+      "model": "claude-sonnet-5-5",
+      "messages": [
+        {
+          "role": "user",
+          "content": "hi"
+        }
+      ],
+      "max_tokens": 100
+    }
+  },
+  "response": {
+    "status": 401,
+    "headers": {
+      "content-type": "application/json"
+    },
+    "body": {
+      "error": {
+        "message": "Invalid API key",
+        "type": "invalid_request_error",
+        "param": null,
+        "code": "invalid_api_key"
+      },
+      "detail": "Invalid API key"
+    }
+  }
+}

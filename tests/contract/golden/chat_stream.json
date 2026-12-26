@@ -1,0 +1,127 @@
+{
+  "case": "chat_stream",
+  "describes": "A stream with the usage chunk (stream_options.include_usage), ending in [DONE]",
+  "client_should": "use",
+  "request": {
+    "method": "POST",
+    "path": "/v1/chat/completions",
+    "body": {
+      "model": "claude-sonnet-5-5",
+      "messages": [
+        {
+          "role": "user",
+          "content": "hi"
+        }
+      ],
+      "max_tokens": 100,
+      "stream": true,
+      "stream_options": {
+        "include_usage": true
+      }
+    }
+  },
+  "response": {
+    "status": 200,
+    "headers": {
+      "content-type": "text/event-stream; charset=utf-8"
+    },
+    "events": [
+      {
+        "id": "<id>",
+        "object": "chat.completion.chunk",
+        "created": "<time>",
+        "model": "claude-sonnet-5-5",
+        "choices": [
+          {
+            "index": 0,
+            "delta": {
+              "role": "assistant",
+              "content": ""
+            },
+            "finish_reason": null
+          }
+        ],
+        "usage": null
+      },
+      {
+        "id": "<id>",
+        "object": "chat.completion.chunk",
+        "created": "<time>",
+        "model": "claude-sonnet-5-5",
+        "choices": [
+          {
+            "index": 0,
+            "delta": {
+              "content": "TCP delivers b"
+            },
+            "finish_reason": null
+          }
+        ],
+        "usage": null
+      },
+      {
+        "id": "<id>",
+        "object": "chat.completion.chunk",
+        "created": "<time>",
+        "model": "claude-sonnet-5-5",
+        "choices": [
+          {
+            "index": 0,
+            "delta": {
+              "content": "ytes in order."
+            },
+            "finish_reason": null
+          }
+        ],
+        "usage": null
+      },
+      {
+        "id": "<id>",
+        "object": "chat.completion.chunk",
+        "created": "<time>",
+        "model": "claude-sonnet-5-5",
+        "choices": [
+          {
+            "index": 0,
+            "delta": {},
+            "finish_reason": "stop"
+          }
+        ],
+        "usage": null
+      },
+      {
+        "id": "<id>",
+        "object": "chat.completion.chunk",
+        "created": "<time>",
+        "model": "claude-sonnet-5-5",
+        "choices": [],
+        "usage": {
+          "prompt_tokens": 1000,
+          "completion_tokens": 200,
+          "total_tokens": 1200,
+          "prompt_tokens_details": {
+            "cached_tokens": 0,
+            "cache_write_tokens": 0
+          }
+        },
+        "cost_usd": 0.004,
+        "x_routing": {
+          "provider": "anthropic",
+          "model": "claude-sonnet-5-5",
+          "requested_model": "claude-sonnet-5-5",
+          "complexity": null,
+          "tier": null,
+          "cache_status": "bypass",
+          "strategy": "intelligence_aware",
+          "latency_ms": "<ms>",
+          "ab_variant": null,
+          "cost_status": "priced",
+          "stop_reason": null,
+          "dropped_params": [],
+          "time_to_first_token_ms": "<ms>"
+        }
+      },
+      "[DONE]"
+    ]
+  }
+}

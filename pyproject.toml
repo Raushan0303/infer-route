@@ -6,6 +6,9 @@
 testpaths = ["tests"]
 # A misspelt marker (say @pytest.mark.asynico) is an error, not a test that silently never awaits.
 addopts = ["--strict-markers"]
+markers = [
+    "nightly: starts real gateway processes or runs for long; runs only with INFERROUTE_TEST_NIGHTLY=1 or --nightly (the nightly job)",
+]
 asyncio_mode = "strict"
 asyncio_default_fixture_loop_scope = "function"
 # A test that hangs fails after this many seconds instead of holding CI until its job times out

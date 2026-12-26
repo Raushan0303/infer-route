@@ -1,0 +1,35 @@
+{
+  "case": "error_503_provider_overloaded",
+  "describes": "Every provider tried is overloaded: wait Retry-After seconds",
+  "client_should": "retry",
+  "request": {
+    "method": "POST",
+    "path": "/v1/chat/completions",
+    "body": {
+      "model": "claude-sonnet-5-5",
+      "messages": [
+        {
+          "role": "user",
+          "content": "hi"
+        }
+      ],
+      "max_tokens": 100
+    }
+  },
+  "response": {
+    "status": 503,
+    "headers": {
+      "content-type": "application/json",
+      "retry-after": "3"
+    },
+    "body": {
+      "error": {
+        "message": "Every provider for this request is overloaded. Last: anthropic returned 529: Overloaded",
+        "type": "server_error",
+        "param": null,
+        "code": "provider_overloaded"
+      },
+      "detail": "Every provider for this request is overloaded. Last: anthropic returned 529: Overloaded"
+    }
+  }
+}

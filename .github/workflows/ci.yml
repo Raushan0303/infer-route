@@ -79,6 +79,9 @@ jobs:
           --health-retries 10
     env:
       INFERROUTE_TEST_REDIS_URL: redis://localhost:6390/0
+      # The Redis is this job's own: the suites that FLUSHALL it, flush its scripts or pause it
+      # (tests/budget/test_rebuild_postgres.py, tests/chaos/) run here, where a skip would fail the job.
+      INFERROUTE_TEST_REDIS_FLUSHABLE: "1"
       INFERROUTE_TEST_POSTGRES_DSN: postgresql://postgres@localhost:5477/postgres
       INFERROUTE_TEST_POSTGRES_PLAIN_DSN: postgresql://postgres@localhost:5478/postgres
     steps:

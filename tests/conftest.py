@@ -86,6 +86,9 @@ socket.getaddrinfo = _guarded_getaddrinfo
 
 # In CI (INFERROUTE_TEST_REQUIRE_SERVICES=1) a test that skips fails instead.
 from tests.require_services import pytest_make_collect_report, pytest_runtest_makereport  # noqa: F401
+# Tests marked nightly (real gateway processes, an older release) are deselected, not skipped, unless
+# INFERROUTE_TEST_NIGHTLY=1 or --nightly: the nightly job runs them, and a skip would fail the services job.
+from tests.nightly import pytest_addoption, pytest_collection_modifyitems  # noqa: F401
 
 # The service fixtures (redis; fresh_dsn and plain_dsn), for every test module, without an import
 # in each. An imported fixture reads to pyflakes as a name the test's parameter redefines, and
