@@ -182,7 +182,7 @@ class _AccessLine:
         status = self.response.status or CLIENT_CLOSED
         # A stream says 200 before it fails: its error event names the code, and its own status the cause.
         error_code = self.response.error_code or self.outcome.get("error_code")
-        cause_status = self.outcome.get("error_status", status) if status < 400 else status
+        cause_status = (self.outcome.get("error_status") or status) if status < 400 else status  # None: it finished
         provider = self.outcome.get("provider") or NO_PROVIDER
         client = self.scope.get("client")
         return {

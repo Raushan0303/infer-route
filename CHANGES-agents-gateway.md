@@ -2033,6 +2033,13 @@ One logical call is now paid for once. Inside the gateway, an attempt a provider
 - When meshloop's side of the contract lands in the agent-mesh checkout the suite imports, `test_after_a_504_that_may_be_billed_meshloop_does_not_pay_for_the_call_again` runs as a plain test by itself; when CI's pin moves past a meshloop that reads the header, nothing needs editing.
 - No package added, so no `make lock`. Copy the new settings into `.env.example`.
 
+## After package 6: what its last review left, and one older bug
+
+- A stream that finished got no access line, and no `inferroute_http_responses_total` or duration sample: its outcome noted `error_status` None, and working out the cause compared None with 400. The middleware logged "Writing the access line failed" and went on, so every healthy stream was missing from the request counts and error ratios. Older than package 6 (it was there at fa0918a).
+- RC2-P6-1: a request closed unread on a second stale connection stayed in doubt, so a deadline that cut the failover after it said `maybe` although nothing had run. Each unread close now clears the doubt (`note_unread`).
+- RC2-P6-2: the `request_deadline_exceeded` message said "nothing was sent" also when a provider had answered the request with an error. It now says no provider ran the call.
+- `finishing_streams_grace_s` and package 11's `shutdown_step_timeout_s` are both 10 s, so the step's limit could cut the drain off before it settled the streams it ended. That step's limit is now the two together.
+
 ## What an existing caller will notice (changed on purpose)
 
 1. A call without an `ir_` key gets a 401. For local use, `INFERROUTE_AUTH_MODE=open`.

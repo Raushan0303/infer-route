@@ -166,15 +166,49 @@ async def test_a_reply_that_came_back_stays_in_doubt_until_the_books_have_it():
 
 @pytest.mark.asyncio
 async def test_a_kept_connection_closed_unread_is_not_in_doubt_once_it_is_sent_again():
-    from app.adapters.exchange import note_resent
+    from app.adapters.exchange import note_unread
     from app.resilience.call_progress import tracking_progress
 
     with tracking_progress() as progress:
         exchange = await _closed_before_its_answer(0.0001)
         assert exchange.closed_unread and progress.in_doubt == 1
-        note_resent("openai", exchange)
-        note_resent("openai", exchange)  # once per request: a second clear changes nothing
+        note_unread(exchange)
+        note_unread(exchange)  # once per request: a second clear changes nothing
     assert progress.in_doubt == 0
+
+
+@pytest.mark.asyncio
+async def test_a_request_closed_unread_twice_is_not_in_doubt_either_time(monkeypatch):
+    """Two stale kept connections in a row: the call fails over, and a cut there must not say "maybe billed"."""
+    import httpx
+
+    from app.adapters.errors import ProviderUnreachable
+    from app.adapters.openai import OpenAIAdapter
+    from app.gateway.models import InferRouteMessage, InferRouteRequest
+    from app.resilience.call_progress import tracking_progress
+
+    sends = 0
+
+    async def closed_unread(*args, extensions, **kwargs):
+        nonlocal sends
+        sends += 1
+        trace = extensions["trace"]
+        await trace("http11.send_request_headers.started", {})  # a kept connection: no connect before it
+        await trace("http11.send_request_body.complete", {})
+        trace.__self__.head_read = True
+        await trace("http11.receive_response_headers.started", {})
+        error = httpx.RemoteProtocolError("Server disconnected without sending a response.")
+        await trace("http11.receive_response_headers.failed", {"exception": error})
+        raise error
+
+    adapter = OpenAIAdapter(base_url="http://127.0.0.1:9/v1", api_key="test")
+    monkeypatch.setattr(adapter._client, "post", closed_unread)
+    with tracking_progress() as progress:
+        with pytest.raises(ProviderUnreachable, match="twice"):
+            await adapter.complete(InferRouteRequest(model="gpt-4o", max_tokens=5,
+                                                     messages=[InferRouteMessage(role="user", content="hi")]))
+    await adapter.close()
+    assert (sends, progress.sent, progress.in_doubt) == (2, True, 0)
 
 
 @pytest.mark.asyncio

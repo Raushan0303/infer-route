@@ -43,7 +43,7 @@ from app.adapters.errors import (
     redact,
     status_for_error_type,
 )
-from app.adapters.exchange import Exchange, note_resent, observe_answer_bytes
+from app.adapters.exchange import Exchange, note_resent, note_unread, observe_answer_bytes
 from app.resilience.billable_attempts import report_cancelled_attempt
 from app.resilience.timeouts import ReadTimeouts
 from app.adapters.stream_events import (
@@ -978,11 +978,12 @@ class AnthropicAdapter:
             except anthropic.APIConnectionError as exc:
                 if not (_caused_by(exc, _CLOSED) and exchange.closed_unread):
                     raise self._provider_error(exc, params["model"], exchange) from None
+                note_unread(exchange)  # the second time too: a call that fails over next is not billed for it
                 if resent:
                     raise ProviderUnreachable(self._provider_id, "Anthropic closed the connection twice "
                                               "before reading the request") from None
                 resent = True
-                note_resent(self._provider_id, exchange)
+                note_resent(self._provider_id)
             except asyncio.CancelledError:
                 if exchange.sent_at is not None:  # it went out: Claude may run it, and bill it
                     report_cancelled_attempt(self._provider_id, params["model"])

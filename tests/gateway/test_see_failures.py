@@ -256,6 +256,19 @@ async def test_a_gateway_failure_s_error_line_carries_the_request_id_the_caller_
 
 
 @pytest.mark.asyncio
+async def test_a_stream_that_finishes_gets_its_access_line_and_is_counted(harness, log_lines):
+    """It got neither: the line's cause was worked out from a None status, a TypeError the middleware swallowed."""
+    harness.open_mode()
+    harness.sonnet()
+    r = await harness.chat(max_tokens=50, stream=True)
+    assert r.status_code == 200 and "[DONE]" in r.text
+    access = _access(log_lines())
+    assert (access["level"], access["status"], access["stream_outcome"], access["cause"], access["error_code"]) == \
+        ("INFO", 200, "finished", "none", None)
+    assert access["provider"] == "anthropic" and access["cost_status"] == "priced"
+
+
+@pytest.mark.asyncio
 async def test_a_stream_that_breaks_off_says_so_on_its_access_line(harness, log_lines):
     harness.open_mode()
     harness.sonnet([StreamStart("chatcmpl-1", "claude-sonnet-5-5", usage=InferRouteUsage(input_tokens=5,

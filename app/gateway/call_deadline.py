@@ -156,8 +156,8 @@ def _deadline_error(seconds: float, what: str, progress: CallProgress) -> Gatewa
                                  f"billed again. A longer call can ask for more time with {REQUEST_TIMEOUT_HEADER} "
                                  "(seconds), or stream.", error_type="server_error",
                             code=UPSTREAM_TIMEOUT_MAYBE_BILLED, billed=billed)
-    return GatewayError(504, f"The {what} did not reach a provider within its deadline of {seconds:g} s; nothing "
-                             "was sent, so nothing was billed.", error_type="server_error",
+    return GatewayError(504, f"The {what} got no reply within its deadline of {seconds:g} s; no provider ran it, "
+                             "so nothing was billed.", error_type="server_error",
                         code="request_deadline_exceeded")
 
 

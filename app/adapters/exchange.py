@@ -159,13 +159,14 @@ def _answer_status(info: dict[str, Any]) -> int | None:
     return next((part for part in value if isinstance(part, int) and not isinstance(part, bool)), None)
 
 
-def note_resent(provider_id: str, exchange: Exchange) -> None:
-    """Log and count a request sent once more because the server closed a kept connection without reading it.
-
-    The server ran nothing, so the request is no longer in doubt for its call.
-    """
+def note_unread(exchange: Exchange) -> None:
+    """The server closed a kept connection without reading the request: it ran nothing, so the request is not in doubt."""
     if exchange.call_request is not None:
         exchange.call_request.not_billed()
+
+
+def note_resent(provider_id: str) -> None:
+    """Log and count a request sent once more because the server closed a kept connection without reading it."""
     logger.info("%s closed a kept connection before reading the request; sending it again", provider_id)
     requests_resent_total.labels(provider=provider_id).inc()
 
