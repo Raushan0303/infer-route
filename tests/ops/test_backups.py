@@ -312,3 +312,67 @@ async def test_the_carry_never_moves_the_id_sequence_back_under_a_gateway_insert
         assert report.inserted == 0 and report.next_id > held
     finally:
         await gateway.close()
+
+
+@pytest.mark.asyncio
+async def test_the_carry_never_sets_a_sequence_that_is_not_behind(restored_and_replaced):
+    """Gateways writing meanwhile take ids between the carry's read of the sequence and its setval, which
+    undoes them: the next inserts take those ids again and are dropped on usage_log_pkey. That needs two
+    sessions to interleave inside one statement, so what is checked is that there is no setval at all: it
+    puts log_cnt (the ids already covered by the WAL) at 0, which nothing else here does."""
+    from datetime import datetime, timezone
+
+    restored, replaced = restored_and_replaced
+    conn = await asyncpg.connect(restored)
+    try:
+        before = await conn.fetchrow("SELECT last_value, log_cnt, is_called FROM usage_log_id_seq")
+        assert before["last_value"] == 3 and before["log_cnt"] > 0
+        # Nothing was written since `since`, so the carry offers no row and takes no id either.
+        report = await _carry().carry_usage_rows(replaced, restored, since=datetime(2999, 1, 1, tzinfo=timezone.utc))
+        assert (report.read, report.next_id) == (0, 4)
+        assert await conn.fetchrow("SELECT last_value, log_cnt, is_called FROM usage_log_id_seq") == before
+    finally:
+        await conn.close()
+
+
+async def _waits_for_the_usage_log_lock(conn, task: asyncio.Task) -> bool:
+    """True once a session waits for the EXCLUSIVE lock on usage_log; False if `task` ends without waiting."""
+    while not task.done():
+        if await conn.fetchval("SELECT EXISTS (SELECT 1 FROM pg_locks WHERE relation = 'usage_log'::regclass "
+                               "AND mode = 'ExclusiveLock' AND NOT granted)"):
+            return True
+        await asyncio.sleep(0.01)
+    return False
+
+
+@pytest.mark.asyncio
+async def test_the_carry_holds_gateway_inserts_back_while_it_moves_a_sequence_that_is_behind(restored_and_replaced):
+    """Ids 6 to 8 were already copied in, so the sequence (3) has to move while a gateway writes. It moves only
+    once the insert in flight is done, and before the carried rows take their ids from it: the replaced
+    database's rows 4 and 5 would otherwise take ids up to 8, and the carry fail on usage_log_pkey."""
+    from datetime import datetime, timezone
+
+    restored, replaced = restored_and_replaced
+    source, gateway, watcher = [await asyncpg.connect(dsn) for dsn in (replaced, restored, restored)]
+    carrying = None
+    try:
+        copied = await source.fetch("SELECT * FROM usage_log WHERE id > 5 ORDER BY id")
+        await watcher.copy_records_to_table("usage_log", records=[tuple(r) for r in copied],
+                                            columns=list(copied[0].keys()))
+        in_flight = gateway.transaction()
+        await in_flight.start()
+        assert await _insert(gateway, _row(100)) == 4
+        carrying = asyncio.create_task(
+            _carry().carry_usage_rows(replaced, restored, since=datetime(2000, 1, 1, tzinfo=timezone.utc)))
+        waited = await _waits_for_the_usage_log_lock(watcher, carrying)
+        await in_flight.commit()
+        outcome = (await asyncio.gather(carrying, return_exceptions=True))[0]
+        assert waited, f"the sequence was moved with a gateway insert in flight: {outcome!r}"
+        assert not isinstance(outcome, Exception), repr(outcome)
+        assert (outcome.read, outcome.inserted) == (8, 2)
+        assert await _insert(gateway, _row(101)) == outcome.next_id > 8
+    finally:
+        for conn in (source, gateway, watcher):
+            await conn.close()
+        if carrying is not None:
+            await asyncio.gather(carrying, return_exceptions=True)

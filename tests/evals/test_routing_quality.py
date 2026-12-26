@@ -223,25 +223,51 @@ def _fake_tool(path: pathlib.Path, body: str) -> None:
     path.chmod(0o755)
 
 
-@pytest.mark.skipif(shutil.which("bash") is None, reason="needs bash")
-@pytest.mark.parametrize("eval_exit", [0, 1])
-def test_the_rerun_script_names_the_gateway_log_however_the_eval_ends(tmp_path, eval_exit):
-    """An incomplete run (exit 1 under set -e) is the one whose gateway log matters most.
+def _run_the_rerun_script(tmp_path, *, curl: str, eval_exit: int = 0) -> tuple[subprocess.CompletedProcess, bool]:
+    """The script, with fakes for everything it would reach, and whether the eval ran.
 
-    Fakes stand in for everything the script would reach: the gateway is a sleep, curl
-    answers the health check, the eval only exits. Nothing leaves the machine.
+    The gateway is a sleep that never answers, `curl` is the health check's answer ("$url" is what it
+    asked), the eval only leaves a mark and exits. Nothing leaves the machine.
     """
     bin_dir = tmp_path / "bin"
     bin_dir.mkdir()
-    _fake_tool(bin_dir / "curl", "exit 0\n")
+    _fake_tool(bin_dir / "curl", 'url="${@: -1}"\n' + curl)
+    _fake_tool(bin_dir / "sleep", "exit 0\n")  # the health loop's wait
     fake_python = bin_dir / "python"
-    _fake_tool(fake_python, 'if [ "$2" = uvicorn ]; then exec sleep 30; fi\nexit "$FAKE_EVAL_EXIT"\n')
+    _fake_tool(fake_python, 'if [ "$2" = uvicorn ]; then exec /bin/sleep 30; fi\ntouch "$TMPDIR/eval_ran"\n'
+                            'exit "$FAKE_EVAL_EXIT"\n')
     env = {"PATH": f"{bin_dir}{os.pathsep}{os.environ.get('PATH', '')}", "TMPDIR": str(tmp_path),
            "PYTHON": str(fake_python), "FAKE_EVAL_EXIT": str(eval_exit),
            "INFERROUTE_ANTHROPIC_API_KEY": "not-a-real-key", "INFERROUTE_BENCH_PORT": "9"}
     done = subprocess.run(["bash", str(RERUN_SCRIPT)], cwd=tmp_path, env=env, capture_output=True, text=True,
                           timeout=30)
-    assert done.returncode == eval_exit
+    return done, (tmp_path / "eval_ran").exists()
+
+
+def _gateway_log(done: subprocess.CompletedProcess) -> pathlib.Path:
     log_lines = [line for line in done.stderr.splitlines() if line.startswith("gateway log: ")]
     assert len(log_lines) == 1, done.stderr
-    assert pathlib.Path(log_lines[0].removeprefix("gateway log: ")).is_file()  # the path is the real log
+    return pathlib.Path(log_lines[0].removeprefix("gateway log: "))
+
+
+@pytest.mark.skipif(shutil.which("bash") is None, reason="needs bash")
+@pytest.mark.parametrize("eval_exit", [0, 1])
+def test_the_rerun_script_names_the_gateway_log_however_the_eval_ends(tmp_path, eval_exit):
+    """An incomplete run (exit 1 under set -e) is the one whose gateway log matters most.
+
+    The gateway here is one without Postgres or Redis: only /v1/health/live answers 200."""
+    done, eval_ran = _run_the_rerun_script(
+        tmp_path, curl='case "$url" in */v1/health/live) exit 0;; *) exit 22;; esac\n', eval_exit=eval_exit)
+    assert (done.returncode, eval_ran) == (eval_exit, True), done.stderr
+    log = _gateway_log(done)
+    assert log.is_file()  # the path is the real log
+    assert log.parent == tmp_path, "the script's log goes to TMPDIR, on macOS too"
+
+
+@pytest.mark.skipif(shutil.which("bash") is None, reason="needs bash")
+def test_the_rerun_script_does_not_start_the_paid_eval_without_a_healthy_gateway(tmp_path):
+    """The gateway stays up and never answers: the cheap and strong arms would be paid for all the same."""
+    done, eval_ran = _run_the_rerun_script(tmp_path, curl="exit 7\n")
+    assert (done.returncode, eval_ran) == (1, False), done.stderr
+    assert "the paid eval was not started" in done.stderr
+    assert _gateway_log(done).is_file()
