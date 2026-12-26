@@ -44,6 +44,11 @@ def collect_billable_attempts() -> Iterator[list[ProviderError]]:
         _collected.reset(token)
 
 
+def collected_attempts() -> list[ProviderError]:
+    """The billable attempts the collecting request has had reported so far (none outside one)."""
+    return list(_collected.get() or ())
+
+
 def report_billable_attempt(attempt: ProviderError) -> None:
     """Hand `attempt` to the request collecting them; outside one (no request), there is nobody to charge."""
     attempts = _collected.get()

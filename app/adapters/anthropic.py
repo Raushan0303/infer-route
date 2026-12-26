@@ -19,12 +19,14 @@ import contextlib
 import copy
 import hashlib
 import json
+import logging
 import re
 import time
 from collections.abc import AsyncIterator
 from contextvars import ContextVar
 
 import anthropic
+import anyio
 import httpx2
 import jsonschema
 # The API version this SDK release sends in `anthropic-version`. Private, but
@@ -43,6 +45,7 @@ from app.adapters.errors import (
 )
 from app.adapters.exchange import Exchange, note_resent, observe_answer_bytes
 from app.resilience.billable_attempts import report_cancelled_attempt
+from app.resilience.timeouts import ReadTimeouts
 from app.adapters.stream_events import (
     ReasoningDelta,
     RefusalDelta,
@@ -67,6 +70,8 @@ from app.gateway.models import (
     TextPart,
     ToolCall,
 )
+
+logger = logging.getLogger("inferroute")
 
 # Sampling parameters (temperature/top_p/top_k): on API version 2026-10-21 and
 # later they are a 400 on every model, even at their defaults
@@ -216,6 +221,11 @@ _IMAGE_TYPES = frozenset({"image/jpeg", "image/png", "image/gif", "image/webp"})
 _UNANSWERED = (httpx2.ReadTimeout, httpx2.ReadError, httpx2.RemoteProtocolError)
 _CLOSED = (httpx2.ReadError, httpx2.RemoteProtocolError)  # the connection closed under the request
 _NOT_CONNECTED = (httpx2.ConnectError, httpx2.ConnectTimeout)  # no connection: the request never left
+
+# The longest the SDK's stream may take to close once its reply is read or
+# abandoned. The close runs shielded (_message_stream), so a cancel cannot
+# drop a reply already in hand; this bounds what a stuck close can add.
+_CLOSE_WAIT_S = 5.0
 
 # The call's Exchange, for the request hook to attach to the request the SDK
 # builds: the SDK takes no request extensions of its own.
@@ -373,8 +383,8 @@ class AnthropicAdapter:
         base_url: str,
         api_key: str,
         max_connections: int = 100,
-        connect_timeout: int = 10,
-        read_timeout: int = 120,
+        connect_timeout: float = 10,
+        read_timeout: float = 120,
         provider_id: str = "anthropic",
         model: str = "claude-sonnet-5-5",
         model_mapping: dict | None = None,
@@ -383,6 +393,7 @@ class AnthropicAdapter:
         prompt_caching: bool = True,
         refusal_fallbacks: bool = True,
         default_max_tokens: int = 16000,
+        read_timeouts: ReadTimeouts | None = None,
     ):
         self._provider_id = provider_id
         self._model = model
@@ -391,7 +402,11 @@ class AnthropicAdapter:
         self._prompt_caching = prompt_caching
         self._refusal_fallbacks = refusal_fallbacks
         self._default_max_tokens = default_max_tokens
-        timeout = anthropic.Timeout(read_timeout, connect=connect_timeout, write=30, pool=5)
+        # The longest wait for the next byte, per model when the setting names
+        # one (app/resilience/timeouts.py); read_timeout for every other model.
+        self._read_timeouts = read_timeouts or ReadTimeouts(default_s=read_timeout)
+        self._connect_timeout = connect_timeout
+        timeout = self._timeout("")
         self._client = anthropic.AsyncAnthropic(
             api_key=api_key,
             base_url=_sdk_base_url(base_url),
@@ -408,6 +423,11 @@ class AnthropicAdapter:
     @property
     def default_model(self) -> str:
         return self._model
+
+    def _timeout(self, model: str) -> anthropic.Timeout:
+        """A call's timeouts: its model's read timeout, and the provider's others."""
+        return anthropic.Timeout(self._read_timeouts.for_model(model), connect=self._connect_timeout, write=30,
+                                 pool=5)
 
     # Two hints for budget reservations (app/budget/estimate.py): the most
     # one call to this adapter can bill for.
@@ -923,7 +943,8 @@ class AnthropicAdapter:
         resent = False
         while True:
             exchange = Exchange()
-            manager = self._client.beta.messages.stream(**params, extra_headers=headers)
+            manager = self._client.beta.messages.stream(**params, extra_headers=headers,
+                                                        timeout=self._timeout(params["model"]))
             token = _EXCHANGE.set(exchange)
             try:
                 stream = await manager.__aenter__()
@@ -935,7 +956,7 @@ class AnthropicAdapter:
                     raise ProviderUnreachable(self._provider_id, "Anthropic closed the connection twice "
                                               "before reading the request") from None
                 resent = True
-                note_resent(self._provider_id)
+                note_resent(self._provider_id, exchange)
             except asyncio.CancelledError:
                 if exchange.sent_at is not None:  # it went out: Claude may run it, and bill it
                     report_cancelled_attempt(self._provider_id, params["model"])
@@ -951,7 +972,18 @@ class AnthropicAdapter:
             report_cancelled_attempt(self._provider_id, params["model"])
             raise
         finally:
-            await manager.__aexit__(None, None, None)
+            # Closing the response is the gateway's housekeeping, and the
+            # reply may be in hand by now (complete() has the final message,
+            # which Claude billed). Shielded, a cancel (the call's deadline,
+            # a client that left) cannot land here and drop that reply
+            # unreported: it reaches the caller's next wait instead, where a
+            # reply is accounted for, or the reply is served (RC1-P6-1).
+            # Bounded, so a close that hangs holds the call no longer.
+            with anyio.move_on_after(_CLOSE_WAIT_S, shield=True) as closing:
+                await manager.__aexit__(None, None, None)
+            if closing.cancelled_caught:
+                logger.warning("%s: closing the reply's stream took over %g s; left to the connection pool",
+                               self._provider_id, _CLOSE_WAIT_S)
 
     def _provider_error(self, exc: anthropic.AnthropicError, model: str,
                         exchange: Exchange | None = None) -> ProviderError:

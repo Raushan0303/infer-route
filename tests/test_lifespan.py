@@ -189,3 +189,26 @@ def test_a_passing_health_probe_leaves_a_cooled_breaker_to_its_one_test_call(cli
         return [await breaker.can_execute() for _ in range(5)]
 
     assert client.portal.call(opened_cooled_and_probed) == [True, False, False, False, False]
+
+
+def test_shutdown_drains_the_streams_still_finishing_before_anything_they_settle_through_closes(
+        monkeypatch, production_keys):
+    # Package 6: a stream whose client left is finished in the background; it needs its provider
+    # client, the ledger Redis and the usage store to settle, so it is drained before any of them closes.
+    from app import main
+    order = []
+
+    async def drain(grace_s):
+        order.append(("drain", grace_s))
+
+    monkeypatch.setattr(main, "drain_finishing_streams", drain)
+    monkeypatch.setattr(settings, "finishing_streams_grace_s", 7.0)
+    with TestClient(app, base_url="http://127.0.0.1"):
+        close = app.state.routing_service.close
+
+        async def close_providers():
+            order.append("provider clients")
+            await close()
+
+        monkeypatch.setattr(app.state.routing_service, "close", close_providers)
+    assert order == [("drain", 7.0), "provider clients"]

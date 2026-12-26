@@ -56,7 +56,12 @@ _CAUSE_BY_CODE = {
     "streamed_text_withdrawn": "unusable_reply",
     "too_many_failed_authentications": "authentication",
     "internal_error": "internal",
+    "request_deadline_exceeded": "deadline",  # package 6: the call's deadline passed before any provider had it
+    "client_closed_request": "client_closed",  # package 6: the client left before the call went out
 }
+# A provider failed, whatever status it failed with: the codes that say so (package 6 names whether it may bill).
+_PROVIDER_FAILURE_CODES = frozenset({"upstream_error", "upstream_timeout_maybe_billed",
+                                     "upstream_disconnected_maybe_billed", "stream_cut_off_maybe_billed"})
 # The causes that are a provider's failure, whatever status the caller got for it.
 PROVIDER_CAUSES = frozenset({"provider_error", "provider_timeout", "provider_rate_limited", "provider_overloaded"})
 
@@ -71,7 +76,7 @@ def error_cause(status: int, code: str | None, *, provider_tried: bool) -> str:
         return "none"
     if code in _CAUSE_BY_CODE:
         return _CAUSE_BY_CODE[code]
-    if code == "upstream_error":  # a provider failed, whatever status it failed with (a stream keeps its own)
+    if code in _PROVIDER_FAILURE_CODES:  # a provider failed, whatever status it failed with (a stream keeps its own)
         return "provider_timeout" if status == 504 else "provider_error"
     if status == 401:
         return "authentication"
@@ -103,17 +108,20 @@ def noted() -> dict:
 
 @dataclass
 class _Response:
-    """What went out: the status, and an error body's code."""
+    """What went out: the status, an error body's code, and its X-InferRoute-Billed."""
 
     status: int | None = None
     error_code: str | None = None
+    billed: str | None = None
     _body: bytearray | None = None
     _content_type: str = ""
 
     def observe(self, message: Message) -> None:
         if message["type"] == "http.response.start":
             self.status = message["status"]
-            self._content_type = Headers(raw=message.get("headers", [])).get("content-type", "")
+            headers = Headers(raw=message.get("headers", []))
+            self._content_type = headers.get("content-type", "")
+            self.billed = headers.get("x-inferroute-billed")
             if self.status >= 400 and "json" in self._content_type:
                 self._body = bytearray()
         elif message["type"] == "http.response.body" and self._body is not None:
@@ -191,6 +199,8 @@ class _AccessLine:
             "cost_status": self.outcome.get("cost_status"),
             "cache": self.outcome.get("cache"),
             "stream_outcome": self.outcome.get("stream_outcome"),
+            # On a failure: whether a provider may have charged for it (a stream's error event says it in its body).
+            "billed": self.response.billed or self.outcome.get("billed"),
             "client": client[0] if client else None,
         }
 

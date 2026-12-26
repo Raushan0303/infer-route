@@ -148,6 +148,18 @@ unanswered_attempts_total = Counter(
     ["provider"],
 )
 
+# Package 6 (PAY-ONCE): how calls end when their deadline passes or their client leaves.
+request_deadline_exceeded_total = Counter(
+    "inferroute_request_deadline_exceeded_total",
+    "Calls whose deadline passed; billed says whether a provider may bill the attempt that was cut off",
+    ["billed"],
+)
+client_disconnects_total = Counter(
+    "inferroute_client_disconnects_total",
+    "Clients that left before their call ended: cancelled (nothing had gone out) or finished (billed exactly)",
+    ["outcome"],
+)
+
 limit_checks_failed_open_total = Counter(
     "inferroute_limit_checks_failed_open_total",
     "Rate-limit and token-quota checks let through uncounted because Redis could not be asked "

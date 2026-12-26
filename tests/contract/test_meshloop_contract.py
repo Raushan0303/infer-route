@@ -24,6 +24,7 @@ The contract, as meshloop reads it (meshloop/providers/openai_compat.py):
     seconds (capped at 60); any other status ends the run at once.
 """
 import asyncio
+import inspect
 import json
 import random
 from dataclasses import dataclass, field
@@ -132,14 +133,15 @@ class FakeClaude:
 class FakeOpenAI:
     """OpenAI's chat-completions API, behind InferRoute's OpenAIAdapter (httpx.MockTransport).
 
-    Scripted like FakeClaude: each call takes the next httpx.Response.
+    Scripted like FakeClaude: each call takes the next httpx.Response, or raises the next
+    exception (httpx.ReadTimeout: the request went out and no answer came).
     """
 
     def __init__(self) -> None:
-        self.script: list[httpx.Response] = []
+        self.script: list[httpx.Response | Exception] = []
         self.bodies: list[dict] = []
 
-    def answer(self, *replies: httpx.Response) -> None:
+    def answer(self, *replies: httpx.Response | Exception) -> None:
         self.script.extend(replies)
 
     def adapter(self) -> OpenAIAdapter:
@@ -151,7 +153,10 @@ class FakeOpenAI:
         self.bodies.append(json.loads(request.content))
         if not self.script:
             return openai_error(400, f"FakeOpenAI: unexpected call #{len(self.bodies)}")
-        return self.script.pop(0)
+        reply = self.script.pop(0)
+        if isinstance(reply, Exception):
+            raise reply
+        return reply
 
 
 def openai_reply(content: str | None = None, *, tool_calls: list[dict] | None = None,
@@ -656,6 +661,70 @@ async def test_an_agent_without_a_valid_key_is_refused_and_the_run_ends_at_once(
     assert result.stop_reason is StopReason.ERROR
     assert "HTTP 401" in result.error and code in result.error
     assert gateway.statuses == [401] and gateway.claude.bodies == []
+
+
+def _reads_the_billing_signal() -> bool:
+    """Whether the meshloop under test stops retrying on InferRoute's billing signal.
+
+    InferRoute says it on every error (X-InferRoute-Billed), and on a maybe or a yes also
+    with x-should-retry: false. agent-mesh's m0/integration branch (CI's pin) honours the
+    latter; an older master retries by status alone.
+    """
+    from meshloop.providers import openai_compat
+    source = inspect.getsource(openai_compat).lower()
+    return "x-inferroute-billed" in source or "x-should-retry" in source
+
+
+def _timeouts(n: int) -> list[httpx.ReadTimeout]:
+    request = httpx.Request("POST", "https://api.openai.test/v1/chat/completions")
+    return [httpx.ReadTimeout("the provider took too long", request=request) for _ in range(n)]
+
+
+@pytest.mark.asyncio
+async def test_after_a_504_that_may_be_billed_each_attempt_reaches_one_provider_once_and_is_charged(gateway):
+    # Q-07 and package 6 (PAY-ONCE): what InferRoute does after a provider took the request and did not
+    # answer, whatever the meshloop under test then does. Every reply says maybe billed, in its
+    # header and its code; no attempt is sent to a second provider or sent again; each is charged.
+    await gateway.set_plan(monthly_usd=5.0)
+    gateway.openai.answer(*_timeouts(3))
+    result = await run(gateway.agent(GPT_MINI), "Draft the launch plan.")
+
+    assert result.stop_reason is not StopReason.ANSWER
+    assert 1 <= len(gateway.exchanges) <= 3  # meshloop's own rule: at most two retries
+    for exchange in gateway.exchanges:
+        assert exchange.status == 504  # unchanged, so an older client works as before
+        assert (exchange.headers["x-inferroute-billed"], exchange.headers["x-should-retry"]) == ("maybe", "false")
+        assert exchange.body["error"]["code"] == "upstream_timeout_maybe_billed"
+    assert len(gateway.openai.bodies) == len(gateway.exchanges) and gateway.claude.bodies == []
+    unanswered = [row for row in gateway.harness.usage_rows if row["routing_decision"] == "attempt:unanswered"]
+    assert len(unanswered) == len(gateway.exchanges)  # each paid attempt is on the tenant's books
+
+
+@pytest.mark.asyncio
+@pytest.mark.xfail(condition=not _reads_the_billing_signal(), strict=True, reason=(
+    "This meshloop retries a 504 by its status alone, so a call the provider may have billed is paid "
+    "for up to three times. The shared billing contract: meshloop never retries a reply whose "
+    "X-InferRoute-Billed is maybe or yes (and honours x-should-retry: false). The condition lifts "
+    "itself once the meshloop under test reads either header."))
+async def test_after_a_504_that_may_be_billed_meshloop_does_not_pay_for_the_call_again(gateway):
+    gateway.openai.answer(*_timeouts(3))
+    result = await run(gateway.agent(GPT_MINI), "Draft the launch plan.")
+
+    assert result.stop_reason is not StopReason.ANSWER
+    assert gateway.statuses == [504] and gateway.waits == []  # one paid attempt: the run decides what next
+    assert len(gateway.openai.bodies) == 1
+
+
+@pytest.mark.asyncio
+async def test_a_502_that_billed_nothing_is_still_retried_by_meshloop_and_the_retry_answers(gateway):
+    # The other side of the contract: X-InferRoute-Billed: no keeps the old retry rule.
+    gateway.openai.answer(openai_error(500, "internal error"), openai_reply("Friday."))
+    result = await run(gateway.agent(GPT_MINI), "When do we ship?")
+
+    assert result.stop_reason is StopReason.ANSWER, result.error
+    assert gateway.statuses == [502, 200]
+    assert gateway.exchanges[0].headers["x-inferroute-billed"] == "no"
+    assert "x-should-retry" not in gateway.exchanges[0].headers
 
 
 # ---------------------------------------------------------------------------------------------

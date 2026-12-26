@@ -67,6 +67,21 @@ class Settings(BaseSettings):
     # 0 = keep every row; otherwise at least MIN_USAGE_RETENTION_DAYS.
     usage_retention_days: int = Field(default=400, ge=0)
 
+    @field_validator("request_deadline_max_s")
+    @classmethod
+    def _max_deadline_covers_the_default(cls, seconds: float, info) -> float:
+        default = info.data.get("request_deadline_s")
+        if default is not None and seconds < default:
+            raise ValueError(f"request_deadline_max_s ({seconds}) is shorter than request_deadline_s ({default})")
+        return seconds
+
+    @field_validator("upstream_read_timeouts")
+    @classmethod
+    def _read_timeouts_parse(cls, value: str) -> str:
+        from app.resilience.timeouts import parse_read_timeouts
+        parse_read_timeouts(value)  # a malformed entry refuses to start, not a call later
+        return value
+
     @field_validator("usage_retention_days")
     @classmethod
     def _keeps_the_months_spend_is_counted_from(cls, days: int) -> int:
@@ -272,6 +287,49 @@ class Settings(BaseSettings):
     # used to be the only cap, at 50, and one tenant's calls took every slot.
     # Past it, a call is a 503 gateway_overloaded.
     retry_budget_max_concurrent: int = 512
+
+    # --- How long a call may take (package 6, PAY-ONCE: app/gateway/call_deadline.py) ---
+    # One call's deadline, every failover attempt included: a plain call's
+    # whole reply, a stream until its reply starts. When it passes, the
+    # attempt in flight is cancelled and the caller gets a 504 that says
+    # whether the provider may bill it (X-InferRoute-Billed). A caller may
+    # ask for another with the X-Request-Timeout header (seconds), up to
+    # request_deadline_max_s: a plain call that takes minutes (a long plan)
+    # asks for more, or streams.
+    request_deadline_s: float = Field(default=300.0, gt=0)
+    request_deadline_max_s: float = Field(default=1800.0, gt=0)
+    # The longest a stream may run, from the request's arrival: its bytes keep
+    # flowing, so it is not held to the deadline once its reply has started.
+    stream_max_s: float = Field(default=1800.0, gt=0)
+    # A stream that has sent nothing for this long gets an SSE comment line
+    # (": keep-alive"), so a proxy that closes idle connections (often after
+    # 60 s) does not cut it while the model thinks. Every SSE client ignores
+    # comments. 0 = none.
+    stream_keepalive_s: float = Field(default=15.0, ge=0)
+    # A client that leaves after its request went out to a provider: the
+    # provider bills the reply whether anyone reads it, so the call is
+    # finished (a plain call within its deadline, a stream within
+    # stream_max_s) and billed from the usage the provider reports. False
+    # cancels it instead: the provider may stop writing sooner, and the call
+    # is charged an estimate (a stream) or its bound (a plain call).
+    finish_after_client_leaves: bool = True
+    # At shutdown, how long the streams still finishing after their clients
+    # left get to end (billed exactly) before the rest are ended (billed an
+    # estimate). Plain calls need none: they are requests, which the server
+    # lets finish before the app shuts down.
+    finishing_streams_grace_s: float = Field(default=10.0, ge=0)
+    # Each provider call's timeouts: to connect, and the longest wait for the
+    # next byte of an answer. A reasoning model asked for a plain reply sends
+    # nothing until it is done, so it may need a longer read timeout: set one
+    # per provider or per provider and model (a glob), comma-separated, as
+    # "openai=300,openai/o3*=900"; the first matching model entry wins, then
+    # the provider's. The request deadline bounds every call anyway.
+    upstream_connect_timeout_s: float = Field(default=10.0, gt=0)
+    upstream_read_timeout_s: float = Field(default=120.0, gt=0)
+    upstream_read_timeouts: str = ""
+    # The LLM complexity classifier for "auto" requests: past this, the
+    # heuristic's guess is used. It runs in front of the call (PERF-11).
+    classifier_timeout_s: float = Field(default=2.0, gt=0)
 
     # --- Fair share (app/resilience/in_flight.py, app/resilience/upstream_share.py) ---
     # Calls to a model route (chat, embeddings, RAG) in flight in this

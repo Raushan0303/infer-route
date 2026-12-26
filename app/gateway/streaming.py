@@ -21,7 +21,25 @@ Every stream ends exactly once, however it ends (finished, failed, or the
 client went away): the provider's stream is closed, and the accounting
 settles the budget hold and writes usage_log, quotas and metrics with what
 is known by then.
+
+Package 6 (PAY-ONCE) adds three things:
+
+- One task reads the provider's stream (the reader), and the body takes its
+  events from a short queue. While no event comes, the body writes an SSE
+  comment every stream_keepalive_s (15 s), so a proxy that closes idle
+  connections does not cut a stream while the model thinks (G2). Every SSE
+  client ignores a comment line.
+- A client that leaves no longer ends the provider's stream. The provider
+  had the request and bills the reply whether anyone reads it, so the
+  reader finishes it in the background, and the stream is billed from the
+  usage the provider reports, not an estimate from what was relayed
+  (finish_after_client_leaves; app/gateway/call_deadline.py says the same
+  for a plain call). Shutdown gives those still running finishing_streams_grace_s
+  to end, then ends the rest (drain_finishing_streams).
+- A stream runs at most stream_max_s from the request's arrival. Past it the
+  gateway ends it with an error event that says it may be billed.
 """
+import asyncio
 import json
 import logging
 import time
@@ -33,7 +51,7 @@ import anyio
 from starlette.responses import StreamingResponse
 from starlette.types import Receive, Scope, Send
 
-from app.adapters.errors import ProviderError
+from app.adapters.errors import FailureKind, ProviderError
 from app.adapters.stream_events import (
     ReasoningDelta,
     RefusalDelta,
@@ -43,7 +61,8 @@ from app.adapters.stream_events import (
     TextDelta,
     ToolCallDelta,
 )
-from app.gateway.errors import GatewayError, from_stream_failure
+from app.core.config import settings
+from app.gateway.errors import STREAM_CUT_OFF_MAYBE_BILLED, GatewayError, from_stream_failure
 from app.gateway.models import FinishReason, InferRouteResponse, InferRouteUsage
 from app.gateway.openai_format import usage_block
 from app.routing.pricing import CallCost
@@ -52,6 +71,12 @@ from app.routing.routing_service import OpenedStream
 logger = logging.getLogger("inferroute")
 
 DONE = "data: [DONE]\n\n"
+# An SSE comment: proxies see bytes, and every SSE client skips the line.
+KEEPALIVE = ": keep-alive\n\n"
+
+# Events read ahead of the client: enough to keep the provider writing while
+# a chunk goes out, few enough that a slow client slows the reader down.
+_READ_AHEAD = 64
 
 # Closing a stream (the provider's side, the budget, the usage log) runs
 # shielded from cancellation, so a client that leaves cannot skip it. The
@@ -193,34 +218,70 @@ def _content_bytes(event: StreamEvent) -> int:
     return 0
 
 
+class _Ended:
+    """The reader's last item: the provider's stream ended (error None) or failed."""
+
+    def __init__(self, error: Exception | None = None):
+        self.error = error
+
+
+# Streams finishing after their clients left, kept here so none is collected
+# mid-way, and so shutdown can end them (stop_finishing_streams).
+_finishing: set[asyncio.Task] = set()
+
+
 class ChatCompletionStream:
-    """One streamed reply: reads the provider's events and writes the client's chunks."""
+    """One streamed reply: a reader takes the provider's events, the body writes the client's chunks."""
 
     def __init__(self, opened: OpenedStream, accounting: StreamAccounting, *, include_usage: bool,
-                 started_at: float):
+                 started_at: float, keepalive_s: float | None = None, max_s: float | None = None,
+                 finish_after_client_leaves: bool | None = None):
         self._opened = opened
         self._accounting = accounting
         self._include_usage = include_usage
         self._chunks = ChunkFormatter(opened.start, include_usage=include_usage)
         self.result = StreamResult(provider_id=opened.provider_id, start=opened.start, started_at=started_at)
         self._closed = False
+        self._keepalive_s = settings.stream_keepalive_s if keepalive_s is None else keepalive_s
+        self._max_s = settings.stream_max_s if max_s is None else max_s
+        self._finish_after_client_leaves = (settings.finish_after_client_leaves if finish_after_client_leaves
+                                            is None else finish_after_client_leaves)
+        self._events: asyncio.Queue = asyncio.Queue(maxsize=_READ_AHEAD)
+        self._reader: asyncio.Task | None = None
+        self._read_error: Exception | None = None  # how the provider's stream failed, if it did
+        # The body ended by itself (the provider's stream ended or failed, or
+        # the gateway failed): not a client that left, so nothing is finished
+        # in the background.
+        self._body_ended = False
+        self._client_gone = False
 
     async def body(self):
         """The SSE lines. Serve them with EventStreamResponse: it calls close() however they end."""
+        self._start_reading()
         try:
             yield self._chunks.role()
-            async for event in self._opened:
-                if isinstance(event, StreamEnd):
-                    self.result.reply, self.result.usage_reported = event.reply, event.usage_reported
+            last_write = time.monotonic()
+            while True:
+                item = await self._next(last_write)
+                if item is None:  # silence for keepalive_s: a comment, so idle proxies keep the stream
+                    yield KEEPALIVE
+                    last_write = time.monotonic()
                     continue
-                chunk = self._chunks.event(event)
+                if isinstance(item, _Ended):
+                    self._body_ended = True
+                    if item.error is not None:
+                        raise item.error
+                    break
+                chunk = self._chunks.event(item)
                 if chunk is not None:
                     self._content_arrived()
-                    self.result.relayed_bytes += _content_bytes(event)
+                    self.result.relayed_bytes += _content_bytes(item)
                     yield chunk
+                    last_write = time.monotonic()
             yield self._closing_chunks()
             self.result.outcome = "finished"  # the last chunk went out
         except Exception as exc:
+            self._body_ended = True
             self.result.outcome, self.result.error = "upstream_error", exc
             if not isinstance(exc, ProviderError):
                 logger.exception("Stream from %s failed in the gateway", self.result.provider_id)
@@ -229,13 +290,101 @@ class ChatCompletionStream:
                 self.result.unusable, self.result.usage_reported = exc.billed, True
             yield self._chunks.error(from_stream_failure(exc))
 
+    async def _next(self, last_write: float) -> StreamEvent | _Ended | None:
+        """The reader's next item; None when keepalive_s passed since the last write with nothing to send."""
+        if self._keepalive_s <= 0:
+            return await self._events.get()
+        wait = max(0.0, last_write + self._keepalive_s - time.monotonic())
+        try:
+            # A get() cancelled by the timeout takes nothing from the queue.
+            return await asyncio.wait_for(self._events.get(), wait)
+        except TimeoutError:
+            return None
+
+    def _start_reading(self) -> None:
+        if self._reader is None:
+            self._reader = asyncio.get_running_loop().create_task(self._read())
+
+    async def _read(self) -> None:
+        """Read the provider's stream to its end, the stream's limit, or a failure; hand each event to the body.
+
+        The one place the provider's stream is read after it started, so a
+        client that leaves does not stop it: once the body is gone, the
+        events are only recorded (the reply, for the bill), not queued.
+        """
+        ended = _Ended()
+        try:
+            async with asyncio.timeout(self.result.started_at + self._max_s - time.monotonic()):
+                async for event in self._opened:
+                    if isinstance(event, StreamEnd):
+                        self.result.reply, self.result.usage_reported = event.reply, event.usage_reported
+                        continue
+                    await self._hand_over(event)
+        except TimeoutError:
+            ended = _Ended(self._past_the_limit())
+        except Exception as exc:  # the body turns it into the error event
+            ended = _Ended(exc)
+        self._read_error = ended.error
+        await self._hand_over(ended)
+
+    async def _hand_over(self, item: StreamEvent | _Ended) -> None:
+        if not self._client_gone:
+            await self._events.put(item)
+
+    def _past_the_limit(self) -> ProviderError:
+        # The gateway's limit, not the provider's failure: the breaker is not
+        # charged (provider_answered), and the error event says it may be billed.
+        return ProviderError(self.result.provider_id, FailureKind.PROVIDER, 504,
+                             f"the stream ran past the gateway's limit of {self._max_s:g} s for one stream",
+                             error_type="upstream_error", code=STREAM_CUT_OFF_MAYBE_BILLED, provider_answered=True)
+
     async def close(self) -> None:
-        """End the stream once: close the provider's side, then settle. Safe to call again."""
+        """End the stream once: close the provider's side, then settle. Safe to call again.
+
+        When the body ended before the provider's stream did (the client went
+        away), the provider is still writing a reply it will bill: the stream
+        is finished in the background and settled from that reply's usage,
+        unless finish_after_client_leaves is off.
+        """
         if self._closed:
             return
         self._closed = True
+        if self._body_ended:
+            # The reader is done when it handed the body its last item. It still
+            # runs only when the gateway failed in the body: the stream ends
+            # there, so it is stopped, which closes the provider's stream.
+            await self._stop_reading()
+            await self._end()
+            return
+        self._client_gone = True
+        while not self._events.empty():  # a reader waiting for room gets it, then queues nothing more
+            self._events.get_nowait()
+        if not self._finish_after_client_leaves:
+            await self._stop_reading()
+            await self._end()
+            return
+        self._start_reading()  # a client gone before the body started: read it now
+        task = asyncio.get_running_loop().create_task(self._finish())
+        _finishing.add(task)
+        task.add_done_callback(_finishing.discard)
+
+    async def _stop_reading(self) -> None:
+        if self._reader is not None and not self._reader.done():
+            self._reader.cancel()
+        if self._reader is not None:
+            with anyio.CancelScope(shield=True):
+                await asyncio.gather(self._reader, return_exceptions=True)
+
+    async def _finish(self) -> None:
+        assert self._reader is not None  # close() started it
+        try:
+            await self._reader
+        finally:  # also when shutdown cancels it: the books are written with what is known
+            await self._end()
+
+    async def _end(self) -> None:
         with anyio.move_on_after(CLOSE_TIMEOUT_S, shield=True):
-            await self._opened.aclose(self.result.error)
+            await self._opened.aclose(self.result.error or self._read_error)
             try:
                 await self._accounting.settle(self.result)
             except Exception:
@@ -257,6 +406,44 @@ class ChatCompletionStream:
             usage = usage_block(reply) if self.result.usage_reported else None
             closing += self._chunks.usage(usage, cost.usd, routing)
         return closing + DONE
+
+
+def _finishing_here() -> set[asyncio.Task]:
+    """The streams finishing on this event loop (a test's loop that closed may have left its own)."""
+    loop = asyncio.get_running_loop()
+    return {task for task in _finishing if task.get_loop() is loop}
+
+
+async def finishing_streams_done(timeout_s: float | None = None) -> None:
+    """Until every stream finishing after its client left has settled, or `timeout_s` passed."""
+    tasks = _finishing_here()
+    if tasks:
+        await asyncio.wait(tasks, timeout=timeout_s)
+
+
+async def drain_finishing_streams(grace_s: float) -> None:
+    """At shutdown, first of all: give the streams finishing after their clients left `grace_s` to end.
+
+    Each one that ends in time is billed from the usage its provider
+    reported; the rest are ended (stop_finishing_streams) and settle with
+    what they know. Either way the books are written before the provider
+    clients, Redis and Postgres close.
+    """
+    await finishing_streams_done(grace_s)
+    await stop_finishing_streams()
+
+
+async def stop_finishing_streams() -> None:
+    """At shutdown: end the streams still finishing after their clients left.
+
+    Cancelling one cancels its reader, which closes the provider's stream;
+    the stream then settles with what it knows, as one cut off part-way.
+    """
+    tasks = _finishing_here()
+    for task in tasks:
+        task.cancel()
+    if tasks:
+        await asyncio.gather(*tasks, return_exceptions=True)
 
 
 class EventStreamResponse(StreamingResponse):

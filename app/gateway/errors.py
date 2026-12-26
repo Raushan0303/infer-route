@@ -14,6 +14,11 @@ anything else, so the status must say whose fault it was:
 - the tenant's USD budget cannot fit the call -> 402 insufficient_quota,
   which clients do not retry: nothing changes before the period resets.
 
+Every error reply also says whether a provider may have charged for the call
+(X-InferRoute-Billed: no, maybe or yes; app/gateway/billing_signal.py), and
+the code of one that may have says so too (upstream_timeout_maybe_billed), so
+a client never pays twice by retrying on the status alone.
+
 The body is {"error": {"message", "type", "param", "code"}}, plus a top-level
 "detail" with the same message for callers written against FastAPI errors.
 Every endpoint answers in that shape: FastAPI's own errors (an HTTPException
@@ -38,6 +43,7 @@ from app.budget.estimate import UnpricedModel
 from app.budget.ledger import BudgetExceeded, BudgetStoreUnavailable
 from app.core.config import settings
 from app.gateway import models as gateway_models
+from app.gateway.billing_signal import BILLED_HEADER, Billed, most
 from app.gateway.models import UnsupportedValue
 from app.ratelimit.outage import LimitsUnavailable
 from app.resilience.failover import NoProviderAvailable, ProvidersExhausted
@@ -58,6 +64,7 @@ class GatewayError(Exception):
         param: str | None = None,
         headers: dict[str, str] | None = None,
         extra: dict | None = None,
+        billed: Billed = "no",
     ):
         super().__init__(message)
         self.status = status
@@ -67,16 +74,22 @@ class GatewayError(Exception):
         self.param = param
         self.headers = headers or {}
         self.extra = extra or {}
+        # Whether a provider may have charged for the call (app/gateway/billing_signal.py).
+        self.billed: Billed = billed
 
     def body(self) -> dict:
         error = {"message": self.message, "type": self.error_type, "param": self.param, "code": self.code}
         error.update(self.extra)
+        if self.billed != "no":
+            # Said in the body too: a stream's error event has no header to carry it.
+            error["billed"] = self.billed
         return {"error": error, "detail": self.message}
 
 
 async def gateway_error_handler(request: Request, exc: GatewayError) -> JSONResponse:
     request.state.error_code = exc.code  # the span's error.type (app/gateway/middleware.py tracing_middleware)
-    return JSONResponse(status_code=exc.status, content=exc.body(), headers=exc.headers)
+    # BilledHeaderMiddleware keeps the larger of this and what the request recorded.
+    return JSONResponse(status_code=exc.status, content=exc.body(), headers={**exc.headers, BILLED_HEADER: exc.billed})
 
 
 # The OpenAI error type and code for an HTTP status FastAPI raised with only a text.
@@ -292,23 +305,37 @@ def _retry_after(errors: list[Exception]) -> int:
 
 
 def _from_unusable(e: ProviderError) -> GatewayError:
-    # Retryable (502): the model, asked again, can answer properly. Each
-    # attempt is billed, so the caller decides whether to pay for another.
-    # The reply's own code says why it was discarded (schema_validation_failed,
+    # A 502, as before: the model, asked again, can answer properly. The
+    # provider billed the reply (X-InferRoute-Billed: yes), so the caller,
+    # not its client library, decides whether to pay for another. The
+    # reply's own code says why it was discarded (schema_validation_failed,
     # schema_enforcement_failed), so a client can tell it from an outage.
     return GatewayError(
         e.status, f"{e.provider_id} answered, but {_safe(e.message)}. The provider billed the reply, so the "
                   "request was not sent to another provider, which would bill again.",
         error_type="server_error", code=e.code or "upstream_error", extra={"provider": e.provider_id},
+        billed="yes",
     )
 
 
+# The codes of an attempt that reached the provider and got no answer: it may
+# still run the call and bill it (X-InferRoute-Billed: maybe).
+UPSTREAM_TIMEOUT_MAYBE_BILLED = "upstream_timeout_maybe_billed"  # 504: no answer in time
+UPSTREAM_DISCONNECTED_MAYBE_BILLED = "upstream_disconnected_maybe_billed"  # 502: the connection dropped
+# A stream that broke off after its 200: the provider was writing the reply, and bills what it wrote.
+STREAM_CUT_OFF_MAYBE_BILLED = "stream_cut_off_maybe_billed"
+
+
 def _from_unanswered(e: ProviderError) -> GatewayError:
-    # Retryable (504 or 502): the caller decides whether to pay for asking again.
+    # The status stays a 504 (a timeout) or a 502 (a dropped connection), so
+    # an older client works as before; the code and X-InferRoute-Billed say
+    # the call may be billed, and meshloop does not retry it on its own.
+    code = UPSTREAM_TIMEOUT_MAYBE_BILLED if e.status == 504 else UPSTREAM_DISCONNECTED_MAYBE_BILLED
     return GatewayError(
         e.status, f"{e.provider_id} did not answer: {_safe(e.message)}. The request had reached it, and it may "
-                  "still run it and bill it, so it was not sent to another provider.",
-        error_type="server_error", code="upstream_error", extra={"provider": e.provider_id},
+                  "still run it and bill it, so it was not sent to another provider. Asking again may be "
+                  "billed again.",
+        error_type="server_error", code=code, extra={"provider": e.provider_id}, billed="maybe",
     )
 
 
@@ -429,8 +456,11 @@ def from_routing_failure(exc: Exception) -> GatewayError:
             return GatewayError(503, f"Every provider for this request is overloaded. Last: {last}",
                                 error_type="server_error", code="provider_overloaded",
                                 headers={"Retry-After": str(seconds)})
+        # A failure that is not a provider's answer (a bug while an attempt
+        # ran) does not say whether the request went out: it may be billed.
+        unknown = any(not isinstance(e, ProviderError) for e in made)
         return GatewayError(502, f"All providers failed. Last: {last}", error_type="server_error",
-                            code="upstream_error")
+                            code="upstream_error", billed="maybe" if unknown else "no")
     if isinstance(exc, NoProviderAvailable):
         return GatewayError(503, str(exc), error_type="server_error", code="no_provider_available")
     return internal_error(exc)
@@ -445,15 +475,22 @@ def from_stream_failure(exc: Exception) -> GatewayError:
     """
     if isinstance(exc, ProviderError) and exc.kind in (FailureKind.PROVIDER, FailureKind.RATE_LIMITED):
         # A reply that arrived but must not be used has a code saying why
-        # (streamed_text_withdrawn, schema_validation_failed): a client can act on it.
-        code = exc.code if exc.provider_answered and exc.code else "upstream_error"
+        # (streamed_text_withdrawn, schema_validation_failed): a client can act
+        # on it, and the provider billed it. Any other break came while the
+        # provider was writing the reply, which it bills: maybe billed.
+        unusable = exc.provider_answered and exc.code
         return GatewayError(
             exc.status, f"The reply stopped part-way: {_describe(exc)}",
             error_type="rate_limit_error" if exc.kind == FailureKind.RATE_LIMITED else "server_error",
-            code=code, extra={"provider": exc.provider_id},
+            code=exc.code if unusable else STREAM_CUT_OFF_MAYBE_BILLED, extra={"provider": exc.provider_id},
+            billed="yes" if exc.billed is not None else "maybe",
         )
-    if isinstance(exc, (ProviderError, GatewayError)):
-        return from_routing_failure(exc)
-    # Not a provider's failure: a gateway bug, which must not leak its details.
+    if isinstance(exc, GatewayError):
+        return exc
+    if isinstance(exc, ProviderError):
+        error = from_routing_failure(exc)
+        error.billed = most(error.billed, "maybe")  # the reply had started: the provider was writing it
+        return error
+    # Not a provider's failure: a gateway bug, which must not leak its details. The reply had started.
     return GatewayError(500, "The gateway failed while streaming the reply", error_type="server_error",
-                        code="internal_error")
+                        code="internal_error", billed="maybe")
