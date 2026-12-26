@@ -41,7 +41,10 @@ replica that lagged): keys come back older, not missing, and only the
 nightly reconcile raises them. A reservation the loss took with it is no longer held: when its
 call settles, only the true cost is added (a hold that expired is charged in
 full and kept in the scope's `expired` set, so its late settle still swaps
-that charge for the true cost).
+that charge for the true cost). An eviction can take a ledger and leave its
+pending set: the rebuild then sets 'reserved' from the holds that set still
+has, so they keep taking room until they settle, and the reconcile leaves
+such a ledger's expired holds for that rebuild to charge.
 """
 import asyncio
 import logging
@@ -59,7 +62,7 @@ logger = logging.getLogger("inferroute")
 
 NANOS_PER_USD = 1_000_000_000
 _LEDGER_GRACE_S = 7 * 86_400  # ledgers outlive their period by this much (late settles still land)
-# A tenant's epoch outlives its last reservation by this much: an idle tenant
+# A tenant's epoch outlives its last reservation or settle by this much: an idle tenant
 # whose epoch expired is rebuilt once from usage_log, and costs nothing meanwhile.
 _EPOCH_TTL_S = 62 * 86_400
 # How long an expired hold stays known after its expiry: a settle later than
@@ -235,8 +238,11 @@ for i = 1, n do
   recorded = recorded or new
   if member ~= '' and ARGV[2 + 3 * i] == '1' then
     if redis.call('ZREM', pending, member) == 1 then
-      -- Still live: the hold is given back.
-      redis.call('HINCRBY', ledger, 'reserved', '-' .. held)
+      -- Still live: the hold is given back. Below zero only when an eviction took the hash and left
+      -- :pending (NEW-R2-01): the hold went with the hash, and the next reservation rebuilds the rest.
+      if redis.call('HINCRBY', ledger, 'reserved', '-' .. held) < 0 then
+        redis.call('HSET', ledger, 'reserved', 0)
+      end
     elseif redis.call('ZREM', expired, member) == 1 then
       -- It expired first, and the expiry charged it in full as spent:
       -- that presumed charge is taken back, the true cost replaces it.
@@ -259,27 +265,47 @@ return 1
 # and return each ledger's spend after: what the reconcile compares with
 # usage_log, so a call whose row is in the log and whose hold expired
 # unsettled is counted once, not raised for and then charged again.
+# A ledger with no 'rebuilt' mark is skipped (SK-AM-1): every reservation marks
+# its scope first and an uncapped scope holds nothing, so holds under an
+# unmarked ledger mean an eviction took its hash. Charged here, they would
+# leave :pending, and the next reservation's rebuild (spent = max(ledger,
+# usage_log)) would drop the presumed charge; left there, it counts them in
+# 'reserved' and then charges the expired ones.
 # KEYS: ledger_1, pending_1, expired_1, ..., ledger_n, pending_n, expired_n
 # ARGV: per scope: ledger_ttl_s
 CHARGE_EXPIRED_SCRIPT = _EXPIRY_LUA + """
 local out = {}
 for i = 1, #KEYS / 3 do
   local ledger = KEYS[3 * i - 2]
-  charge_expired(ledger, KEYS[3 * i - 1], KEYS[3 * i], ARGV[i])
+  if redis.call('HEXISTS', ledger, 'rebuilt') == 1 then
+    charge_expired(ledger, KEYS[3 * i - 1], KEYS[3 * i], ARGV[i])
+  end
   out[i] = tonumber(redis.call('HGET', ledger, 'spent') or '0')
 end
 return out
 """
 
 # Raise each ledger's spend to what usage_log has for its period, never lower it.
-# KEYS: ledger_1, ..., ledger_n
+# A rebuild also sets 'reserved' to the holds its :pending set still has
+# (NEW-R2-01): an eviction can take the hash and leave that set, and its
+# live holds must still take room. Their settles give each back once; left
+# at 0, the first settle drove 'reserved' negative for the rest of the period.
+# KEYS: ledger_1, pending_1, ..., ledger_n, pending_n
 # ARGV: mark ('1': a rebuild, which marks the scope rebuilt and skips one
 #       another request rebuilt first), then per scope: spent in the log (nanos), ledger_ttl_s
 # Returns each ledger's spend before, or -1 for one skipped.
 RAISE_TO_LOG_SCRIPT = """
+local function held_in(pending)
+  local total = 0
+  for _, entry in ipairs(redis.call('ZRANGE', pending, 0, -1)) do
+    total = total + tonumber(string.match(entry, '|(%d+)$'))
+  end
+  return total
+end
+
 local out = {}
-for i = 1, #KEYS do
-  local ledger, logged = KEYS[i], ARGV[2 * i]
+for i = 1, #KEYS / 2 do
+  local ledger, pending, logged = KEYS[2 * i - 1], KEYS[2 * i], ARGV[2 * i]
   if ARGV[1] == '1' and redis.call('HEXISTS', ledger, 'rebuilt') == 1 then
     out[i] = -1
   else
@@ -288,6 +314,7 @@ for i = 1, #KEYS do
       redis.call('HSET', ledger, 'spent', logged)
     end
     if ARGV[1] == '1' then
+      redis.call('HSET', ledger, 'reserved', held_in(pending))
       redis.call('HSET', ledger, 'rebuilt', '1')
     end
     redis.call('EXPIRE', ledger, ARGV[2 * i + 1])
@@ -457,7 +484,8 @@ class BudgetLedger:
         args: list = ["1" if rebuild else "0"]
         for scope, nanos in logged:
             args += [nanos, scope.ttl_s]
-        before = await self._run(self._raise_to_log, [scope.ledger_key for scope, _ in logged], args)
+        keys = [key for scope, _ in logged for key in (scope.ledger_key, scope.pending_key)]
+        before = await self._run(self._raise_to_log, keys, args)
         return [None if int(value) < 0 else int(value) for value in before]
 
     async def charge_expired(self, scopes: Sequence[BudgetScope]) -> list[int]:
