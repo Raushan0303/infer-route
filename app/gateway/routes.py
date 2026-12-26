@@ -7,6 +7,7 @@ from collections.abc import AsyncIterator
 from contextvars import ContextVar
 from dataclasses import dataclass
 from datetime import datetime, timezone
+from pathlib import Path
 from typing import Any
 
 import anyio
@@ -53,7 +54,7 @@ from app.gateway.models import (
 from app.gateway.openai_format import chat_completion, routing_block
 from app.gateway.request_caps import check_chat_counts
 from app.gateway.streaming import ChatCompletionStream, EventStreamResponse, StreamResult
-from app.gateway.attempt_journal import OrphanJournal, journal_glob
+from app.gateway.attempt_journal import OrphanJournal
 from app.gateway.billing_context import (
     GATEWAY_INTERNAL,
     BillingContext,
@@ -61,8 +62,8 @@ from app.gateway.billing_context import (
     current_billing,
     set_billing,
 )
-from app.gateway.usage_outbox import BatchCutShort, ReplayResult, UsageOutbox
-from app.gateway.usage_row import UsageRow
+from app.gateway.usage_outbox import BatchCutShort, ReplayResult, UsageOutbox, Waiting
+from app.gateway.usage_row import OUTBOX_LINE_VERSION, LineFromNewerBuild, UsageRow, outbox_file
 from app.observability.access_log import note, noted
 from app.observability.logs import start_outside_request
 from app.gateway.write_deadline import WriteDeadline
@@ -359,18 +360,21 @@ _ROW_REJECTED = (asyncpg.DataError, asyncpg.IntegrityConstraintViolationError, V
 # the writer, or a stream's close (streaming.CLOSE_TIMEOUT_S), for ever (MON-03).
 USAGE_INSERT_TIMEOUT_S = 5.0
 
-# The outbox file is named for its line format. A build up to 720cead keeps
-# rows in INFERROUTE_USAGE_OUTBOX_PATH itself, and its replay drops a line
-# with fields it does not know (the bill-of-record ones: TypeError). During a
+# The outbox file is named for its line format (app/gateway/usage_row.py
+# OUTBOX_LINE_FIELDS). A build up to 720cead keeps rows in
+# INFERROUTE_USAGE_OUTBOX_PATH itself, and its replay drops a line with
+# fields it does not know (the bill-of-record ones: TypeError). During a
 # rolling deploy old and new workers share that directory, so this build
 # writes `<path>.v2`, which no older build claims, and drains `<path>` as
-# well: an older build's lines are rows this one can read.
-USAGE_OUTBOX_FORMAT_SUFFIX = ".v2"
+# well: an older build's lines are rows this one can read. A later format
+# gets its own file the same way, and drains this one.
+USAGE_OUTBOX_FORMAT_SUFFIX = outbox_file("", OUTBOX_LINE_VERSION)
 
 
 def usage_outbox_at(path: str) -> UsageOutbox:
-    """The outbox for INFERROUTE_USAGE_OUTBOX_PATH `path`: this build's file, draining the one older builds keep."""
-    return UsageOutbox(f"{path}{USAGE_OUTBOX_FORMAT_SUFFIX}", earlier=[path])
+    """The outbox for INFERROUTE_USAGE_OUTBOX_PATH `path`: this build's file, draining those older builds keep (oldest first)."""
+    return UsageOutbox(outbox_file(path, OUTBOX_LINE_VERSION),
+                       earlier=[outbox_file(path, version) for version in range(1, OUTBOX_LINE_VERSION)])
 
 
 _outbox = usage_outbox_at(settings.usage_outbox_path)
@@ -540,7 +544,7 @@ async def _record(*rows: UsageRow) -> None:
     """
     made = datetime.now(timezone.utc).isoformat()
     try:
-        _outbox.append_all([{"row": row.to_outbox(), "created_at": made} for row in rows])
+        _outbox.append_all([{"v": OUTBOX_LINE_VERSION, "row": row.to_outbox(), "created_at": made} for row in rows])
     except OSError as disk_error:
         for row in rows:
             await _insert_now(row, disk_error)
@@ -581,7 +585,30 @@ def _kept_row(kept: dict) -> tuple[UsageRow, datetime]:
     created_at = datetime.fromisoformat(kept["created_at"])
     if "args" in kept:
         return UsageRow.from_earlier_outbox(kept["args"], kept["created_at"]), created_at
-    return UsageRow.from_outbox(kept["row"]), created_at
+    return UsageRow.from_outbox(kept["row"], kept.get("v")), created_at
+
+
+def _keep_for_newer_build(kept: dict, version: int) -> None:
+    """A line of a format this build does not know: moved to that format's file, which the build that writes it drains.
+
+    Dropped (with an error) only when the disk refuses it there too. A
+    newer build writes its own file, so a line like this means a file was
+    moved or joined by hand, or a build broke the one-file-per-format rule.
+    """
+    base = str(_outbox.path).removesuffix(USAGE_OUTBOX_FORMAT_SUFFIX)
+    target = outbox_file(base, version)
+    try:
+        UsageOutbox(target).append(kept)
+    except OSError as e:
+        _drop_unreadable(kept, e)
+        return
+    logger.warning("An outbox line of format %d, newer than this build's %d, was moved to %s for the build that "
+                   "reads it", version, OUTBOX_LINE_VERSION, target)
+
+
+def usage_outbox_waiting() -> tuple[Path, Waiting]:
+    """Where this build keeps usage rows, and how many wait there. Blocking file reads: call it off the event loop."""
+    return _outbox.path, _outbox.waiting()
 
 
 def _drop_unreadable(kept, error: Exception) -> None:
@@ -679,7 +706,8 @@ async def _wait(event: asyncio.Event, seconds: float) -> None:
 
 
 def _outbox_has_orphans() -> bool:
-    return any(_outbox.path.parent.glob(journal_glob(_outbox.path))) if _outbox.path.parent.exists() else False
+    """Whether an attempt journal lies beside this build's outbox or an older format's (a dead process's, maybe)."""
+    return _outbox.has_journals()
 
 
 _writer = UsageWriter()
@@ -726,6 +754,8 @@ async def _replay_pass() -> ReplayResult:
             try:
                 rows.append(_kept_row(kept))
                 line_of.append(index)
+            except LineFromNewerBuild as newer:
+                _keep_for_newer_build(kept, newer.version)
             except (KeyError, TypeError, ValueError) as e:
                 _drop_unreadable(kept, e)
         try:
@@ -2115,7 +2145,10 @@ async def mcp_register_server(request: Request):
         tools = await mcp_gateway.discover(endpoint, replica_id)
     except Exception as e:
         raise HTTPException(status_code=502, detail=f"tools/list failed on {endpoint}: {e}")
-    return {"status": "registered", "replica": replica_id, "tools": tools}
+    # persisted false: kept by this process only, until it restarts (app/mcp/registry.py).
+    mcp_registry = getattr(request.app.state, "mcp_registry", None)
+    persisted = await mcp_registry.keep(tools, replica_id, endpoint) if mcp_registry is not None else False
+    return {"status": "registered", "replica": replica_id, "tools": tools, "persisted": persisted}
 
 
 @router.post("/v1/mcp/tools/{tool_name}/register", dependencies=[Depends(require_admin)])
@@ -2132,7 +2165,8 @@ async def mcp_register(tool_name: str, request: Request):
         raise HTTPException(status_code=503, detail="MCP registry not available")
 
     mcp_registry.register(tool_name, replica_id, endpoint)
-    return {"status": "registered", "tool": tool_name, "replica": replica_id}
+    persisted = await mcp_registry.keep([tool_name], replica_id, endpoint)
+    return {"status": "registered", "tool": tool_name, "replica": replica_id, "persisted": persisted}
 
 
 @router.get("/v1/mcp/tools")
@@ -2296,3 +2330,23 @@ async def delete_routing_config(config_id: str, request: Request):
     if not success:
         raise HTTPException(status_code=404, detail="Config not found")
     return {"status": "deleted", "config_id": config_id}
+
+
+@router.delete("/v1/mcp/replicas/{replica_id}", dependencies=[Depends(require_admin)])
+async def mcp_remove_replica(replica_id: str, request: Request):
+    """Take back a registration (?tool=<name> for one tool, else every tool the replica serves).
+
+    Registrations outlive a restart (Postgres keeps them), so this is the only
+    way to stop sending tenants' tool arguments to an endpoint. Other
+    instances drop it at their next start. persisted false: Postgres was not
+    reached and still has it.
+    """
+    mcp_registry = getattr(request.app.state, "mcp_registry", None)
+    if mcp_registry is None:
+        raise HTTPException(status_code=503, detail="MCP registry not available")
+    tools, persisted = await mcp_registry.remove(replica_id, request.query_params.get("tool"))
+    if not tools:
+        if not persisted:  # nothing here, and Postgres, which may have it, was not reached: worth a retry
+            raise HTTPException(status_code=503, detail="Postgres was not reached: nothing was removed")
+        raise HTTPException(status_code=404, detail=f"No replica {replica_id!r} is registered")
+    return {"status": "removed", "replica": replica_id, "tools": tools, "persisted": persisted}

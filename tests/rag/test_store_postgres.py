@@ -264,8 +264,8 @@ async def test_two_batches_of_the_same_ids_in_opposite_orders_both_reach_postgre
     write = store_module._write_document
     paused: set[asyncio.Task] = set()
 
-    async def write_then_pause(conn, tenant_id, namespace, doc):
-        written = await write(conn, tenant_id, namespace, doc)
+    async def write_then_pause(conn, tenant_id, namespace, doc, **kwargs):
+        written = await write(conn, tenant_id, namespace, doc, **kwargs)
         if asyncio.current_task() not in paused:  # this batch's first document is written
             paused.add(asyncio.current_task())
             await asyncio.sleep(0.3)  # and the other batch writes its first meanwhile

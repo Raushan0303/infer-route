@@ -122,6 +122,7 @@ RULES: dict[tuple[str, str], Rule] = {
                                                            {"replica_id": "r1", "endpoint": "http://127.0.0.1:9/"})),
     ("POST", "/v1/mcp/tools/{tool_name}/register"): Rule(ADMIN, Call(
         "/v1/mcp/tools/search/register", {"replica_id": "r2", "endpoint": "http://127.0.0.1:9/"})),
+    ("DELETE", "/v1/mcp/replicas/{replica_id}"): Rule(ADMIN, Call("/v1/mcp/replicas/r-unknown")),
     ("GET", "/v1/mcp/tools"): Rule(KEYED, Call("/v1/mcp/tools"), reads=True),
     ("GET", "/v1/routing/configs"): Rule(KEYED, Call("/v1/routing/configs"),
                                          Call("/v1/routing/configs?tenant=acme"), reads=True, names_tenant=True,

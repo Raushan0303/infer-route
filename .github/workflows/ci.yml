@@ -13,6 +13,9 @@ env:
   # the pin with meshloop. Installed with --no-deps: its own dependencies (httpx, pydantic)
   # come from the lock.
   MESHLOOP_SPEC: "meshloop @ git+https://github.com/Raushan0303/agent-mesh.git@dcddf4f63955e0dac31590de2da3251152bda5d8"
+  # The release before this one: the previous-release job runs it on this release's schema, as a
+  # rolling deploy does (tests/core/check_previous_release.py). Move it to each release as it ships.
+  PREVIOUS_RELEASE: "720cead51c6049ea9a744e09b06bc589c6af38fd"
 
 # `make ci` runs the steps after the installs, in this order, on a developer's machine:
 # check-lock, lint, test-ci.
@@ -98,3 +101,39 @@ jobs:
       # fails) and INFERROUTE_REQUIRE_MESHLOOP=1 (tests/contract must run).
       - name: Tests, with every service and meshloop required
         run: make test-ci PYTHON=python
+
+  # A migration may only add (expand, then contract: app/core/database.py), so the previous release
+  # must keep working on the schema this release migrates to.
+  previous-release:
+    runs-on: ubuntu-latest
+    services:
+      postgres-vector:
+        image: pgvector/pgvector:pg16
+        env:
+          POSTGRES_HOST_AUTH_METHOD: trust
+        ports:
+          - 5477:5432
+        options: >-
+          --health-cmd "pg_isready -U postgres"
+          --health-interval 5s
+          --health-timeout 3s
+          --health-retries 10
+    env:
+      INFERROUTE_TEST_POSTGRES_DSN: postgresql://postgres@localhost:5477/postgres
+      INFERROUTE_TEST_PREVIOUS_RELEASE: previous-release
+      INFERROUTE_TEST_REQUIRE_SERVICES: "1"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ env.PREVIOUS_RELEASE }}
+          path: previous-release
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.14"
+          cache: pip
+          cache-dependency-path: requirements-dev.lock
+      - name: Install the locked dependencies
+        run: python -m pip install --require-hashes -r requirements-dev.lock
+      - name: The previous release on this release's schema
+        run: python -m pytest tests/core/check_previous_release.py -q -rs

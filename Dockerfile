@@ -14,13 +14,15 @@
 ARG PYTHON_IMAGE=python:3.14.6-slim-trixie
 FROM ${PYTHON_IMAGE}
 
-# The gateway serves the container's network (auth_mode "open" refuses that and stops at startup).
+# The gateway serves the container's network (auth_mode "open" refuses that and stops at startup,
+# and so does the JSON key store: the keys live in Postgres, which every container shares).
 # The files it writes go to a directory its own user owns (mount a volume there): the usage outbox
-# keeps rows while Postgres is away, and the JSON key store holds the keys.
+# keeps rows while Postgres is away.
 ENV PYTHONUNBUFFERED=1 \
     PIP_DISABLE_PIP_VERSION_CHECK=1 \
     INFERROUTE_GATEWAY_HOST=0.0.0.0 \
     INFERROUTE_GATEWAY_PORT=8070 \
+    INFERROUTE_KEY_STORE=postgres \
     INFERROUTE_USAGE_OUTBOX_PATH=/var/lib/inferroute/usage_outbox.jsonl \
     INFERROUTE_KEY_STORE_PATH=/var/lib/inferroute/keys.json
 

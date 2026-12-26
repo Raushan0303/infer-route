@@ -2,6 +2,7 @@
 import asyncio
 import logging
 import runpy
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -17,7 +18,8 @@ SERVER_PY = Path(__file__).resolve().parents[2] / "server.py"
 def config(**overrides):
     values = dict(auth_mode="keys", gateway_host="127.0.0.1", tenant_id_secret="a-real-secret",
                   admin_token="x" * 40, metrics_token="", admin_readonly_token="", key_store="json", key_store_path="/nonexistent/keys.json",
-                  key_cache_ttl_s=30.0, cors_allow_origins="", auth_failure_limit=20, auth_failure_window_s=60.0)
+                  key_cache_ttl_s=30.0, cors_allow_origins="", auth_failure_limit=20, auth_failure_window_s=60.0,
+                  usage_outbox_path=".inferroute/usage_outbox.jsonl")
     return SimpleNamespace(**{**values, **overrides})
 
 
@@ -46,7 +48,9 @@ def test_open_mode_on_loopback_starts_with_a_warning(caplog):
 
 
 def test_keys_mode_on_any_host_starts():
-    check_auth_settings(config(gateway_host="0.0.0.0"))  # no UnsafeAuthConfig
+    # Changed on purpose: off loopback, with what must persist off this host's working directory (OP-04).
+    check_auth_settings(config(gateway_host="0.0.0.0", key_store="postgres",
+                               usage_outbox_path="/var/lib/inferroute/usage_outbox.jsonl"))  # no UnsafeAuthConfig
 
 
 @pytest.fixture
@@ -107,3 +111,74 @@ def test_the_read_only_admin_token_reaches_the_authenticator(tmp_path):
     readonly = "r" * 40
     auth = build_authenticator(config(key_store_path=str(tmp_path / "keys.json"), admin_readonly_token=readonly))
     assert asyncio.run(auth.authenticate(f"Bearer {readonly}")).role == "admin_readonly"
+
+
+# What must outlive a process may not sit on one host's disk once the gateway serves others (OP-04).
+@pytest.mark.parametrize("host", ["0.0.0.0", "::", "gateway.internal"])
+def test_the_json_key_store_is_refused_off_loopback(host):
+    # Two hosts on one JSON file each: a key revoked through one kept spending on the other.
+    with pytest.raises(UnsafeAuthConfig, match="INFERROUTE_KEY_STORE=json"):
+        check_auth_settings(config(gateway_host=host, usage_outbox_path="/var/lib/inferroute/usage_outbox.jsonl"))
+
+
+@pytest.mark.parametrize("path", [".inferroute/usage_outbox.jsonl", "usage_outbox.jsonl"])
+def test_a_relative_outbox_path_is_refused_off_loopback(path):
+    # It lands in whatever directory the process started in, which a new container does not have.
+    with pytest.raises(UnsafeAuthConfig, match="INFERROUTE_USAGE_OUTBOX_PATH .* relative path"):
+        check_auth_settings(config(gateway_host="0.0.0.0", key_store="postgres", usage_outbox_path=path))
+
+
+def test_on_loopback_the_json_store_and_a_relative_outbox_still_start():
+    check_auth_settings(config())  # a developer's laptop: no UnsafeAuthConfig
+
+
+def test_a_short_metrics_token_is_refused():
+    # It reads every tenant's spend, and can be guessed at the gateway's speed like any bearer.
+    with pytest.raises(UnsafeAuthConfig, match="INFERROUTE_METRICS_TOKEN is shorter than 32"):
+        check_auth_settings(config(metrics_token="abc"))
+
+
+def test_a_misspelt_setting_stops_every_entry_point(monkeypatch):
+    # check_auth_settings runs first in the lifespan, server.py and app/serve.py.
+    from app.core.config import UnknownSettings
+    monkeypatch.setenv("INFERROUTE_BUDGET_DEFAULT_MONTLY_USD", "5")
+    with pytest.raises(UnknownSettings):
+        check_auth_settings(config())
+
+
+class PostgresHolding:
+    """A Postgres key store that holds the keys with these hashes."""
+
+    def __init__(self, hashes: set[str]):
+        self.hashes = hashes
+
+    async def find_by_hash(self, key_hash: str):
+        return object() if key_hash in self.hashes else None
+
+
+@pytest.mark.asyncio
+async def test_the_start_names_the_active_keys_only_the_key_file_holds(tmp_path, caplog):
+    # An earlier image kept its keys in this file; the Postgres store never reads it, so their callers got 401.
+    from app.auth.registry import KeyRegistry
+    from app.auth.setup import warn_of_keys_only_in_the_key_file
+    from app.auth.store import JsonFileKeyStore
+
+    path = tmp_path / "keys.json"
+    in_file = KeyRegistry(JsonFileKeyStore(path))
+    _, copied = await in_file.issue("acme", "copied already")
+    await in_file.issue("acme", "only in the file")
+    _, revoked = await in_file.issue("acme", "revoked")
+    await in_file.revoke(revoked.key_id)
+    # Its caller gets 401 whichever store holds it: it was counted, and the warning never went quiet.
+    a_year_ago = datetime.now(timezone.utc) - timedelta(days=365)
+    await KeyRegistry(JsonFileKeyStore(path), clock=lambda: a_year_ago).issue(
+        "acme", "expired", expires_at=a_year_ago + timedelta(days=1))
+    postgres = KeyRegistry(PostgresHolding({copied.key_hash}))
+    caplog.set_level(logging.WARNING, logger="inferroute")
+    assert await warn_of_keys_only_in_the_key_file(postgres, config(key_store="postgres",
+                                                                    key_store_path=str(path))) == 1
+    assert f"1 active keys in {path} are not in Postgres" in caplog.text
+    assert f"python -m app.admin keys import-json {path}" in caplog.text
+    # The JSON store reads the file itself, and a missing file holds nothing.
+    assert await warn_of_keys_only_in_the_key_file(postgres, config(key_store_path=str(path))) == 0
+    assert await warn_of_keys_only_in_the_key_file(postgres, config(key_store="postgres")) == 0

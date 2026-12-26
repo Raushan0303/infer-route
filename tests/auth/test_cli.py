@@ -142,3 +142,11 @@ def test_a_key_is_created_with_an_expiry_and_scopes_and_rotated(store_path):
     assert code == 1 and "--grace-s" in err
     entries = json.loads(store_path.read_text())["audit"]
     assert [(e["actor"], e["action"]) for e in entries] == [("cli", "key.issue"), ("cli", "key.rotate")]
+
+
+def test_the_import_refuses_a_store_that_is_not_postgres_and_a_missing_file(store_path, tmp_path):
+    # It copies an earlier image's key file into Postgres (tests/auth/test_key_import_postgres.py).
+    code, _, err = run(store_path, "keys", "import-json", str(store_path))
+    assert code == 1 and "INFERROUTE_KEY_STORE is not postgres" in err
+    code, _, err = run(store_path, "keys", "import-json")
+    assert code == 2  # the file is named, never guessed

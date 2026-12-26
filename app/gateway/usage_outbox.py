@@ -57,7 +57,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import IO
 
-from app.gateway.attempt_journal import AttemptJournal, OrphanJournal, take_orphans
+from app.gateway.attempt_journal import AttemptJournal, OrphanJournal, journal_glob, take_orphans
 
 logger = logging.getLogger("inferroute")
 
@@ -102,6 +102,14 @@ class UsageOutbox:
     @property
     def path(self) -> Path:
         return self._path
+
+    def paths(self) -> list[Path]:
+        """This outbox's file and every earlier build's, oldest format first."""
+        return [path for older in self._earlier for path in older.paths()] + [self._path]
+
+    def has_journals(self) -> bool:
+        """Whether an attempt journal lies beside this file or an earlier one (a living process's, or a dead one's)."""
+        return any(any(path.parent.glob(journal_glob(path))) for path in self.paths() if path.parent.exists())
 
     def pending(self) -> bool:
         """Whether any row waits: in the outbox, in a claim no replay has finished, or in an earlier build's file."""
@@ -163,8 +171,11 @@ class UsageOutbox:
         attempts are billed. It returns the rows it wrote.
         """
         written, finished, busy = 0, True, False
-        for older in filter(UsageOutbox.pending, self._earlier):  # most passes: nothing there, not even a lock taken
-            theirs = await older.replay_batches(write_batch, batch_rows)
+        # Most passes: nothing there, not even a lock taken.
+        for older in (o for o in self._earlier if o.pending() or (settle_orphans is not None and o.has_journals())):
+            # Their dead processes' open attempts too: a build of an older
+            # format may have died mid-call, and none of its kind may be left.
+            theirs = await older.replay_batches(write_batch, batch_rows, settle_orphans=settle_orphans)
             written, finished, busy = written + theirs.written, finished and theirs.finished, busy or theirs.busy
         lock = self._replay_lock()
         if lock is None:

@@ -1,8 +1,11 @@
 import asyncio
 import functools
 import logging
+import os
 import re
+import socket
 import time
+from collections.abc import Callable
 from dataclasses import dataclass
 from urllib.parse import urlsplit, urlunsplit
 
@@ -19,30 +22,48 @@ logger = logging.getLogger("inferroute")
 # (app/gateway/write_deadline.py) bounds the whole write in any case.
 POOL_ACQUIRE_TIMEOUT_S = 5.0
 
+# What a reader catches when a migration has not run yet. Re-exported so the
+# stores that only catch these need not import asyncpg, which ships no types.
+UndefinedTableError = asyncpg.UndefinedTableError
+UndefinedColumnError = asyncpg.UndefinedColumnError
 
-# The startup migration runs in three steps, so that a slow or failing step
-# cannot take the gateway's billing record down with it:
+
+# The schema is a list of numbered migrations (MIGRATIONS), each applied
+# once, in order, and recorded in schema_migrations (OP-07). Who applies
+# them: the one-off job `python -m app.migrate` (app/migrate.py), and each
+# gateway's startup unless INFERROUTE_MIGRATE_ON_START=0; with it off, a
+# start that finds the schema behind this build refuses to serve. The admin
+# CLI and every other bare pool never migrate. A migration is applied in two
+# kinds of step, so that a slow or failing one cannot take the gateway's
+# billing record down with it:
 #
-# 1. SCHEMA_SQL, one transaction: every table and column the gateway writes
-#    to. Only DDL that is instant on a table of any size (CREATE ... IF NOT
-#    EXISTS, ADD COLUMN with no default or a constant one). A statement that
-#    rewrites a table (ALTER COLUMN ... TYPE) would hold an exclusive lock
-#    for as long as the rewrite takes, blocking every insert, and on a large
-#    usage_log outlast the 30 s command timeout, rolling the whole step back
-#    on every start. lock_timeout bounds the wait for a busy table's lock,
-#    and a start with nothing to add waits for none (_when_missing).
+# 1. Each migration's script, in one transaction with its row in
+#    schema_migrations. Only DDL that is instant on a table of any size
+#    (CREATE ... IF NOT EXISTS, ADD COLUMN with no default or a constant
+#    one). A statement that rewrites a table (ALTER COLUMN ... TYPE) would
+#    hold an exclusive lock for as long as the rewrite takes, blocking every
+#    insert, and on a large usage_log outlast the 30 s command timeout,
+#    rolling the step back on every start. lock_timeout bounds the wait for a
+#    busy table's lock. A start that finds every version recorded runs no
+#    script at all, so it waits for no lock.
 # 2. ONLINE_INDEXES: indexes added to tables that may already be large,
-#    built in the background after startup with CREATE INDEX CONCURRENTLY
-#    (no write lock), one statement at a time outside any transaction. A
-#    failure is logged and retried at the next start; each index on its own,
-#    so one busy table holds no other step back.
-# 3. RAG_SCHEMA_SQL: pgvector and the RAG table. A Postgres without the
-#    extension skips this step; everything else keeps working. A RAG table
-#    made by an earlier release is re-keyed in step 2's background work
-#    (see RAG_KEY_COLUMNS).
+#    built in the background after the scripts with CREATE INDEX
+#    CONCURRENTLY (no write lock), one statement at a time outside any
+#    transaction. A failure is logged and retried at the next start; each
+#    index on its own, so one busy table holds no other step back.
 #
-# Each instance migrates once, at startup. A reconnect later (Postgres came
-# back) only reconnects: DDL never runs on a request's path.
+# The RAG migrations need pgvector. A Postgres without it skips them (and
+# they are tried again at the next run); everything else keeps working. A
+# RAG table made by an earlier release is re-keyed in step 2's background
+# work (see RAG_KEY_COLUMNS).
+#
+# The rule that lets a release roll out one instance at a time (expand, then
+# contract): a migration only adds (a table, a nullable column or one with a
+# constant default, an index), so the release before it runs on the new
+# schema unchanged. A column or table is dropped, renamed or narrowed only in
+# a later release than the one that stopped using it.
+# tests/core/check_previous_release.py runs the previous release against
+# this schema (CI's previous-release job).
 
 # ALTER TABLE takes its table's ACCESS EXCLUSIVE lock, and CREATE INDEX its
 # SHARE lock, before either looks for what it would add. Even with nothing to
@@ -67,14 +88,8 @@ def _only_if(condition: str, statement: str) -> str:
     return f"DO $$ BEGIN IF {condition} THEN {statement} END IF; END $$;"
 
 
-SCHEMA_SQL = _when_missing("""
--- One instance migrates at a time: several starting together would race on
--- CREATE TABLE IF NOT EXISTS. The lock ends with this script's transaction.
-SELECT pg_advisory_xact_lock(7349001);
--- A table another session holds locked fails this step after 5 s (retried
--- at the next start) instead of queueing every query behind it.
-SET LOCAL lock_timeout = '5s';
-
+# Migration 1: the tables the release before versioned migrations made.
+CORE_SCHEMA_SQL = _when_missing("""
 -- Feedback table
 CREATE TABLE IF NOT EXISTS feedback (
     id SERIAL PRIMARY KEY,
@@ -229,10 +244,11 @@ CREATE INDEX IF NOT EXISTS idx_api_keys_tenant ON api_keys(tenant);
 CREATE INDEX IF NOT EXISTS idx_audit_log_tenant ON audit_log(tenant, id);
 CREATE INDEX IF NOT EXISTS idx_routing_configs_tenant ON routing_configs(tenant_id);
 CREATE UNIQUE INDEX IF NOT EXISTS idx_routing_configs_lookup ON routing_configs(tenant_id, config_id);
+""")
 
--- The bill of record (package 11, MON-05): everything an invoice needs is on
--- the row, and a billing period can be closed. Kept together here, in one
--- block, for package 13's versioned migrations.
+# Migration 2: the bill of record (package 11, MON-05).
+BILL_OF_RECORD_SQL = _when_missing("""
+-- Everything an invoice needs is on the row, and a billing period can be closed.
 -- purpose: 'tenant' for the tenant's own calls, 'gateway_internal' for a
 -- call the gateway made for itself because of the tenant's request (the
 -- classifier, the semantic cache's embeddings, shadow traffic). part: the
@@ -299,6 +315,20 @@ DO $$ BEGIN
 END $$;
 """)
 
+# Migration 3: the MCP servers the operator registered (POST /v1/mcp/servers/register,
+# /v1/mcp/tools/{tool}/register): each instance loads them at start, so a
+# restart forgets none (app/mcp/registry.py). An endpoint may name an
+# internal host and carry its credentials: only the admin reads it back.
+MCP_SCHEMA_SQL = """
+CREATE TABLE IF NOT EXISTS mcp_replicas (
+    tool_name TEXT NOT NULL,
+    replica_id TEXT NOT NULL,
+    endpoint TEXT NOT NULL,
+    registered_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    PRIMARY KEY (tool_name, replica_id)
+);
+"""
+
 
 @dataclass(frozen=True)
 class OnlineIndex:
@@ -334,6 +364,7 @@ ONLINE_INDEXES = {
 }
 _INDEX_LOCK = 7349002  # a session advisory lock: one instance builds indexes at a time
 _INDEX_BUILD_TIMEOUT_S = 6 * 3600  # a concurrent build of a large table's index takes minutes, not 30 s
+_INDEX_LOCK_POLL_S = 1.0  # how often an instance asks for the index lock another instance holds
 
 # A RAG document belongs to one tenant and namespace. Clients choose the ids
 # ("faq-1"), so a key on id alone let one tenant's upsert overwrite another
@@ -354,9 +385,8 @@ RAG_KEY_COLUMNS = ("tenant_id", "namespace", "id")
 _RAG_KEY_INDEX = "rag_documents_tenant_namespace_id_key"
 _RAG_KEY = OnlineIndex("rag_documents(tenant_id, namespace, id)", unique=True)
 
+# Migration 4 (needs pgvector).
 RAG_SCHEMA_SQL = _when_missing("""
-SELECT pg_advisory_xact_lock(7349001);
-SET LOCAL lock_timeout = '5s';
 CREATE EXTENSION IF NOT EXISTS vector;
 
 CREATE TABLE IF NOT EXISTS rag_documents (
@@ -371,6 +401,124 @@ CREATE TABLE IF NOT EXISTS rag_documents (
 );
 CREATE INDEX IF NOT EXISTS idx_rag_documents_tenant_namespace ON rag_documents(tenant_id, namespace);
 """)
+
+
+
+def rag_embedding_model_sql() -> str:
+    """Migration 5 (needs pgvector): the model each RAG document's vector was made with (X-RAG-EMBED-MODEL).
+
+    Two models' vectors cannot be compared, even of one size (ada-002 and
+    text-embedding-3-small both make 1,536 numbers), and nothing said which
+    model made a row. Its default is the model configured when the column
+    is added, a constant, so the column is instant on a table of any size:
+    the documents already stored read as made with it, and so does each row
+    the release before this one writes during a rolling deploy.
+    """
+    model = settings.rag_embedding_model  # its pattern (app/core/config.py) admits no quote
+    return _when_missing(f"ALTER TABLE rag_documents ADD COLUMN IF NOT EXISTS embedding_model VARCHAR(128) "
+                         f"DEFAULT '{model}';")
+
+
+@dataclass(frozen=True)
+class Migration:
+    version: int
+    name: str
+    sql: str | Callable[[], str]  # a script, or what builds it when the migration is applied
+    needs_pgvector: bool = False  # skipped, and tried again at the next run, by a Postgres without it
+
+    def script(self) -> str:
+        return self.sql if isinstance(self.sql, str) else self.sql()
+
+
+# Append only: a version, once released, is never changed or reused.
+MIGRATIONS: tuple[Migration, ...] = (
+    Migration(1, "core tables", CORE_SCHEMA_SQL),
+    Migration(2, "bill of record", BILL_OF_RECORD_SQL),
+    Migration(3, "MCP registrations", MCP_SCHEMA_SQL),
+    Migration(4, "RAG documents", RAG_SCHEMA_SQL, needs_pgvector=True),
+    Migration(5, "RAG embedding model", rag_embedding_model_sql, needs_pgvector=True),
+)
+
+# Each migration's transaction takes this lock first: instances starting
+# together would race on CREATE TABLE IF NOT EXISTS. Every earlier release's
+# startup migration took it too, so an older instance starting during a
+# rolling deploy waits for it as well.
+MIGRATION_LOCK = 7349001
+_VERSIONS_TABLE_SQL = """CREATE TABLE IF NOT EXISTS schema_migrations (
+    version INTEGER PRIMARY KEY,
+    name VARCHAR(128) NOT NULL,
+    applied_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    applied_by VARCHAR(256) NOT NULL
+)"""
+# How long schema_status() waits for Postgres: a readiness probe must answer quickly.
+SCHEMA_CHECK_TIMEOUT_S = 2.0
+
+
+class SchemaBehind(RuntimeError):
+    """INFERROUTE_MIGRATE_ON_START is off and Postgres lacks a migration this build needs."""
+
+
+@dataclass(frozen=True)
+class SchemaStatus:
+    """What this build needs of the schema, against what schema_migrations records."""
+
+    missing: tuple[str, ...] = ()  # migrations this build needs and Postgres lacks ("2 bill of record")
+    rag_missing: tuple[str, ...] = ()  # the pgvector ones: without them RAG keeps its documents in memory only
+    # Versions a later release applied. This build runs on them: a migration only adds (expand, then contract).
+    newer: tuple[int, ...] = ()
+    error: str | None = None  # the versions could not be read (Postgres away): not known to be current
+
+    @property
+    def current(self) -> bool:
+        return self.error is None and not self.missing
+
+
+def _status_of(applied: set[int]) -> SchemaStatus:
+    def named(migrations) -> tuple[str, ...]:
+        return tuple(f"{m.version} {m.name}" for m in migrations if m.version not in applied)
+    return SchemaStatus(missing=named(m for m in MIGRATIONS if not m.needs_pgvector),
+                        rag_missing=named(m for m in MIGRATIONS if m.needs_pgvector),
+                        newer=tuple(sorted(applied - {m.version for m in MIGRATIONS})))
+
+
+async def _applied_versions(conn) -> set[int]:
+    """The versions schema_migrations records; none before the first versioned migration made it."""
+    try:
+        rows = await conn.fetch("SELECT version FROM schema_migrations")
+    except asyncpg.UndefinedTableError:
+        return set()
+    return {row["version"] for row in rows}
+
+
+async def schema_status(database: "Database | None" = None, *,
+                        timeout_s: float = SCHEMA_CHECK_TIMEOUT_S) -> SchemaStatus:
+    """Whether Postgres has every migration this build needs: one read, bounded, never a migration.
+
+    For readiness (the lead wires `schema_is_current` into /health/ready):
+    an instance whose schema is behind, or whose Postgres cannot be asked,
+    is not current.
+    """
+    database = database or db
+    try:
+        async with asyncio.timeout(timeout_s):
+            return await _status_in(await database.get_pool())
+    except Exception as e:
+        return SchemaStatus(error=f"{type(e).__name__}: {e}" if str(e) else type(e).__name__)
+
+
+async def _status_in(pool: asyncpg.Pool) -> SchemaStatus:
+    async with pool.acquire() as conn:
+        return _status_of(await _applied_versions(conn))
+
+
+async def schema_is_current(database: "Database | None" = None) -> bool:
+    """True when Postgres answers and has every migration this build needs (schema_status)."""
+    return (await schema_status(database)).current
+
+
+def _applied_by(source: str) -> str:
+    return f"{source} on {socket.gethostname()} (pid {os.getpid()})"[:256]
+
 
 _RAG_PRIMARY_KEY_SQL = """
 SELECT c.conname, array_agg(a.attname::text ORDER BY k.position) AS columns
@@ -426,27 +574,69 @@ class Database:
     microseconds rather than a full connect attempt.
     """
 
-    def __init__(self, reconnect_backoff_s: float = 30.0):
+    def __init__(self, reconnect_backoff_s: float = 30.0, *, migrated_by: str = "gateway startup"):
         self._pool: asyncpg.Pool | None = None
         self._lock: asyncio.Lock | None = None
         self._next_attempt_at = 0.0
         self.reconnect_backoff_s = reconnect_backoff_s
         self.migration: MigrationState = {"schema": "pending", "indexes": "pending", "rag": "pending"}
         self._background: asyncio.Task | None = None  # the index build, or a migration after a late connect
+        # Only init() with migrations on sets this. A bare pool (the admin CLI's)
+        # never migrates: it took the index lock and cut its own build off at exit.
+        self._migrates = False
+        # Only init() with migrations off sets this: then a reconnect checks the
+        # schema before it serves on it (_open_checked).
+        self._checks_schema = False
+        self._migrated_by = migrated_by  # recorded in schema_migrations.applied_by
 
-    async def init(self, dsn: str = None, min_size: int = 2, max_size: int = 10):
-        """Connect and migrate: the startup path.
+    async def init(self, dsn: str = None, min_size: int = 2, max_size: int = 10, *, migrate: bool | None = None):
+        """Connect, and migrate (`migrate`, default INFERROUTE_MIGRATE_ON_START): the startup path.
 
-        Raises when Postgres cannot be reached, or when the core schema fails;
+        Raises when Postgres cannot be reached, or when a migration fails;
         the pool then stays open (the tables may well be in place from an
-        earlier start) and the migration is retried in the background.
+        earlier start) and the migration is retried in the background. With
+        migrations off, raises SchemaBehind when Postgres lacks one this
+        build needs, and changes nothing.
         """
+        self._migrates = settings.migrate_on_start if migrate is None else migrate
+        self._checks_schema = not self._migrates
         await self.connect(dsn, min_size, max_size)
+        if not self._migrates:
+            await self._refuse_a_schema_behind()
+            return
         try:
             await self.migrate()
         except Exception:
             self._run_in_background(self._migrate_late(delay_s=self.reconnect_backoff_s))
             raise
+
+    async def _refuse_a_schema_behind(self) -> None:
+        """With migrations off: record the schema's state, and raise SchemaBehind when this build cannot run on it."""
+        status = await schema_status(self)
+        if status.error is not None:
+            raise SchemaBehind(f"the schema's version could not be read ({status.error})")
+        if status.missing:
+            self.migration["schema"] = "behind: " + ", ".join(status.missing)
+            raise SchemaBehind(
+                f"Postgres lacks migrations this build needs ({', '.join(status.missing)}), and "
+                "INFERROUTE_MIGRATE_ON_START is off: run `python -m app.migrate` with this build first")
+        self.migration["schema"] = "ok"
+        self.migration["rag"] = "ok" if not status.rag_missing else "behind: " + ", ".join(status.rag_missing)
+        self.migration["indexes"] = await self._index_state(self._pool)
+        if status.rag_missing:
+            logger.warning("Postgres lacks the RAG migrations (%s): RAG keeps its documents in this process's "
+                           "memory only until `python -m app.migrate` applies them", ", ".join(status.rag_missing))
+
+    async def _index_state(self, pool: asyncpg.Pool | None) -> str:
+        """"ok" when every online index is built and valid, else which are not (read only, never built here)."""
+        if pool is None:  # init sets the pool before it asks
+            return "unknown: no pool"
+        async with pool.acquire() as conn:
+            valid = {row["relname"] for row in await conn.fetch(
+                "SELECT c.relname FROM pg_index i JOIN pg_class c ON c.oid = i.indexrelid "
+                "WHERE i.indisvalid AND c.relname = ANY($1::text[])", list(ONLINE_INDEXES))}
+        missing = [name for name in ONLINE_INDEXES if name not in valid]
+        return "ok" if not missing else "missing: " + ", ".join(missing)
 
     async def connect(self, dsn: str = None, min_size: int = 2, max_size: int = 10):
         """Open the pool and nothing else. A failure starts the reconnect backoff.
@@ -456,25 +646,68 @@ class Database:
         Without the backoff each next request would wait out its whole
         deadline on a fresh connect.
         """
+        self._pool = await self._open(dsn, min_size, max_size)
+
+    async def _open(self, dsn: str | None = None, min_size: int = 2, max_size: int = 10) -> asyncpg.Pool:
         dsn = dsn or settings.postgres_dsn
         try:
             pool = await asyncpg.create_pool(
                 dsn=dsn,
                 min_size=min_size,
                 max_size=max_size,
-                command_timeout=30,
+                timeout=settings.postgres_connect_timeout_s,
+                command_timeout=settings.postgres_command_timeout_s,
             )
         except BaseException:
             self._next_attempt_at = time.monotonic() + self.reconnect_backoff_s
             raise
-        self._pool = pool
         self._next_attempt_at = 0.0
         logger.info("Postgres connected: %s", loggable_dsn(dsn))
+        return pool
+
+    async def _open_checked(self) -> asyncpg.Pool:
+        """A reconnect with migrations off: the pool, once its schema has what this build needs.
+
+        Postgres away at start meant init() raised a connection error, not
+        SchemaBehind, so the gateway started; the first reconnect then served
+        on whatever schema it found, an empty one included, and every usage
+        insert and key lookup failed on a missing table. Now a schema behind
+        (or one whose version cannot be read) closes the pool and starts the
+        backoff, as Postgres being down does: the next reconnect looks again,
+        after `python -m app.migrate` has run. The pool is not handed out
+        before the check, so no request reaches it meanwhile.
+        """
+        pool = await self._open()
+        try:
+            async with asyncio.timeout(SCHEMA_CHECK_TIMEOUT_S):
+                status = await _status_in(pool)
+                # Read here too, not only in init(): a process that met Postgres late otherwise
+                # showed "indexes: pending" on /health for its whole life, valid indexes or not.
+                indexes = await self._index_state(pool) if not status.missing else "pending"
+        except BaseException as e:
+            await self._discard(pool)
+            if isinstance(e, Exception):
+                raise SchemaBehind(f"the schema's version could not be read ({type(e).__name__}: {e})") from e
+            raise
+        if status.missing:
+            await self._discard(pool)
+            self.migration["schema"] = "behind: " + ", ".join(status.missing)
+            raise SchemaBehind(f"Postgres lacks migrations this build needs ({', '.join(status.missing)}), and "
+                               "INFERROUTE_MIGRATE_ON_START is off: not served on until `python -m app.migrate` "
+                               "applies them")
+        self.migration["schema"] = "ok"
+        self.migration["rag"] = "ok" if not status.rag_missing else "behind: " + ", ".join(status.rag_missing)
+        self.migration["indexes"] = indexes
+        return pool
+
+    async def _discard(self, pool: asyncpg.Pool) -> None:
+        self._next_attempt_at = time.monotonic() + self.reconnect_backoff_s
+        pool.terminate()
 
     async def migrate(self) -> MigrationState:
-        """The core schema and the RAG step now; the index build in the background.
+        """Every migration Postgres lacks now; the index build in the background.
 
-        Raises only when the core schema fails.
+        Raises only when a migration other than a pgvector one fails.
         """
         await self._migrate_tables()
         self._run_in_background(self._build_online_indexes())
@@ -482,14 +715,38 @@ class Database:
 
     async def _migrate_tables(self) -> None:
         async with self._pool.acquire() as conn:
-            try:
-                await conn.execute(SCHEMA_SQL)
-            except Exception as e:
-                self.migration["schema"] = f"failed: {type(e).__name__}"
-                raise
+            applied = await _applied_versions(conn)  # no lock: a start with nothing to add takes none
+            rag_failure = None
+            for migration in MIGRATIONS:
+                if migration.version in applied or (migration.needs_pgvector and rag_failure):
+                    continue
+                try:
+                    await self._apply(conn, migration)
+                except Exception as e:
+                    if not migration.needs_pgvector:
+                        self.migration["schema"] = f"failed: {type(e).__name__}"
+                        raise
+                    logger.warning("Postgres migration %d (%s) skipped, the gateway runs without it: %s: %s",
+                                   migration.version, migration.name, type(e).__name__, e)
+                    rag_failure = f"failed: {type(e).__name__}"
             self.migration["schema"] = "ok"
-            self.migration["rag"] = await self._step(conn, RAG_SCHEMA_SQL, "RAG tables (pgvector)")
+            self.migration["rag"] = rag_failure or "ok"
             await self._warn_if_usage_id_is_32_bit(conn)
+
+    async def _apply(self, conn, migration: Migration) -> None:
+        """One migration and its schema_migrations row, in one transaction: both or neither."""
+        async with conn.transaction():
+            await conn.execute(f"SELECT pg_advisory_xact_lock({MIGRATION_LOCK})")
+            # A table another session holds locked fails the migration after 5 s
+            # (retried later) instead of queueing every query behind it.
+            await conn.execute("SET LOCAL lock_timeout = '5s'")
+            await conn.execute(_VERSIONS_TABLE_SQL)
+            if await conn.fetchval("SELECT 1 FROM schema_migrations WHERE version = $1", migration.version):
+                return  # another instance applied it while this one waited for the lock
+            await conn.execute(migration.script())
+            await conn.execute("INSERT INTO schema_migrations (version, name, applied_by) VALUES ($1, $2, $3)",
+                               migration.version, migration.name, _applied_by(self._migrated_by))
+        logger.info("Postgres migration %d (%s) applied", migration.version, migration.name)
 
     @staticmethod
     async def _warn_if_usage_id_is_32_bit(conn) -> None:
@@ -539,21 +796,16 @@ class Database:
                 logger.warning("Postgres migration failed, retried in %.0f s: %s", delay_s, e)
         await self._build_online_indexes()
 
-    async def _step(self, conn, sql: str, what: str) -> str:
-        try:
-            await conn.execute(sql)
-            return "ok"
-        except Exception as e:
-            logger.warning("Postgres migration step skipped, the gateway runs without it: %s (%s: %s)",
-                           what, type(e).__name__, e)
-            return f"failed: {type(e).__name__}"
-
     async def _build_online_indexes(self) -> None:
         try:
             async with self._pool.acquire() as conn:
                 if not await conn.fetchval("SELECT pg_try_advisory_lock($1)", _INDEX_LOCK):
-                    self.migration["indexes"] = "ok"  # another instance is building them now
-                    return
+                    # Another instance builds them now. This used to say "ok" and
+                    # never look again, though that build could fail or be cut off
+                    # with its process: so wait for it, then check each index here
+                    # (a valid one is passed over at once).
+                    self.migration["indexes"] = "building elsewhere"
+                    await self._wait_for_index_lock(conn)
                 try:
                     failures = await self._run_background_steps(conn)
                 finally:
@@ -563,6 +815,19 @@ class Database:
             failures = [e]
         self.migration["indexes"] = f"failed: {type(failures[0]).__name__}" if failures else "ok"
 
+    @staticmethod
+    async def _wait_for_index_lock(conn) -> None:
+        """Take the index lock once the instance building now lets it go, asking again every second.
+
+        Not pg_advisory_lock: a statement waiting for it holds a snapshot, and
+        CREATE INDEX CONCURRENTLY waits for every snapshot to end, so the
+        builder and its waiters deadlocked (Postgres then failed the build).
+        """
+        async with asyncio.timeout(_INDEX_BUILD_TIMEOUT_S):
+            # Polled: another process holds the lock, and nothing in this one can signal its release.
+            while not await conn.fetchval("SELECT pg_try_advisory_lock($1)", _INDEX_LOCK):  # noqa: ASYNC110
+                await asyncio.sleep(_INDEX_LOCK_POLL_S)
+
     async def _run_background_steps(self, conn) -> list[Exception]:
         """Each background step on its own, so one that fails (a busy table) holds none of the others back.
 
@@ -571,7 +836,8 @@ class Database:
         """
         steps = [(f"index {name}", functools.partial(self._build_index, conn, name, index))
                  for name, index in ONLINE_INDEXES.items()]
-        if self.migration["rag"] == "ok":
+        # Whenever the table is there, even when a later RAG migration was held off.
+        if await conn.fetchval("SELECT to_regclass('rag_documents') IS NOT NULL"):
             steps.insert(0, ("the RAG documents' key", functools.partial(self._move_rag_key, conn)))
         failures = []
         for what, step in steps:
@@ -629,8 +895,11 @@ class Database:
             self._raise_if_backing_off()
             # Only a reconnect: a migration on a request's path would make
             # that request (and every one queued behind its locks) wait on DDL.
-            await self.connect()
-            if self.migration["schema"] != "ok":
+            if self._checks_schema and self.migration["schema"] != "ok":
+                self._pool = await self._open_checked()
+            else:
+                await self.connect()
+            if self._migrates and self.migration["schema"] != "ok":
                 self._run_in_background(self._migrate_late())
         return self._pool
 

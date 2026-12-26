@@ -9,8 +9,8 @@ class VLLMAdapter(OpenAIAdapter):
         base_url: str,
         api_key: str = "",  # self-hosted servers usually run without a key
         max_connections: int = 100,
-        connect_timeout: int = 10,
-        read_timeout: int = 120,
+        connect_timeout: float = 10,
+        read_timeout: float = 120,
         provider_id: str = "vllm",
         model_mapping: dict = None,
         **kwargs,

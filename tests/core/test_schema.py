@@ -1,8 +1,17 @@
 """The schema script: safe to run on every start against tables that already hold rows."""
+import hashlib
+import inspect
 import re
 
-from app.core.database import ONLINE_INDEXES, RAG_SCHEMA_SQL, SCHEMA_SQL, loggable_dsn
+from app.core import database
+from app.core.config import Settings
+from app.core.database import Database, MIGRATION_LOCK, MIGRATIONS, ONLINE_INDEXES, RAG_SCHEMA_SQL, loggable_dsn
 from app.gateway.routes import _USAGE_INSERT
+
+# Changed on purpose: the schema is numbered migrations now (package 13). The
+# ones every Postgres gets, and the pgvector ones.
+SCHEMA_SQL = "\n".join(m.script() for m in MIGRATIONS if not m.needs_pgvector)
+RAG_MIGRATIONS_SQL = "\n".join(m.script() for m in MIGRATIONS if m.needs_pgvector)
 
 NEW_USAGE_COLUMNS = ("request_id", "key_id", "requested_model", "cache_read_tokens", "cache_write_tokens",
                      "finish_reason", "metadata", "cost_usd_exact", "sanitized", "row_id", "cost_status",
@@ -13,8 +22,44 @@ NEW_FEEDBACK_COLUMNS = ("tenant_id",)
 
 
 def test_instances_starting_together_migrate_one_at_a_time():
-    code = [line for line in SCHEMA_SQL.splitlines() if line.strip() and not line.strip().startswith("--")]
-    assert code[0] == "SELECT pg_advisory_xact_lock(7349001);"
+    # Each migration's transaction takes it first (tests/core/test_database_backoff.py), and every
+    # earlier release's startup took the same lock, so an older instance starting with it waits too.
+    assert MIGRATION_LOCK == 7349001
+
+
+def test_migrations_are_numbered_in_order_and_only_add():
+    assert [m.version for m in MIGRATIONS] == list(range(1, len(MIGRATIONS) + 1))
+    assert len({m.name for m in MIGRATIONS}) == len(MIGRATIONS)
+    # Expand and contract: what the release before reads is never dropped or renamed in the release that adds.
+    for migration in MIGRATIONS:
+        script = migration.script().upper()
+        assert "DROP " not in script.replace("DROP INDEX CONCURRENTLY", "") and " RENAME " not in script, migration.name
+
+
+# Each released migration's script, by its SHA-256. A database that recorded a
+# version never runs it again, so an edit to a released migration reaches new
+# databases only: package 18's ALTERs merged into migration 1 left
+# api_keys.mcp_tools missing on every existing database, while
+# schema_is_current() said true. A change to the schema is a new migration,
+# appended to MIGRATIONS. A hash here changes only before its migration's
+# first release.
+RELEASED_MIGRATIONS = {
+    1: "4521c12ed6c9b237d864ae6b71ff5137eaac24061b47184d4435e639426df448",
+    2: "d2e55046eb7081dde5cbfb1992e9a4d13ccbb4fad2c9d894cd0db2a292a5aa75",
+    3: "3155af89e9d2cf9241d8a7aa4017abd788baaf38ba38302d3f14bf3acdf47f5a",
+    4: "c1bc1a83500e2ed6e61ab4e8955b60ea5f19a7704d379ce63d87b7cba55a39b1",
+    5: "57ba97e9140583697c59780c4e4a17519c0248d7321073a4db09b5628e3b26e3",
+}
+
+
+def test_a_released_migration_is_never_edited(monkeypatch):
+    # Migration 5's script names the configured embedding model: hashed with the default one.
+    monkeypatch.setattr(database.settings, "rag_embedding_model",
+                        Settings.model_fields["rag_embedding_model"].default)
+    scripts = {m.version: m.script() for m in MIGRATIONS}
+    for version, released in RELEASED_MIGRATIONS.items():
+        assert hashlib.sha256(scripts[version].encode()).hexdigest() == released, (
+            f"migration {version} was released and must not change: add a new migration instead")
 
 
 def test_new_usage_columns_are_added_in_place():
@@ -54,16 +99,17 @@ def test_the_startup_schema_never_rewrites_a_table():
     # table, outlasted the command timeout and rolled every start back.
     assert "ALTER COLUMN" not in SCHEMA_SQL and " TYPE " not in SCHEMA_SQL
     assert "ADD COLUMN IF NOT EXISTS cost_usd_exact NUMERIC(20, 10);" in SCHEMA_SQL
-    assert "SET LOCAL lock_timeout" in SCHEMA_SQL
+    # Each migration's transaction sets it (Database._apply), before its script.
+    assert "SET LOCAL lock_timeout" in inspect.getsource(Database._apply)
 
 
 def test_a_start_with_nothing_to_add_asks_for_no_lock_on_a_table():
     # ALTER TABLE and CREATE INDEX lock their table before they look for what
     # they add, so each runs only once the catalog says it is missing.
-    statements = [line for script in (SCHEMA_SQL, RAG_SCHEMA_SQL) for line in script.splitlines()
+    statements = [line for script in (SCHEMA_SQL, RAG_MIGRATIONS_SQL) for line in script.splitlines()
                   if ("ADD COLUMN" in line or "INDEX IF NOT EXISTS" in line) and not line.startswith("--")]
-    # 9 indexes (the audit log's is the ninth) and api_keys' expires_at and scopes.
-    assert len(statements) == len(NEW_USAGE_COLUMNS) + len(NEW_FEEDBACK_COLUMNS) + 9 + 2
+    # 9 indexes (the audit log's is the ninth), api_keys' expires_at and scopes, and rag_documents' embedding_model.
+    assert len(statements) == len(NEW_USAGE_COLUMNS) + len(NEW_FEEDBACK_COLUMNS) + 9 + 2 + 1
     for line in statements:
         assert line.startswith("DO $$ BEGIN IF ") and line.endswith(" END IF; END $$;"), line
         assert ("NOT EXISTS (SELECT FROM pg_attribute" in line) != ("to_regclass(" in line), line

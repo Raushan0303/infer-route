@@ -1480,6 +1480,154 @@ Each was reproduced first with a probe, and each fix has a test that fails with 
 - The gateway's own calls write no attempt line, so a crash during a classifier call leaves no row for it.
 - `ci/mypy-baseline.txt` has 4 entries that no longer occur. `python ci/mypy_baseline.py --write` drops them; they were left to spare the lead a conflict.
 
+## Package 13 (STATE-AND-SCHEMA): what changed and why
+
+Some state the gateway needs lived where only one process or one host could see it. The schema had no version, and settings were never checked. Each gap was reproduced first at 720cead with a probe (`probe_base.py`):
+
+- The JSON key store started on `0.0.0.0`, and the image used it.
+- The outbox path was relative by default.
+- MCP registrations and the keyword index were lost at every restart (a BM25 search after a restart found nothing).
+- A bare `get_pool()`, such as the admin CLI's, built nine tables.
+- There was no version table, and nothing said which model made a RAG vector.
+- Settings were never checked. A misspelt cap, a cap of -5, a rate-limit capacity of -1, a reservation TTL of 0, a similarity of 7, routing policy `bogus`, a RAG dimension of 768 and a 3-character metrics token were all taken.
+- The upstream timeouts were fixed at 10 s and 120 s. Postgres had no connect timeout (asyncpg waits 60 s).
+
+Each fix has a test that fails with the fix taken out and passes once the file is put back byte for byte. That is 34 bite checks, and every one bites. One of them, the start-up log line of the outbox, bit only after its test was changed to run the lifespan instead of calling the helper.
+
+**State that must outlive a process (OP-04)**
+
+- **The JSON key store.** It is refused unless the gateway binds a loopback address. A key revoked through one instance kept working on another, and a new container started with no keys. The image now sets `INFERROUTE_KEY_STORE=postgres`.
+- **Upgrading an image deployment from 720cead.** That image kept its keys in `/var/lib/inferroute/keys.json` on its volume, and the Postgres store never reads that file: without a step, every caller gets a 401, which meshloop does not retry. Before the new image serves, in the new image and with its settings, run `python -m app.migrate`, then copy the file into Postgres: `python -m app.admin keys import-json /var/lib/inferroute/keys.json`. The import does not create tables: on a Postgres the gateway has never migrated it stops with `relation "api_keys" does not exist`, and changes nothing. It copies the keys (hashes only), plans, provisioning tokens, retired tenant names and the audit log in one transaction, leaves out what Postgres already has (so a second run copies nothing), and audits itself as `keys.import`. While the file still holds active keys (neither revoked nor expired) that Postgres lacks, each start logs how many and the command.
+- **The outbox path.** Off loopback, a relative `INFERROUTE_USAGE_OUTBOX_PATH` is refused: the rows waiting in it would sit in whatever directory the process started in. At start, the gateway logs where the outbox is and how many rows wait there, so a lost volume shows at once.
+- **MCP registrations.** They persist in Postgres, in the new table `mcp_replicas` (tool, replica, endpoint). Both register routes save the registration and answer with `persisted`. At start the gateway loads every saved registration, and retries until Postgres answers. A retried load adds only the replicas this process does not know: one re-registered (or removed) while Postgres was away keeps its new endpoint and its health.
+- **Taking a registration back.** Since a registration now outlives a restart, `DELETE /v1/mcp/replicas/{replica_id}` (admin only; `?tool=<name>` for one tool, else every tool the replica serves) removes it from this process and from Postgres. It answers `{"status": "removed", "replica", "tools", "persisted"}`: `persisted` false means Postgres was not reached and the next start loads it again. 404 when no replica of that id is registered; 503 when none is here and Postgres was not reached. Other instances drop it at their next start.
+- **The keyword index.** At start, `VectorStore.warm()` loads documents from Postgres into memory, newest first across tenants, each tenant up to its caps, and all of them together up to `INFERROUTE_RAG_WARM_MAX_BYTES` (256 MiB; 0 loads none). It reads them in batches of 200 through a cursor. Before, keyword search knew only what this process had seen. A document upserted since the start is never replaced by the older copy, and stays in memory longer than the loaded ones when a cap pushes documents out. If the load fails, it is tried again after 30 s, then twice as long each time, up to 10 minutes.
+
+**Migrations are numbered and recorded (OP-07)**
+
+- **What a migration is.** The schema is a list of numbered migrations in `app/core/database.py`:
+  1. the core tables;
+  2. package 11's bill-of-record block, as it stood;
+  3. `mcp_replicas`;
+  4. the RAG tables (needs pgvector);
+  5. `rag_documents.embedding_model` (needs pgvector).
+  
+  A migration only adds (expand, then contract). A drop or a rename comes in a later release, once no instance of the previous release still runs.
+- **How one is applied.** Each migration runs in one transaction together with its row in the new table `schema_migrations` (version, name, applied_at, applied_by). That transaction holds an advisory lock and a 5 s `lock_timeout`. A start with nothing to apply reads the versions and takes no lock.
+- **A database from before the version table.** It is adopted in place: each step checks the catalog and adds only what is missing.
+- **The one-off job.** `python -m app.migrate` applies the migrations and waits for the online indexes. `python -m app.migrate --check` only reports. Both print JSON lines: exit 0 when the schema is current, 1 when it is behind or the run failed, 2 for bad usage.
+- **The off switch.** Startup still migrates, unless `INFERROUTE_MIGRATE_ON_START=0`. With it off, a schema that is behind, or whose version cannot be read, stops the start with `SchemaBehind`, and nothing is created. If Postgres is away at start, the gateway starts without it, as before. Its first reconnect then reads the schema's version before any request gets the pool. While the schema is behind, the pool is closed and the reconnect backoff runs, as if Postgres were down; the next reconnect after `python -m app.migrate` serves. That reconnect also reads the online indexes, so `/health` shows their state (`ok`, or which are missing) rather than `pending` for the life of the process.
+- **A released migration is never edited.** A database that recorded a version never runs it again, so an edit reaches new databases only. `tests/core/test_schema.py` pins each released migration's SHA-256 and fails on an edit. A schema change is a new migration, appended to `MIGRATIONS`.
+- **Bare pools.** A pool that is not the gateway's own (the admin CLI's) never migrates.
+- **The readiness hook.** `app.core.database.schema_status(database=None, *, timeout_s=2.0)` returns `SchemaStatus` with `missing`, `rag_missing`, `newer`, `error` and `current`. `schema_is_current(database=None)` returns a bool. Both are read-only and bounded. They are for `/health/ready` (package 14), which the lead wires at the merge.
+- **The index lock.** A second instance whose index build finds the lock taken now says "building elsewhere", waits for the lock, then checks each index itself. Before, it said "ok" at once, though the other build could fail. It polls `pg_try_advisory_lock` because a waiting `pg_advisory_lock` holds a snapshot. `CREATE INDEX CONCURRENTLY` waits for every snapshot, so the two deadlocked.
+- **The RAG re-key.** The re-key of the RAG table (package 3) runs whenever the table exists. Before, a later RAG migration held off by a lock skipped it too.
+- **Outbox lines carry their format.** Each line is `{"v": n, "row": ...}`. `app/gateway/usage_row.py`:
+  - `OUTBOX_LINE_FIELDS` lists the fields of each format: format 1 is 720cead's 19 fields, format 2 adds package 11's six. A test pins `UsageRow`'s fields to the newest format, so adding a field without a new format fails CI.
+  - Each format keeps its own file, `<INFERROUTE_USAGE_OUTBOX_PATH>.v<n>`. Format 1 is the path itself, as package 11 began. A build drains every older format's file, and an older format's dead process has its open attempts billed.
+  - A line of a newer format, which can only arrive by hand, is moved to that format's file, never dropped.
+  - A line naming a field its format lacks is not a row, and is dropped with a log line.
+- **The previous-release check.** A new CI job, `previous-release`, checks out the previous release (`PREVIOUS_RELEASE` in `.github/workflows/ci.yml`, 720cead now) and runs `tests/core/check_previous_release.py`. That check migrates a fresh database with this release. It then starts the previous release on it, has it bill a usage row, issue a key and store a RAG document, and reads each back with this release. The file is named `check_*` so the main run does not collect it.
+
+**Settings are checked (OP-10)**
+
+- **Unknown names.** An `INFERROUTE_` variable that names no setting stops the start, and the error names the setting it was probably meant to be: `INFERROUTE_BUDGET_DEFUALT_MONTHLY_USD (did you mean INFERROUTE_BUDGET_DEFAULT_MONTHLY_USD?)`. `INFERROUTE_UNKNOWN_SETTINGS=warn` logs it instead. The check covers `app.serve`, the app's lifespan and `python -m app.migrate`. The test harness's own names (`INFERROUTE_TEST_*`, `INFERROUTE_REQUIRE_MESHLOOP`) and a client's names for the gateway (`INFERROUTE_API_KEY`, which README's quick start exports and meshloop's `inferroute` preset reads, and `INFERROUTE_BASE_URL`) are not settings, and are passed over: a gateway sharing a shell or a compose env with a client must start. A `.env` file with an unknown name was already refused by pydantic-settings.
+- **Retired settings.** `FAIR_QUEUE_ENABLED`, `EVAL_SAMPLE_RATE` and `MCP_HEALTH_CHECK_INTERVAL` do nothing. They still parse, so an old env file starts, but setting one logs a warning.
+- **Invalid values.** These are refused at start:
+  - caps and TTLs below their floor;
+  - a port outside 1 to 65535;
+  - a similarity outside (0, 1];
+  - a routing policy or tracing service outside their lists;
+  - a RAG dimension other than the column's 1536;
+  - a RAG embedding model outside `[A-Za-z0-9._:/@+-]` (it becomes a column default);
+  - a metrics token under 32 characters.
+- **The hard-coded timeouts are settings.** `INFERROUTE_UPSTREAM_CONNECT_TIMEOUT_S` (10) and `INFERROUTE_UPSTREAM_READ_TIMEOUT_S` (120) reach every provider adapter: OpenAI, Groq, both Claude adapters, vLLM and the classifier. `INFERROUTE_POSTGRES_CONNECT_TIMEOUT_S` (10) and `INFERROUTE_POSTGRES_COMMAND_TIMEOUT_S` (30) reach the pool. Before, the command timeout was fixed in code, and there was no connect timeout.
+- `Settings` uses `model_config = SettingsConfigDict(...)` instead of the deprecated `class Config`. The unused `ProviderConfig` model is gone.
+
+**Each RAG vector says which model made it (X-RAG-EMBED-MODEL)**
+
+- `rag_documents.embedding_model` (migration 5) is added with a constant default: the model configured when it is added. That is instant on a table of any size. The rows already stored, and each row the previous release writes during a rolling deploy, read as made with that model.
+- An upsert stamps the store's model. Dense search compares a query only with vectors of its own model, in Postgres and in the in-memory fallback. Until migration 5 is in, the store uses the SQL without the column.
+- At start, vectors of another model stop the gateway with `OtherEmbeddingModels`, which names each model and its count. Before, changing `INFERROUTE_RAG_EMBEDDING_MODEL` hid every stored document from dense search without a word. `INFERROUTE_RAG_OTHER_EMBEDDING_MODELS=hide` starts anyway, with them left out and a warning.
+
+**What a caller will notice**
+
+- `POST /v1/mcp/tools/{tool_name}/register` and `POST /v1/mcp/servers/register` answer with `persisted`: true when Postgres keeps the registration, false when only this process does.
+- New: `DELETE /v1/mcp/replicas/{replica_id}` (admin only) takes a registration back.
+- New: `python -m app.admin keys import-json <path>` copies a JSON key file into the Postgres store.
+- A gateway off loopback with `INFERROUTE_KEY_STORE=json`, or with a relative outbox path, does not start.
+- A misspelt or invalid `INFERROUTE_` setting stops the start.
+- A RAG store holding another model's vectors stops the start.
+- With `INFERROUTE_MIGRATE_ON_START=0`, a schema that is behind stops the start.
+- The image keeps its keys in Postgres.
+
+**Settings to add (the lead copies these into `.env.example`)**
+
+- `INFERROUTE_UNKNOWN_SETTINGS=refuse` (or `warn`)
+- `INFERROUTE_MIGRATE_ON_START=true`
+- `INFERROUTE_POSTGRES_CONNECT_TIMEOUT_S=10`
+- `INFERROUTE_POSTGRES_COMMAND_TIMEOUT_S=30`
+- `INFERROUTE_UPSTREAM_CONNECT_TIMEOUT_S=10`
+- `INFERROUTE_UPSTREAM_READ_TIMEOUT_S=120`
+- `INFERROUTE_RAG_OTHER_EMBEDDING_MODELS=refuse` (or `hide`)
+- `INFERROUTE_RAG_WARM_MAX_BYTES=268435456` (256 MiB; 0 loads none at start)
+- Off loopback: `INFERROUTE_KEY_STORE=postgres`, and an absolute `INFERROUTE_USAGE_OUTBOX_PATH` on a volume.
+- Remove `INFERROUTE_FAIR_QUEUE_ENABLED`, `INFERROUTE_EVAL_SAMPLE_RATE` and `INFERROUTE_MCP_HEALTH_CHECK_INTERVAL` if they are set.
+
+**Tests changed on purpose**
+
+- `tests/core/test_schema.py`:
+  - the schema text is now built from `MIGRATIONS`;
+  - the lock test checks `MIGRATION_LOCK`;
+  - the `lock_timeout` check reads `Database._apply`;
+  - the statement count includes `embedding_model`.
+  
+  New: the migrations are numbered in order and only add, and each released migration's hash is pinned.
+- `tests/gateway/test_route_access.py`: a row for `DELETE /v1/mcp/replicas/{replica_id}` (admin only).
+- `tests/core/test_database_backoff.py`: the fake connection has `fetch` and `transaction()`, and the tests use `CORE_SCHEMA_SQL`.
+- `tests/auth/test_setup.py`:
+  - `config()` sets a relative outbox path;
+  - `test_keys_mode_on_any_host_starts` uses the Postgres key store and an absolute outbox path, since the JSON store is now refused there.
+- `tests/rag/test_store.py`, `tests/rag/test_store_postgres.py`, `tests/gateway/test_write_deadline.py`: the fakes answer the store's column check (`fetchval`), and a patched `_write_document` takes the new keyword.
+- New:
+  - `tests/core/test_settings.py`
+  - `tests/core/test_schema_versions_postgres.py`
+  - `tests/test_state_at_start.py`
+  - `tests/mcp/test_registry_postgres.py`
+  - `tests/gateway/test_mcp_registrations_kept.py`
+  - `tests/rag/test_store_state_postgres.py`
+  - `tests/gateway/test_outbox_line_versions.py`
+  - `tests/core/check_previous_release.py` with `tests/previous_release_driver.py`
+  - `tests/mcp/test_registry_load.py`, `tests/auth/test_key_import_postgres.py`
+  - tests for the timeouts in `tests/test_lifespan.py` and for the key store in `tests/test_dockerfile.py`
+
+**Defaults taken**
+
+- Default taken 2026-12-26, owner to confirm: a version table, `schema_migrations`, and a one-off job, `python -m app.migrate`. Startup also migrates unless `INFERROUTE_MIGRATE_ON_START=0`. With it off, a schema that is behind stops the start.
+- Default taken 2026-12-26, owner to confirm: unknown `INFERROUTE_` names stop the start, and `INFERROUTE_UNKNOWN_SETTINGS=warn` makes them a warning.
+- Default taken 2026-12-26, owner to confirm: the JSON key store is refused unless the gateway binds loopback.
+- Default taken 2026-12-26, owner to confirm: MCP registrations persist in Postgres.
+- Default taken 2026-12-26, owner to confirm: a relative outbox path is refused off loopback. The outbox stays a local file, on a volume.
+- Default taken 2026-12-26, owner to confirm: RAG rows from before the column take the model configured when migration 5 runs.
+- Default taken 2026-12-26, owner to confirm: other models' vectors stop the start (`refuse`), rather than being hidden.
+- Default taken 2026-12-26, owner to confirm: the three retired settings still parse, with a warning, for one release.
+- Default taken 2026-12-26, owner to confirm: the start loads the newest documents first across tenants, each tenant up to its memory caps and all of them up to 256 MiB (`INFERROUTE_RAG_WARM_MAX_BYTES`), in the background.
+- Default taken 2026-12-26, owner to confirm: removing an MCP registration is an admin route, `DELETE /v1/mcp/replicas/{replica_id}`; other instances drop it at their next start.
+- Default taken 2026-12-26, owner to confirm: moving keys to Postgres is a command the operator runs (`keys import-json <path>`, the path always named), and the start only warns about keys left in the file; it never imports by itself.
+- Default taken 2026-12-26, owner to confirm: a released migration is guarded by a hash pinned in a test, not by a checksum stored in `schema_migrations`.
+- Default taken 2026-12-26, owner to confirm: the previous release for the CI job is 720cead. Move `PREVIOUS_RELEASE` at each release.
+
+**Left for later**
+
+- The semantic cache keys its entries without the embedding model. A change of model there is package 19's.
+- The keyword index is loaded at start only. A document another instance upserts later is found by dense search, and by this instance's keyword search only after a restart.
+- A tenant deletion that runs while the start is loading documents can bring that tenant's documents back into this process's memory until the next restart. Postgres no longer holds them.
+- `.env.example` and README's settings table are still kept by hand. They should be generated from `Settings`.
+- `default_strategy` is read by nothing.
+- Package 11's note on line versions (its "Left for later") is done here.
+- A registration removed through one instance stays in the other instances' memory until they restart, as a new registration reaches them only at their next start.
+- A tenant's documents that did not fit `INFERROUTE_RAG_WARM_MAX_BYTES` at start are found by keyword search only once they are upserted again. Loading a tenant's index on its first keyword query would cover them.
+
 ## What an existing caller will notice (changed on purpose)
 
 1. A call without an `ir_` key gets a 401. For local use, `INFERROUTE_AUTH_MODE=open`.

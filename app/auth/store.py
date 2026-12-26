@@ -70,6 +70,17 @@ class TenantDeletion:
         return bool(self.key_hashes or self.had_plan or any(self.rows.values()))
 
 
+@dataclass(frozen=True)
+class KeyFileContents:
+    """Everything a JSON key file holds: what `python -m app.admin keys import-json` copies into Postgres."""
+
+    keys: tuple[KeyRecord, ...]
+    tenants: tuple[TenantPolicy, ...]
+    provisioning_tokens: tuple[ProvisioningToken, ...]
+    deleted_tenants: tuple[tuple[str, datetime], ...]  # (name, deleted_at)
+    audit: tuple[AuditEntry, ...]
+
+
 class KeyStore(Protocol):
     # True when the store deletes a tenant's documents, routing configs and
     # feedback (in Postgres) in the same transaction as its keys.
@@ -292,6 +303,18 @@ class JsonFileKeyStore:
         return entries[:limit]
 
     # -- reading ------------------------------------------------------------
+
+    def contents(self) -> KeyFileContents:
+        """Everything the file holds, read now. KeyStoreError when it cannot be read or is malformed."""
+        data = self._read()
+        self._apply(data, None)  # parses it; the next lookup reads the file again
+        try:
+            deleted = tuple((t["tenant"], datetime.fromisoformat(t["deleted_at"]))
+                            for t in data.get("deleted_tenants", []))
+        except (KeyError, TypeError, ValueError) as e:
+            raise KeyStoreError(f"the key file is malformed: {e}") from None
+        return KeyFileContents(tuple(self._by_hash.values()), tuple(self._tenants.values()),
+                               tuple(self._tokens_by_hash.values()), deleted, tuple(self._audit))
 
     def _file_signature(self) -> tuple | None:
         try:
@@ -591,6 +614,39 @@ class PostgresKeyStore:
             f"ORDER BY id DESC LIMIT $2", tenant, limit)
         return [_audit_from_row(row) for row in rows]
 
+    async def import_contents(self, contents: KeyFileContents, audit: AuditEntry) -> dict[str, int]:
+        """Copy a JSON key file's records into Postgres, in one transaction: how many of each were new.
+
+        The upgrade from the JSON store (an earlier image kept its keys in a
+        file on its volume): without it every key was unknown to the Postgres
+        store and every caller got a 401. A record Postgres has already (its
+        key_id or hash, token, tenant, or the same audit entry) is left as it
+        is, so a second run copies nothing twice. Hashes only, as stored.
+        """
+        async def copy(conn) -> dict[str, int]:
+            counts = {
+                "keys": await _insert_new(conn, _INSERT_KEY + " ON CONFLICT DO NOTHING",
+                                          [_key_args(r) for r in contents.keys]),
+                "tenants": await _insert_new(
+                    conn, "INSERT INTO tenant_limits (tenant, limits, updated_at) VALUES ($1, $2::jsonb, $3) "
+                          "ON CONFLICT (tenant) DO NOTHING",
+                    [(p.tenant, json.dumps(p.limits.to_dict()), p.updated_at) for p in contents.tenants]),
+                "provisioning_tokens": await _insert_new(
+                    conn, f"INSERT INTO provisioning_tokens ({_TOKEN_COLUMNS}) VALUES ($1, $2, $3, $4, $5, $6, $7, "
+                          f"$8) ON CONFLICT DO NOTHING",
+                    [(t.token_id, t.token_hash, t.name, t.tenant_prefix, list(t.scopes), t.created_at, t.expires_at,
+                      t.revoked_at) for t in contents.provisioning_tokens]),
+                "deleted_tenants": await _insert_new(
+                    conn, "INSERT INTO deleted_tenants (tenant, deleted_at) VALUES ($1, $2) "
+                          "ON CONFLICT (tenant) DO NOTHING", list(contents.deleted_tenants)),
+                "audit": await _insert_new(conn, _INSERT_AUDIT_UNLESS_THERE,
+                                           [_audit_args(entry) for entry in contents.audit]),
+            }
+            await conn.execute(_INSERT_AUDIT, *_audit_args(replace(audit, detail={**audit.detail, **counts})))
+            return counts
+
+        return await self._transaction(copy)
+
     async def _transaction(self, work: Callable):
         """`work(conn)` inside one transaction: the change and its audit entry are kept together or not at all."""
         try:
@@ -616,6 +672,23 @@ class PostgresKeyStore:
                 return await getattr(conn, method)(sql, *args)
         except Exception as e:  # asyncpg, connection and backoff errors alike
             raise KeyStoreError(f"key registry query failed: {type(e).__name__}: {e}") from None
+
+
+# An audit entry copied from a key file, unless an import copied it already.
+_INSERT_AUDIT_UNLESS_THERE = f"""INSERT INTO audit_log ({_AUDIT_COLUMNS})
+    SELECT $1::timestamptz, $2::varchar, $3::varchar, $4::varchar, $5::varchar, $6::varchar, $7::jsonb
+    WHERE NOT EXISTS (
+        SELECT 1 FROM audit_log WHERE at = $1 AND actor = $2 AND action = $3
+        AND tenant IS NOT DISTINCT FROM $4 AND subject IS NOT DISTINCT FROM $5)"""
+
+
+async def _insert_new(conn, sql: str, rows: list[tuple]) -> int:
+    """Run the INSERT for each row: how many it added (a conflict adds none)."""
+    added = 0
+    for args in rows:
+        status = await conn.execute(sql, *args)  # "INSERT 0 <rows>"
+        added += int(status.rsplit(" ", 1)[-1])
+    return added
 
 
 def _json_column(value) -> dict:

@@ -1,4 +1,5 @@
-from collections.abc import Callable
+from collections.abc import Awaitable, Callable
+from typing import TypedDict
 from contextlib import asynccontextmanager
 import asyncio
 import inspect
@@ -6,14 +7,19 @@ import logging
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 
-from app.auth.setup import build_authenticator, build_key_registry, check_auth_settings
+from app.auth.setup import (
+    build_authenticator,
+    build_key_registry,
+    check_auth_settings,
+    warn_of_keys_only_in_the_key_file,
+)
 from app.budget.ledger import BudgetLedger
 from app.budget.rebuild import NightlyReconcile, spent_in_log
 from app.budget.startup import check_ledger_redis
 from app.core.redis_store import redis_client as _breaker_redis_client
 from app.gateway.admin import admin_router
 from app.gateway.catalog import catalog_router
-from app.gateway.routes import router as gateway_router, start_usage_replay, stop_usage_replay
+from app.gateway.routes import router as gateway_router, start_usage_replay, stop_usage_replay, usage_outbox_waiting
 from app.gateway.usage_export import usage_export_router
 from app.gateway.usage_retention import UsageRetention
 from app.gateway.usage import usage_router
@@ -51,15 +57,15 @@ from app.experiments.shadow_traffic import ShadowTrafficManager
 from app.experiments.drift_detector import DriftDetector
 from app.evals.feedback import FeedbackStore
 from app.rag.embeddings import RAGEmbeddingService
-from app.rag.store import VectorStore
+from app.rag.store import OtherEmbeddingModels, VectorStore
 from app.rag.retriever import HybridRetriever
 from app.rag.rag_service import RAGService
 from app.mcp.registry import MCPRegistry
 from app.mcp.gateway import MCPGateway
 from app.observability.access_log import AccessLogMiddleware
-from app.observability.logs import configure_logging
+from app.observability.logs import configure_logging, start_outside_request
 from app.observability.tracing import TracingContext
-from app.core.database import db
+from app.core.database import SchemaBehind, db
 
 from prometheus_client import generate_latest
 from fastapi import Response
@@ -121,6 +127,82 @@ def _redis_client(url: str | None = None, *, name: str = "cache"):
     return _breaker_redis_client(url or settings.redis_url, name=name)
 
 
+class UpstreamTimeouts(TypedDict):
+    connect_timeout: float
+    read_timeout: float
+
+
+def _upstream_timeouts() -> UpstreamTimeouts:
+    """The connect and read timeouts every provider adapter gets (INFERROUTE_UPSTREAM_*_TIMEOUT_S)."""
+    return {"connect_timeout": settings.upstream_connect_timeout_s, "read_timeout": settings.upstream_read_timeout_s}
+
+
+_LOAD_RETRY_MAX_S = 600.0
+
+
+async def _load_from_postgres(what: str, load: Callable[[], Awaitable[int]], retry_s: float) -> None:
+    """Run `load` until it succeeds: Postgres may be away at start, and come back later.
+
+    Each failure doubles the wait, up to 10 minutes: a load that fails by
+    its own weight (a statement timeout on a large table) ran again every
+    30 s for ever, each run a sort of the whole table.
+    """
+    delay_s = retry_s
+    while True:
+        try:
+            loaded = await load()
+        except Exception as e:
+            logger.warning("%s not loaded from Postgres yet, retried in %.0f s (%s: %s)", what, delay_s,
+                           type(e).__name__, e)
+            await asyncio.sleep(delay_s)
+            delay_s = min(delay_s * 2, max(retry_s, _LOAD_RETRY_MAX_S))
+            continue
+        logger.info("%s: %d loaded from Postgres", what, loaded)
+        return
+
+
+async def _cancel(tasks: list[asyncio.Task]) -> None:
+    for task in tasks:
+        task.cancel()
+    await asyncio.gather(*tasks, return_exceptions=True)
+
+
+async def _refuse_other_embedding_models(vector_store: VectorStore) -> None:
+    """Refuse to start when rag_documents holds vectors of another model (X-RAG-EMBED-MODEL).
+
+    Dense search compares a query only with vectors of the configured model,
+    so changing the model hid every stored document from it, in silence (the
+    keyword half still matched, so the loss was hard to see). With
+    INFERROUTE_RAG_OTHER_EMBEDDING_MODELS=hide the start goes on, with them
+    hidden and a warning.
+    """
+    try:
+        others = await vector_store.other_embedding_models()
+    except Exception as e:
+        logger.warning("Could not check which embedding models made the stored RAG documents (%s: %s)",
+                       type(e).__name__, e)
+        return
+    if not others:
+        return
+    found = ", ".join(f"{count} by {model}" for model, count in sorted(others.items()))
+    message = (f"rag_documents holds vectors made by models other than INFERROUTE_RAG_EMBEDDING_MODEL="
+               f"{settings.rag_embedding_model} ({found}): dense search cannot compare them with its queries")
+    if settings.rag_other_embedding_models == "refuse":
+        raise OtherEmbeddingModels(message + ". Set the model they were made with, or re-embed or delete them, "
+                                   "or set INFERROUTE_RAG_OTHER_EMBEDDING_MODELS=hide to start with them hidden")
+    logger.warning("%s: they are left out of dense search until they are re-embedded", message)
+
+
+async def _log_usage_outbox() -> None:
+    """Where the usage rows wait while Postgres is away, and how many wait now (OP-04): a lost volume shows here first."""
+    try:
+        path, waiting = await asyncio.to_thread(usage_outbox_waiting)
+    except OSError as e:
+        logger.warning("Usage outbox could not be read: %s", e)
+        return
+    logger.info("Usage outbox %s: %d rows waiting for Postgres", path, waiting.rows)
+
+
 def _limits_redis_client():
     """The ledger's Redis: USD budgets, token quotas and rate buckets, apart from the caches (PERF-06)."""
     return _redis_client(settings.ledger_redis_url or settings.redis_url, name="ledger")
@@ -164,6 +246,7 @@ async def lifespan(app: FastAPI):
             model_mapping={
                 "classifier": "llama-3.3-70b-versatile",
             },
+            **_upstream_timeouts(),
         )
 
     # Redis client for classifier cache
@@ -192,6 +275,7 @@ async def lifespan(app: FastAPI):
                 # The budget bound's output cap, enforced upstream (MON-10).
                 default_max_tokens=settings.budget_assumed_output_tokens,
                 openai_fields=True,  # OpenAI itself: its own fields go out (G8)
+                **_upstream_timeouts(),
             ),
             base_url="https://api.openai.com/v1",
             weight=1.0,
@@ -213,6 +297,7 @@ async def lifespan(app: FastAPI):
                 provider_id="groq",
                 model_mapping=_aliases(settings.groq_default_model),
                 default_max_tokens=settings.budget_assumed_output_tokens,  # as for OpenAI
+                **_upstream_timeouts(),
             ),
             base_url=settings.groq_base_url,
             weight=1.0,
@@ -241,6 +326,7 @@ async def lifespan(app: FastAPI):
                 provider_id="anthropic",
                 model=settings.anthropic_model,
                 **anthropic_options,
+                **_upstream_timeouts(),
             ),
             base_url="https://api.anthropic.com/v1",
             weight=1.0,
@@ -262,6 +348,7 @@ async def lifespan(app: FastAPI):
                     provider_id="anthropic-cheap",
                     model=settings.anthropic_cheap_model,
                     **anthropic_options,
+                    **_upstream_timeouts(),
                 ),
                 base_url="https://api.anthropic.com/v1",
                 weight=1.0,
@@ -280,7 +367,7 @@ async def lifespan(app: FastAPI):
             ReplicaPool(
                 replicas=[
                     Replica(replica_id=url, adapter=VLLMAdapter(
-                        base_url=url, provider_id="vllm", model_mapping=vllm_model_mapping))
+                        base_url=url, provider_id="vllm", model_mapping=vllm_model_mapping, **_upstream_timeouts()))
                     for url in replica_urls
                 ],
                 policy=settings.vllm_routing_policy,
@@ -295,6 +382,7 @@ async def lifespan(app: FastAPI):
             base_url=settings.vllm_base_url,
             provider_id="vllm",
             model_mapping=vllm_model_mapping,
+            **_upstream_timeouts(),
         )
 
     registry.register(
@@ -386,11 +474,15 @@ async def lifespan(app: FastAPI):
     else:
         app.state.shadow_traffic = None
 
+    # Before the writer starts, which counts the outbox's rows too.
+    await _log_usage_outbox()
     # Postgres initialization
     try:
         await db.init()
         app.state.db = db
         logger.info("Postgres initialized")
+    except SchemaBehind:
+        raise  # INFERROUTE_MIGRATE_ON_START is off and the schema lacks what this build needs: never serve on it
     except Exception as e:
         logger.warning("Postgres init failed (running with in-memory fallback): %s", e)
         app.state.db = None
@@ -402,6 +494,9 @@ async def lifespan(app: FastAPI):
     # (Postgres may come up later, so this starts either way).
     usage_retention = app.state.usage_retention = UsageRetention(db, settings.usage_retention_days)
     usage_retention.start()
+    # What persists in Postgres and is needed in memory too, loaded in the
+    # background (and again until Postgres answers): startup does not wait.
+    loaders: list[asyncio.Task] = []
 
     # API keys: the registry (JSON file or Postgres) and the authenticator the
     # auth middleware uses. The registry exists in open mode too, so keys can
@@ -409,6 +504,7 @@ async def lifespan(app: FastAPI):
     app.state.key_registry = build_key_registry(settings, db)
     app.state.auth = build_authenticator(settings, app.state.key_registry)
     logger.info("Auth mode %s, key store %s", settings.auth_mode, settings.key_store)
+    loaders.append(start_outside_request(warn_of_keys_only_in_the_key_file(app.state.key_registry)))
 
     # Config-based routing (Portkey-style per-tenant configs)
     from app.routing.config_registry import ConfigRegistry
@@ -444,7 +540,11 @@ async def lifespan(app: FastAPI):
             base_url="https://api.openai.com/v1",
             api_key=settings.openai_api_key,
         )
-        vector_store = VectorStore()
+        vector_store = VectorStore(embedding_model=rag_embedding.model)
+        if app.state.db is not None:
+            await _refuse_other_embedding_models(vector_store)
+        loaders.append(start_outside_request(_load_from_postgres(
+            "RAG documents for keyword search", vector_store.warm, db.reconnect_backoff_s)))
         retriever = HybridRetriever(vector_store, rag_embedding)
         rag_service = RAGService(vector_store, retriever, redis_client)
         app.state.rag_embedding = rag_embedding
@@ -456,7 +556,9 @@ async def lifespan(app: FastAPI):
     # MCP gateway
     mcp_gateway = None
     if settings.mcp_enabled:
-        mcp_registry = MCPRegistry()
+        mcp_registry = MCPRegistry(db)
+        loaders.append(start_outside_request(_load_from_postgres(
+            "MCP registrations", mcp_registry.load, db.reconnect_backoff_s)))
         mcp_gateway = MCPGateway(mcp_registry)
         app.state.mcp_registry = mcp_registry
         app.state.mcp_gateway = mcp_gateway
@@ -492,6 +594,7 @@ async def lifespan(app: FastAPI):
         ("Redis", redis and redis.aclose),
         ("ledger Redis", limits_redis.aclose),
         ("semantic cache embeddings", embedding_service and embedding_service.close),
+        ("Postgres loaders", lambda: _cancel(loaders)),  # before the pool they read through closes
         ("usage outbox replay", stop_usage_replay),  # before the pool it writes through closes
         ("usage retention", usage_retention.stop),
         ("Postgres", db.close),

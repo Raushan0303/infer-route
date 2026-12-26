@@ -5,6 +5,7 @@
     python -m app.admin keys create --tenant acme --name ci --expires-at 2027-03-31T00:00:00+00:00 --scopes chat
     python -m app.admin keys revoke key_0123456789abcdef
     python -m app.admin keys rotate key_0123456789abcdef --grace-s 3600
+    python -m app.admin keys import-json /var/lib/inferroute/keys.json
     python -m app.admin tenants set acme --monthly-usd 500 --rpm 600
     python -m app.admin tenants list
 
@@ -21,13 +22,15 @@ import asyncio
 import getpass
 import json
 import sys
+from datetime import datetime, timezone
+from pathlib import Path
 from typing import Callable, TextIO
 
-from app.auth.audit import Actor
+from app.auth.audit import Actor, AuditEntry
 from app.auth.authenticator import admin_token_matches, token_digest
 from app.auth.keys import Limits
 from app.auth.registry import KeyNotActive, KeyRegistry
-from app.auth.store import KeyStoreError
+from app.auth.store import JsonFileKeyStore, KeyFileContents, KeyStoreError, PostgresKeyStore
 from app.gateway.tenancy import tenant_id_for_name
 
 # (flag, Limits field, type)
@@ -76,6 +79,9 @@ def build_parser() -> argparse.ArgumentParser:
     rotate = keys.add_parser("rotate", help="issue a replacement; the old key works for the grace period")
     rotate.add_argument("key_id")
     rotate.add_argument("--grace-s", type=float, help="seconds the old key keeps working (default: the setting)")
+    imports = keys.add_parser("import-json", help="copy a JSON key file's keys, plans, provisioning tokens and "
+                                                  "audit log into Postgres (moving to INFERROUTE_KEY_STORE=postgres)")
+    imports.add_argument("path", help="the key file, e.g. /var/lib/inferroute/keys.json on an earlier image's volume")
 
     tenants = groups.add_parser("tenants", help="tenant plans: limits all of a tenant's keys share")
     tenant_commands = tenants.add_subparsers(dest="command", required=True)
@@ -140,11 +146,32 @@ async def run(args: argparse.Namespace, registry: KeyRegistry, out: TextIO, err:
         # Another process cannot reach the gateways' caches: they notice when
         # their cached lookup expires.
         err.write(f"Running gateways refuse this key within {key_cache_ttl_s:g}s.\n")
+    elif command == ("keys", "import-json"):
+        _print(out, await _import_json(registry, Path(args.path)))
     elif command == ("tenants", "set"):
         policy = await registry.set_tenant_limits(args.tenant, _limits(args), actor=CLI)
         _print(out, {**policy.to_dict(), "tenant_id": tenant_id_for_name(policy.tenant)})
     elif command == ("tenants", "list"):
         _print(out, [p.to_dict() for p in await registry.tenants()])
+
+
+async def _import_json(registry: KeyRegistry, path: Path) -> dict:
+    """Copy the key file at `path` into the Postgres store: what was new, and what the file held."""
+    if not isinstance(registry.store, PostgresKeyStore):
+        raise CommandFailed("INFERROUTE_KEY_STORE is not postgres: the import copies a key file into Postgres")
+    contents = await asyncio.to_thread(_read_key_file, path)
+    audit = AuditEntry(datetime.now(timezone.utc), CLI.name, "keys.import", detail={"from": str(path)})
+    imported = await registry.store.import_contents(contents, audit)
+    held = {"keys": len(contents.keys), "tenants": len(contents.tenants),
+            "provisioning_tokens": len(contents.provisioning_tokens),
+            "deleted_tenants": len(contents.deleted_tenants), "audit": len(contents.audit)}
+    return {"from": str(path), "imported": imported, "in_file": held}
+
+
+def _read_key_file(path: Path) -> KeyFileContents:
+    if not path.is_file():
+        raise CommandFailed(f"no key file at {path}")
+    return JsonFileKeyStore(path).contents()
 
 
 def _print(out: TextIO, value) -> None:
