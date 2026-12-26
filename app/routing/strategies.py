@@ -199,25 +199,24 @@ class IntelligenceAware:
             return "simple", 0.5
         return "medium", 0.4
 
-    async def select(self, providers: list[ProviderHealth], request: object = None) -> ProviderHealth | None:
+    async def select(self, providers: list[ProviderHealth], request: object = None, *,
+                     complexity: str | None = None) -> ProviderHealth | None:
+        """The provider for `request`: the first tier tier_order(complexity) names that has one.
+
+        `complexity` is the classifier's verdict when the caller already has
+        it (the route classifies once, on the prompt as the caller sent it);
+        without it the request is classified here.
+        """
         healthy = [p for p in providers if p.status == "HEALTHY"]
         if not healthy:
             return None
 
-        complexity, source = await self.classify_complexity(request)
+        if complexity is None:
+            complexity, source = await self.classify_complexity(request)
+            # No prompt text here: the logs carry no tenant content (package 9's rule), at any level.
+            logger.debug("IntelligenceAware: complexity=%s source=%s", complexity, source)
 
-        # No prompt text here: the logs carry no tenant content (package 9's rule), at any level.
-        logger.debug("IntelligenceAware: complexity=%s source=%s", complexity, source)
-
-        tier_map = {
-            "simple": ["cheap", "standard", "premium"],
-            "medium": ["standard", "premium", "cheap"],
-            "complex": ["premium", "standard", "cheap"],
-        }
-
-        preferred_tiers = tier_map[complexity]
-
-        for tier in preferred_tiers:
+        for tier in tier_order(complexity):
             tier_providers = [p for p in healthy if p.tier == tier]
             if tier_providers:
                 if tier == "premium":
@@ -228,6 +227,33 @@ class IntelligenceAware:
                     return min(tier_providers, key=lambda p: p.in_flight)
 
         return min(healthy, key=lambda p: p.in_flight)
+
+    @staticmethod
+    def failover_order(providers: list[ProviderHealth], complexity: str) -> list[ProviderHealth]:
+        """Where to go after the first pick: the tiers in the order tier_order(complexity) gives, cheapest first in each.
+
+        Registration order used to decide, so a simple prompt whose cheap
+        provider failed went to the premium one whenever it was registered
+        first, past a cheaper cheap or standard one (RR-5).
+        """
+        rank = {tier: place for place, tier in enumerate(tier_order(complexity))}
+        return sorted(providers, key=lambda p: (rank.get(p.tier, len(rank)), p.cost_per_1m_tokens))
+
+
+def tier_order(complexity: str) -> tuple[str, ...]:
+    """The tiers a prompt of this complexity prefers, best first.
+
+    A "medium" prompt goes to the tier INFERROUTE_ROUTING_MEDIUM_TIER names
+    first, then to the others in the order medium always had (standard,
+    premium, cheap). It always started at standard, which the shipped Claude
+    pair lacks, so medium prompts went to premium (RR-5).
+    """
+    if complexity == "simple":
+        return ("cheap", "standard", "premium")
+    if complexity == "complex":
+        return ("premium", "standard", "cheap")
+    medium = settings.routing_medium_tier
+    return (medium, *(tier for tier in ("standard", "premium", "cheap") if tier != medium))
 
 
 STRATEGY_MAP = {

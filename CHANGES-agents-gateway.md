@@ -1388,6 +1388,87 @@ Open mode cannot be fixed this way: its tenant is the HMAC of the bearer string,
 - Backups and a restore drill (OP-11's other half) are not in this package.
 - Default taken 2026-12-25, owner to confirm (at the merge with package 16): on `/v1/embeddings` the key's model allowlist governs every model but the configured one, which always passes, as package 16 has it; a key that must not embed at all is issued without the `embeddings` scope. As first built here, the allowlist also refused the configured model.
 
+## Package 20 (ROUTING-QUALITY): what changed and why
+
+The only measurement of `"auto"` (`benchmarks/results/routing_quality.json`: 500 GSM8K and MMLU questions) found it sent 98.6% of them to Sonnet and saved nothing. Most real prompts are "medium", a medium prompt went to the standard tier and then premium, and the shipped Claude pair (Sonnet as premium, Haiku as cheap) has no standard tier. Failover then followed registration order, the reply named the tier the classifier wanted rather than the one that answered, and the classifier ran twice per request. Tenant routing configs (`X-Config-Id`) did not do what they said, and nothing tested them. A 503 never said when to try again. Each item below was reproduced at 720cead first (probe output in the lane's notes), and each new behaviour has a test that fails with it taken out (36 reversions with the bite check, and 15 more for the follow-up fixes, every file restored byte for byte).
+
+**`"auto"` tiers (RR-5)**
+
+- The tier a "medium" prompt goes to is a setting, `INFERROUTE_ROUTING_MEDIUM_TIER` (`cheap`, `standard` or `premium`; default `cheap`). After it come the other tiers in the order medium always had: standard, premium, cheap. So with the default a medium prompt goes to Haiku, then Sonnet (`tier_order` in `app/routing/strategies.py`).
+- Why `cheap`: the eval's own data. Always-Haiku scored 95.2% for $0.076, always-Sonnet 95.6% for $0.995. Routed (Sonnet on 98.6% of items, so it stands for Sonnet) minus Haiku was +0.4 points, 95% interval [-1.2, 2.0], paired over the same 500 questions: within a 2-point margin. Haiku is the cheapest tier that passed.
+- Failover after the first pick follows the tier order for the prompt's complexity, cheapest first within a tier (`IntelligenceAware.failover_order`). At 720cead a simple prompt whose cheap provider failed went to the premium one whenever it was registered first, past a cheaper cheap or standard one.
+- `x_routing.tier` is the tier of the provider and model that answered (for `"auto"`; a named model still reports `null`). It was the tier the classifier asked for, so a medium prompt served by Sonnet said `standard`. Routing stores it with the reply (`InferRouteResponse.routing_tier`), so a cache hit reports the tier stored with the reply it reuses, and a config target asking a provider for a model off its default reports that model's tier: the tier of the provider registered with that model as its default, else the target's own `tier` label. A Haiku target at the Sonnet provider said `premium`.
+- The classifier runs once per request, in the route, on the prompt as the caller sent it, and its verdict goes to routing in `RouteInputs` (`app/routing/routing_service.py`). The strategy classified again, on the prompt with RAG context added, so the two could disagree, and an unclear prompt read Redis twice. A stream is classified in the route too, so its usage chunk now carries `complexity` and `tier` like a plain reply. A call under a routing config is not classified at all, plain or streamed: the config's plan never reads the verdict, and the classifier can be a paid call nobody is billed for (a plain call under a config was classified at 720cead, a streamed one was not; streamed ones were for a while in this package).
+- The paid rerun is written, not run: `benchmarks/rerun_routing_quality.sh` starts a gateway with exactly the Claude pair and runs the three arms with `--max-cost-usd 2.50`. `benchmarks/routing_quality.py` gains that cap (new calls stop once the arms together have spent it, so the total can pass it by at most `--concurrency` calls, under $0.50) and writes `strong_minus_cheap` and `medium_tier.cheapest_passing`, the tier the setting should keep by this run's data. Pairs use only the questions both arms answered: a failed or capped call is not a wrong answer (scored as one, a capped strong arm came out 90 points behind the cheap one and voted `cheap`). When the cheap or strong arm left any question unanswered, `cheapest_passing` is `null` with an `inconclusive` reason, and a run with any unanswered question exits 1 and writes `benchmarks/results/routing_quality.incomplete.json`, so the recorded `routing_quality.json` is never replaced by a run that is not evidence. The script prints the gateway's log path on every exit (from its EXIT trap), a failed run included: before, `set -e` stopped it at the eval's exit 1, before the line that printed the path.
+
+**Tenant routing configs, kept and honoured (RR-6)**
+
+- Each target is asked for its own model. The request went out as `"auto"`, so a target naming `claude-haiku-5-5` was served by `claude-sonnet-5-5`. A target is its provider with the target's model as its default (`DynamicRouter.targets`), ranked at that model's list rates, and an attempt at a model off the provider's default answers to that model's own breaker.
+- A config never sends a request where it does not list. With none of its targets healthy, the answer is a 503 `no_provider_available` (with `Retry-After`), where the request went to any healthy provider. Shadow traffic, when a deployer turns it on, is not sent for a request under a config: the copy went to the shadow provider whether the config listed it or not (as at 720cead).
+- A config the gateway has none of the targets of (no targets, a provider it does not have, a model its provider does not serve) is a 422 `routing_config_unusable` naming the config, with no `Retry-After`: waiting fixes nothing, and as a 503 a client retried it with a 10 s wait each time. At 720cead such a config fell back to any healthy provider. `POST` still accepts such a config (the providers registered can change). A pinned model under a config goes only to the listed providers that serve it, and is a 404 `model_not_found` when none does; the unlisted ones used to be tried after the listed ones.
+- Fallback targets are health-checked like the targets, and come after them in their order.
+- `retry_attempts` is honoured: the most calls one request sends to its targets (1-10, default 3). It was stored and never read. The failover chain counts it (`FailoverChain.execute(max_attempts=...)`): a target passed over for an open breaker, or an attempt the gateway kept back, sent nothing and does not use one up. Cutting the plan to `retry_attempts` targets first made a config whose top target's breaker was open refuse every call for the cooldown while a later target was healthy.
+- A config the tenant does not have is a 404 `routing_config_not_found`. A config that cannot be read (Postgres down) is a 503 `routing_config_unavailable` with `Retry-After: 1`, and nothing is sent. Both used to mean default routing, without a word.
+- Each process keeps its copy of a config for 5 minutes (`CACHE_TTL`), and reads it only while Redis cannot answer. It kept it until restart, and read it before Postgres whenever Redis missed, so after a change or a delete on one instance the others kept the old config.
+- The budget hold and the token quota cover the config's targets (`_bound_candidates` in `app/gateway/routes.py`): a target can name a model dearer than any provider's default, which the bound over the defaults did not cover. The config is looked up once, in the route, before the bounds, and handed to routing.
+- `POST /v1/routing/configs` checks the body (`config_from_body`): each target needs a provider and a model, may have a tier and a positive weight, and nothing else; at most 16 targets per list; `retry_attempts` 1-10; `latency_budget_ms` and `cost_ceiling` positive. A field it cannot honour is a 400 `invalid_value` naming it, where a target without a model was a 500.
+- `GET /v1/routing/configs/{id}` returns the config as an object; it returned one JSON string holding it. With its store down it is a 503, not a 404.
+
+**Retry-After and the attempts trail (RR-9)**
+
+- Every 503 from routing carries `Retry-After`: the soonest breaker test when every breaker refused (`CircuitBreaker.seconds_until_test`; 1 s while a test call is out), the health-check interval when no provider is healthy, else 1. A 502 carries one when a provider tried gave a wait (the soonest). Package 16 had added it to 429 and 503 `provider_overloaded` only.
+- `x_routing.attempts` lists what routing considered, in order: `{"provider", "model", "outcome"}`, with the model the attempt asked for and an outcome from a fixed list (`success`, `provider_error`, `overloaded`, `rate_limited`, `refused`, `unanswered`, `unusable_reply`, `unsupported`, `held_back`, `breaker_open`, `gateway_error`). It is on every reply (empty for a cache hit or a coalesced follower), in a stream's usage chunk, and beside `error` on an error routing reached. The provider's error text is never in it (`app/resilience/attempts_trail.py`; FailoverChain records each entry).
+
+**What a caller will notice**
+
+- `"auto"` sends most prompts to the cheap tier: on the shipped Claude pair, Haiku where it was Sonnet. Set `INFERROUTE_ROUTING_MEDIUM_TIER=premium` to keep sending medium prompts to Sonnet (`standard` gives the old order).
+- `x_routing.tier` names the tier that answered. Streams report `complexity` and `tier` for `"auto"`, where both were `null`.
+- `x_routing.attempts` on replies and stream usage chunks, and `x_routing.attempts` at the top level of an error body when routing ran.
+- `Retry-After` on every 503, and on a 502 when an upstream gave one. meshloop and the OpenAI SDKs wait that long instead of their own backoff.
+- With `X-Config-Id`: the target's model answers; a config with no healthy target is a 503, one with no target the gateway has a 422, an unknown one a 404, an unreadable one a 503; a pinned model the config lists no provider for is a 404. `x_routing.complexity` is `null` under a config (no classification) and `x_routing.tier` is the target model's. No shadow copy is sent. `GET /v1/routing/configs/{id}` returns an object. A bad config body is a 400.
+
+**Settings a deployer may add**
+
+- `INFERROUTE_ROUTING_MEDIUM_TIER` (optional; `cheap`).
+
+**Tests changed on purpose**
+
+- `tests/routing/test_strategies.py::test_medium_task_routes_to_standard` is now `test_a_medium_task_routes_to_the_tier_the_setting_names`, for each of the three tiers.
+- `tests/gateway/test_auto_capabilities.py::test_a_tenant_routing_config_cannot_send_tools_to_a_model_not_known_to_take_them` resolves the config and hands it to `plan()` in `RouteInputs`, as the route does; routing no longer reads `x-config-id` from the headers it is given.
+- The routing fakes in `tests/cache/test_cache_agent_safety.py`, `tests/cache/test_semantic_cache_egress.py` and `tests/gateway/test_key_not_leaked.py` take the new `inputs` argument.
+
+**New tests**
+
+- `tests/gateway/test_auto_tiers.py` (14): the medium default and setting, the tier orders, failover by tier then price, one classification per call (plain and streamed), the served tier (plain and streamed), a pinned model's nulls.
+- `tests/gateway/test_tenant_routing_configs.py` (43): target models (plain and streamed), the list never left, fallback health, `retry_attempts` (counted by calls sent: past an open breaker, auto and pinned, and past a held-back attempt), the 422 for a config with no target the gateway has (6 cases, and in routing itself), the 404 and both 503s, the target model's tier (plain, streamed, cached, and the config's label), no shadow copy and no classification under a config, pinned models under a config, the budget bound, target rates and breakers, body validation (8 cases), the GET route, and the registry's copy (expiry, Redis up, Redis down, a failed lookup).
+- `tests/gateway/test_routing_configs_postgres.py` (2, with Postgres): a change and a delete on one instance seen at once by another; a lookup with Postgres gone fails loudly.
+- `tests/gateway/test_retry_hints_and_attempts.py` (12): the 503 waits, the 502 with and without an upstream wait, the trail on replies, errors, pinned models and streams, no provider text, the outcome list, the breaker's wait.
+- `tests/evals/test_routing_quality.py`: the cost cap across arms and the medium-tier verdict (4); unanswered questions left out of the pairs, no verdict and exit 1 when an arm left any (6).
+
+**Defaults taken**
+
+- Default taken 2026-12-26, owner to confirm: `INFERROUTE_ROUTING_MEDIUM_TIER` defaults to `cheap`, the cheapest tier that passed the last eval: routed (98.6% Sonnet) minus Haiku was +0.4 points, 95% interval [-1.2, 2.0], within a 2-point margin. The rerun's `medium_tier.cheapest_passing` should confirm it; until then the number rests on a run where routed stood in for always-Sonnet.
+- Default taken 2026-12-26, owner to confirm: the eval's pass rule is a 2-point non-inferiority margin on the paired 95% upper bound of strong minus cheap (`--margin-pts`).
+- Default taken 2026-12-26, owner to confirm: after the medium tier come standard, premium, cheap (medium's old order without the chosen tier); failover within a tier is cheapest first by the registered average rate.
+- Default taken 2026-12-26, owner to confirm: `x_routing.tier` is reported for `"auto"` only, as before; a cache hit reports the tier stored with the reply it reuses (one cached before this change: its provider's registered tier). A config target's model off its provider's default takes the tier of the provider registered with that model as default, else the target's `tier` label (`standard` unless the admin set one).
+- Default taken 2026-12-26, owner to confirm: the classifier reads the prompt as the caller sent it, before RAG context, and still runs before the cache lookup (as before), so a cache hit can still cost a classification.
+- Default taken 2026-12-26, owner to confirm: tenant routing configs are kept and honoured. An unreadable config fails closed (503), since a tenant may list providers for data reasons. A pinned model under a config goes only to listed providers.
+- Default taken 2026-12-26, owner to confirm: `retry_attempts` counts calls sent per request (not retries of one target), 1-10; a breaker skip or a held-back attempt is not one. An empty `targets` list is still accepted at `POST`, since existing callers create such configs; using it for `"auto"` is the 422 `routing_config_unusable`, as is a config naming only providers or models the gateway does not have. A target listed twice counts once.
+- Default taken 2026-12-26, owner to confirm: no call under a routing config is classified, so its `x_routing.complexity` is `null`; and no shadow copy is sent for it.
+- Default taken 2026-12-26, owner to confirm: the eval gives no medium-tier verdict when the cheap or strong arm left a question unanswered, and exits 1 when any arm did.
+- Default taken 2026-12-26, owner to confirm: a config's breakers are left to the failover chain (an open one is skipped and shows as `breaker_open`), not filtered out before scoring.
+- Default taken 2026-12-26, owner to confirm: a 502 gets `Retry-After` only when an upstream gave a wait. A made-up second would replace the client's jittered backoff, and a 502 such as an account out of credit is not fixed by waiting. Every 503 gets one (1 s when nothing better is known), the embeddings route's included.
+- Default taken 2026-12-26, owner to confirm: the attempts trail is `{provider, model, outcome}` in the body only, with no header, and lists breaker-skipped providers too. An error carries it only when routing ran.
+- Default taken 2026-12-26, owner to confirm: the rerun's cost cap is $2.50 for the three arms (about $1.2-1.5 expected).
+
+**Left for later**
+
+- The paid rerun (`benchmarks/rerun_routing_quality.sh`), for the lead; then the README's routing-quality row and status line get its numbers.
+- The exact cache and the coalescer key ignore `X-Config-Id`, so a reply first served by a provider outside a config can answer a request under it. No prompt goes to an unlisted provider that way; whether such a reply may be reused is the owner's call.
+- `list_configs` still answers `[]` when Postgres is down.
+- `app/observability/attempts.py` labels a held-back attempt `provider_error` in its metrics (its own fixed list); the trail says `held_back`.
+- The classifier's own LLM call is still not priced to the tenant (noted above, "Found and left for later").
+
 ## What an existing caller will notice (changed on purpose)
 
 1. A call without an `ir_` key gets a 401. For local use, `INFERROUTE_AUTH_MODE=open`.

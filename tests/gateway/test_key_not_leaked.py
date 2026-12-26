@@ -55,7 +55,7 @@ class FakeRouting:
     def __init__(self):
         self.extra_headers = []
 
-    async def route(self, request, extra_headers=None, preferred_provider=None):
+    async def route(self, request, extra_headers=None, preferred_provider=None, inputs=None):
         self.extra_headers.append(dict(extra_headers or {}))
         return InferRouteResponse(
             id="x", content="ok", model="fake-model",

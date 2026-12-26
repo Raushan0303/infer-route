@@ -101,7 +101,7 @@ class SlowRouting:
         self.response = response or resp()
         self.delay = delay
 
-    async def route(self, request, extra_headers=None, preferred_provider=None):
+    async def route(self, request, extra_headers=None, preferred_provider=None, inputs=None):
         self.calls += 1
         await asyncio.sleep(self.delay)
         return self.response
@@ -143,7 +143,7 @@ async def test_a_billed_leader_is_never_labelled_coalesced():
     # in flight, and "fast" finishes first. The old in_flight_count comparison
     # then labelled the billed "slow" call as coalesced (cost 0).
     class Routing:
-        async def route(self, request, extra_headers=None, preferred_provider=None):
+        async def route(self, request, extra_headers=None, preferred_provider=None, inputs=None):
             await asyncio.sleep(0.01 if request.messages[0].content == "fast" else 0.05)
             return resp(request.messages[0].content)
 

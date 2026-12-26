@@ -6,13 +6,22 @@ from app.resilience.breakers import BreakerBoard
 from app.resilience.circuit_breaker import CircuitBreaker
 from app.resilience.retry_budget import RetryBudget
 from app.resilience.billable_attempts import report_billable_attempt
+from app.resilience.attempts_trail import BREAKER_OPEN, outcome_of, record_attempt
 from app.observability.metrics import failover_total, gateway_overloaded_total
 
 logger = logging.getLogger("inferroute")
 
 
 class NoProviderAvailable(RuntimeError):
-    """No provider was tried: none healthy, or every breaker open."""
+    """No provider was tried: none healthy, or every breaker open.
+
+    retry_after_s: when one may be tried again (the soonest breaker test, or
+    the next health check), for the 503's Retry-After; None when not known.
+    """
+
+    def __init__(self, message: str, *, retry_after_s: float | None = None):
+        super().__init__(message)
+        self.retry_after_s = retry_after_s
 
 
 class ProvidersExhausted(RuntimeError):
@@ -76,7 +85,8 @@ class FailoverChain:
         self._retry_budget = retry_budget
 
     async def execute(self, providers: list, action, *, caller_errors_fail_over: bool = False,
-                      model_for: Callable[[Any], str | None] | None = None, tenant: str | None = None):
+                      model_for: Callable[[Any], str | None] | None = None, tenant: str | None = None,
+                      max_attempts: int | None = None):
         """The first success of `action` over `providers`, in order.
 
         caller_errors_fail_over: the gateway chose the provider and its model
@@ -94,24 +104,39 @@ class FailoverChain:
         provider's default; each model has its own breaker. tenant: whose
         call it is; a timeout counts against that tenant's own breaker only
         (app/resilience/breakers.py).
+
+        max_attempts: the most calls to send (a tenant routing config's
+        retry_attempts), None for no limit. A provider passed over for an open
+        breaker, or an attempt the gateway kept back, sent nothing and does
+        not count: cutting the list instead left a config with its first
+        target's breaker open refusing calls while a later target was
+        healthy, for the whole cooldown.
         """
         tried: list[str] = []
         errors: list[Exception] = []
         refused_for_tenant = False
+        breaker_waits: list[float] = []  # each refusing breaker's time to its next test
+        sent = 0  # attempts that reached, or may have reached, a provider
 
         for index, provider in enumerate(providers):
             provider_id = provider.provider_id
-            gate = self._breakers.gate(provider_id, model_for(provider) if model_for else None, tenant)
+            deployment_model = model_for(provider) if model_for else None
+            # The model the attempt asks for, for the trail: None above means the provider's default.
+            asked_for = deployment_model or getattr(provider, "default_model", None)
+            gate = self._breakers.gate(provider_id, deployment_model, tenant)
 
             if not await gate.admit():
                 logger.debug("Skipping %s — circuit breaker OPEN", provider_id)
                 refused_for_tenant = refused_for_tenant or gate.refused_for_tenant
+                breaker_waits.append(gate.seconds_until_admitted())
+                record_attempt(provider_id, asked_for, BREAKER_OPEN)
                 continue
 
             if not await self._retry_budget.acquire():
                 logger.warning("Attempts in flight at their limit — cannot try %s", provider_id)
                 await gate.no_verdict()  # admitted, never made
                 errors.append(_attempts_full(provider_id))
+                record_attempt(provider_id, asked_for, outcome_of(errors[-1]))
                 break
             tried.append(provider_id)
 
@@ -131,6 +156,7 @@ class FailoverChain:
                 # never released shrinks the budget until routing stops.
                 await self._retry_budget.release()
 
+            record_attempt(provider_id, asked_for, outcome_of(failure))
             if failure is None:
                 await gate.succeeded()
                 return result
@@ -153,6 +179,8 @@ class FailoverChain:
             else:
                 await gate.failed(failure)
             errors.append(failure)
+            if kind not in _NOT_SENT:
+                sent += 1
             if getattr(failure, "billable", False):
                 # The provider billed this attempt (an answer that must not be
                 # used), or may still be running it and bill it (it never
@@ -163,6 +191,8 @@ class FailoverChain:
                 logger.warning("Provider %s got the request and billed it, or may have, without a usable "
                                "answer: %s. Not failing over.", provider_id, failure)
                 raise failure
+            if max_attempts is not None and sent >= max_attempts:
+                break  # as many calls as the caller allows: the next provider is not tried
             if index + 1 < len(providers):
                 # Label with the next provider in order (the old label used
                 # len(tried), which skipped providers shifted).
@@ -174,7 +204,8 @@ class FailoverChain:
 
         if errors:
             raise ProvidersExhausted(tried, errors)
+        retry_after_s = min(breaker_waits, default=None)
         if refused_for_tenant:
             raise NoProviderAvailable("No providers available (all circuit breakers open; for this tenant's calls, "
-                                      "after its own calls timed out repeatedly)")
-        raise NoProviderAvailable("No providers available (all circuit breakers open)")
+                                      "after its own calls timed out repeatedly)", retry_after_s=retry_after_s)
+        raise NoProviderAvailable("No providers available (all circuit breakers open)", retry_after_s=retry_after_s)

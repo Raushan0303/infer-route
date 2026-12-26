@@ -13,7 +13,7 @@ from app.routing import model_catalog
 from app.routing.config_registry import RoutingConfig, RoutingTarget
 from app.routing.model_catalog import Capabilities, ModelSpec
 from app.routing.provider_registry import ProviderRegistry
-from app.routing.routing_service import RoutingService
+from app.routing.routing_service import RouteInputs, RoutingService
 from tests.gateway.app_harness import FakeAdapter
 
 TOOLS = [{"type": "function", "function": {"name": "lookup", "parameters": {"type": "object"}}}]
@@ -91,7 +91,8 @@ async def test_a_tenant_routing_config_cannot_send_tools_to_a_model_not_known_to
     service = RoutingService(app.state.registry, config_registry=_OneConfig(config))
     request = InferRouteRequest.model_validate({"model": "auto", "tools": TOOLS,
                                                 "messages": [{"role": "user", "content": "hi"}]})
-    plan = await service.plan(request, extra_headers={"x-tenant-id": "acme", "x-config-id": "cfg"})
+    config = await service.resolve_config("acme", "cfg")  # the route looks it up once and hands it on
+    plan = await service.plan(request, extra_headers={"x-tenant-id": "acme"}, inputs=RouteInputs(config=config))
     assert [p.provider_id for p in plan.providers] == ["anthropic"]
 
 

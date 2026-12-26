@@ -1,5 +1,7 @@
 import asyncio
 import logging
+from typing import TYPE_CHECKING
+
 from app.adapters.errors import ProviderError
 from app.gateway.models import InferRouteRequest, InferRouteResponse
 from app.cache.exact_cache import ExactMatchCache, request_hash
@@ -12,6 +14,9 @@ from app.observability.metrics import (
     coalesced_requests_total,
 )
 from app.resilience.billable_attempts import report_billable_attempt
+
+if TYPE_CHECKING:
+    from app.routing.routing_service import RouteInputs
 
 logger = logging.getLogger("inferroute")
 
@@ -86,6 +91,7 @@ class CachePipeline:
         extra_headers: dict = None,
         preferred_provider: str = None,
         policy: CachePolicy = CachePolicy(),
+        inputs: "RouteInputs | None" = None,  # what the route worked out once, passed on to routing as it is
     ) -> tuple[InferRouteResponse, str]:
         if policy.read:
             # 1. Try exact-match cache
@@ -110,7 +116,7 @@ class CachePipeline:
             if transform is not None:
                 route_request = await transform(request)
             return await self._routing.route(
-                route_request, extra_headers=extra_headers, preferred_provider=preferred_provider,
+                route_request, extra_headers=extra_headers, preferred_provider=preferred_provider, inputs=inputs,
             )
 
         async def keep(response: InferRouteResponse) -> None:

@@ -5,8 +5,9 @@ from app.adapters.stream_events import StreamEvent
 from app.gateway.models import InferRouteRequest, InferRouteResponse
 
 # Of the headers the gateway hands to adapters, only W3C trace context goes
-# upstream. x-tenant-id and x-config-id are InferRoute's own routing inputs:
-# a provider has no use for them and should not learn our tenant ids.
+# upstream. x-tenant-id and the upstream-share weight are InferRoute's own
+# routing inputs: a provider has no use for them and should not learn our
+# tenant ids.
 _UPSTREAM_HEADERS = ("traceparent", "tracestate")
 
 
