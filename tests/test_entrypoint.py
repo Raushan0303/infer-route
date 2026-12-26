@@ -95,7 +95,7 @@ class Gateway:
         while time.monotonic() < deadline:
             if self.process.poll() is not None:
                 pytest.fail(f"the gateway exited at startup ({self.process.returncode}):\n{self.output()}")
-            if _get(self.url("/v1/health")) == 200:
+            if _get(self.url("/v1/health/live")) == 200:
                 return
             time.sleep(0.2)
         pytest.fail("the gateway did not answer health in time")
@@ -161,9 +161,9 @@ def test_on_sigterm_health_answers_503_while_requests_are_still_served(start_gat
 
     gateway.process.send_signal(signal.SIGTERM)
     deadline = time.monotonic() + 3
-    while (status := _get(gateway.url("/v1/health"))) != 503 and time.monotonic() < deadline:
+    while (status := _get(gateway.url("/v1/health/live"))) != 503 and time.monotonic() < deadline:
         time.sleep(0.1)
-    assert status == 503, f"health after SIGTERM: {status}"
+    assert status == 503, f"liveness after SIGTERM: {status}"
     # Still serving during the drain: a load balancer that has not yet moved away loses nothing.
     assert _get(gateway.url("/v1/models")) == 200
     assert gateway.health_check() == 1, "the image's health check fails once shutdown has begun"
@@ -202,7 +202,7 @@ def test_the_health_check_fails_when_nothing_answers(tmp_path):
 
 class _HealthyHandler(http.server.BaseHTTPRequestHandler):
     def do_GET(self) -> None:
-        self.send_response(200 if self.path == "/v1/health" else 404)
+        self.send_response(200 if self.path == "/v1/health/live" else 404)
         self.end_headers()
 
     def log_message(self, *args: object) -> None:
@@ -296,10 +296,10 @@ def test_any_other_worker_count_is_refused(value):
 
 
 @pytest.mark.parametrize("host, url", [
-    ("0.0.0.0", "http://127.0.0.1:8070/v1/health"),
-    ("::", "http://[::1]:8070/v1/health"),
-    ("127.0.0.1", "http://127.0.0.1:8070/v1/health"),
-    ("10.0.0.5", "http://10.0.0.5:8070/v1/health"),
+    ("0.0.0.0", "http://127.0.0.1:8070/v1/health/live"),
+    ("::", "http://[::1]:8070/v1/health/live"),
+    ("127.0.0.1", "http://127.0.0.1:8070/v1/health/live"),
+    ("10.0.0.5", "http://10.0.0.5:8070/v1/health/live"),
 ])
 def test_the_health_check_asks_the_address_the_gateway_listens_on(host, url):
     assert health_url(Settings(gateway_host=host, gateway_port=8070)) == url
@@ -308,9 +308,12 @@ def test_the_health_check_asks_the_address_the_gateway_listens_on(host, url):
 def test_health_answers_503_once_shutdown_has_begun(monkeypatch):
     from app.main import app
 
+    # Changed on purpose (package 14): liveness, not /v1/health, is the 200 here:
+    # /v1/health answers as ready, and Postgres is at a closed port.
     with TestClient(app, base_url="http://127.0.0.1") as client:
-        assert client.get("/v1/health").status_code == 200
+        assert client.get("/v1/health/live").status_code == 200
         monkeypatch.setattr(app.state, "shutting_down", True, raising=False)
-        reply = client.get("/v1/health")
-    assert reply.status_code == 503
-    assert reply.json() == {"status": "shutting_down", "service": "inferroute"}
+        replies = [client.get(path) for path in ("/v1/health/live", "/v1/health/ready", "/v1/health")]
+    for reply in replies:
+        assert reply.status_code == 503
+        assert reply.json() == {"status": "shutting_down", "service": "inferroute"}

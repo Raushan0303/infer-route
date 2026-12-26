@@ -1,0 +1,456 @@
+# Operating InferRoute
+
+How to run the gateway in production, and what to do when something breaks. README.md is the
+reference for the API and every setting; CHANGES-agents-gateway.md says why each behaviour is the
+way it is. Where this document gives a number that is a default someone chose (a threshold, a
+size, a retention), it says so: those are to be confirmed by the owner and tuned on real traffic.
+
+- [What runs](#what-runs)
+- [Deploy and sizing](#deploy-and-sizing)
+- [Health: live and ready](#health-live-and-ready)
+- [Upgrade and rollback](#upgrade-and-rollback)
+- [Backups and restore](#backups-and-restore)
+- [Failure modes](#failure-modes)
+- [Alerts](#alerts)
+- [Rotating keys, tokens and secrets](#rotating-keys-tokens-and-secrets)
+
+## What runs
+
+| Part | What it holds | If it is lost |
+|---|---|---|
+| The gateway (`python -m app.serve`, the image's command) | Nothing that must survive, except the usage outbox file | Start another; the outbox volume must survive (below) |
+| Postgres | `usage_log` (the bill of record), keys and plans (`api_keys`, `tenant_limits`, `provisioning_tokens`, `audit_log`, `deleted_tenants`), routing configs, RAG documents, feedback | Restore from backup. This is the one store that must be backed up |
+| The ledger Redis (`INFERROUTE_LEDGER_REDIS_URL`) | USD budgets, token quotas, rate buckets | Budgets are rebuilt from `usage_log` on first use (package 7); quotas and buckets start again from zero |
+| The cache Redis (`INFERROUTE_REDIS_URL`) | Exact and semantic cache, classifier cache, routing-config cache | Nothing: caches refill |
+| The outbox volume (`/var/lib/inferroute` in the image) | Usage rows Postgres could not take yet | The rows on it are lost: billed calls with no usage row |
+| Prometheus, Alertmanager, Grafana | Metrics history, alert state | History only; the gateway does not depend on them |
+
+## Deploy and sizing
+
+**The image.** Build from the `Dockerfile` and deploy it by tag or digest, never `:latest`. It runs
+one uvicorn process as user 10001 and binds `0.0.0.0:8070`. Scale by running more containers, not
+more workers: metrics, breakers and caches are per process, and `WEB_CONCURRENCY` other than 1 is
+refused at start.
+
+**Settings.** Pass them in the environment (README, "Configuration", lists every one). Keys mode
+(the default) needs at least `INFERROUTE_TENANT_ID_SECRET` (long and random, set once, never
+changed: see [rotation](#the-tenant-secret-never-rotate-it)), `INFERROUTE_ADMIN_TOKEN` (at least 32
+characters), `INFERROUTE_KEY_STORE=postgres`, `INFERROUTE_POSTGRES_DSN`, `INFERROUTE_REDIS_URL`,
+`INFERROUTE_LEDGER_REDIS_URL`, `INFERROUTE_METRICS_TOKEN` and the provider keys. Keep them in the
+platform's secret store.
+
+**Volumes.** Mount a persistent volume at `/var/lib/inferroute`: the usage outbox lives there. A
+container whose outbox is on its own writable layer loses every row in it when it is replaced.
+
+**Startup refuses**, and exits, when: keys mode has the development tenant secret; the admin token
+(or the read-only admin token) is under 32 characters, or the read-only token is set without the
+admin token or equals it; open mode binds anything but loopback, or allows CORS from `*`; keys
+mode's ledger Redis does not answer `CONFIG GET`, or does not have `appendonly yes` and
+`maxmemory-policy noeviction` (set `INFERROUTE_LEDGER_REDIS_SKIP_CONFIG_CHECK=true` only for a
+managed Redis that hides CONFIG and is set so); `INFERROUTE_USAGE_RETENTION_DAYS` is between 1 and
+61. The log line names the setting.
+
+**Stop grace period.** On SIGTERM the gateway drains for `INFERROUTE_SHUTDOWN_DRAIN_S` (5 s), then
+gives requests in flight `INFERROUTE_GRACEFUL_SHUTDOWN_TIMEOUT_S` (30 s), then runs its shutdown.
+Give the container more than the sum: `terminationGracePeriodSeconds: 45` (Kubernetes),
+`stop_grace_period: 45s` (compose), `docker run --stop-timeout 45`. Docker's default of 10 s
+ends the drain with SIGKILL, and the requests in flight lose their usage rows.
+
+**Probes** (Kubernetes; other platforms have the same two):
+
+```yaml
+livenessProbe:
+  httpGet: {path: /v1/health/live, port: 8070}
+  periodSeconds: 10
+  timeoutSeconds: 3
+  failureThreshold: 3
+readinessProbe:
+  httpGet: {path: /v1/health/ready, port: 8070}
+  periodSeconds: 5
+  timeoutSeconds: 3      # more than INFERROUTE_READY_CHECK_TIMEOUT_S (2 s)
+  failureThreshold: 2
+```
+
+**Sizing.** Default taken 2026-12-26, owner to confirm: start each instance at 1 vCPU and 1 GiB,
+and run at least two behind the load balancer, so a deploy or a lost node never takes the gateway
+down. The gateway mostly waits on providers; what bounds an instance is
+`INFERROUTE_GATEWAY_MAX_IN_FLIGHT` (512 calls at once, then 503 `gateway_overloaded`) and its
+connection pools, so add instances when `inferroute_gateway_calls_in_flight` stays near it or
+`inferroute_gateway_overloaded_total` rises. Size the stores from the instance count:
+
+| Store | Per instance | So the server needs |
+|---|---|---|
+| Postgres | a pool of up to 10 connections | `max_connections` at least 10 x instances, plus about 20 for backups, the admin CLI and migrations |
+| The ledger Redis | up to `INFERROUTE_REDIS_MAX_CONNECTIONS` (100) | `maxclients` above 100 x instances; AOF on, `noeviction` |
+| The cache Redis | up to 100 (cache) + 100 (classifier) | `maxclients` above 200 x instances; an eviction policy is fine here |
+| Disk for the outbox | about 1 KB per usage row while Postgres is away | a few GB covers a long outage; `inferroute_usage_outbox_pending_bytes` shows it |
+
+## Health: live and ready
+
+| Path | 200 means | 503 means | Use it for |
+|---|---|---|---|
+| `/v1/health/live` | the process answers | shutdown has begun | the image's `HEALTHCHECK`, a liveness probe |
+| `/v1/health/ready` | live, and every dependency answered its check | `not_ready` (a check failed), `starting`, or `shutting_down` | a readiness probe, a load balancer's health check |
+| `/v1/health` | as ready (kept for existing callers) | as ready | the operator's view: with the admin token it also lists each check, the providers, breakers, MCP replicas and the migration state |
+
+Liveness asks no dependency on purpose: when Postgres goes away every instance fails readiness at
+once, and an orchestrator that restarts unhealthy containers would restart all of them, cutting
+off the requests they were serving.
+
+Readiness runs these checks at once, each cut off after `INFERROUTE_READY_CHECK_TIMEOUT_S` (2 s):
+
+| Check | When | What it does | Down means |
+|---|---|---|---|
+| `postgres` | always | `SELECT 1` on a pooled connection; when none frees within half the timeout (the pool is busy), on a connection of the check's own | usage rows spool to the local outbox; `/v1/usage` and the admin API fail |
+| `redis` | when a budget, quota or rate limit is on | `PING` to the ledger Redis | capped tenants get 503 `limits_unavailable`; rate limits and quotas fail open (or refuse, by plan) |
+| `key_store` | keys mode | the Postgres store: a lookup in `api_keys`, asked as the `postgres` check is (a missing table is down); the JSON store: a lookup in its file | every keyed request gets 503 `key_registry_unavailable` |
+
+A verdict is reused for 1 s, and callers that arrive while one is being worked out wait for it, so
+a flood of anonymous ready checks costs each dependency at most one probe a second. Each check sets
+`inferroute_dependency_up{dependency}` (1 or 0); a down check is logged once when it goes down and
+once when it comes back. Anyone sees the status; the admin token (or open mode's local callers)
+also sees `checks`, each `ok` or `down: <error type>`.
+
+A busy pool is not a Postgres that is down. Slow queries on a healthy server (`GET /v1/usage`
+over a long range, the nightly reconcile, a RAG search) can hold every pooled connection for
+seconds; a check that queued behind them would time out and take every instance under the same
+load out of the load balancer at once, a wider outage than the slow queries cause. So a busy pool
+is asked about on a connection of the check's own, opened and closed for it (one more connection
+per instance, for the second at most, while the pool is full). And a pool that is not open is
+opened outside the check's timeout: an unready instance gets no request that would open it, and a
+connect cut off part way starts the 30 s reconnect backoff, so a connect slower than 2 s (a
+recovering primary, TLS across regions) would otherwise never finish.
+
+To add a check, add one `ReadyCheck` line to `standard_checks()` in `app/gateway/readiness.py`
+(package 13's "the schema is not behind" goes there).
+
+What readiness cannot tell you: Postgres and Redis are shared, so when one of them is down, every
+instance is unready together, and the load balancer has nowhere to send traffic. That is the
+intended trade (a client gets a fast refusal from the load balancer instead of a request that
+writes its usage row to one instance's disk), but it means a Redis outage that would only have
+refused capped tenants takes every tenant down. If the owner prefers to keep serving uncapped
+tenants through a Redis outage, drop the `redis` check (one line) and rely on
+[LedgerRedisBreakerOpen](#ledgerredisbreakeropen) instead. Provider outages never make an instance
+unready: failover and the breakers handle them, and every instance shares the same providers.
+
+## Upgrade and rollback
+
+Every schema change the gateway makes at startup is additive (`CREATE TABLE IF NOT EXISTS`, `ADD
+COLUMN IF NOT EXISTS` with a constant default, indexes built `CONCURRENTLY` in the background), so
+the release before an upgrade still runs on the upgraded schema. That is what makes a rolling
+upgrade and a rollback by image possible.
+
+**Upgrade**
+
+1. Read the release's section in CHANGES-agents-gateway.md: settings to add, behaviour a caller
+   will notice, and anything marked "stop the old instances first".
+2. Take a backup and check it restores (the nightly one, if it ran within the hour; else run
+   `ops/backup/pg_backup.sh` now).
+3. Add any new settings to the environment.
+4. Roll the new image out one instance at a time (Kubernetes `maxUnavailable: 0`, `maxSurge: 1`).
+   Each new instance migrates as it starts; a migration step that fails is logged ("Postgres
+   migration step ... failed") and retried in the background, and `/v1/health` with the admin
+   token shows `db.migration`.
+5. Watch the dashboard and the alerts for 15 minutes: error ratio, `inferroute_dependency_up`, the
+   outbox, `inferroute_http_responses_total` by cause.
+
+Exception: the first upgrade from a release that keyed `rag_documents` by `id` alone (before
+package 2) must replace every instance together, or stop the old ones first: once a new instance
+moves the key, an old one's RAG writes reach its memory only (`app/core/database.py` explains).
+
+**Rollback**
+
+1. Roll the previous image back out the same way. It runs on the newer schema (above).
+2. If a release wrote data the old one misreads (CHANGES would say so), restore the pre-upgrade
+   backup instead, into a new database (see Restore below), and keep the one it replaces. The
+   usage rows written since the backup are only in the one it replaces: before any gateway points
+   at the restored database, carry them over with
+
+   ```bash
+   CARRY_FROM_DSN=<the database being replaced> CARRY_TO_DSN=<the restored database> \
+     python ops/backup/carry_usage_rows.py --since <when the backup was taken, less a day>
+   ```
+
+   It inserts each row without its `id`, skips a `row_id` the restored database already holds
+   (so reading from before the backup is safe; the day covers rows an outbox kept, which carry
+   the time their call was made), and then sets the id sequence past the largest id. Never copy
+   the rows with `COPY (SELECT * ...)`: that carries their ids while the restored sequence stays
+   where the backup left it, and the gateway's next inserts collide with them on the primary key
+   and are dropped as rows Postgres refuses (UsageRowsDropped), one billing row lost for each row
+   carried. If that was done already, running the carry afterwards still sets the sequence
+   right. The restore drill runs this step and then inserts a row.
+
+   Then roll the gateways onto the restored database (Restore, step 3). The instances not yet
+   moved go on writing usage rows to the database being replaced, and the first carry has not
+   seen them: once every gateway points at the restored database, **run the same command again**
+   (same `--since`). It brings those rows over and skips every row already carried, and it is
+   safe with gateways writing meanwhile: it never moves the id sequence backwards, so an insert a
+   gateway has in flight keeps its id. Check that its `inserted` count is what the replaced
+   database gained since the first run, and that the replaced database's newest `created_at` is
+   older than the switch. If the gateways can be stopped for the switch instead, stop them,
+   carry once, then start them on the restored database.
+3. Never roll back by dropping columns or tables: the old release does not need them gone.
+
+## Backups and restore
+
+Default taken 2026-12-26, owner to confirm: a nightly `pg_dump` kept 30 days, plus WAL archiving
+(point-in-time recovery) wherever the Postgres host offers it; `usage_log` rows kept 400 days.
+
+**Nightly dump.** `BACKUP_DSN=<database> BACKUP_DIR=<folder> ops/backup/pg_backup.sh` writes
+`inferroute-<UTC time>.dump` (custom format) to `BACKUP_DIR`, renames it into place only once `pg_restore` has read all of it (every table's data, into `/dev/null`; `--list` reads only the table of contents and passes a dump cut off in its data), and then removes dumps
+older than `BACKUP_KEEP_DAYS` (30). Run it from cron or a scheduled job, as a role that can read
+every table, with the password in `PGPASSWORD` or `~/.pgpass`, never in the DSN (`PG_BIN` names
+the folder of pg_dump and pg_restore when they are not on PATH). Ship `BACKUP_DIR`
+off the database host (object storage with its own 30-day lifecycle rule): a dump on the same disk
+dies with it. pg_dump must be at least the server's major version.
+
+**Point-in-time recovery.** A managed Postgres (RDS, Cloud SQL, Neon, Supabase) offers it: turn it
+on with at least 7 days of WAL. Self-hosted, use `archive_mode = on` with pgBackRest or WAL-G. The
+nightly dump is then the second, independent copy.
+
+**What else to keep.** The outbox volume needs no backup (its rows are written to Postgres once it
+is back), but it must survive a container being replaced. The ledger Redis needs none either:
+budgets are rebuilt from `usage_log` (keep AOF on so a restart does not need the rebuild). The
+JSON key store is for development; production keeps keys in Postgres, so the dump has them.
+
+**Retention.** Package 17's background task deletes `usage_log` rows older than
+`INFERROUTE_USAGE_RETENTION_DAYS` (400), every hour, 10,000 rows per statement. 0 keeps every row;
+anything from 1 to 61 is refused, since budgets are rebuilt from this month's rows and a closed
+month is billed from its own. A dump keeps what the table held that night, so a row stays in the
+backups for up to 30 days after it leaves the table.
+
+**Restore**
+
+1. Create an empty database (and the `vector` extension's package on the server, for RAG).
+2. `pg_restore --no-owner --exit-on-error --dbname <new database> inferroute-<time>.dump`
+   (a point-in-time restore is the host's own procedure instead).
+3. Point `INFERROUTE_POSTGRES_DSN` at it and roll the gateways. Each migrates on start, as on any
+   start; nothing is left half-built.
+4. Check `/v1/usage` for a tenant you know, and that a known key authenticates.
+5. Usage rows written between the backup and the loss are gone from Postgres. Rows still in an
+   outbox (an instance that could not write them) go in by themselves.
+
+**The restore drill.** `DRILL_SERVER_DSN=<a throwaway or staging server> python
+ops/backup/restore_drill.py` proves steps 1 to 4 end to end: it builds a database as the gateway does, fills it
+through the gateway's own code (tenants, plans, keys, usage rows, a RAG document), dumps it,
+writes more usage rows to the source (the rows a rollback must carry), restores the dump into a
+second database, and checks that every table has its rows, that each tenant's usage totals (the
+`/v1/usage` query) match to the last token and 10^-10 dollar, that the rollback's carry (Upgrade
+and rollback, step 2) brings the later rows over once each, that the migration runs on the copy,
+that a key issued before the backup still authenticates, and that a new usage row goes in after
+the restored and carried ones (the id sequence stands past them). It drops both
+databases at the end. Run it after any change to the schema, and once a quarter. Measured
+2026-12-26 on the test server (Postgres 16.14, pg_dump 16.2): every check held, with 500 usage rows
+(a 46 KB dump, 0.08 s to dump, 0.16 s to restore) and with 2,000 (118 KB, 0.08 s, 0.22 s). Those
+are floors, not a restore time objective: time the drill on a copy of production's size.
+`tests/ops/test_backups.py` runs it in CI.
+
+## Failure modes
+
+| What fails | What callers see | What shows it | What to do |
+|---|---|---|---|
+| Postgres down or unreachable | Behind a load balancer that routes by `/v1/health/ready` (as above), every instance is unready together, so callers get the load balancer's own refusal (often a 502 or 503, which meshloop retries twice) for every route, chat included. Only callers that reach an instance directly keep chat (its usage rows go to the outbox), and see `/v1/usage`, the admin API and RAG documents fail or degrade, and in keys mode with the Postgres key store, 503 `key_registry_unavailable` for a keyed call once its key's cache entry (30 s) runs out | [InferRouteNotReady](#inferroutenotready) (postgres), [UsageOutboxNotDraining](#usageoutboxnotdraining), [KeyStoreUnavailable](#keystoreunavailable) | Bring Postgres back; the outbox replays by itself. If it cannot come back, [restore](#backups-and-restore) |
+| The ledger Redis down | Capped tenants: 503 `limits_unavailable` with Retry-After; rate limits and quotas fail open (or refuse, as each plan chose) | [LedgerRedisBreakerOpen](#ledgerredisbreakeropen), [LimitChecksFailingOpen](#limitchecksfailingopen), [BudgetStoreErrors](#budgetstoreerrors), InferRouteNotReady (redis) | Bring Redis back. Budgets are rebuilt from `usage_log` when Redis lost them. A restart in keys mode while it is down fails (the startup check) |
+| The cache Redis down | Nothing but latency: every lookup misses | `inferroute_redis_breaker_open{client="cache"}` | Bring it back; caches refill |
+| The key store down (keys mode) | Every keyed call: 503 `key_registry_unavailable` | [KeyStoreUnavailable](#keystoreunavailable), InferRouteNotReady (key_store) | With the Postgres store, this is Postgres: as above |
+| One provider down | Failover to the next provider; a little latency | [ProviderErrorRatioHigh](#providererrorratiohigh), [CircuitBreakerOpen](#circuitbreakeropen) | Check the provider's status page. Nothing to do on the gateway unless it is a key problem (401s): rotate the key |
+| Every provider for a model down | 502 or 503 with Retry-After; meshloop retries twice | ProviderErrorRatioHigh, CircuitBreakerOpen for each | As above; tell the tenants |
+| The outbox disk full, or not writable | Calls still served, but their usage rows are lost while Postgres is also away | [UsageRowsDropped](#usagerowsdropped) | Free the volume; find out why Postgres refuses rows |
+| Postgres refusing rows (not away: a bad row) | Nothing | UsageRowsDropped, the log line "Usage row for request ... LOST" or "refused" | The log names the request and the reason; fix the cause, then re-insert from the log if needed |
+| An instance killed with SIGKILL (no drain) | Requests in flight on it are cut off | Their usage rows are missing; holds expire and are charged in full, so caps hold | Give the container its stop grace period (above) |
+| Prometheus cannot scrape | Nothing | [InferRouteDown](#inferroutedown) | Check the instance, then the metrics token |
+| The nightly reconcile not running | Nothing at once; ledger drift goes unnoticed | [BudgetReconcileStale](#budgetreconcilestale) | Check the logs at `INFERROUTE_BUDGET_RECONCILE_HOUR_UTC` |
+| A model with no known price | `cost_usd` null on its replies; a capped tenant is refused it (400 `model_price_unknown`) | [CostUnknown](#costunknown) | Add its price to `app/routing/pricing.py` |
+| Spend far above normal | Nothing (caps hold where set) | [SpendPerHourHigh](#spendperhourhigh) | Find the tenant on the dashboard's spend panel; cap it or revoke its key |
+
+## Alerts
+
+The rules are `ops/prometheus/alerts.yml`, with promtool unit tests in
+`ops/prometheus/alerts.test.yml` (`promtool test rules ops/prometheus/alerts.test.yml`; CI's lint
+job runs them). `tests/observability/test_alert_rules.py` checks that every metric, label and
+label value a rule or a dashboard panel names is one the code exports, and that each alert has a
+section below. `prometheus.yml` loads the rules and sends alerts to Alertmanager
+(`ops/alertmanager/alertmanager.yml`), whose receivers are placeholders for the owner to fill in
+(a Slack or PagerDuty integration, or a webhook): until then, alerts show in Alertmanager and
+Prometheus and reach nobody. The dashboard is `ops/grafana/dashboards/inferroute.json`,
+provisioned with its data source by docker-compose.
+
+`severity: page` means money or the bill is being lost, or no request can be served: someone acts
+now. `severity: ticket` is for working hours. Thresholds are defaults taken 2026-12-26 for the
+owner to confirm.
+
+The alerts that fire on any rise of a counter also count a series Prometheus has not seen before
+at its whole value (the header of `alerts.yml` explains): a labelled counter is made by its first
+increment, so the first unknown-price call for a tenant and model, or a Redis blip's first
+fail-open checks, would otherwise be invisible to `increase()`. The fixed label values of the two
+limit counters are exported at 0 from the start for the same reason.
+
+Useful first steps for most alerts:
+
+```bash
+# Which check is down, on one instance (the admin token from the secret store):
+curl -s -H "Authorization: Bearer $INFERROUTE_ADMIN_TOKEN" http://<instance>:8070/v1/health/ready
+# What failed, from the access log (JSON lines on stdout): the cause and the provider of each failure
+<your log tool> 'logger="inferroute.access" AND status>=500' | group by cause, provider
+```
+
+### InferRouteDown
+
+Prometheus has not scraped an instance for 2 minutes. The process is gone, is not listening, or
+refuses the scrape's token (a 401 shows as `up` 0 too). Check the instance is running and its
+liveness answers; check Prometheus's target page for the error. A 401 means the metrics token in
+Prometheus's credentials file is not the gateway's `INFERROUTE_METRICS_TOKEN`. Alertmanager holds
+back every other alert from that instance while this one fires.
+
+### InferRouteNotReady
+
+A readiness check has failed for 2 minutes, so the load balancer sends this instance nothing. The
+`dependency` label says which: `postgres`, `redis` (the ledger Redis) or `key_store`. Ask
+`/v1/health/ready` with the admin token for the error type; the log has a "Not ready: ... is down"
+line with the full error. Usually the dependency is down for every instance (then fix the
+dependency); when only one instance is unready, look at that instance's network path to it, then
+replace the instance. The gauge is set by each readiness probe, so it is only current where
+something probes readiness.
+
+### KeyStoreUnavailable
+
+Keyed requests are being refused with 503 `key_registry_unavailable`: the key store could not be
+read. With `INFERROUTE_KEY_STORE=postgres` this is Postgres (see InferRouteNotReady); with the JSON
+store, the key file is unreadable or malformed (the log says which). Cached key lookups keep
+working for `INFERROUTE_KEY_CACHE_TTL_S` (30 s) per key.
+
+### ProviderErrorRatioHigh
+
+More than 10% of a provider's attempts have failed for 10 minutes (errors, attempts it never
+answered, replies that could not be used), with at least 20 attempts in 5 minutes. Failover hides
+most of it from callers, at the cost of latency and a second attempt. Check the provider's status
+page and `inferroute_provider_attempts_total` by outcome on the dashboard. A run of `unanswered`
+means timeouts: the provider is slow or the network is. A key problem shows as 401 or 403 in the
+access log's provider errors: [rotate the provider key](#provider-api-keys).
+
+### CircuitBreakerOpen
+
+A provider's breaker has been open for 2 minutes: no traffic goes to it, and its calls fail over.
+It closes by itself after a successful test call once the cooldown ends. If it stays open, the
+provider is down for this gateway (ProviderErrorRatioHigh says how), or the provider's key no
+longer works.
+
+### UsageRowsDropped
+
+Billing rows were lost: Postgres refused them as invalid even after their text was made storable,
+or Postgres was away and the outbox could not keep them (a full or read-only disk). The calls were
+served and may have been billed by the provider; the usage log does not have them. Find the
+"Usage row for request ... LOST" or "refused" log lines: they name the request and the reason.
+Free the outbox volume if it is full. A dropped row's cost is still counted in
+`inferroute_cost_usd_total`, which is how to estimate what is missing from the bill.
+
+### UsageOutboxNotDraining
+
+Usage rows have waited in an instance's local outbox for 10 minutes: Postgres refused them, or the
+replay is not running. Check Postgres first (InferRouteNotReady); the replay runs after the next
+row that reaches Postgres, and at startup, so it resumes by itself once Postgres answers. If
+Postgres is fine and the gauge does not fall, look for "Usage outbox replay stopped" in the log.
+Do not delete the outbox files: they are the only copy of those rows. Before replacing the
+instance, make sure the new one mounts the same volume.
+
+### CostUnknown
+
+Calls to a model were billed at a price nobody knows: `cost_usd` was null on their replies, spend
+metrics under-count them, and a capped tenant is refused that model. Add the model's price to
+`app/routing/pricing.py` and release; until then the usage rows carry the tokens, so the cost can
+be worked out later.
+
+### SpendPerHourHigh
+
+Every tenant together spent more than $50 in the last hour, at list prices. Find which tenant on
+the dashboard's "Top tenants by spend" panel, and whether it is expected (a launch, a batch job).
+If not, set or lower that tenant's cap (`PUT /v1/admin/tenants/{tenant}`) or revoke its key.
+Tune the threshold to the deployment's normal hourly spend.
+
+### LimitChecksFailingOpen
+
+Rate-limit or token-quota checks are letting requests through uncounted, because Redis could not be
+asked. Tenants can exceed their limits while this fires. Fix the ledger Redis (see
+LedgerRedisBreakerOpen). A plan that must never run unmetered can choose to refuse instead
+(`rate_limit_on_outage` and `quota_on_outage` per plan, package 7).
+
+### BudgetStoreErrors
+
+The budget ledger could not be reached: a capped tenant's call was refused (503
+`limits_unavailable`, which meshloop retries after Retry-After), or a call's cost could not be
+settled (`inferroute_budget_settle_failures_total`). A capped tenant's unsettled hold is charged
+in full when it expires, so the cap holds; an uncapped tenant's spend is missing from the ledger
+until the nightly reconcile raises it to `usage_log`. Fix the ledger Redis.
+
+### LedgerRedisBreakerOpen
+
+The ledger Redis failed several commands in a row, so the gateway stopped asking it for a few
+seconds at a time. Budgets refuse capped tenants, rate limits and quotas fail open (or refuse, by
+plan). Check the Redis server: memory, `maxclients`, the network. If it lost its data on a
+restart, budgets are rebuilt from `usage_log` on first use; quotas and rate buckets start from
+zero.
+
+### BudgetLedgerDrift
+
+The nightly reconcile found the ledger more than $1 below `usage_log` and raised it to the log.
+Some settles never reached Redis (BudgetStoreErrors would have fired), or Redis lost keys. The
+ledger is right again; find out which happened, since a ledger below the log lets a capped tenant
+spend past its cap until the reconcile.
+
+### BudgetReconcileStale
+
+No instance has finished the nightly reconcile for over 26 hours, so drift goes unnoticed. One
+instance a night takes the lock and reconciles; it records the time in the ledger Redis
+(`budget:reconcile:last_success`), and every instance exports the time it last read there (at
+start, and each night it did not take the lock), so the alert takes the newest over the cluster.
+Before any reconcile has finished, the clock starts when the first instance began waiting for one.
+Look for the reconcile's log lines around `INFERROUTE_BUDGET_RECONCILE_HOUR_UTC` on each instance:
+Postgres or Redis was down at that hour, or the query timed out. With
+`INFERROUTE_BUDGET_RECONCILE_ENABLED` off everywhere the gauge is 0 and the alert stays quiet.
+
+## Rotating keys, tokens and secrets
+
+As package 17 built it. Every rotation of a tenant key or a provisioning token is in the audit log
+(`GET /v1/admin/audit`).
+
+### Tenant API keys
+
+`POST /v1/admin/keys/{key_id}/rotate` (or `python -m app.admin keys rotate <key_id>`) issues a
+replacement with the same tenant, limits, models and scopes, printed once. The old key keeps
+working for `INFERROUTE_KEY_ROTATION_GRACE_S` (24 h), then gets 401 `invalid_api_key`. For a leaked
+key, rotate with `{"grace_s": 0}`: the old key ends at once (other instances see it within
+`INFERROUTE_KEY_CACHE_TTL_S`, 30 s). `POST /v1/admin/keys/{key_id}/revoke` ends a key with no
+replacement. A provisioning token (distribution-os) may rotate and revoke the keys of its own
+tenants.
+
+### Provisioning tokens
+
+Issue a new one (`POST /v1/admin/provisioning-tokens`, same `tenant_prefix` and scopes), give it to
+distribution-os, then revoke the old one (`POST /v1/admin/provisioning-tokens/{token_id}/revoke`).
+There is no grace period: revoke only after the client has switched.
+
+### The admin, read-only admin and metrics tokens
+
+These are settings (`INFERROUTE_ADMIN_TOKEN`, `INFERROUTE_ADMIN_READONLY_TOKEN`,
+`INFERROUTE_METRICS_TOKEN`), each accepted in one value only. Set the new value in the secret store
+and roll the instances; during the roll, old instances accept the old value and new ones the new.
+For the metrics token, write the new value to Prometheus's credentials file (read on every scrape)
+as soon as the first new instance is up: InferRouteDown may fire for the instances not yet rolled,
+so roll quickly or silence it for the roll. A leaked admin token: rotate at once, then read the
+audit log for what was done with it.
+
+### Provider API keys
+
+Create the new key at the provider, set it (`INFERROUTE_ANTHROPIC_API_KEY`, `..._OPENAI_...`,
+`..._GROQ_...`), roll the instances, and revoke the old key at the provider once every instance
+runs with the new one.
+
+### The tenant secret: never rotate it
+
+`INFERROUTE_TENANT_ID_SECRET` derives every tenant's id. A new secret gives every tenant a new id,
+so their budgets, quotas, usage history, documents and routing configs no longer belong to them,
+and capped tenants start again from zero. Package 17 left stored tenant ids for later (its CHANGES
+section lists what that takes); until they exist, set the secret once, before the first key is
+issued, keep it in the secret store, and never change it. If it leaks, an attacker can work out a
+tenant's id from its name, which grants no access by itself (every call still needs a key); plan
+the stored-id work before any rotation.

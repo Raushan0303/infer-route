@@ -97,20 +97,22 @@ python server.py
 `server.py` is for development only: it reloads on every file change and, on shutdown, waits for open requests with no time limit. Production runs `python -m app.serve` (`make serve`), which is the `Dockerfile`'s command:
 
 - one uvicorn process with no reloader. Scale by running more containers: metrics, circuit breakers and caches live in one process, so `WEB_CONCURRENCY` other than 1 is refused at start;
-- on SIGTERM, `/v1/health` answers 503 `{"status": "shutting_down"}` at once while requests are still served for `INFERROUTE_SHUTDOWN_DRAIN_S` (5 s), so a load balancer moves away; then the listener closes and requests in flight get `INFERROUTE_GRACEFUL_SHUTDOWN_TIMEOUT_S` (30 s) before they are cancelled. Give the container a stop grace period longer than both together (`docker run --stop-timeout 45`, compose `stop_grace_period: 45s`, Kubernetes `terminationGracePeriodSeconds: 45`): Docker's default of 10 s ends the drain with SIGKILL.
+- on SIGTERM, `/v1/health/live`, `/v1/health/ready` and `/v1/health` answer 503 `{"status": "shutting_down"}` at once while requests are still served for `INFERROUTE_SHUTDOWN_DRAIN_S` (5 s), so a load balancer moves away; then the listener closes and requests in flight get `INFERROUTE_GRACEFUL_SHUTDOWN_TIMEOUT_S` (30 s) before they are cancelled. Give the container a stop grace period longer than both together (`docker run --stop-timeout 45`, compose `stop_grace_period: 45s`, Kubernetes `terminationGracePeriodSeconds: 45`): Docker's default of 10 s ends the drain with SIGKILL.
 
 ```bash
 docker build -t inferroute .
 docker run --stop-timeout 45 -p 8070:8070 --env-file <your settings> -v inferroute-data:/var/lib/inferroute inferroute
 ```
 
-The image is `python:3.14.6-slim-trixie` (pass `--build-arg PYTHON_IMAGE=...@sha256:...` to pin its digest too). It installs `requirements.lock` alone with `--require-hashes` and wheels only (no test or lint tools), copies in `app/` and nothing else (`.dockerignore` keeps `.env`, key stores and virtualenvs out of the build), runs as user 10001, binds `0.0.0.0:8070` (so auth_mode `open` refuses to start in it), and keeps the usage outbox and the JSON key store in `/var/lib/inferroute`, which that user owns: mount a volume there. Its `HEALTHCHECK` runs `python -m app.serve --health`. The settings it needs are those of keys mode (`INFERROUTE_TENANT_ID_SECRET`, `INFERROUTE_ADMIN_TOKEN`, the stores and provider keys), passed in the environment.
+The image is `python:3.14.6-slim-trixie` (pass `--build-arg PYTHON_IMAGE=...@sha256:...` to pin its digest too). It installs `requirements.lock` alone with `--require-hashes` and wheels only (no test or lint tools), copies in `app/` and nothing else (`.dockerignore` keeps `.env`, key stores and virtualenvs out of the build), runs as user 10001, binds `0.0.0.0:8070` (so auth_mode `open` refuses to start in it), and keeps the usage outbox and the JSON key store in `/var/lib/inferroute`, which that user owns: mount a volume there. Its `HEALTHCHECK` runs `python -m app.serve --health`, which asks `/v1/health/live`. Deploying, sizing, upgrades, backups, alerts and what to do when something breaks: [OPERATIONS.md](OPERATIONS.md). The settings it needs are those of keys mode (`INFERROUTE_TENANT_ID_SECRET`, `INFERROUTE_ADMIN_TOKEN`, the stores and provider keys), passed in the environment.
 
 ### Send a request
 
 ```bash
-# Health check (no key needed: the status only; the admin token also gets providers, MCP and migration details)
-curl http://localhost:8070/v1/health
+# Health (no key needed: the status only; the admin token also gets each check, providers, MCP and migration details).
+# /v1/health/live: the process answers. /v1/health/ready and /v1/health: 503 while Postgres, the ledger Redis
+# or the key store is down, or once shutdown has begun.
+curl http://localhost:8070/v1/health/ready
 
 # Every other call needs an API key (auth_mode "keys" is the default).
 # The CLI asks for the admin token, which must match INFERROUTE_ADMIN_TOKEN
@@ -153,7 +155,7 @@ make test-mcp         # 13 MCP gateway tests
 
 ### View in Grafana / Prometheus
 
-Open http://localhost:3000 (Grafana) or http://localhost:9090 (Prometheus) to see request metrics, circuit breaker states, and cache hit rates.
+Open http://localhost:3000 (Grafana), where the InferRoute dashboard (`ops/grafana/dashboards/inferroute.json`) is provisioned with its data source, or http://localhost:9090 (Prometheus), which loads the alert rules in `ops/prometheus/alerts.yml` and sends them to Alertmanager (http://localhost:9093; its receiver is a placeholder to fill in, see [OPERATIONS.md](OPERATIONS.md#alerts)).
 
 `/metrics` carries every tenant's spend, so the Prometheus container scrapes it with a bearer token (a container is not a local caller, so open mode needs it too). Give the gateway one and the scrape the same value:
 
@@ -338,7 +340,8 @@ infer-route/
 │   ├── serve.py                         # The production entrypoint: python -m app.serve (the image's CMD)
 │   │
 │   ├── gateway/                         # ── HTTP Gateway ──
-│   │   ├── routes.py                    #   POST /v1/chat/completions, /v1/rag/*, /v1/mcp/*, /v1/health
+│   │   ├── routes.py                    #   POST /v1/chat/completions, /v1/rag/*, /v1/mcp/*, /v1/health/*
+│   │   ├── readiness.py                 #   What /v1/health/ready asks: Postgres, the ledger Redis, the key store
 │   │   ├── models.py                    #   The request (OpenAI's shape, strict) and what adapters return
 │   │   ├── openai_format.py             #   The response body: usage, cost_usd, x_routing
 │   │   ├── streaming.py                 #   "stream": true as OpenAI SSE chunks
@@ -454,7 +457,9 @@ infer-route/
 │   └── test_lifespan.py                 #   10 tests — app/main.py wiring with provider keys, shutdown
 │
 ├── Dockerfile                           # The production image (python -m app.serve, non-root, hashed lock)
-├── docker-compose.yml                   # Redis + Postgres + Prometheus + Grafana (development)
+├── docker-compose.yml                   # Redis + Postgres + Prometheus + Alertmanager + Grafana (development)
+├── OPERATIONS.md                        # Deploy, sizing, upgrade, rollback, backups, failure modes, alerts, rotation
+├── ops/                                 # Alert rules and their tests, Alertmanager, the Grafana dashboard, backups
 ├── server.py                            # The development server (reloads on file changes)
 ├── Makefile                             # make infra, make gateway, make test, etc.
 └── requirements.txt
@@ -608,7 +613,7 @@ A replica that refuses a connection is marked down for a cooldown and the reques
 
 ## API Reference
 
-Base URL: `http://localhost:8070`. Every path except `/v1/health` needs `Authorization: Bearer <key>` (see [Auth and keys](#auth-and-keys)); `/metrics` takes the metrics token or the admin token. In keys mode the API schema and its viewers (`/openapi.json`, `/docs`, `/redoc`) need the admin token, since they list the admin routes; in open mode they stay open to local callers. Request bodies are capped per endpoint (chat 32 MiB, embeddings and RAG 8 MiB, everything else 1 MiB): a larger one is a 413 `request_too_large` before it is read.
+Base URL: `http://localhost:8070`. Every path except `/v1/health`, `/v1/health/live` and `/v1/health/ready` needs `Authorization: Bearer <key>` (see [Auth and keys](#auth-and-keys)); `/metrics` takes the metrics token or the admin token. In keys mode the API schema and its viewers (`/openapi.json`, `/docs`, `/redoc`) need the admin token, since they list the admin routes; in open mode they stay open to local callers. Request bodies are capped per endpoint (chat 32 MiB, embeddings and RAG 8 MiB, everything else 1 MiB): a larger one is a 413 `request_too_large` before it is read.
 
 ### Core endpoints
 
@@ -619,7 +624,9 @@ Base URL: `http://localhost:8070`. Every path except `/v1/health` needs `Authori
 | `GET` | `/v1/models/{model}` | One model's entry (404 `model_not_found` for any other name) |
 | `GET` | `/v1/usage` | A tenant's tokens and USD over a date range, grouped; its live budget and token quota |
 | `POST` | `/v1/embeddings` | Generate embeddings in OpenAI's shape, metered like chat: token quota, USD budget, usage row. The `model` named is the one used (`text-embedding-3-small`, `text-embedding-3-large`, `text-embedding-ada-002`, or the configured one; unset: the configured one; any other: 404 `model_not_found`); `dimensions` is forwarded where the model can shorten its vectors, else a 400; `encoding_format` `float` or `base64`; `user` is forwarded. The reply carries `usage` and `cost_usd`; the provider's 429 is a 429 with its `Retry-After` |
-| `GET` | `/v1/health` | Liveness for anyone (`status`, `service`); with the admin token (or open mode's local callers) also provider health, breaker states, MCP replicas and `db.migration`. 503 `{"status": "shutting_down"}` once the production entrypoint has had SIGTERM |
+| `GET` | `/v1/health/live` | Liveness for anyone: 200 `{"status": "ok"}` while the process answers, 503 `shutting_down` once the production entrypoint has had SIGTERM. Asks no dependency: the image's `HEALTHCHECK` and a liveness probe |
+| `GET` | `/v1/health/ready` | Readiness for anyone: 200 `ok`, or 503 `not_ready` while Postgres, the ledger Redis (when a limit is on) or the key store (keys mode) fails its check, `starting`, or `shutting_down`. The admin token (or open mode's local callers) also gets `checks`, each `ok` or `down: <error type>`. A load balancer's probe |
+| `GET` | `/v1/health` | Readiness as `/v1/health/ready` answers it (status and code); with the admin token (or open mode's local callers) also `checks`, provider health, breaker states, MCP replicas and `db.migration` |
 | `GET` | `/metrics` | Prometheus scrape. Keys mode: `INFERROUTE_METRICS_TOKEN` or the admin token as the bearer, never a tenant key (the metrics carry every tenant's spend). Open mode: local callers, anyone else (the Prometheus container too) the same tokens |
 
 ### Admin endpoints

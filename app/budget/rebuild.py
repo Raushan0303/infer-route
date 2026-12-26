@@ -90,6 +90,7 @@ class ReconcileReport:
     below_log_nanos: int = 0  # what the ledger missed, now raised to the log
     above_log_nanos: int = 0
     raised: list[tuple[str, int]] = field(default_factory=list)  # (ledger key, nanos added)
+    finished_at: float = 0.0  # unix seconds
 
 
 async def reconcile(ledger: BudgetLedger, *, now: datetime | None = None,
@@ -159,7 +160,8 @@ async def _reconcile_tenant(ledger: BudgetLedger, entries: list[tuple[BudgetScop
 def _publish(report: ReconcileReport) -> None:
     budget_ledger_drift_usd.labels(direction="ledger_below_log").set(to_usd(report.below_log_nanos))
     budget_ledger_drift_usd.labels(direction="ledger_above_log").set(to_usd(report.above_log_nanos))
-    budget_reconcile_last_success.set(time.time())
+    report.finished_at = time.time()
+    budget_reconcile_last_success.set(report.finished_at)
     if report.raised:
         largest = sorted(report.raised, key=lambda item: -item[1])[:5]
         logger.warning("Budget reconcile: %d of %d ledgers were below usage_log by $%.6f in all, and were raised "
@@ -168,6 +170,14 @@ def _publish(report: ReconcileReport) -> None:
     else:
         logger.info("Budget reconcile: %d ledgers checked against usage_log, none below it ($%.6f above it in all)",
                     report.scopes, to_usd(report.above_log_nanos))
+
+
+# When a reconcile last finished on any instance (unix seconds), kept in the
+# ledger Redis beside the nightly lock. Only the instance that took the lock
+# reconciles, so a gauge each process kept for itself said 0 on every other
+# one, and on every process started since, and an alert on it fired for ever
+# on a healthy cluster of two. Every instance exports this shared time instead.
+LAST_SUCCESS_KEY = "budget:reconcile:last_success"
 
 
 class NightlyReconcile:
@@ -196,9 +206,23 @@ class NightlyReconcile:
         return (run_at - now).total_seconds()
 
     async def _loop(self) -> None:
+        await self.export_last_success()
         while True:
             await asyncio.sleep(self.seconds_until_next_run(datetime.now(timezone.utc)))
             await self.run_once()
+
+    async def export_last_success(self) -> None:
+        """Set this process's gauge to the cluster's last success, read from Redis. Never raises.
+
+        Where no reconcile has finished yet (a new deployment, or Redis lost
+        the key), the clock starts now: a reconcile that never succeeds is
+        then reported a day after the first instance began waiting for one.
+        """
+        try:
+            await self._redis.set(LAST_SUCCESS_KEY, repr(time.time()), nx=True)
+            budget_reconcile_last_success.set(float(await self._redis.get(LAST_SUCCESS_KEY)))
+        except Exception as e:
+            logger.warning("Could not read when the budget reconcile last finished (%s: %s)", type(e).__name__, e)
 
     async def run_once(self, now: datetime | None = None) -> ReconcileReport | None:
         """Reconcile, unless another instance already took tonight's lock. Never raises: it runs again tomorrow."""
@@ -206,8 +230,15 @@ class NightlyReconcile:
         try:
             lock = f"budget:reconcile:{now:%Y%m%d}"
             if not await self._redis.set(lock, "1", nx=True, ex=2 * 86_400):
+                await self.export_last_success()  # the last night's, until the instance with the lock finishes
                 return None
-            return await reconcile(self._ledger, now=now, settle_margin_s=self._settle_margin_s)
+            report = await reconcile(self._ledger, now=now, settle_margin_s=self._settle_margin_s)
         except Exception as e:
             logger.warning("Budget reconcile failed, tried again tomorrow (%s: %s)", type(e).__name__, e)
             return None
+        try:
+            await self._redis.set(LAST_SUCCESS_KEY, repr(report.finished_at))
+        except Exception as e:
+            logger.warning("Budget reconcile finished, but could not record it in Redis (%s: %s)",
+                           type(e).__name__, e)
+        return report

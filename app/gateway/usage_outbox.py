@@ -52,6 +52,16 @@ class UsageOutbox:
         """Whether any row waits: in the outbox, or in a claim no replay has finished."""
         return _has_rows(self._path) or bool(self._claims())
 
+    def pending_bytes(self) -> int:
+        """The size on disk of every row that waits (the outbox and unfinished claims): 0 when none does."""
+        total = 0
+        for path in (self._path, *self._claims()):
+            try:
+                total += path.stat().st_size
+            except FileNotFoundError:  # written and removed by a replay since it was listed
+                pass
+        return total
+
     def append(self, row: dict) -> None:
         """Keep `row` (JSON-serialisable) until replay() writes it. Raises OSError when the disk refuses."""
         self._append_lines([json.dumps(row, separators=(",", ":"))])

@@ -12,6 +12,8 @@ from app.budget.startup import check_ledger_redis
 from app.core.redis_store import redis_client as _breaker_redis_client
 from app.gateway.admin import admin_router
 from app.gateway.catalog import catalog_router
+from app.gateway import routes as gateway_routes
+from app.gateway.readiness import Readiness, standard_checks
 from app.gateway.routes import router as gateway_router, start_usage_replay, stop_usage_replay
 from app.gateway.usage_retention import UsageRetention
 from app.gateway.usage import usage_router
@@ -56,6 +58,7 @@ from app.mcp.registry import MCPRegistry
 from app.mcp.gateway import MCPGateway
 from app.observability.access_log import AccessLogMiddleware
 from app.observability.logs import configure_logging
+from app.observability.outbox_gauge import register_outbox_gauge
 from app.observability.tracing import TracingContext
 from app.core.database import db
 
@@ -407,6 +410,10 @@ async def lifespan(app: FastAPI):
     app.state.key_registry = build_key_registry(settings, db)
     app.state.auth = build_authenticator(settings, app.state.key_registry)
     logger.info("Auth mode %s, key store %s", settings.auth_mode, settings.key_store)
+    # What GET /v1/health/ready asks before it says this instance may take traffic.
+    app.state.readiness = Readiness(
+        standard_checks(settings, db=db, limits_redis=limits_redis, key_registry=app.state.key_registry),
+        timeout_s=settings.ready_check_timeout_s)
 
     # Config-based routing (Portkey-style per-tenant configs)
     from app.routing.config_registry import ConfigRegistry
@@ -548,6 +555,11 @@ app.include_router(gateway_router)
 app.include_router(catalog_router)
 app.include_router(usage_router)
 app.include_router(admin_router)
+
+
+# The outbox's depth, measured on disk at each scrape. Read through the routes
+# module at each scrape, so it is the outbox the routes write to.
+register_outbox_gauge(lambda: gateway_routes._outbox)
 
 
 # A plain def, so FastAPI runs it in its thread pool: rendering every series

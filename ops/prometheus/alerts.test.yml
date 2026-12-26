@@ -1,0 +1,438 @@
+# promtool's unit tests for alerts.yml: `promtool test rules ops/prometheus/alerts.test.yml`.
+# tests/observability/test_alert_rules.py runs them when promtool is on PATH (or INFERROUTE_TEST_PROMTOOL
+# names it). Each alert gets a case where it fires and one where it must not.
+rule_files:
+  - alerts.yml
+
+evaluation_interval: 1m
+
+tests:
+  - name: the scrape is down
+    interval: 1m
+    input_series:
+      - series: 'up{job="inferroute", instance="gw-1:8070"}'
+        values: '1 1 0 0 0 0'
+      - series: 'up{job="inferroute", instance="gw-2:8070"}'
+        values: '1 1 1 1 1 1'
+    alert_rule_test:
+      - eval_time: 3m
+        alertname: InferRouteDown
+        exp_alerts: []
+      - eval_time: 5m
+        alertname: InferRouteDown
+        exp_alerts:
+          - exp_labels: {severity: page, job: inferroute, instance: "gw-1:8070"}
+            exp_annotations:
+              summary: "Prometheus cannot scrape InferRoute at gw-1:8070"
+              description: "The gateway process is gone, not listening, or refusing the metrics token."
+              runbook: "OPERATIONS.md#inferroutedown"
+
+  - name: a dependency stays down
+    interval: 1m
+    input_series:
+      - series: 'inferroute_dependency_up{dependency="postgres", instance="gw-1:8070", job="inferroute"}'
+        values: '1 0 0 0 0'
+      - series: 'inferroute_dependency_up{dependency="redis", instance="gw-1:8070", job="inferroute"}'
+        values: '1 0 1 1 1'
+    alert_rule_test:
+      - eval_time: 4m
+        alertname: InferRouteNotReady
+        exp_alerts:
+          - exp_labels: {severity: page, dependency: postgres, instance: "gw-1:8070", job: inferroute}
+            exp_annotations:
+              summary: "postgres is down for InferRoute at gw-1:8070"
+              description: "Readiness has failed for 2 minutes: the load balancer sends this instance no traffic."
+              runbook: "OPERATIONS.md#inferroutenotready"
+
+  - name: the key store refuses requests
+    interval: 1m
+    input_series:
+      - series: 'inferroute_http_responses_total{route="/v1/chat/completions", status_code="503", cause="key_store_unavailable", provider="none"}'
+        values: '0 0 0 3 3 3 3 3 3 3 3 3'
+    alert_rule_test:
+      - eval_time: 2m
+        alertname: KeyStoreUnavailable
+        exp_alerts: []
+      - eval_time: 4m
+        alertname: KeyStoreUnavailable
+        exp_alerts:
+          - exp_labels: {severity: page}
+            exp_annotations:
+              summary: "Requests are refused because the key store cannot be read"
+              description: "3 requests got 503 key_registry_unavailable in 5 minutes."
+              runbook: "OPERATIONS.md#keystoreunavailable"
+      - eval_time: 11m
+        alertname: KeyStoreUnavailable
+        exp_alerts: []
+
+  - name: one provider fails a third of its attempts, another is fine
+    interval: 1m
+    input_series:
+      # anthropic: 60 attempts a minute, 20 of them provider errors.
+      - series: 'inferroute_provider_attempts_total{provider="anthropic", model_family="claude", outcome="success"}'
+        values: '0+40x20'
+      - series: 'inferroute_provider_attempts_total{provider="anthropic", model_family="claude", outcome="provider_error"}'
+        values: '0+20x20'
+      # openai: 60 a minute, one failure a minute (under 10%).
+      - series: 'inferroute_provider_attempts_total{provider="openai", model_family="gpt", outcome="success"}'
+        values: '0+59x20'
+      - series: 'inferroute_provider_attempts_total{provider="openai", model_family="gpt", outcome="unanswered"}'
+        values: '0+1x20'
+      # groq: every attempt fails, but there are only 2 in 5 minutes: too few to page on.
+      - series: 'inferroute_provider_attempts_total{provider="groq", model_family="llama", outcome="provider_error"}'
+        values: '0+0.4x20'
+    alert_rule_test:
+      - eval_time: 8m
+        alertname: ProviderErrorRatioHigh
+        exp_alerts: []
+      - eval_time: 16m
+        alertname: ProviderErrorRatioHigh
+        exp_alerts:
+          - exp_labels: {severity: ticket, provider: anthropic}
+            exp_annotations:
+              summary: "anthropic fails 33.33% of its attempts"
+              description: "Failover hides most of this from callers, at the price of latency and a second attempt."
+              runbook: "OPERATIONS.md#providererrorratiohigh"
+
+  - name: a breaker stays open
+    interval: 1m
+    input_series:
+      - series: 'inferroute_circuit_breaker_state{provider="openai"}'
+        values: '0 1 1 1 1'
+      - series: 'inferroute_circuit_breaker_state{provider="anthropic"}'
+        values: '0 1 2 0 0'
+    alert_rule_test:
+      - eval_time: 4m
+        alertname: CircuitBreakerOpen
+        exp_alerts:
+          - exp_labels: {severity: ticket, provider: openai}
+            exp_annotations:
+              summary: "The circuit breaker for openai has been open for 2 minutes"
+              description: "No traffic goes to openai; its calls fail over to the other providers."
+              runbook: "OPERATIONS.md#circuitbreakeropen"
+
+  - name: a usage row is dropped
+    interval: 1m
+    input_series:
+      - series: 'inferroute_usage_rows_dropped_total{instance="gw-1:8070"}'
+        values: '0 0 0 1 1 1 1 1 1 1 1 1 1 1 1 1'
+    alert_rule_test:
+      - eval_time: 2m
+        alertname: UsageRowsDropped
+        exp_alerts: []
+      - eval_time: 4m
+        alertname: UsageRowsDropped
+        exp_alerts:
+          - exp_labels: {severity: page, instance: "gw-1:8070"}
+            exp_annotations:
+              summary: "Usage rows were lost on gw-1:8070"
+              description: "1 billing rows were dropped in 10 minutes: Postgres refused them as invalid, or it was away and the outbox could not keep them."
+              runbook: "OPERATIONS.md#usagerowsdropped"
+      - eval_time: 15m
+        alertname: UsageRowsDropped
+        exp_alerts: []
+
+  - name: rows wait in the outbox
+    interval: 1m
+    input_series:
+      # gw-1: Postgres comes back after 5 minutes and the replay empties the outbox.
+      - series: 'inferroute_usage_outbox_pending_bytes{instance="gw-1:8070"}'
+        values: '0 2048 4096 4096 4096 0 0 0 0 0 0 0 0 0'
+      # gw-2: the rows stay.
+      - series: 'inferroute_usage_outbox_pending_bytes{instance="gw-2:8070"}'
+        values: '0 2048 2048 2048 2048 2048 2048 2048 2048 2048 2048 2048 2048 2048'
+    alert_rule_test:
+      - eval_time: 10m
+        alertname: UsageOutboxNotDraining
+        exp_alerts: []
+      - eval_time: 12m
+        alertname: UsageOutboxNotDraining
+        exp_alerts:
+          - exp_labels: {severity: page, instance: "gw-2:8070"}
+            exp_annotations:
+              summary: "Usage rows have waited in the local outbox for 10 minutes on gw-2:8070"
+              description: "2kiB of billing rows are on this instance's disk, not in usage_log."
+              runbook: "OPERATIONS.md#usageoutboxnotdraining"
+
+  - name: a call is billed at an unknown price
+    interval: 5m
+    input_series:
+      - series: 'inferroute_cost_unknown_total{tenant_id="t_1", model="gpt-9"}'
+        values: '0 0 1 1'
+      - series: 'inferroute_cost_unknown_total{tenant_id="t_1", model="gpt-4o"}'
+        values: '0 0 0 0'
+    alert_rule_test:
+      - eval_time: 15m
+        alertname: CostUnknown
+        exp_alerts:
+          - exp_labels: {severity: ticket, model: gpt-9}
+            exp_annotations:
+              summary: "Calls to gpt-9 were billed at an unknown price"
+              description: "cost_usd was null for 1 calls in an hour: spend metrics and budgets under-count them."
+              runbook: "OPERATIONS.md#costunknown"
+
+  - name: spend per hour passes the threshold
+    interval: 5m
+    input_series:
+      # $1.00 every 5 minutes from two tenants: $24 an hour together, under $50.
+      - series: 'inferroute_cost_usd_total{tenant_id="t_1", model="claude-sonnet-5-5"}'
+        values: '0+1x12 13+5x12'
+      - series: 'inferroute_cost_usd_total{tenant_id="t_2", model="gpt-4o-mini"}'
+        values: '0+1x24'
+    alert_rule_test:
+      - eval_time: 60m
+        alertname: SpendPerHourHigh
+        exp_alerts: []
+      # In the second hour t_1 spends $5 every 5 minutes: $60 + $12 = $72 an hour.
+      - eval_time: 120m
+        alertname: SpendPerHourHigh
+        exp_alerts:
+          - exp_labels: {severity: ticket}
+            exp_annotations:
+              summary: "Spend in the last hour is $72.00, above $50"
+              description: "Every tenant together, at list prices. See which tenant on the dashboard's spend panel."
+              runbook: "OPERATIONS.md#spendperhourhigh"
+
+  - name: limit checks fail open
+    interval: 1m
+    input_series:
+      - series: 'inferroute_limit_checks_failed_open_total{limit="rate"}'
+        values: '0 0 5 5 5 5 5 5 5 5'
+      - series: 'inferroute_limit_checks_failed_open_total{limit="quota"}'
+        values: '0 0 0 0 0 0 0 0 0 0'
+    alert_rule_test:
+      - eval_time: 3m
+        alertname: LimitChecksFailingOpen
+        exp_alerts:
+          - exp_labels: {severity: page, limit: rate}
+            exp_annotations:
+              summary: "rate checks are letting requests through uncounted"
+              description: "Redis could not be asked, so 5 requests in 5 minutes passed their rate limit unchecked."
+              runbook: "OPERATIONS.md#limitchecksfailingopen"
+
+  - name: the budget store cannot be reached
+    interval: 1m
+    input_series:
+      - series: 'inferroute_limit_checks_without_store_total{limit="budget", outcome="refused"}'
+        values: '0 0 0 0 0 0 0 0 0 0 0 0 0 0 0'
+      - series: 'inferroute_limit_checks_without_store_total{limit="rate", outcome="counted_locally"}'
+        values: '0 4 8 12 16 20 24 28 32 36 40 44 48 52 56'
+      - series: 'inferroute_budget_settle_failures_total'
+        values: '0 0 0 0 0 0 0 0 0 0 2 2 2 2 2'
+    alert_rule_test:
+      - eval_time: 5m
+        alertname: BudgetStoreErrors
+        exp_alerts: []
+      - eval_time: 11m
+        alertname: BudgetStoreErrors
+        exp_alerts:
+          - exp_labels: {severity: page}
+            exp_annotations:
+              summary: "The budget ledger cannot be reached"
+              description: "Capped tenants get 503 limits_unavailable, and settled costs are missing from the ledger."
+              runbook: "OPERATIONS.md#budgetstoreerrors"
+
+  - name: the budget store refuses a capped tenant
+    interval: 1m
+    input_series:
+      - series: 'inferroute_limit_checks_without_store_total{limit="budget", outcome="refused"}'
+        values: '0 0 3 3 3'
+    alert_rule_test:
+      - eval_time: 3m
+        alertname: BudgetStoreErrors
+        exp_alerts:
+          - exp_labels: {severity: page}
+            exp_annotations:
+              summary: "The budget ledger cannot be reached"
+              description: "Capped tenants get 503 limits_unavailable, and settled costs are missing from the ledger."
+              runbook: "OPERATIONS.md#budgetstoreerrors"
+
+  - name: the ledger Redis breaker opens
+    interval: 1m
+    input_series:
+      - series: 'inferroute_redis_breaker_open{client="ledger", instance="gw-1:8070"}'
+        values: '0 1 1 1'
+      - series: 'inferroute_redis_breaker_open{client="cache", instance="gw-1:8070"}'
+        values: '0 1 1 1'
+    alert_rule_test:
+      - eval_time: 3m
+        alertname: LedgerRedisBreakerOpen
+        exp_alerts:
+          - exp_labels: {severity: page, client: ledger, instance: "gw-1:8070"}
+            exp_annotations:
+              summary: "The ledger Redis has stopped answering gw-1:8070"
+              description: "Budgets, quotas and rate limits are not being checked against Redis."
+              runbook: "OPERATIONS.md#ledgerredisbreakeropen"
+
+  - name: the reconcile finds the ledger below the log
+    interval: 1m
+    input_series:
+      - series: 'inferroute_budget_ledger_drift_usd{direction="ledger_below_log"}'
+        values: '0.5 0.5 3.25'
+      - series: 'inferroute_budget_ledger_drift_usd{direction="ledger_above_log"}'
+        values: '9 9 9'
+    alert_rule_test:
+      - eval_time: 1m
+        alertname: BudgetLedgerDrift
+        exp_alerts: []
+      - eval_time: 2m
+        alertname: BudgetLedgerDrift
+        exp_alerts:
+          - exp_labels: {severity: ticket, direction: ledger_below_log}
+            exp_annotations:
+              summary: "The budget ledger was $3.25 below usage_log at the last reconcile"
+              description: "The reconcile raised the ledger to the log; find out why spend went missing."
+              runbook: "OPERATIONS.md#budgetledgerdrift"
+
+  # The reconcile alert is the cluster's: one instance a night takes the lock, and every instance
+  # exports the last success recorded in the ledger Redis, which a new process reads at start.
+  - name: a healthy cluster of two, where gw-2 never took the lock and has not read Redis
+    interval: 1h
+    input_series:
+      # gw-1 reconciled at 24h (unix time 86400); gw-2 still exports a fresh process's 0.
+      - series: 'inferroute_budget_reconcile_last_success_timestamp_seconds{job="inferroute", instance="gw-1:8070"}'
+        values: '3600x23 86400x10'
+      - series: 'inferroute_budget_reconcile_last_success_timestamp_seconds{job="inferroute", instance="gw-2:8070"}'
+        values: '0x34'
+    alert_rule_test:
+      - eval_time: 30h
+        alertname: BudgetReconcileStale
+        exp_alerts: []
+
+  - name: the reconcile is off
+    interval: 1h
+    input_series:
+      - series: 'inferroute_budget_reconcile_last_success_timestamp_seconds{job="inferroute", instance="gw-1:8070"}'
+        values: '0x40'
+    alert_rule_test:
+      - eval_time: 40h
+        alertname: BudgetReconcileStale
+        exp_alerts: []
+
+  - name: the reconcile has not finished on any instance for over a day
+    interval: 1h
+    input_series:
+      # Both instances read the same last success (unix time 3600) from Redis; nothing finished since.
+      - series: 'inferroute_budget_reconcile_last_success_timestamp_seconds{job="inferroute", instance="gw-1:8070"}'
+        values: '3600x30'
+      - series: 'inferroute_budget_reconcile_last_success_timestamp_seconds{job="inferroute", instance="gw-2:8070"}'
+        values: '3600x30'
+    alert_rule_test:
+      - eval_time: 26h
+        alertname: BudgetReconcileStale
+        exp_alerts: []
+      - eval_time: 28h
+        alertname: BudgetReconcileStale
+        exp_alerts:
+          - exp_labels: {severity: ticket, job: inferroute}
+            exp_annotations:
+              summary: "The nightly budget reconcile has not finished on any instance for over a day"
+              description: "Ledger drift is not being caught."
+              runbook: "OPERATIONS.md#budgetreconcilestale"
+
+  # A counter series that Prometheus first scrapes at a nonzero value (made by its first inc(), or by
+  # a process that counted before its first scrape) and that stays there: increase() alone sees no rise.
+  - name: quota checks fail open on a series Prometheus has not seen before
+    interval: 1m
+    input_series:
+      - series: 'python_info{job="inferroute", instance="gw-1:8070"}'
+        values: '1x30'
+      - series: 'inferroute_limit_checks_failed_open_total{limit="quota", job="inferroute", instance="gw-1:8070"}'
+        values: '_x10 4x20'
+    alert_rule_test:
+      - eval_time: 12m
+        alertname: LimitChecksFailingOpen
+        exp_alerts:
+          - exp_labels: {severity: page, limit: quota}
+            exp_annotations:
+              summary: "quota checks are letting requests through uncounted"
+              description: "Redis could not be asked, so 4 requests in 5 minutes passed their quota limit unchecked."
+              runbook: "OPERATIONS.md#limitchecksfailingopen"
+      - eval_time: 20m
+        alertname: LimitChecksFailingOpen
+        exp_alerts: []
+
+  - name: after Prometheus itself was away, old totals are no rise
+    interval: 1m
+    input_series:
+      # Prometheus is down from 5m to 15m: when it is back, every series looks new.
+      - series: 'python_info{job="inferroute", instance="gw-1:8070"}'
+        values: '1x4 _x10 1x15'
+      - series: 'inferroute_limit_checks_failed_open_total{limit="quota", job="inferroute", instance="gw-1:8070"}'
+        values: '7x4 _x10 7x15'
+      - series: 'inferroute_usage_rows_dropped_total{job="inferroute", instance="gw-1:8070"}'
+        values: '2x4 _x10 2x15'
+    alert_rule_test:
+      - eval_time: 17m
+        alertname: LimitChecksFailingOpen
+        exp_alerts: []
+      - eval_time: 17m
+        alertname: UsageRowsDropped
+        exp_alerts: []
+
+  - name: after the scrape failed for ten minutes, old totals are no rise
+    interval: 1m
+    input_series:
+      # A wrong metrics token: Prometheus writes up=0, and no series of the gateway's, from 5m to 15m.
+      - series: 'up{job="inferroute", instance="gw-1:8070"}'
+        values: '1x4 0x10 1x15'
+      - series: 'python_info{job="inferroute", instance="gw-1:8070"}'
+        values: '1x4 _x10 1x15'
+      - series: 'inferroute_http_responses_total{route="/v1/chat/completions", status_code="503", cause="key_store_unavailable", provider="none", job="inferroute", instance="gw-1:8070"}'
+        values: '5x4 _x10 5x15'
+    alert_rule_test:
+      - eval_time: 17m
+        alertname: KeyStoreUnavailable
+        exp_alerts: []
+
+  - name: the first call to a model with no price, for a tenant
+    interval: 5m
+    input_series:
+      - series: 'python_info{job="inferroute", instance="gw-1:8070"}'
+        values: '1x30'
+      - series: 'inferroute_cost_unknown_total{tenant_id="t_9", model="gpt-10", job="inferroute", instance="gw-1:8070"}'
+        values: '_x14 2x15'
+    alert_rule_test:
+      - eval_time: 75m
+        alertname: CostUnknown
+        exp_alerts:
+          - exp_labels: {severity: ticket, model: gpt-10}
+            exp_annotations:
+              summary: "Calls to gpt-10 were billed at an unknown price"
+              description: "cost_usd was null for 2 calls in an hour: spend metrics and budgets under-count them."
+              runbook: "OPERATIONS.md#costunknown"
+      - eval_time: 140m
+        alertname: CostUnknown
+        exp_alerts: []
+
+  - name: the key store's first refusals, and a settle that fails, on series not seen before
+    interval: 1m
+    input_series:
+      - series: 'python_info{job="inferroute", instance="gw-1:8070"}'
+        values: '1x30'
+      - series: 'inferroute_http_responses_total{route="/v1/chat/completions", status_code="503", cause="key_store_unavailable", provider="none", job="inferroute", instance="gw-1:8070"}'
+        values: '_x10 2x20'
+      - series: 'inferroute_budget_settle_failures_total{job="inferroute", instance="gw-2:8070"}'
+        values: '_x10 1x20'
+      - series: 'python_info{job="inferroute", instance="gw-2:8070"}'
+        values: '1x30'
+    alert_rule_test:
+      - eval_time: 12m
+        alertname: KeyStoreUnavailable
+        exp_alerts:
+          - exp_labels: {severity: page}
+            exp_annotations:
+              summary: "Requests are refused because the key store cannot be read"
+              description: "2 requests got 503 key_registry_unavailable in 5 minutes."
+              runbook: "OPERATIONS.md#keystoreunavailable"
+      - eval_time: 12m
+        alertname: BudgetStoreErrors
+        exp_alerts:
+          - exp_labels: {severity: page}
+            exp_annotations:
+              summary: "The budget ledger cannot be reached"
+              description: "Capped tenants get 503 limits_unavailable, and settled costs are missing from the ledger."
+              runbook: "OPERATIONS.md#budgetstoreerrors"
+      - eval_time: 20m
+        alertname: KeyStoreUnavailable
+        exp_alerts: []

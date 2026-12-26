@@ -162,10 +162,35 @@ limit_checks_without_store_total = Counter(
     ["limit", "outcome"],  # limit: rate, quota or budget; outcome: counted_locally or refused
 )
 
+# Both limit counters are exported at 0 from the start, for each label value
+# the code writes. A labelled series is otherwise made by its first inc(), and
+# a series Prometheus first scrapes at 4 and that stays at 4 has an increase()
+# of 0: a short Redis outage's checks were let through and no alert fired.
+for _limit in ("rate", "quota"):
+    limit_checks_failed_open_total.labels(limit=_limit)
+for _limit, _outcome in (("rate", "counted_locally"), ("rate", "refused"), ("quota", "counted_locally"),
+                         ("quota", "refused"), ("budget", "refused")):
+    limit_checks_without_store_total.labels(limit=_limit, outcome=_outcome)
+
+budget_settle_failures_total = Counter(
+    "inferroute_budget_settle_failures_total",
+    "Calls whose cost could not be settled in the budget ledger because Redis could not be asked: a capped "
+    "tenant's hold is then charged in full when it expires, an uncapped tenant's spend is missing from the "
+    "ledger until the nightly reconcile (usage_log has the call either way)",
+)
+
 redis_breaker_open = Gauge(
     "inferroute_redis_breaker_open",
     "1 while a Redis client's breaker is open (Redis failed several times in a row and is not asked), else 0",
     ["client"],  # ledger, cache or classifier
+)
+
+# Set by each readiness check (GET /v1/health/ready or /v1/health, app/gateway/readiness.py):
+# current while a load balancer or the image's probe asks. Dependencies: postgres, redis, key_store.
+dependency_up = Gauge(
+    "inferroute_dependency_up",
+    "1 when the dependency answered the last readiness check, 0 when it failed or timed out",
+    ["dependency"],
 )
 
 budget_ledger_drift_usd = Gauge(
@@ -185,7 +210,9 @@ budget_ledger_rebuilds_total = Counter(
 
 budget_reconcile_last_success = Gauge(
     "inferroute_budget_reconcile_last_success_timestamp_seconds",
-    "When the nightly ledger reconcile last finished (unix seconds): alert when it is more than a day old",
+    "When the nightly ledger reconcile last finished on any instance (unix seconds), as this instance last read "
+    "it from the ledger Redis; before the first one, when the first instance began waiting for one; 0 where the "
+    "reconcile is off. Alert on the newest over every instance being more than a day old",
 )
 
 requests_resent_total = Counter(
