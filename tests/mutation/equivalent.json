@@ -166,5 +166,17 @@
  {
   "id": "app/ratelimit/outage.py::LocalQuotaCounters.reserve::constant::'True'->'False'#1",
   "why": "zip(strict=...) only matters when the lengths differ; used is built from keys, and keys and limits are both (daily, monthly) at the one caller (QuotaEnforcer._without_store)."
+ },
+ {
+  "id": "app/auth/authenticator.py::Authenticator._lookup::constant::'0.0'->'1.0'#1",
+  "why": "The default for a key that is not in the cache is compared with a monotonic clock, which is past 1.0 one second after the host starts."
+ },
+ {
+  "id": "app/auth/authenticator.py::FailedAuthThrottle.give_back::compare::'<'->'<='#1",
+  "why": "They differ only at the instant the window ends, and a window that has ended is never read: retry_after() deletes it and failed() starts a new one, both from that same instant."
+ },
+ {
+  "id": "app/budget/rebuild.py::ReconcileReport::constant::'0.0'->'1.0'#1",
+  "why": "The default is never read: _publish(), which every reconcile() ends with, sets finished_at to the time."
  }
 ]

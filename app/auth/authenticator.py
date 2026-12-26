@@ -472,9 +472,12 @@ class Authenticator:
             lookup = asyncio.create_task(self._look_up_in_store(key_hash, address, reserved, now))
             self._in_flight[key_hash] = lookup
             lookup.add_done_callback(lambda done: self._lookup_finished(key_hash, done))
-        # Shielded: a caller that goes away (a client disconnect) does not
-        # cancel the lookup the other callers of this key are waiting on.
-        return await asyncio.shield(lookup)
+        # Waited for, not awaited: a caller that goes away (a client disconnect)
+        # does not cancel the lookup the other callers of this key are waiting
+        # on. Not asyncio.shield: from Python 3.14 it logs the failure of a
+        # lookup whose caller left as an unhandled error, one per caller.
+        await asyncio.wait({lookup})
+        return lookup.result()
 
     def _lookup_finished(self, key_hash: str, lookup: asyncio.Task) -> None:
         if self._in_flight.get(key_hash) is lookup:

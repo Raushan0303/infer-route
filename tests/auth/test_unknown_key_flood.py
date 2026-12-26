@@ -13,11 +13,12 @@ restart: every retry counted, and the exemption lived in the lookup cache
 that forget() and a restart empty (SK18-2).
 """
 import asyncio
+import gc
 
 import pytest
 
 from app.auth.authenticator import Authenticator, FailedAuthThrottle
-from app.auth.keys import Limits, new_api_key
+from app.auth.keys import Limits, hash_api_key, new_api_key
 from app.auth.registry import KeyRegistry
 from app.auth.setup import build_authenticator
 from app.auth.store import JsonFileKeyStore, KeyStoreError
@@ -341,3 +342,105 @@ async def test_an_older_lookup_ending_does_not_let_go_of_the_one_that_replaced_i
         gate.set()
     assert await asyncio.gather(newer, third) == [200, 200]
     assert registry.lookups == 2  # the third call shared the newer lookup, still under way
+
+
+# -- What the throttle remembers. Each of these was a planted bug (ci/mutate.py) no test noticed ------
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("which", ["every key", "that key"])
+async def test_forget_has_the_store_asked_again_about_an_unknown_key(registry, clock, which):
+    auth = authenticator(registry, clock)
+    unknown = new_api_key()
+    assert (await status(auth, unknown, FLOODER))[0] == 401
+    auth.forget(None if which == "every key" else hash_api_key(unknown))
+    assert (await status(auth, unknown, FLOODER))[0] == 401
+    assert registry.lookups == 2
+
+
+@pytest.mark.asyncio
+async def test_unknown_is_trusted_for_the_cache_ttl_and_no_longer(registry, clock):
+    auth = authenticator(registry, clock)
+    unknown = new_api_key()
+    await status(auth, unknown, FLOODER)
+    clock.now += 29.9
+    await status(auth, unknown, FLOODER)
+    assert registry.lookups == 1
+    clock.now = 1_030.0  # the TTL to the second
+    await status(auth, unknown, FLOODER)
+    assert registry.lookups == 2
+
+
+@pytest.mark.asyncio
+async def test_a_known_key_looked_up_again_does_not_give_back_a_neighbours_guess(registry, clock):
+    auth = authenticator(registry, clock, limit=2)
+    real, _ = await registry.issue("acme", "prod")
+    assert await status(auth, real, NEIGHBOUR) == 200
+    assert (await status(auth, new_api_key(), FLOODER))[0] == 401
+    clock.now += 31  # the key's lookup has expired, the address's window has not
+    assert await status(auth, real, NEIGHBOUR) == 200
+    assert [(await status(auth, new_api_key(), FLOODER))[0] for _ in range(2)] == [401, 429]
+
+
+@pytest.mark.asyncio
+async def test_a_key_the_store_no_longer_has_is_throttled_like_any_unknown_key(registry, clock):
+    auth = authenticator(registry, clock, limit=1)
+    real, _ = await registry.issue("acme", "prod")
+    assert await status(auth, real, NEIGHBOUR) == 200
+
+    async def gone(key_hash):
+        return None
+    registry.lookup = gone
+    clock.now += 31
+    assert (await status(auth, real, NEIGHBOUR))[0] == 401  # deleted: known to exist no longer
+    clock.now += 31
+    assert (await status(auth, new_api_key(), FLOODER))[0] == 401  # the address's one lookup
+    assert (await status(auth, real, NEIGHBOUR))[0] == 429
+
+
+@pytest.mark.asyncio
+async def test_the_known_keys_are_bounded_and_the_longest_unseen_goes_first(registry, clock):
+    auth = authenticator(registry, clock, limit=1, max_cached=2)
+    a, b, c = [(await registry.issue(f"ws-{n}", "agent"))[0] for n in "abc"]
+
+    async def ask(key, address=FLOODER):
+        auth.forget()  # the lookup cache only: which keys exist is kept
+        result = await status(auth, key, address)
+        return result if result == 200 else result[0]
+
+    assert [await ask(key) for key in (a, b, b)] == [200, 200, 200]  # b seen twice: a is still known
+    assert await ask(new_api_key()) == 401  # the address has no lookup left for an unknown key
+    assert await ask(a) == 200  # known, and now seen after b
+    assert await ask(c, ELSEWHERE) == 200  # a third key: b, the longest unseen, makes room
+    assert await ask(b) == 429
+    assert await ask(a) == 200
+
+
+@pytest.mark.asyncio
+async def test_a_failed_lookup_whose_caller_left_is_not_reported_as_an_unhandled_error(tmp_path, clock):
+    registry = GatedRegistry(JsonFileKeyStore(tmp_path / "keys.json"))
+
+    async def fails(key_hash):
+        await registry.gate.wait()
+        raise KeyStoreError("the database is down")
+    registry.lookup = fails
+    auth = authenticator(registry, clock)
+    unhandled = []
+    asyncio.get_running_loop().set_exception_handler(lambda loop, context: unhandled.append(context["message"]))
+    caller = asyncio.create_task(status(auth, new_api_key(), ELSEWHERE))
+    await asyncio.sleep(0)
+    await asyncio.sleep(0)
+    (lookup,) = auth._in_flight.values()
+    caller.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await caller
+    assert not lookup.cancelled() and not lookup.done()  # it goes on for any other caller of the key
+    registry.gate.set()
+    await asyncio.wait({lookup})
+    await asyncio.sleep(0)
+    del lookup, caller
+    gc.collect()  # where Python reports an exception nobody looked at
+    assert unhandled == [] and auth._in_flight == {}
+
+
+def test_an_authenticator_given_no_throttle_allows_300_unknown_keys_a_window(registry):
+    assert Authenticator(mode="keys", registry=registry)._unknown_keys._limit == 300

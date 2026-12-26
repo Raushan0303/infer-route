@@ -2117,6 +2117,12 @@ The suite now fails when a claim breaks. Five parts, in the plan's order: a chao
 - **An error reply is an answer after the cooldown too.** A restarted Redis answers the first script call `NOSCRIPT`. That reply now closes the breaker, so the client's next command, which loads the script, goes through.
 - `tests/core/test_redis_store.py` has a test for each, and each fails when its line is taken out.
 
+### Mutation testing on the merged code
+
+Packages 11, 13, 17 and 18 changed five of the mutated modules after package 21 was built. On the merged code 23 planted bugs in them survived unlisted. Tests elsewhere already caught 7, so `ci/mutate.py` now runs those files too. New tests in `tests/auth/test_unknown_key_flood.py` and `tests/gateway/test_upstream_identity.py` catch 13, and 3 change nothing and are in `equivalent.json` with why.
+
+One was a fault, not a gap: a key lookup that failed after its caller had left was logged as an unhandled error on Python 3.14, where `asyncio.shield` reports it. `Authenticator._lookup` waits for the shared lookup instead.
+
 ## What an existing caller will notice (changed on purpose)
 
 1. A call without an `ir_` key gets a 401. For local use, `INFERROUTE_AUTH_MODE=open`.

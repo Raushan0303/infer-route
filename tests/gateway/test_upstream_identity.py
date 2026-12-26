@@ -59,9 +59,10 @@ def test_the_id_is_a_keyed_hash_of_the_tenant_id_never_the_id_the_gateways_own_l
     tenant_id = tenant_id_for_name("acme")
     derived = upstream_id_for(tenant_id)
     assert derived.startswith("u_") and len(derived) == 34 and tenant_id[2:] not in derived
-    monkeypatch.setattr(settings, "upstream_id_secret", "an-upstream-secret-" + "x" * 32)
-    assert upstream_id_for(tenant_id) != derived  # its own secret, when set
-    assert upstream_id_for(tenant_id) == upstream_id_for(tenant_id)  # stable
+    assert derived == upstream_id_for(tenant_id, settings.tenant_id_secret)  # no secret of its own set
+    own = "an-upstream-secret-" + "x" * 32
+    monkeypatch.setattr(settings, "upstream_id_secret", own)
+    assert upstream_id_for(tenant_id) == upstream_id_for(tenant_id, own) != derived
 
 
 @pytest.mark.asyncio

@@ -66,12 +66,14 @@ TARGETS: dict[str, list[str]] = {
                            *_MONEY_GATEWAY],
     "app/budget/ledger.py": ["tests/budget/test_ledger.py", "tests/budget", *_MONEY_GATEWAY, "tests/chaos"],
     "app/budget/rebuild.py": ["tests/budget/test_ledger_rebuild.py", "tests/budget/test_rebuild_postgres.py",
-                              "tests/budget"],
+                              "tests/budget", "tests/observability/test_operator_signals.py",
+                              "tests/gateway/test_usage_export_postgres.py"],
     "app/ratelimit/quota.py": ["tests/ratelimit/test_quota_edges.py", "tests/ratelimit", *_MONEY_GATEWAY,
                                "tests/chaos"],
     "app/ratelimit/token_bucket.py": ["tests/ratelimit", "tests/gateway/test_tenant_limits.py", "tests/chaos"],
     "app/ratelimit/outage.py": ["tests/ratelimit", "tests/gateway/test_redis_outage.py", "tests/chaos"],
-    "app/gateway/tenancy.py": ["tests/gateway/test_tenant_ids_are_stable.py", *_TENANCY_GATEWAY, "tests/auth"],
+    "app/gateway/tenancy.py": ["tests/gateway/test_tenant_ids_are_stable.py", "tests/gateway/test_upstream_identity.py",
+                               *_TENANCY_GATEWAY, "tests/auth"],
     "app/gateway/access.py": [*_TENANCY_GATEWAY, "tests/auth"],
     "app/auth/authenticator.py": ["tests/auth", *_TENANCY_GATEWAY],
     # A key's expiry and revocation, the model allowlist match, and a plan's limits over the defaults.
@@ -426,9 +428,10 @@ def run(mutants: list[Mutant], workers: int, workdir: Path) -> list[Result]:
     baseline: dict[str, float] = {}
     worker, tree = trees.get()
     for path in sorted({m.path for m in mutants}):
-        outcome, seconds, _ = _pytest(tree, TARGETS[path], _worker_env(worker), timeout_s=900)
+        outcome, seconds, failed = _pytest(tree, TARGETS[path], _worker_env(worker), timeout_s=900)
         if outcome != "survived":
-            raise SystemExit(f"the tests of {path} do not pass on the unchanged tree ({outcome}); fix that first")
+            raise SystemExit(f"the tests of {path} do not pass on the unchanged tree ({outcome} by "
+                             f"{failed or 'no named test'}); fix that first")
         baseline[path] = seconds
         print(f"baseline {path}: {seconds:.1f} s", flush=True)
     trees.put((worker, tree))
