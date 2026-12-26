@@ -38,7 +38,8 @@ TRACE_ID_HEADER = "X-Trace-Id"
 SPAN_ID_HEADER = "X-Span-Id"
 
 # Response headers a browser client may read.
-CORS_EXPOSED_HEADERS = ("X-Request-Id", TRACE_ID_HEADER, SPAN_ID_HEADER, "X-RateLimit-Remaining", "Retry-After")
+CORS_EXPOSED_HEADERS = ("X-Request-Id", TRACE_ID_HEADER, SPAN_ID_HEADER, "X-RateLimit-Remaining", "Retry-After",
+                        "X-InferRoute-Billed", "x-should-retry")
 
 
 def cors_options(allow_origins: str) -> dict:

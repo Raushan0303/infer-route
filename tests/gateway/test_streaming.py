@@ -13,11 +13,12 @@ import pytest
 from prometheus_client import REGISTRY
 
 from app.adapters.errors import FailureKind, ProviderError
-from app.adapters.stream_events import StreamStart, TextDelta
+from app.adapters.stream_events import StreamEnd, StreamStart, TextDelta
 from app.budget.estimate import call_bound
 from app.budget.ledger import to_nanos
 from app.core.config import settings
 from app.gateway.models import FunctionCall, InferRouteRequest, InferRouteUsage, ToolCall
+from app.gateway.streaming import finishing_streams_done
 from app.main import app
 from app.observability.tracing import TracingContext
 from app.observability.tracing_backend import NoopBackend
@@ -168,7 +169,9 @@ async def test_an_error_after_the_first_byte_is_an_error_event_and_no_done(harne
     assert "[DONE]" not in payloads
     assert content_of(payloads[:-1]) == "par"
     error = payloads[-1]["error"]
-    assert (error["type"], error["code"], error["provider"]) == ("server_error", "upstream_error", "anthropic")
+    # Changed on purpose (package 6): the code and the error object say the cut-off reply may be billed.
+    assert (error["type"], error["code"], error["provider"], error["billed"]) == \
+        ("server_error", "stream_cut_off_maybe_billed", "anthropic", "maybe")
     assert "stopped part-way" in error["message"]
     assert breaker._failure_count == 1  # the provider failed: its breaker hears of it
     assert adapter.open_streams == 0
@@ -321,7 +324,10 @@ async def leave_after(body: dict, chunks: int, *, spec_version: str, headers=())
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("spec_version", ["2.3", "2.4"])
-async def test_a_client_that_leaves_mid_stream_settles_the_stream(harness, spec_version):
+async def test_a_client_that_leaves_mid_stream_settles_the_stream(harness, spec_version, monkeypatch):
+    # With finish_after_client_leaves off (package 6), as every stream was before: the provider's stream is
+    # closed when the client leaves, and the call is charged an estimate.
+    monkeypatch.setattr(settings, "finish_after_client_leaves", False)
     still_writing = asyncio.Event()  # never set: the provider is still generating when the client leaves
     adapter = harness.sonnet([StreamStart("msg_y", "claude-sonnet-5-5",
                                           usage=InferRouteUsage(input_tokens=700, output_tokens=0)),
@@ -341,6 +347,35 @@ async def test_a_client_that_leaves_mid_stream_settles_the_stream(harness, spec_
     # "Hello" reached the client (5 bytes, so 3 tokens at least): the row has the floor estimate, not NULL.
     assert row["output_tokens"] >= 3
     assert row["cost_usd"] == pytest.approx((700 * 2.00 + row["output_tokens"] * 10.00) / 1e6)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("spec_version", ["2.3", "2.4"])
+async def test_a_stream_whose_client_left_is_finished_and_billed_from_the_providers_usage(harness, spec_version):
+    # Package 6: the provider had the request and bills the whole reply whether anyone reads it, so the
+    # gateway reads it to the end and bills what the provider reports, not an estimate from what was relayed.
+    still_writing = asyncio.Event()
+    finished = reply(content="Hello world", usage=InferRouteUsage(input_tokens=700, output_tokens=900))
+    adapter = harness.sonnet([StreamStart("msg_y", "claude-sonnet-5-5",
+                                          usage=InferRouteUsage(input_tokens=700, output_tokens=0)),
+                              TextDelta("Hel"), TextDelta("lo"), still_writing, TextDelta(" world"),
+                              StreamEnd(finished)])
+    api_key = await capped_tenant(harness, monthly_usd=5.0)
+    body = {"model": "claude-sonnet-5-5", "messages": [{"role": "user", "content": "hi"}], "stream": True,
+            "max_tokens": 1000}
+    received = await leave_after(body, chunks=2, spec_version=spec_version,
+                                 headers=[(b"authorization", f"Bearer {api_key}".encode())])
+    assert b"Hel" in b"".join(received)
+    assert adapter.open_streams == 1 and harness.usage_rows == []  # still being written, and not settled yet
+    still_writing.set()
+    await finishing_streams_done(timeout_s=5)
+    assert adapter.open_streams == 0
+    [row] = harness.usage_rows
+    assert (row["routing_decision"], row["cost_status"]) == ("stream:client_closed", "priced")
+    assert (row["input_tokens"], row["output_tokens"]) == (700, 900)  # the provider's own count
+    assert row["cost_usd"] == pytest.approx((700 * 2.00 + 900 * 10.00) / 1e6)
+    spent, reserved = await month_ledger(harness)
+    assert reserved == 0 and spent > 0
 
 
 # ----------------------------------------------------------------------

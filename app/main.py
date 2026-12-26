@@ -1,5 +1,5 @@
-from collections.abc import Awaitable, Callable
-from typing import TypedDict
+from collections.abc import Awaitable, Callable, Mapping
+from typing import Any
 from contextlib import asynccontextmanager
 import asyncio
 import inspect
@@ -25,6 +25,8 @@ from app.gateway.routes import router as gateway_router, start_usage_replay, sto
 from app.gateway.usage_export import usage_export_router
 from app.gateway.usage_retention import UsageRetention
 from app.gateway.usage import usage_router
+from app.gateway.billing_signal import BilledHeaderMiddleware
+from app.gateway.streaming import drain_finishing_streams
 from app.gateway.errors import GatewayError, add_framework_error_handlers, gateway_error_handler
 from app.gateway.in_flight import InFlightLimitMiddleware
 from app.gateway.middleware import (
@@ -40,6 +42,7 @@ from app.core.config import settings
 from app.adapters.openai import OpenAIAdapter
 from app.adapters.anthropic import AnthropicAdapter
 from app.routing.pricing import prices_for
+from app.resilience.timeouts import read_timeouts_for
 from app.adapters.vllm import VLLMAdapter
 from app.routing.replicas import Replica, ReplicaPool, VLLMReplicaAdapter
 from app.routing.provider_registry import ProviderRegistry
@@ -78,6 +81,36 @@ logger = logging.getLogger("inferroute")
 
 def _globs(value: str) -> tuple[str, ...]:
     return tuple(part.strip() for part in value.split(",") if part.strip())
+
+
+def _timeouts(provider_id: str) -> dict:
+    """An adapter's timeout options: connect, and its read timeouts per model (app/resilience/timeouts.py)."""
+    return {
+        "connect_timeout": settings.upstream_connect_timeout_s,
+        "read_timeout": settings.upstream_read_timeout_s,
+        "read_timeouts": read_timeouts_for(provider_id, settings.upstream_read_timeouts,
+                                           settings.upstream_read_timeout_s),
+    }
+
+
+def _classifier_adapter() -> OpenAIAdapter | None:
+    """The LLM complexity classifier for "auto" requests: Groq when it has a key (fast and cheap), else None.
+
+    It runs in front of every "auto" call the heuristic cannot settle, so its
+    timeouts are short: past them the heuristic's guess is used (PERF-11).
+    """
+    if not settings.groq_api_key:
+        return None
+    return OpenAIAdapter(
+        base_url=settings.groq_base_url,
+        api_key=settings.groq_api_key,
+        provider_id="groq",
+        model_mapping={
+            "classifier": "llama-3.3-70b-versatile",
+        },
+        connect_timeout=settings.classifier_timeout_s,
+        read_timeout=settings.classifier_timeout_s,
+    )
 
 
 def _aliases(model: str) -> dict[str, str]:
@@ -128,16 +161,6 @@ def _redis_client(url: str | None = None, *, name: str = "cache"):
     own (app/core/redis_store.py); `name` labels it.
     """
     return _breaker_redis_client(url or settings.redis_url, name=name)
-
-
-class UpstreamTimeouts(TypedDict):
-    connect_timeout: float
-    read_timeout: float
-
-
-def _upstream_timeouts() -> UpstreamTimeouts:
-    """The connect and read timeouts every provider adapter gets (INFERROUTE_UPSTREAM_*_TIMEOUT_S)."""
-    return {"connect_timeout": settings.upstream_connect_timeout_s, "read_timeout": settings.upstream_read_timeout_s}
 
 
 _LOAD_RETRY_MAX_S = 600.0
@@ -240,17 +263,7 @@ async def lifespan(app: FastAPI):
             raise
 
     # Build classifier adapter (use Groq if available — fast + cheap)
-    classifier_adapter = None
-    if settings.groq_api_key:
-        classifier_adapter = OpenAIAdapter(
-            base_url=settings.groq_base_url,
-            api_key=settings.groq_api_key,
-            provider_id="groq",
-            model_mapping={
-                "classifier": "llama-3.3-70b-versatile",
-            },
-            **_upstream_timeouts(),
-        )
+    classifier_adapter = _classifier_adapter()
 
     # Redis client for classifier cache
     redis_client = _redis_client(name="classifier")
@@ -278,7 +291,7 @@ async def lifespan(app: FastAPI):
                 # The budget bound's output cap, enforced upstream (MON-10).
                 default_max_tokens=settings.budget_assumed_output_tokens,
                 openai_fields=True,  # OpenAI itself: its own fields go out (G8)
-                **_upstream_timeouts(),
+                **_timeouts("openai"),
             ),
             base_url="https://api.openai.com/v1",
             weight=1.0,
@@ -300,7 +313,7 @@ async def lifespan(app: FastAPI):
                 provider_id="groq",
                 model_mapping=_aliases(settings.groq_default_model),
                 default_max_tokens=settings.budget_assumed_output_tokens,  # as for OpenAI
-                **_upstream_timeouts(),
+                **_timeouts("groq"),
             ),
             base_url=settings.groq_base_url,
             weight=1.0,
@@ -315,7 +328,7 @@ async def lifespan(app: FastAPI):
         )
 
     if settings.anthropic_api_key:
-        anthropic_options = dict(
+        anthropic_options: dict[str, Any] = dict(
             prompt_caching=settings.anthropic_prompt_caching,
             cache_per_tenant=settings.anthropic_cache_per_tenant,
             refusal_fallbacks=settings.anthropic_refusal_fallbacks,
@@ -330,7 +343,7 @@ async def lifespan(app: FastAPI):
                 provider_id="anthropic",
                 model=settings.anthropic_model,
                 **anthropic_options,
-                **_upstream_timeouts(),
+                **_timeouts("anthropic"),
             ),
             base_url="https://api.anthropic.com/v1",
             weight=1.0,
@@ -352,7 +365,7 @@ async def lifespan(app: FastAPI):
                     provider_id="anthropic-cheap",
                     model=settings.anthropic_cheap_model,
                     **anthropic_options,
-                    **_upstream_timeouts(),
+                    **_timeouts("anthropic-cheap"),
                 ),
                 base_url="https://api.anthropic.com/v1",
                 weight=1.0,
@@ -371,7 +384,7 @@ async def lifespan(app: FastAPI):
             ReplicaPool(
                 replicas=[
                     Replica(replica_id=url, adapter=VLLMAdapter(
-                        base_url=url, provider_id="vllm", model_mapping=vllm_model_mapping, **_upstream_timeouts()))
+                        base_url=url, provider_id="vllm", model_mapping=vllm_model_mapping, **_timeouts("vllm")))
                     for url in replica_urls
                 ],
                 policy=settings.vllm_routing_policy,
@@ -386,7 +399,7 @@ async def lifespan(app: FastAPI):
             base_url=settings.vllm_base_url,
             provider_id="vllm",
             model_mapping=vllm_model_mapping,
-            **_upstream_timeouts(),
+            **_timeouts("vllm"),
         )
 
     registry.register(
@@ -591,6 +604,9 @@ async def lifespan(app: FastAPI):
     # Every step runs even when one before it fails: a skipped close leaks
     # connections, a skipped flush loses the last spans.
     await _shutdown([
+        # First: they still need their provider client, the ledger and the usage store to settle.
+        ("streams finishing after their clients left",
+         lambda: drain_finishing_streams(settings.finishing_streams_grace_s)),
         ("drift detector", drift_detector and drift_detector.stop),
         ("MCP gateway", mcp_gateway and mcp_gateway.close),
         ("RAG embeddings", rag_embedding and rag_embedding.close),
@@ -606,28 +622,35 @@ async def lifespan(app: FastAPI):
         ("usage outbox replay", stop_usage_replay),  # before the pool it writes through closes
         ("usage retention", usage_retention.stop),
         ("Postgres", db.close),
-    ])
+    ], limits_s={
+        # Its own grace, and time after it to settle the streams it cut off: a provider bills those.
+        "streams finishing after their clients left":
+            settings.finishing_streams_grace_s + settings.shutdown_step_timeout_s,
+    })
 
 
-async def _shutdown(steps: list[tuple[str, Callable[[], object] | None]]) -> None:
-    """Run each shutdown step in order. A step that fails, or outlasts shutdown_step_timeout_s, is logged, and the rest still run.
+async def _shutdown(steps: list[tuple[str, Callable[[], object] | Any]], *,
+                    limits_s: Mapping[str, float] | None = None) -> None:
+    """Run each shutdown step in order. A step that fails, or outlasts its limit, is logged, and the rest still run.
 
+    A step is a callable, or anything falsy when its part is off (`detector and detector.stop`).
     Bounded (OP-06): a client whose close hangs (a Postgres or Redis that
     stopped answering) held the process until the container's SIGKILL, and
     every step after it (the last usage rows' write among them) never ran.
+    The limit is shutdown_step_timeout_s, or the step's own in `limits_s`.
     A synchronous step (the tracing flush) cannot be cut off here.
     """
     for what, step in steps:
         if not step:
             continue
+        limit_s = (limits_s or {}).get(what, settings.shutdown_step_timeout_s)
         try:
             result = step()
             if inspect.isawaitable(result):
-                async with asyncio.timeout(settings.shutdown_step_timeout_s):
+                async with asyncio.timeout(limit_s):
                     await result
         except TimeoutError:
-            logger.warning("Shutdown step %r took more than %.0f s, abandoned, continuing", what,
-                           settings.shutdown_step_timeout_s)
+            logger.warning("Shutdown step %r took more than %.0f s, abandoned, continuing", what, limit_s)
         except Exception as e:
             logger.warning("Shutdown step %r failed, continuing: %s: %s", what, type(e).__name__, e)
 
@@ -664,6 +687,8 @@ app.add_middleware(BodySizeLimitMiddleware)
 app.add_middleware(TraceContextMiddleware)
 app.add_middleware(CORSMiddleware, **cors_options(settings.cors_allow_origins))
 app.add_middleware(RequestIdMiddleware)
+# Outside request-id, so a crash's 500 says too whether a provider may have charged for the call.
+app.add_middleware(BilledHeaderMiddleware)
 # Outside even request-id: it sees every response (a crash's 500 included), and
 # binds the request's state for every log line written while it is served.
 app.add_middleware(AccessLogMiddleware)

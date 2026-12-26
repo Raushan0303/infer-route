@@ -126,3 +126,72 @@ async def test_a_close_after_part_of_the_answer_came_back_may_have_run_the_reque
 async def test_a_close_whose_reads_were_not_observed_may_have_run_the_request():
     # Nobody can say whether a byte came back: the cautious reading.
     assert not (await _closed_before_its_answer(0.0001, reads_observed=False)).closed_unread
+
+
+# What a request may cost its call (RC1-P6-2): in doubt once it goes out, cleared by an answer that
+# shows the provider did not bill it, so a cut while another provider is still connecting can say
+# "billed no" honestly.
+
+async def _answered(status_line: tuple) -> Exchange:
+    """One request that went out in the call being tracked, and the answer head httpcore reported as `status_line`."""
+    exchange = Exchange()
+    record = exchange.extensions["trace"]
+    await record("http11.send_request_headers.started", {})
+    await record("http11.send_request_body.complete", {})
+    await record("http11.receive_response_headers.started", {})
+    await record("http11.receive_response_headers.complete", {"return_value": status_line})
+    return exchange
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("status_line", [(b"HTTP/1.1", 503, b"Service Unavailable", []), (429, [])],
+                         ids=["HTTP/1.1 503", "HTTP/2 429"])
+async def test_an_error_status_shows_the_request_was_not_billed(status_line):
+    from app.resilience.call_progress import tracking_progress
+
+    with tracking_progress() as progress:
+        await _answered(status_line)
+    assert progress.sent and progress.in_doubt == 0
+
+
+@pytest.mark.asyncio
+async def test_a_reply_that_came_back_stays_in_doubt_until_the_books_have_it():
+    # A 200 was billed: the floor stays under it until an attempt is booked for it.
+    from app.resilience.call_progress import tracking_progress
+
+    with tracking_progress() as progress:
+        await _answered((b"HTTP/1.1", 200, b"OK", []))
+    assert progress.in_doubt == 1
+
+
+@pytest.mark.asyncio
+async def test_a_kept_connection_closed_unread_is_not_in_doubt_once_it_is_sent_again():
+    from app.adapters.exchange import note_resent
+    from app.resilience.call_progress import tracking_progress
+
+    with tracking_progress() as progress:
+        exchange = await _closed_before_its_answer(0.0001)
+        assert exchange.closed_unread and progress.in_doubt == 1
+        note_resent("openai", exchange)
+        note_resent("openai", exchange)  # once per request: a second clear changes nothing
+    assert progress.in_doubt == 0
+
+
+@pytest.mark.asyncio
+async def test_an_unreadable_answer_is_not_in_doubt():
+    from app.resilience.call_progress import tracking_progress
+
+    error = httpcore.RemoteProtocolError("malformed head")
+    error.__cause__ = h11.RemoteProtocolError("bad Content-Length")
+    with tracking_progress() as progress:
+        await _closed_before_its_answer(0.0001, error=error)
+    assert progress.in_doubt == 0
+
+
+@pytest.mark.asyncio
+async def test_a_close_that_may_have_run_the_request_stays_in_doubt():
+    from app.resilience.call_progress import tracking_progress
+
+    with tracking_progress() as progress:
+        await _closed_before_its_answer(5.0)
+    assert progress.in_doubt == 1

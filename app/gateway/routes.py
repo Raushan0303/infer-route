@@ -35,6 +35,8 @@ from app.gateway.access import (
     tenant_with_scope,
 )
 from app.gateway.attribution import METADATA_HEADER, merged_metadata
+from app.gateway.billing_signal import mark_billed
+from app.gateway.call_deadline import bounded_call, requested_deadline_s
 from app.gateway.bodies import (
     McpRegisterBody,
     PromoteBody,
@@ -1347,7 +1349,7 @@ class _StreamAccounting:
         error = from_stream_failure(failed) if failed is not None else None
         note(provider=result.provider_id, model=reply.model, cost_usd=cost.usd, cost_status=cost.status,
              stream_outcome=result.outcome, error_code=error.code if error else None,
-             error_status=error.status if error else None)
+             error_status=error.status if error else None, billed=error.billed if error else None)
         tracing_ctx, span = _get_tracing_ctx(self._request), _get_trace_span(self._request)
         if error is not None and tracing_ctx is not None and span is not None:
             # The access line's cause too: the span's status said 200, so the middleware names none (R2-N3).
@@ -1376,6 +1378,7 @@ async def _billable_attempts_paid_for(request: Request, principal: Principal, in
         finally:
             for attempt in attempts:
                 account = _account_unusable if attempt.billed is not None else _account_unanswered
+                mark_billed("yes" if attempt.billed is not None else "maybe")  # X-InferRoute-Billed on the error
                 with anyio.CancelScope(shield=True):
                     await account(request, principal, internal_request, hold, quota, metadata, attempt)
             billing = current_billing()
@@ -1476,7 +1479,8 @@ def _covered(transform, hold: BudgetHold):
 
 async def _stream_chat(request: Request, principal: Principal, internal_request: InferRouteRequest,
                        extra_headers: dict, metadata: dict[str, str], transform,
-                       quota: QuotaHolds, config: RoutingConfig | None) -> EventStreamResponse:
+                       quota: QuotaHolds, config: RoutingConfig | None,
+                       deadline_s: float) -> EventStreamResponse:
     """stream: true. Every failure before the reply starts is raised here, with its normal HTTP status."""
     started_at = time.monotonic()
     tenant_id = principal.tenant_id
@@ -1494,10 +1498,11 @@ async def _stream_chat(request: Request, principal: Principal, internal_request:
         complexity = await _classify(request, internal_request) if _classified(internal_request, config) else None
         covered = _covered(transform, hold)
         route_request = await covered(internal_request) if covered is not None else internal_request
-        # Failover happens inside, until a provider's reply has started.
+        # Failover happens inside, until a provider's reply has started, within the call's deadline.
         async with _billable_attempts_paid_for(request, principal, internal_request, hold, quota, metadata):
-            opened = await routing_service.open_stream(route_request, extra_headers=extra_headers,
-                                                       inputs=RouteInputs(complexity=complexity, config=config))
+            async with bounded_call(request, deadline_s, what="stream's start"):
+                opened = await routing_service.open_stream(route_request, extra_headers=extra_headers,
+                                                           inputs=RouteInputs(complexity=complexity, config=config))
     except BaseException as e:
         await hold.release()
         await quota.release()
@@ -1516,12 +1521,22 @@ async def _stream_chat(request: Request, principal: Principal, internal_request:
 
 
 async def _classify(request: Request, internal_request: InferRouteRequest) -> str:
-    """The classifier's verdict on the prompt as the caller sent it: worked out once, and handed to routing."""
+    """The classifier's verdict on the prompt as the caller sent it: worked out once, and handed to routing.
+
+    "medium" when the classifier fails or is slow. The LLM classifier runs in
+    front of the call, so it gets classifier_timeout_s in all (PERF-11): its
+    adapter's timeouts bound each wait for a byte, not the call, and a slow
+    classifier must not hold every "auto" call.
+    """
     complexity = "medium"
     try:
         registry = getattr(request.app.state, "registry", None)
         if registry and hasattr(registry.strategy_instance, "classify_complexity"):
-            complexity, _ = await registry.strategy_instance.classify_complexity(internal_request)
+            async with asyncio.timeout(settings.classifier_timeout_s):
+                complexity, _ = await registry.strategy_instance.classify_complexity(internal_request)
+    except TimeoutError:
+        logger.warning("The complexity classifier took over %gs; the call goes on as medium",
+                       settings.classifier_timeout_s)
     except Exception:
         pass
     return complexity
@@ -1636,13 +1651,14 @@ async def _chat_completions(request: Request, response_headers: Response):
             retrieval = _MeteredRetrieval(request, principal, rag_service)
             rag_transform, rag_metadata = _build_rag_transform(retrieval, tenant_id, namespace)
 
+    deadline_s = requested_deadline_s(request)  # a bad X-Request-Timeout is a 400 before anything is held
     config = await _resolve_routing_config(request, principal, internal_request)  # before the bounds: they cover it
     quota = await _reserve_quota(request, principal, _chat_token_bound(request, internal_request),
                                  fallback_counted=_chat_bound_counts_a_fallback(request, internal_request),
                                  served=_chat_model_served(request, internal_request))
     if internal_request.stream:
         return await _stream_chat(request, principal, internal_request, extra_headers, metadata, rag_transform,
-                                  quota, config)
+                                  quota, config, deadline_s)
 
     # A named model is served by exactly that model: complexity tiers, A/B
     # variants and shadow traffic apply only when the router chooses ("auto").
@@ -1661,15 +1677,20 @@ async def _chat_completions(request: Request, response_headers: Response):
             # refused for its budget must not cost the gateway one.
             complexity = await _classify(request, internal_request) if _classified(internal_request, config) else None
             async with _billable_attempts_paid_for(request, principal, internal_request, hold, quota, metadata):
-                response, source = await _serve(
-                    request, tenant_id, internal_request, transform=_covered(rag_transform, hold),
-                    extra_headers=extra_headers, preferred_provider=preferred_provider,
-                    policy=CachePolicy.from_header(request.headers.get("cache-control")),
-                    inputs=RouteInputs(complexity=complexity, config=config),
-                )
+                # Every attempt within the call's deadline; a client that leaves cancels it only
+                # until a request has gone out (app/gateway/call_deadline.py).
+                async with bounded_call(request, deadline_s):
+                    response, source = await _serve(
+                        request, tenant_id, internal_request, transform=_covered(rag_transform, hold),
+                        extra_headers=extra_headers, preferred_provider=preferred_provider,
+                        policy=CachePolicy.from_header(request.headers.get("cache-control")),
+                        inputs=RouteInputs(complexity=complexity, config=config),
+                    )
             # Only an upstream call is billed. Cache hits ("exact", "semantic")
             # and coalesced followers reuse a reply that was already paid for.
             billed = source in ("upstream", "miss")
+            if billed:
+                mark_billed("yes")  # a failure from here on loses a reply the provider billed
             parts = _priced_parts(request, response) if billed else []
             cost = total_cost(parts) if billed else CallCost.not_billed()
             await hold.settle(cost.usd)
@@ -2100,11 +2121,25 @@ class _MeteredRetrieval:
     async def query(self, tenant_id: str, namespace: str, query: str, top_k: int | None = None) -> list[dict]:
         # tenant_id is the principal's: the transform was built for it.
         return await _metered_rag_query(self._request, self._principal, self._rag_service, namespace, query,
-                                        [query], top_k=top_k)
+                                        [query], top_k=top_k, for_chat=True)
+
+
+def _retrieval_unanswered(error: ProviderError) -> ProviderError:
+    """A chat retrieval's query embedding that got no answer, as a failure X-InferRoute-Billed does not count.
+
+    The header speaks of the model call, and none was made: the embedding is
+    the gateway's own small call, its hold is given back whole, and the RAG
+    cache answers it on a retry. Counted as a maybe, it sent x-should-retry:
+    false over a call nobody was charged for, and paused meshloop's runs
+    (SK-P6-2). The reply is the 502 it was before package 6. On /v1/rag/query
+    and /v1/embeddings the embedding is the call, and stays a maybe.
+    """
+    return ProviderError.unavailable(error.provider_id, f"the retrieval's query embedding got no answer "
+                                     f"({error.message})", status=error.status)
 
 
 async def _metered_rag_query(request: Request, principal: Principal, rag_service, namespace: str, query,
-                             texts: list[str], *, top_k: int | None) -> list[dict]:
+                             texts: list[str], *, top_k: int | None, for_chat: bool = False) -> list[dict]:
     """The documents of `namespace` that match `query`, its embedding metered as a call on the gateway's key.
 
     The bound (the bytes of `texts` at the budget's rate) is held first: only
@@ -2112,10 +2147,15 @@ async def _metered_rag_query(request: Request, principal: Principal, rag_service
     what the provider billed (the bound, when it did not say) and leaves its
     own usage row ("rag:query") under the request's id. A result the
     service's cache served made no call: it costs nothing and leaves no row.
-    /v1/rag/query and a chat request with a namespace both retrieve through here.
+    /v1/rag/query and a chat request with a namespace (for_chat) both retrieve through here.
     """
     async def search():
-        retrieved = await rag_service.query_with_usage(principal.tenant_id, namespace, query, top_k=top_k)
+        try:
+            retrieved = await rag_service.query_with_usage(principal.tenant_id, namespace, query, top_k=top_k)
+        except ProviderError as e:
+            if for_chat and e.unanswered:
+                raise _retrieval_unanswered(e) from None
+            raise
         return retrieved.documents, retrieved.embedding_call
 
     return await _metered_embedding(request, principal, settings.rag_embedding_model, texts,
@@ -2154,6 +2194,7 @@ async def create_embeddings(request: Request):
 
     vectors, charge = await _charged_embedding(request, principal, asked.model, texts, purpose="embeddings",
                                                embed=embed)
+    mark_billed("yes")  # a failure from here on loses embeddings the provider billed
     assert charge is not None  # embed() always makes a call: only a cached retrieval makes none
     return embeddings_reply(vectors, asked, prompt_tokens=charge.tokens, cost=charge.cost)
 
@@ -2223,6 +2264,7 @@ async def rag_upsert(request: Request):
                                               purpose="rag:upsert",
                                               embed=lambda: deadline.run(lambda: _embed_texts(
                                                   rag_embedding, texts, user=upstream_id_for(tenant_id))))
+        mark_billed("yes")  # the documents' embeddings are billed: a store that fails now loses them
 
     try:
         result = await deadline.run(lambda: rag_service.upsert(tenant_id, namespace, documents, embeddings))

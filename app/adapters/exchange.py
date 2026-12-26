@@ -35,6 +35,11 @@ steps. A transport that reports nothing, such as httpx.MockTransport, leaves
 every step unrecorded. That keeps the cautious reading: the request may
 have run.
 
+The same steps tell the call's progress (app/resilience/call_progress.py)
+what its request may cost: it goes out in doubt, and stops being so once
+its answer's head carries an error status (a provider bills no 4xx or 5xx)
+or the server closed the connection without reading it (note_resent).
+
 Whether a byte of the answer arrived is not a trace event: the network
 backend under the client's connection pool reports it (observe_answer_bytes),
 to the Exchange reading an answer head on that task. A client whose reads are
@@ -49,6 +54,7 @@ from typing import Any
 import h11
 
 from app.observability.metrics import requests_resent_total
+from app.resilience.call_progress import SentRequest, request_went_out
 
 logger = logging.getLogger("inferroute")
 
@@ -86,6 +92,7 @@ class Exchange:
         self.answer_began = False  # a byte of the answer arrived, a whole head or not
         self.unreadable = False  # the answer's head arrived, and it was not HTTP
         self.closed_at: float | None = None  # when reading the answer's head failed
+        self.call_request: SentRequest | None = None  # this request, in its call's progress (when tracked)
 
     @property
     def extensions(self) -> dict[str, Any]:
@@ -99,6 +106,7 @@ class Exchange:
             self.new_connection = True
         elif event.endswith(".send_request_headers.started"):
             self.sent_at = self._clock()  # the first bytes go out next, with no wait on the loop
+            self.call_request = request_went_out()  # from here on, a client that leaves no longer cancels the call
         elif event.endswith(".send_request_body.complete"):
             self.written = True
         elif event.endswith(".receive_response_headers.started"):
@@ -106,12 +114,17 @@ class Exchange:
         elif event.endswith(".receive_response_headers.complete"):
             self.answered = True
             _READING_HEAD.set(None)
+            status = _answer_status(info)
+            if status is not None and status >= 400 and self.call_request is not None:
+                self.call_request.not_billed()  # a provider refused or failed it: it bills no error status
         elif event.endswith(".receive_response_headers.failed"):
             _READING_HEAD.set(None)
             self.closed_at = self._clock()
             # Read the cause now: the connection pool raises the error again
             # "from None", which erases it before the caller sees the error.
             self.unreadable = isinstance(getattr(info.get("exception"), "__cause__", None), h11.RemoteProtocolError)
+            if self.unreadable and self.call_request is not None:
+                self.call_request.not_billed()  # an answer nobody can read: no usable reply, and not billed
 
     @property
     def closed_unread(self) -> bool:
@@ -135,8 +148,24 @@ class Exchange:
         return self.closed_at is not None and self.closed_at - self.sent_at <= IDLE_CLOSE_WINDOW_S
 
 
-def note_resent(provider_id: str) -> None:
-    """Log and count a request sent once more because the server closed a kept connection without reading it."""
+def _answer_status(info: dict[str, Any]) -> int | None:
+    """The status of the answer whose head httpcore just read, from its trace info; None if it is not there.
+
+    HTTP/1.1 reports (http_version, status, reason, headers), HTTP/2 (status, headers).
+    """
+    value = info.get("return_value")
+    if not isinstance(value, tuple):
+        return None
+    return next((part for part in value if isinstance(part, int) and not isinstance(part, bool)), None)
+
+
+def note_resent(provider_id: str, exchange: Exchange) -> None:
+    """Log and count a request sent once more because the server closed a kept connection without reading it.
+
+    The server ran nothing, so the request is no longer in doubt for its call.
+    """
+    if exchange.call_request is not None:
+        exchange.call_request.not_billed()
     logger.info("%s closed a kept connection before reading the request; sending it again", provider_id)
     requests_resent_total.labels(provider=provider_id).inc()
 

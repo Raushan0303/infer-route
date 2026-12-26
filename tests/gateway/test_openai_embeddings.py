@@ -253,9 +253,10 @@ async def test_an_input_too_long_for_the_model_names_input_not_messages(harness,
 
 
 @pytest.mark.asyncio
-async def test_an_upstream_timeout_is_a_502_the_client_may_retry(harness):
-    # Not a 504 no_answer, as on chat: the hold is given back whole, so the
-    # chat 504's "charged at its bound" would not be true here.
+async def test_an_upstream_timeout_is_a_504_that_says_it_may_be_billed(harness):
+    # Changed on purpose (package 6): it was a 502 upstream_error, which says nothing was billed. The
+    # request went out and no answer came, so the API may bill it: X-InferRoute-Billed maybe. The tenant's
+    # hold is still given back whole, so no usage row is written (left for later in CHANGES).
     def server(request: httpx.Request) -> httpx.Response:
         raise httpx.ReadTimeout("slow", request=request)
 
@@ -263,8 +264,9 @@ async def test_an_upstream_timeout_is_a_502_the_client_may_retry(harness):
     harness.set_state(rag_embedding=RAGEmbeddingService(base_url="https://api.openai.test/v1", api_key="k",
                                                         transport=httpx.MockTransport(server)))
     r = await _embed(harness, input="hello")
-    assert r.status_code == 502
-    assert r.json()["error"]["code"] == "upstream_error"
+    assert r.status_code == 504
+    assert (r.json()["error"]["code"], r.json()["error"]["billed"]) == ("upstream_timeout_maybe_billed", "maybe")
+    assert r.headers["X-InferRoute-Billed"] == "maybe"
     assert harness.usage_rows == []
 
 

@@ -10,7 +10,7 @@ import openai
 import pytest
 
 from app.adapters.errors import FailureKind, ProviderError
-from app.adapters.stream_events import StreamStart, TextDelta
+from app.adapters.stream_events import StreamEnd, StreamStart, TextDelta
 from app.gateway.models import FunctionCall, InferRouteUsage, ToolCall
 from app.main import app
 from tests.gateway.app_harness import reply
@@ -75,3 +75,25 @@ async def test_the_sdk_gets_the_http_status_of_an_error_before_the_stream(harnes
     with pytest.raises(openai.RateLimitError) as e:
         await client.chat.completions.create(model="claude-sonnet-5-5", messages=MESSAGES, stream=True)
     assert e.value.response.headers["retry-after"] == "2"
+
+
+@pytest.mark.asyncio
+async def test_the_sdk_skips_the_keep_alive_comments_of_a_stream_whose_model_thinks(harness, client, monkeypatch):
+    # G2 (package 6): a silent stream gets ": keep-alive" comment lines; the SDK, like every SSE client, skips them.
+    import asyncio
+
+    from app.core.config import settings
+    monkeypatch.setattr(settings, "stream_keepalive_s", 0.05)
+    thinking = asyncio.Event()
+    harness.sonnet([StreamStart("msg_k", "claude-sonnet-5-5"), TextDelta("Sunny"), thinking, TextDelta(", 21 C."),
+                    StreamEnd(reply(content="Sunny, 21 C."))])
+    asyncio.get_running_loop().call_later(0.3, thinking.set)
+    stream = await client.chat.completions.create(model="claude-sonnet-5-5", messages=MESSAGES, stream=True)
+    chunks = [chunk async for chunk in stream]
+    assert "".join(c.choices[0].delta.content or "" for c in chunks if c.choices) == "Sunny, 21 C."
+    thinking.clear()
+    harness.sonnet([StreamStart("msg_k", "claude-sonnet-5-5"), TextDelta("Sunny"), thinking, TextDelta(", 21 C."),
+                    StreamEnd(reply(content="Sunny, 21 C."))])
+    asyncio.get_running_loop().call_later(0.3, thinking.set)
+    plain = await harness.chat(max_tokens=50, stream=True)
+    assert plain.text.count(": keep-alive\n\n") >= 3  # they were on the wire

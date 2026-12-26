@@ -85,6 +85,14 @@ class RAGEmbeddingService:
             resp = await self._get_client().post("/embeddings", json=body)
         except (httpx.ConnectError, httpx.ConnectTimeout):
             raise ProviderUnreachable(_PROVIDER) from None
+        except httpx.ReadTimeout:
+            # The request went out and no answer came: the API may have run it, and bill it
+            # (X-InferRoute-Billed: maybe, so a client does not pay twice by retrying on the status).
+            raise ProviderError.no_answer(_PROVIDER, "timed out waiting for the embeddings API",
+                                          model=body.get("model")) from None
+        except (httpx.ReadError, httpx.RemoteProtocolError):
+            raise ProviderError.no_answer(_PROVIDER, "the connection to the embeddings API dropped before it "
+                                          "answered", model=body.get("model"), status=502) from None
         except httpx.TimeoutException:
             raise ProviderError.unavailable(_PROVIDER, "timed out waiting for the embeddings API", status=504) from None
         except httpx.TransportError:

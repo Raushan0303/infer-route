@@ -262,10 +262,11 @@ async def test_a_stream_that_breaks_off_says_so_on_its_access_line(harness, log_
                                                                                          output_tokens=0)),
                     TextDelta("half"), down()])
     r = await harness.chat(max_tokens=50, stream=True)
-    assert r.status_code == 200 and "upstream_error" in r.text
+    # Changed on purpose (package 6): a stream cut off part-way says it may be billed.
+    assert r.status_code == 200 and "stream_cut_off_maybe_billed" in r.text
     access = _access(log_lines())
-    assert (access["status"], access["stream_outcome"], access["error_code"], access["cause"]) == \
-        (200, "upstream_error", "upstream_error", "provider_error")
+    assert (access["status"], access["stream_outcome"], access["error_code"], access["cause"], access["billed"]) == \
+        (200, "upstream_error", "stream_cut_off_maybe_billed", "provider_error", "maybe")
     assert access["level"] == "WARNING"
 
 
@@ -450,10 +451,10 @@ async def test_a_stream_that_breaks_off_is_an_error_span(harness, exported):
     harness.open_mode()
     harness.sonnet([StreamStart("chatcmpl-1", "claude-sonnet-5-5"), TextDelta("half"), down()])
     r = await harness.chat(max_tokens=50, stream=True)
-    assert r.status_code == 200 and "upstream_error" in r.text
+    assert r.status_code == 200 and "stream_cut_off_maybe_billed" in r.text  # changed on purpose (package 6)
     request_span, [attempt] = _spans(exported)
     assert request_span.status.status_code == StatusCode.ERROR
-    assert request_span.attributes["error.type"] == "upstream_error"
+    assert request_span.attributes["error.type"] == "stream_cut_off_maybe_billed"
     assert attempt.status.status_code == StatusCode.UNSET  # the stream started: that attempt succeeded
 
 
@@ -467,7 +468,7 @@ async def test_a_stream_that_breaks_off_names_the_access_line_s_cause_on_its_spa
     harness.sonnet([StreamStart("chatcmpl-1", "claude-sonnet-5-5"), TextDelta("half"),
                     ProviderError.from_status("anthropic", status=429, message="rate limited")])
     r = await harness.chat(max_tokens=50, stream=True)
-    assert r.status_code == 200 and "upstream_error" in r.text
+    assert r.status_code == 200 and "stream_cut_off_maybe_billed" in r.text  # changed on purpose (package 6)
     request_span, _ = _spans(exported)
     [ended] = backend.ended
     cause = _access(log_lines())["cause"]

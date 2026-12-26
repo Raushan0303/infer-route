@@ -1,6 +1,9 @@
 import logging
 from collections.abc import Callable, Mapping
 from typing import Any
+
+import anyio
+
 from app.adapters.errors import FailureKind, ProviderError
 from app.resilience.breakers import BreakerBoard
 from app.resilience.circuit_breaker import CircuitBreaker
@@ -154,11 +157,22 @@ class FailoverChain:
             finally:
                 # Also on cancellation (a caller's timeout): a slot that is
                 # never released shrinks the budget until routing stops.
-                await self._retry_budget.release()
+                # Shielded, so a cancel cannot land in the release itself.
+                with anyio.CancelScope(shield=True):
+                    await self._retry_budget.release()
 
             record_attempt(provider_id, asked_for, outcome_of(failure))
             if failure is None:
-                await gate.succeeded()
+                # The reply is in hand: the provider has billed it (a stream's
+                # has started, and holds a connection). Recording the verdict
+                # is the gateway's bookkeeping, so a cancel (the call's
+                # deadline, a client that left) must not land in it and drop
+                # the reply. Shielded, the cancel reaches the caller's next
+                # wait instead, where a reply is accounted for (the cache
+                # write reports it as billed) or, with none left, the reply is
+                # served (SK-P6-1).
+                with anyio.CancelScope(shield=True):
+                    await gate.succeeded()
                 return result
 
             kind = _kind(failure)

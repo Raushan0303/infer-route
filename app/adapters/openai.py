@@ -25,6 +25,7 @@ from app.adapters.base import upstream_headers
 from app.adapters.errors import ProviderError, ProviderUnreachable, parse_retry_after, redact
 from app.adapters.exchange import Exchange, note_resent, observe_answer_bytes
 from app.resilience.billable_attempts import report_cancelled_attempt
+from app.resilience.timeouts import ReadTimeouts
 from app.adapters.stream_events import (
     RefusalDelta,
     StreamEnd,
@@ -194,6 +195,7 @@ class OpenAIAdapter:
         output_cap_field: str = "max_tokens",
         default_max_tokens: int | None = None,
         openai_fields: bool = False,
+        read_timeouts: ReadTimeouts | None = None,
     ):
         if output_cap_field not in OUTPUT_CAP_FIELDS:
             raise ValueError(f"output_cap_field must be one of {OUTPUT_CAP_FIELDS}")
@@ -213,13 +215,17 @@ class OpenAIAdapter:
         self._stream_usage = stream_usage
         # OpenAI itself: its own fields go out, and its reply's are read (OPENAI_FIELDS).
         self._openai_fields = openai_fields
+        # The longest wait for the next byte, per model when the setting names
+        # one (app/resilience/timeouts.py); read_timeout for every other model.
+        self._read_timeouts = read_timeouts or ReadTimeouts(default_s=read_timeout)
+        self._connect_timeout = connect_timeout
         headers = {"content-type": "application/json"}
         if api_key:
             headers["Authorization"] = f"Bearer {api_key}"
         self._client = observe_answer_bytes(httpx.AsyncClient(
             base_url=base_url,
             headers=headers,
-            timeout=httpx.Timeout(connect=connect_timeout, read=read_timeout, write=30, pool=5),
+            timeout=self._timeout(""),
             limits=httpx.Limits(max_connections=max_connections),
             transport=transport,
         ))
@@ -227,6 +233,11 @@ class OpenAIAdapter:
     @property
     def default_model(self) -> str:
         return self._model_mapping.get("default") or self._model_mapping.get("auto", "")
+
+    def _timeout(self, model: str) -> httpx.Timeout:
+        """A call's timeouts: its model's read timeout, and the provider's others."""
+        return httpx.Timeout(connect=self._connect_timeout, read=self._read_timeouts.for_model(model), write=30,
+                             pool=5)
 
     @property
     def default_max_tokens(self) -> int | None:
@@ -287,10 +298,11 @@ class OpenAIAdapter:
             try:
                 if stream:  # the headers only: the caller reads the body, and closes it
                     request = self._client.build_request("POST", "/chat/completions", json=payload,
-                                                         headers=headers, extensions=exchange.extensions)
+                                                         headers=headers, extensions=exchange.extensions,
+                                                         timeout=self._timeout(model))
                     return await self._client.send(request, stream=True)
                 return await self._client.post("/chat/completions", json=payload, headers=headers,
-                                               extensions=exchange.extensions)
+                                               extensions=exchange.extensions, timeout=self._timeout(model))
             except (httpx.ConnectError, httpx.ConnectTimeout):
                 raise ProviderUnreachable(self._provider_id) from None
             except _UNANSWERED as e:
@@ -300,7 +312,7 @@ class OpenAIAdapter:
                     raise ProviderUnreachable(self._provider_id, "the provider closed the connection twice "
                                               "before reading the request") from None
                 resent = True
-                note_resent(self._provider_id)
+                note_resent(self._provider_id, exchange)
             except httpx.PoolTimeout:  # no connection came free: nothing was sent
                 raise ProviderError.pool_full(self._provider_id) from None
             except httpx.TimeoutException:

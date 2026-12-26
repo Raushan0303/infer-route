@@ -6,6 +6,7 @@ map or options would pass every other test. The keys here are fakes, the
 network guard in tests/conftest.py keeps every provider unreachable, and
 nothing is sent to one: routes are planned, never called.
 """
+import asyncio
 import logging
 
 import pytest
@@ -199,3 +200,43 @@ def test_every_provider_adapter_gets_the_upstream_timeouts_from_the_settings(pro
         for provider_id, provider in registered().items():
             timeout = provider.adapter._client.timeout
             assert (timeout.connect, timeout.read) == (3.0, 45.0), provider_id
+
+
+def test_shutdown_drains_the_streams_still_finishing_before_anything_they_settle_through_closes(
+        monkeypatch, production_keys):
+    # Package 6: a stream whose client left is finished in the background; it needs its provider
+    # client, the ledger Redis and the usage store to settle, so it is drained before any of them closes.
+    from app import main
+    order = []
+
+    async def drain(grace_s):
+        order.append(("drain", grace_s))
+
+    monkeypatch.setattr(main, "drain_finishing_streams", drain)
+    monkeypatch.setattr(settings, "finishing_streams_grace_s", 7.0)
+    with TestClient(app, base_url="http://127.0.0.1"):
+        close = app.state.routing_service.close
+
+        async def close_providers():
+            order.append("provider clients")
+            await close()
+
+        monkeypatch.setattr(app.state.routing_service, "close", close_providers)
+    assert order == [("drain", 7.0), "provider clients"]
+
+
+def test_the_drain_of_finishing_streams_gets_its_grace_beyond_a_step_s_limit(monkeypatch, production_keys):
+    # Both default to 10 s: cut off at the step's limit, the drain could not settle the streams it ended.
+    from app import main
+    ended = []
+
+    async def drain(grace_s):
+        await asyncio.sleep(grace_s + 0.1)  # the grace runs out, then the streams left are ended and settled
+        ended.append(grace_s)
+
+    monkeypatch.setattr(main, "drain_finishing_streams", drain)
+    monkeypatch.setattr(settings, "finishing_streams_grace_s", 0.4)
+    monkeypatch.setattr(settings, "shutdown_step_timeout_s", 0.4)
+    with TestClient(app, base_url="http://127.0.0.1"):
+        pass
+    assert ended == [0.4]
