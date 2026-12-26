@@ -10,15 +10,32 @@ Here each client gets:
   INFERROUTE_REDIS_SOCKET_TIMEOUT_S;
 - a BlockingConnectionPool, so a caller past its size waits for a free
   connection instead of failing (the burst that let every check through);
-- a breaker per client: after INFERROUTE_REDIS_BREAKER_FAILURES failures in a
-  row (a refused connect, a timeout, a dropped connection) it opens, and for
+- a breaker: after INFERROUTE_REDIS_BREAKER_FAILURES failures in a row (a
+  refused connect, a timeout, a dropped connection) it opens, and for
   INFERROUTE_REDIS_BREAKER_COOLDOWN_S every command fails at once with
   RedisUnavailable, which says how long until Redis is tried again (the
   Retry-After a refused request carries). Then one command goes through as a
   test: its answer closes the breaker, its failure opens it again.
 
+The breaker is one per Redis server, not one per client (RedisBreakers): the
+gateway's clients (the limits, the exact and semantic caches, the classifier's
+cache) share one server unless INFERROUTE_LEDGER_REDIS_URL names another, and
+a server that hangs hangs for all of them. With a breaker each, a request met
+each client's breaker shut in turn: the first request on a hung Redis waited
+five timeouts (the rate limit, the quota, the cache read, the cache write, the
+quota's settle), and the next waited again for the cache's breaker to open
+(SK-P21-2). Shared, the failures add up wherever they happen: a request waits
+at most INFERROUTE_REDIS_BREAKER_FAILURES timeouts, and once the breaker is
+open no client of that server waits. Each client keeps its own pool, so cache
+traffic still cannot take the connections a cap is checked with (PERF-06).
+
 An error reply from Redis (NOSCRIPT, a script error, a wrong type) is an
-answer: Redis is up, so it never counts against the breaker.
+answer: Redis is up, so it never counts against the breaker. Nor does a reply
+that was still arriving when the command's time ran out (RC2-P21-1): a cache
+read of many megabytes can outlast the timeout on a healthy Redis, and with
+the breaker shared, three of them would have refused every capped tenant for
+a cooldown. The command still fails; only a server that sent nothing is one
+that does not answer.
 """
 import asyncio
 import logging
@@ -27,8 +44,9 @@ import time
 from collections.abc import Callable
 
 import redis.asyncio as aioredis
-from redis.asyncio.connection import BlockingConnectionPool
+from redis.asyncio.connection import BlockingConnectionPool, parse_url
 from redis.exceptions import ConnectionError as RedisConnectionError
+from redis.exceptions import ResponseError
 from redis.exceptions import TimeoutError as RedisTimeoutError
 
 from app.core.config import settings
@@ -59,13 +77,27 @@ class RedisBreaker:
 
     def __init__(self, name: str, *, failures: int, cooldown_s: float,
                  clock: Callable[[], float] = time.monotonic):
-        self.name = name
+        self._clients = [name]  # the label of each client that reports here, on inferroute_redis_breaker_open
         self._threshold = failures
         self._cooldown_s = cooldown_s
         self._clock = clock
         self._failures = 0
         self._open_until: float | None = None  # None: closed
         self._test_started_at: float | None = None  # a test command is out (half-open)
+
+    @property
+    def name(self) -> str:
+        return ", ".join(self._clients)
+
+    def serve(self, client_name: str) -> None:
+        """Count `client_name`'s commands here too: it is another client of the same Redis server."""
+        if client_name not in self._clients:
+            self._clients.append(client_name)
+        redis_breaker_open.labels(client=client_name).set(1 if self.is_open else 0)
+
+    def _show(self, is_open: bool) -> None:
+        for client in self._clients:
+            redis_breaker_open.labels(client=client).set(1 if is_open else 0)
 
     @property
     def is_open(self) -> bool:
@@ -87,7 +119,7 @@ class RedisBreaker:
         self._failures = 0
         if self._open_until is not None:
             logger.info("Redis (%s) answers again: breaker closed", self.name)
-            redis_breaker_open.labels(client=self.name).set(0)
+            self._show(False)
         self._open_until = self._test_started_at = None
 
     def record_failure(self, error: BaseException) -> None:
@@ -98,7 +130,7 @@ class RedisBreaker:
         if not half_open:
             logger.error("Redis (%s) failed %d times in a row (%s: %s): breaker open, commands fail at once "
                          "for %.1fs", self.name, self._failures, type(error).__name__, error, self._cooldown_s)
-            redis_breaker_open.labels(client=self.name).set(1)
+            self._show(True)
         self._open_until = self._clock() + self._cooldown_s
         self._test_started_at = None
 
@@ -110,9 +142,29 @@ class _BreakerConnection:
     AUTH, SELECT) through send_packed_command and read_response, so a
     handshake that times out passes through two of these methods with the
     same exception: it is counted where it is first seen, and only there.
+    A handshake that is answered counts for nothing: every timed-out command
+    drops its connection, so a server that greets and then hangs (a proxy in
+    front of a hung Redis) would clear the count before each new timeout.
     """
 
     breaker: RedisBreaker
+    _bytes_in = 0  # what the server has sent on this connection
+    _bytes_in_at_send = 0  # and how much of it came before the command now waiting for its reply
+    _counted_reader: asyncio.StreamReader | None = None
+    _in_handshake = False
+
+    def _count_bytes_in(self) -> None:
+        """Count what arrives on the current socket: redis-py does not say if a timed-out reply had begun."""
+        reader = getattr(self, "_reader", None)
+        if reader is None or reader is self._counted_reader:
+            return
+        self._counted_reader, feed = reader, reader.feed_data
+
+        def feed_and_count(data: bytes) -> None:
+            self._bytes_in += len(data)
+            feed(data)
+
+        reader.feed_data = feed_and_count
 
     def _record_failure(self, error: BaseException) -> None:
         if getattr(error, "_breaker_counted", False):
@@ -121,27 +173,48 @@ class _BreakerConnection:
         self.breaker.record_failure(error)
 
     async def connect_check_health(self, *args, **kwargs):
+        self._in_handshake = True
         try:
             return await super().connect_check_health(*args, **kwargs)  # type: ignore[misc]
         except _NO_ANSWER as e:
             self._record_failure(e)
             raise
+        except ResponseError:
+            self.breaker.record_success()  # the handshake was refused, so this is all the command will hear
+            raise
+        finally:
+            self._in_handshake = False
 
     async def send_packed_command(self, *args, **kwargs):
         try:
-            return await super().send_packed_command(*args, **kwargs)  # type: ignore[misc]
+            await super().send_packed_command(*args, **kwargs)  # type: ignore[misc]
         except _NO_ANSWER as e:
             self._record_failure(e)
             raise
+        # Noted after the send: a send on a new connection runs the handshake first, and its replies are not
+        # this command's.
+        self._count_bytes_in()
+        self._bytes_in_at_send = self._bytes_in
 
     async def read_response(self, *args, **kwargs):
         try:
             response = await super().read_response(*args, **kwargs)  # type: ignore[misc]
         except _NO_ANSWER as e:
+            if isinstance(e, RedisTimeoutError) and self._bytes_in > self._bytes_in_at_send:
+                e._breaker_counted = True  # type: ignore[attr-defined]
+                self._record_answer()  # too slow for this command, but Redis is answering
+                raise
             self._record_failure(e)
             raise
-        self.breaker.record_success()  # an error reply raises ResponseError here, also an answer
+        except ResponseError:
+            self._record_answer()  # NOSCRIPT from a restarted Redis, say: the test command was answered
+            raise
+        self._record_answer()
         return response
+
+    def _record_answer(self) -> None:
+        if not self._in_handshake:
+            self.breaker.record_success()
 
 
 def _reporting(connection_class: type) -> type:
@@ -165,11 +238,51 @@ class BreakerConnectionPool(BlockingConnectionPool):
         return await super().get_connection(*args, **kwargs)
 
 
-def redis_client(url: str, *, name: str) -> aioredis.Redis:
-    """A client for `url` with the gateway's timeouts, waiting pool and breaker. `name` labels its breaker."""
-    breaker = RedisBreaker(name, failures=settings.redis_breaker_failures,
-                           cooldown_s=settings.redis_breaker_cooldown_s)
-    redis_breaker_open.labels(client=name).set(0)
+def _server(url: str) -> tuple:
+    """Which Redis server `url` reaches: its Unix socket, or its host and port (the database and user aside).
+
+    The host as the URL writes it: `localhost` and `127.0.0.1` count as two servers (README says so).
+    """
+    kwargs = parse_url(url)
+    if kwargs.get("path"):
+        return ("unix", kwargs["path"])
+    return (kwargs.get("host") or "localhost", kwargs.get("port") or 6379)
+
+
+class RedisBreakers:
+    """One breaker for each Redis server, shared by every client built with this registry.
+
+    The gateway makes one at startup (app/main.py) and builds all its clients
+    with it. A registry is not global: each one starts with every breaker
+    shut, so two apps in one process (or two tests) never see each other's.
+    """
+
+    def __init__(self) -> None:
+        self._by_server: dict[tuple, RedisBreaker] = {}
+
+    def for_url(self, url: str, *, name: str) -> RedisBreaker:
+        """The breaker for the server `url` reaches, with `name` among the clients it reports for."""
+        server = _server(url)
+        breaker = self._by_server.get(server)
+        if breaker is None:
+            breaker = self._by_server[server] = RedisBreaker(
+                name, failures=settings.redis_breaker_failures, cooldown_s=settings.redis_breaker_cooldown_s)
+        breaker.serve(name)
+        return breaker
+
+
+def redis_client(url: str, *, name: str, breakers: RedisBreakers | None = None) -> aioredis.Redis:
+    """A client for `url` with the gateway's timeouts, waiting pool and breaker. `name` labels its breaker.
+
+    With `breakers`, the client shares the breaker of every other client of
+    the same Redis server built with it; without, it has a breaker of its own.
+    """
+    if breakers is None:
+        breaker = RedisBreaker(name, failures=settings.redis_breaker_failures,
+                               cooldown_s=settings.redis_breaker_cooldown_s)
+        breaker.serve(name)
+    else:
+        breaker = breakers.for_url(url, name=name)
     pool = BreakerConnectionPool.from_url(
         url, breaker=breaker, max_connections=settings.redis_max_connections,
         timeout=settings.redis_pool_timeout_s, socket_timeout=settings.redis_socket_timeout_s,

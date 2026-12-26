@@ -1,0 +1,46 @@
+{
+  "case": "error_504_upstream_timeout_maybe_billed",
+  "describes": "The provider took the request and never answered: it may still bill it",
+  "client_should": "not retry",
+  "request": {
+    "method": "POST",
+    "path": "/v1/chat/completions",
+    "body": {
+      "model": "claude-sonnet-5-5",
+      "messages": [
+        {
+          "role": "user",
+          "content": "hi"
+        }
+      ],
+      "max_tokens": 100
+    }
+  },
+  "response": {
+    "status": 504,
+    "headers": {
+      "content-type": "application/json",
+      "x-inferroute-billed": "maybe"
+    },
+    "body": {
+      "error": {
+        "message": "anthropic did not answer: timed out waiting for the provider. The request had reached it, and it may still run it and bill it, so it was not sent to another provider. Asking again may be billed again.",
+        "type": "server_error",
+        "param": null,
+        "code": "upstream_timeout_maybe_billed",
+        "provider": "anthropic",
+        "billed": "maybe"
+      },
+      "detail": "anthropic did not answer: timed out waiting for the provider. The request had reached it, and it may still run it and bill it, so it was not sent to another provider. Asking again may be billed again.",
+      "x_routing": {
+        "attempts": [
+          {
+            "provider": "anthropic",
+            "model": "claude-sonnet-5-5",
+            "outcome": "unanswered"
+          }
+        ]
+      }
+    }
+  }
+}

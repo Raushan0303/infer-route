@@ -16,3 +16,6 @@ rebuild_git.sh
 .inferroute/
 # A paid eval run that left questions unanswered: kept for debugging, never evidence
 benchmarks/results/*.incomplete.json
+
+# ci/mutate.py --report (make mutate)
+mutation-report.json

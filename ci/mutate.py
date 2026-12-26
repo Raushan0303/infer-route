@@ -1,0 +1,525 @@
+"""Mutation testing on the money and tenancy modules: plant one bug at a time and check a test fails (Q-03).
+
+    python ci/mutate.py                    # every mutant of every target; exit 1 below the bar
+    python ci/mutate.py --list             # the mutants, without running them
+    python ci/mutate.py --only app/budget/hold.py --workers 4 --report mutation.json
+
+A mutant is one small change to one target module: a comparison flipped (< to <=, == to !=), + to -,
+and to or, a `not` dropped, an if's condition negated, a number moved by one, True to False, min to
+max, a call statement removed, or an operator flipped inside a Lua script the module sends to Redis (the
+ledger, the quota and the rate buckets keep their counts in Lua). Each mutant runs the target's tests
+(TARGETS) in a copy of the tree, one copy per worker, stopping at the first failure. A mutant some test
+fails on is killed; one every test passes is a survivor: a bug the suite would let through.
+
+The bar: at least 90% of the mutants killed, and every survivor listed in tests/mutation/equivalent.json
+with why it is equivalent (it changes nothing a caller or a bill can see). A survivor not listed fails the
+run either way, so new money code without a test that pins it fails the nightly job. Logging and metric
+calls are not mutated: what they record is checked by the observability suites, not these. A call is
+quiet only by its receiver (a logger, or a metric the module imports from app.observability.metrics), never
+by its method's name: a `self._local.observe(...)` or a `self._redis.set(...)` is money code and is mutated.
+
+Services: the tests that need Postgres run where INFERROUTE_TEST_POSTGRES_DSN is set (each test makes its
+own database, so workers do not collide). Each worker gets its own database number on the Redis
+INFERROUTE_TEST_REDIS_URL names, and the suites that FLUSHALL or pause the whole server are left out
+(INFERROUTE_TEST_REDIS_FLUSHABLE is unset for the workers).
+"""
+from __future__ import annotations
+
+import argparse
+import ast
+import concurrent.futures
+import json
+import os
+import queue
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+from collections import Counter
+from dataclasses import asdict, dataclass
+from pathlib import Path
+from urllib.parse import urlsplit, urlunsplit
+
+ROOT = Path(__file__).resolve().parent.parent
+EQUIVALENT = ROOT / "tests" / "mutation" / "equivalent.json"
+BAR = 0.90
+
+_MONEY_GATEWAY = [
+    "tests/gateway/test_budget_routes.py", "tests/gateway/test_true_charges.py",
+    "tests/gateway/test_tenant_limits.py", "tests/gateway/test_unanswered_attempts.py",
+    "tests/gateway/test_unusable_replies.py", "tests/gateway/test_usage_counters.py",
+    "tests/gateway/test_fair_share.py", "tests/gateway/test_stream_lifecycle.py",
+]
+_TENANCY_GATEWAY = [
+    "tests/gateway/test_keys_mode.py", "tests/gateway/test_route_access.py", "tests/gateway/test_tenant_walls.py",
+    "tests/gateway/test_tenant_isolation.py", "tests/gateway/test_open_mode_callers.py",
+    "tests/gateway/test_admin_api.py", "tests/gateway/test_admin_plane.py", "tests/gateway/test_tenant_deletion.py",
+    "tests/gateway/test_usage_endpoint.py",
+]
+# Each target module, and the tests that pin it, the closest first (a run stops at its first failure).
+TARGETS: dict[str, list[str]] = {
+    "app/budget/estimate.py": ["tests/budget/test_estimate.py", "tests/budget/test_true_bound.py", "tests/budget",
+                               *_MONEY_GATEWAY],
+    "app/budget/hold.py": ["tests/budget/test_hold.py", "tests/budget/test_hold_clamp.py", "tests/budget",
+                           *_MONEY_GATEWAY],
+    "app/budget/ledger.py": ["tests/budget/test_ledger.py", "tests/budget", *_MONEY_GATEWAY, "tests/chaos"],
+    "app/budget/rebuild.py": ["tests/budget/test_ledger_rebuild.py", "tests/budget/test_rebuild_postgres.py",
+                              "tests/budget"],
+    "app/ratelimit/quota.py": ["tests/ratelimit/test_quota_edges.py", "tests/ratelimit", *_MONEY_GATEWAY,
+                               "tests/chaos"],
+    "app/ratelimit/token_bucket.py": ["tests/ratelimit", "tests/gateway/test_tenant_limits.py", "tests/chaos"],
+    "app/ratelimit/outage.py": ["tests/ratelimit", "tests/gateway/test_redis_outage.py", "tests/chaos"],
+    "app/gateway/tenancy.py": ["tests/gateway/test_tenant_ids_are_stable.py", *_TENANCY_GATEWAY, "tests/auth"],
+    "app/gateway/access.py": [*_TENANCY_GATEWAY, "tests/auth"],
+    "app/auth/authenticator.py": ["tests/auth", *_TENANCY_GATEWAY],
+    # A key's expiry and revocation, the model allowlist match, and a plan's limits over the defaults.
+    "app/auth/keys.py": ["tests/auth/test_keys.py", "tests/auth", *_TENANCY_GATEWAY,
+                         "tests/gateway/test_tenant_limits.py", "tests/gateway/test_budget_routes.py"],
+}
+
+# Functions of a target that nothing in app/ calls: tests use them to set a scope up or read it back, and
+# the request path does not run them. A planted bug there changes nothing a caller or a bill sees, so they
+# are not mutated; check_uncalled() fails the run the day app/ calls one, and its mutants count again.
+UNCALLED: dict[str, dict[str, str]] = {
+    "app/ratelimit/quota.py": {
+        "QuotaEnforcer.check": "reserve() replaced it on the request path (MON-11); tests read a scope with it",
+        "QuotaEnforcer.consume": "reserve() and settle() replaced it; tests fill a scope's counters with it",
+    },
+}
+
+# Calls whose statement is not removed and whose arguments are not mutated: what they record is the
+# observability suites' to check. A call is quiet by what it is called on, the first name of its chain
+# (`logger` in logger.warning(...), the metric in metric.labels(...).inc()): a method name alone says
+# nothing, since `observe` and `set` are also the outage counters' and Redis's.
+_LOGGERS = frozenset({"logger", "logging", "log"})
+_METRICS_MODULE = "app.observability.metrics"
+_COMPARE = {ast.Lt: "<=", ast.LtE: "<", ast.Gt: ">=", ast.GtE: ">", ast.Eq: "!=", ast.NotEq: "==",
+            ast.In: "not in", ast.NotIn: "in", ast.Is: "is not", ast.IsNot: "is"}
+_COMPARE_TEXT = {ast.Lt: "<", ast.LtE: "<=", ast.Gt: ">", ast.GtE: ">=", ast.Eq: "==", ast.NotEq: "!=",
+                 ast.In: "in", ast.NotIn: "not in", ast.Is: "is", ast.IsNot: "is not"}
+_BINOP = {ast.Add: ("+", "-"), ast.Sub: ("-", "+"), ast.Mult: ("*", "/"), ast.Div: ("/", "*"),
+          ast.FloorDiv: ("//", "/")}
+_AUG = {ast.Add: ("+=", "-="), ast.Sub: ("-=", "+=")}
+# Operators inside Lua source, and what each becomes. Longest first, so ">=" is never read as ">".
+_LUA = [(" >= ", " > "), (" <= ", " < "), (" > ", " >= "), (" < ", " <= "), (" == ", " ~= "), (" ~= ", " == "),
+        (" + ", " - "), (" - ", " + "), (" and ", " or "), (" or ", " and ")]
+
+
+@dataclass(frozen=True)
+class Mutant:
+    path: str
+    scope: str  # the enclosing function or class, dotted ("BudgetLedger.reserve"), or "<module>"
+    kind: str
+    original: str
+    replacement: str
+    nth: int  # this (scope, kind, original, replacement) is the nth such change in its scope
+    line: int
+    start: int  # character offsets into the file's text
+    end: int
+
+    @property
+    def id(self) -> str:
+        """Stable across edits elsewhere in the file: no line number in it."""
+        return f"{self.path}::{self.scope}::{self.kind}::{self.original!r}->{self.replacement!r}#{self.nth}"
+
+    def apply(self, source: str) -> str:
+        return source[:self.start] + self.replacement + source[self.end:]
+
+
+def _metric_names(module: ast.Module) -> set[str]:
+    """The names a module binds to app.observability.metrics or to what it holds (`from ... import counter`)."""
+    names: set[str] = set()
+    for node in ast.walk(module):
+        if isinstance(node, ast.ImportFrom) and node.module == _METRICS_MODULE:
+            names.update(alias.asname or alias.name for alias in node.names)
+        elif isinstance(node, ast.ImportFrom) and node.module == _METRICS_MODULE.rsplit(".", 1)[0]:
+            names.update(alias.asname or alias.name for alias in node.names if alias.name == "metrics")
+        elif isinstance(node, ast.Import):
+            names.update(alias.asname for alias in node.names if alias.name == _METRICS_MODULE and alias.asname)
+    return names
+
+
+def _first_name(func: ast.AST) -> str | None:
+    """The name a call chain starts from: `metric` in metric.labels(a=1).inc, None for self._x or f().y."""
+    node = func
+    while isinstance(node, (ast.Attribute, ast.Call)):
+        node = node.value if isinstance(node, ast.Attribute) else node.func
+    return node.id if isinstance(node, ast.Name) else None
+
+
+class _Finder(ast.NodeVisitor):
+    """Every mutant of one module's source."""
+
+    def __init__(self, path: str, source: str):
+        self.path = path
+        self.source = source
+        self.lines = source.splitlines(keepends=True)
+        self.starts = [0]
+        for line in self.lines:
+            self.starts.append(self.starts[-1] + len(line))
+        self.scope: list[str] = []
+        self.found: list[tuple[str, str, str, str, int, int, int]] = []
+        self._quiet_depth = 0
+        self._textual: set[int] = set()  # the BinOps that join text
+        self._no_mutate = {number for number, line in enumerate(self.lines, 1) if "pragma: no mutate" in line}
+        self._quiet_names = _LOGGERS | _metric_names(ast.parse(source))
+
+    def quiet(self, func: ast.AST) -> bool:
+        """A call on a logger, or on a metric: `logger.warning`, `metric.labels(...).inc`, `logging.getLogger`."""
+        return isinstance(func, ast.Attribute) and _first_name(func) in self._quiet_names
+
+    def offset(self, line: int, col: int) -> int:
+        # ast columns are UTF-8 byte offsets within the line.
+        return self.starts[line - 1] + len(self.lines[line - 1].encode()[:col].decode(errors="ignore"))
+
+    def span(self, node: ast.AST) -> tuple[int, int]:
+        return (self.offset(node.lineno, node.col_offset),  # type: ignore[attr-defined]
+                self.offset(node.end_lineno, node.end_col_offset))  # type: ignore[attr-defined]
+
+    def add(self, kind: str, start: int, end: int, replacement: str, line: int) -> None:
+        if self._quiet_depth or line in self._no_mutate:
+            return
+        original = self.source[start:end]
+        if original == replacement:
+            return
+        scope = ".".join(self.scope) or "<module>"
+        self.found.append((scope, kind, original, replacement, line, start, end))
+
+    def _between(self, left: ast.AST, right: ast.AST, token: str) -> tuple[int, int] | None:
+        """The span of `token` between two nodes' text (an operator ast does not place)."""
+        _, after_left = self.span(left)
+        before_right, _ = self.span(right)
+        gap = self.source[after_left:before_right]
+        match = re.search(r"(?<![<>=!])" + re.escape(token) + r"(?![<>=])" if token[0] in "<>=!" else
+                          r"\b" + re.escape(token) + r"\b" if token[0].isalpha() else re.escape(token), gap)
+        if match is None:
+            return None
+        return after_left + match.start(), after_left + match.end()
+
+    # -- scopes and the parts never mutated --------------------------------------------------------
+
+    def _scoped(self, node: ast.FunctionDef | ast.AsyncFunctionDef | ast.ClassDef) -> None:
+        self.scope.append(node.name)
+        body = node.body
+        if body and isinstance(body[0], ast.Expr) and isinstance(body[0].value, ast.Constant) \
+                and isinstance(body[0].value.value, str):
+            body = body[1:]  # the docstring
+        for statement in body:  # not the decorators, defaults or annotations
+            self.visit(statement)
+        self.scope.pop()
+
+    visit_FunctionDef = visit_AsyncFunctionDef = visit_ClassDef = _scoped  # type: ignore[assignment]
+
+    def visit_AnnAssign(self, node: ast.AnnAssign) -> None:
+        if node.value is not None:
+            self.visit(node.value)  # not the annotation
+
+    def visit_arg(self, node: ast.arg) -> None:
+        return  # annotations
+
+    def visit_JoinedStr(self, node: ast.JoinedStr) -> None:
+        return  # messages
+
+    def visit_Call(self, node: ast.Call) -> None:
+        if self.quiet(node.func):
+            self._quiet_depth += 1
+            self.generic_visit(node)
+            self._quiet_depth -= 1
+            return
+        if isinstance(node.func, ast.Name) and node.func.id in ("min", "max"):
+            start, end = self.span(node.func)
+            self.add("min-max", start, end, "max" if node.func.id == "min" else "min", node.lineno)
+        self.generic_visit(node)
+
+    def visit_Raise(self, node: ast.Raise) -> None:
+        return  # the error raised is checked by the tests of the path that raises it, not its arguments
+
+    # -- the mutations ---------------------------------------------------------------------------------
+
+    def visit_Compare(self, node: ast.Compare) -> None:
+        left: ast.AST = node.left
+        for op, right in zip(node.ops, node.comparators, strict=True):
+            where = self._between(left, right, _COMPARE_TEXT[type(op)])
+            if where is not None:
+                self.add("compare", *where, _COMPARE[type(op)], node.lineno)
+            left = right
+        self.generic_visit(node)
+
+    def visit_BinOp(self, node: ast.BinOp) -> None:
+        swap = _BINOP.get(type(node.op))
+        textual = id(node) in self._textual or any(
+            isinstance(side, (ast.JoinedStr, ast.List, ast.Tuple)) or
+            (isinstance(side, ast.Constant) and isinstance(side.value, (str, bytes))) for side in (node.left, node.right))
+        if textual:  # text joined in parts ("a" + b + c): every part of it is text
+            self._textual.update(id(inner) for inner in ast.walk(node) if isinstance(inner, ast.BinOp))
+        if swap and not textual:
+            where = self._between(node.left, node.right, swap[0])
+            if where is not None:
+                self.add("arithmetic", *where, swap[1], node.lineno)
+        self.generic_visit(node)
+
+    def visit_AugAssign(self, node: ast.AugAssign) -> None:
+        swap = _AUG.get(type(node.op))
+        if swap:
+            where = self._between(node.target, node.value, swap[0])
+            if where is not None:
+                self.add("arithmetic", *where, swap[1], node.lineno)
+        self.generic_visit(node)
+
+    def visit_BoolOp(self, node: ast.BoolOp) -> None:
+        token, other = ("and", "or") if isinstance(node.op, ast.And) else ("or", "and")
+        where = self._between(node.values[0], node.values[1], token)
+        if where is not None:
+            self.add("boolean", *where, other, node.lineno)
+        self.generic_visit(node)
+
+    def visit_UnaryOp(self, node: ast.UnaryOp) -> None:
+        if isinstance(node.op, ast.Not):
+            start, _ = self.span(node)
+            operand_start, _ = self.span(node.operand)
+            self.add("drop-not", start, operand_start, "", node.lineno)
+        self.generic_visit(node)
+
+    def visit_If(self, node: ast.If) -> None:
+        start, end = self.span(node.test)
+        self.add("negate-if", start, end, f"not ({self.source[start:end]})", node.lineno)
+        self.generic_visit(node)
+
+    def visit_Constant(self, node: ast.Constant) -> None:
+        value = node.value
+        start, end = self.span(node)
+        if isinstance(value, bool):
+            self.add("constant", start, end, str(not value), node.lineno)
+        elif isinstance(value, int):
+            self.add("constant", start, end, str(value + 1), node.lineno)
+        elif isinstance(value, float):
+            self.add("constant", start, end, repr(value * 2 if value else 1.0), node.lineno)
+        elif isinstance(value, str) and "redis.call" in value:
+            self._lua(node, value, start)
+
+    def _lua(self, node: ast.Constant, script: str, start: int) -> None:
+        """Operators inside a Lua script: each occurrence, one mutant. Its text in the file is the literal's."""
+        literal = self.source[start:self.span(node)[1]]
+        taken: set[int] = set()
+        for token, other in _LUA:
+            for match in re.finditer(re.escape(token), literal):
+                if any(position in taken for position in range(match.start(), match.end())):
+                    continue
+                line_start = literal.rfind("\n", 0, match.start()) + 1
+                if "--" in literal[line_start:match.start()]:
+                    continue  # inside a Lua comment
+                taken.update(range(match.start(), match.end()))
+                line = node.lineno + literal[:match.start()].count("\n")
+                self.add("lua", start + match.start(), start + match.end(), other, line)
+
+    def visit_Expr(self, node: ast.Expr) -> None:
+        call = node.value.value if isinstance(node.value, ast.Await) else node.value
+        if isinstance(call, ast.Call) and not self.quiet(call.func):
+            start, end = self.span(node)
+            self.add("drop-call", start, end, "pass", node.lineno)
+        self.generic_visit(node)
+
+
+def check_uncalled() -> None:
+    """Fail when app/ calls a function UNCALLED says nothing calls: its mutants must count again.
+
+    A call is `<receiver>.<method>(...)` whose receiver's text names the owner ("quota" for
+    QuotaEnforcer), so that rate_limiter.check() is not taken for QuotaEnforcer.check().
+    """
+    for scopes in UNCALLED.values():
+        for scope in scopes:
+            owner, method = scope.split(".")
+            hint = re.sub(r"(Enforcer|Ledger|Limiter)$", "", owner).lower()
+            for module in sorted((ROOT / "app").rglob("*.py")):
+                for node in ast.walk(ast.parse(module.read_text())):
+                    if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute) \
+                            and node.func.attr == method and hint in ast.unparse(node.func.value).lower():
+                        raise SystemExit(f"{module.relative_to(ROOT)}:{node.lineno} calls {scope}, which "
+                                         f"UNCALLED in ci/mutate.py says nothing in app/ calls: remove it there")
+
+
+def _uncalled(path: str, scope: str) -> bool:
+    return any(scope == name or scope.startswith(name + ".") for name in UNCALLED.get(path, {}))
+
+
+def mutants_of(path: str) -> list[Mutant]:
+    source = (ROOT / path).read_text()
+    finder = _Finder(path, source)
+    finder.visit(ast.parse(source))
+    seen: Counter[tuple[str, str, str, str]] = Counter()
+    out = []
+    for scope, kind, original, replacement, line, start, end in sorted(finder.found, key=lambda f: f[5]):
+        if _uncalled(path, scope):
+            continue
+        key = (scope, kind, original, replacement)
+        seen[key] += 1
+        mutant = Mutant(path, scope, kind, original, replacement, seen[key], line, start, end)
+        try:
+            ast.parse(mutant.apply(source))
+        except SyntaxError:
+            continue
+        out.append(mutant)
+    return out
+
+
+# --- running ------------------------------------------------------------------------------------------
+
+def _copy_tree(into: Path) -> Path:
+    if into.exists():
+        shutil.rmtree(into)  # a run that was stopped may have left a mutant in it
+    ignore = shutil.ignore_patterns(".git", ".venv", "__pycache__", "*.pyc", ".mypy_cache", ".ruff_cache",
+                                    "node_modules", ".pytest_cache")
+    shutil.copytree(ROOT, into, ignore=ignore, symlinks=True)
+    return into
+
+
+def _worker_env(worker: int) -> dict[str, str]:
+    env = {**os.environ, "PYTHONDONTWRITEBYTECODE": "1", "INFERROUTE_TEST_REQUIRE_SERVICES": "0"}
+    env.pop("INFERROUTE_TEST_REDIS_FLUSHABLE", None)
+    url = env.get("INFERROUTE_TEST_REDIS_URL")
+    if url:  # a database of its own per worker: the suites delete their keys by pattern, in their database
+        env["INFERROUTE_TEST_REDIS_URL"] = urlunsplit(urlsplit(url)._replace(path=f"/{worker + 1}"))
+    return env
+
+
+_FAILED = re.compile(r"^(?:FAILED|ERROR) (\S+)", re.MULTILINE)
+
+
+def _pytest(tree: Path, tests: list[str], env: dict[str, str], timeout_s: float) -> tuple[str, float, str]:
+    """(outcome, seconds, the test that failed): which test killed a mutant goes in the report, so a kill
+    by a test that has nothing to do with the planted bug (a flaky one) shows."""
+    command = [sys.executable, "-m", "pytest", "-x", "-q", "-rfE", "-p", "no:cacheprovider", "--no-header",
+               "-o", "addopts=--strict-markers", *tests]
+    started = time.monotonic()
+    try:
+        result = subprocess.run(command, cwd=tree, env=env, capture_output=True, text=True, timeout=timeout_s)
+    except subprocess.TimeoutExpired:
+        return "timeout", time.monotonic() - started, ""
+    elapsed = time.monotonic() - started
+    if result.returncode == 0:
+        return "survived", elapsed, ""
+    if result.returncode == 5:
+        return "no-tests", elapsed, ""
+    failed = _FAILED.search(result.stdout)
+    return "killed", elapsed, failed.group(1) if failed else f"pytest exit {result.returncode}"
+
+
+@dataclass
+class Result:
+    id: str
+    path: str
+    line: int
+    kind: str
+    original: str
+    replacement: str
+    outcome: str  # killed, timeout, survived, equivalent
+    seconds: float
+    killed_by: str = ""  # the first test that failed
+
+
+def run(mutants: list[Mutant], workers: int, workdir: Path) -> list[Result]:
+    trees: queue.Queue[tuple[int, Path]] = queue.Queue()
+    for worker in range(workers):
+        trees.put((worker, _copy_tree(workdir / f"tree-{worker}")))
+    baseline: dict[str, float] = {}
+    worker, tree = trees.get()
+    for path in sorted({m.path for m in mutants}):
+        outcome, seconds, _ = _pytest(tree, TARGETS[path], _worker_env(worker), timeout_s=900)
+        if outcome != "survived":
+            raise SystemExit(f"the tests of {path} do not pass on the unchanged tree ({outcome}); fix that first")
+        baseline[path] = seconds
+        print(f"baseline {path}: {seconds:.1f} s", flush=True)
+    trees.put((worker, tree))
+
+    def one(mutant: Mutant) -> Result:
+        worker, tree = trees.get()
+        target = tree / mutant.path
+        original = target.read_text()
+        try:
+            target.write_text(mutant.apply(original))
+            outcome, seconds, killed_by = _pytest(tree, TARGETS[mutant.path], _worker_env(worker),
+                                                  timeout_s=max(60.0, baseline[mutant.path] * 3))
+        finally:
+            target.write_text(original)
+            trees.put((worker, tree))
+        return Result(mutant.id, mutant.path, mutant.line, mutant.kind, mutant.original, mutant.replacement,
+                      outcome, round(seconds, 2), killed_by)
+
+    results: list[Result] = []
+    with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as pool:
+        for done, result in enumerate(pool.map(one, mutants), 1):
+            results.append(result)
+            if result.outcome == "survived":
+                print(f"[{done}/{len(mutants)}] SURVIVED {result.path}:{result.line} {result.kind} "
+                      f"{result.original!r} -> {result.replacement!r}", flush=True)
+            elif done % 25 == 0:
+                print(f"[{done}/{len(mutants)}]", flush=True)
+    return results
+
+
+def load_equivalent() -> dict[str, str]:
+    if not EQUIVALENT.exists():
+        return {}
+    return {entry["id"]: entry["why"] for entry in json.loads(EQUIVALENT.read_text())}
+
+
+def verdict(results: list[Result], equivalent: dict[str, str]) -> tuple[bool, str]:
+    for result in results:
+        if result.outcome == "survived" and result.id in equivalent:
+            result.outcome = "equivalent"
+    counts = Counter(result.outcome for result in results)
+    killed = counts["killed"] + counts["timeout"]
+    total = len(results)
+    score = killed / total if total else 1.0
+    unlisted = [r for r in results if r.outcome == "survived"]
+    lines = [f"{total} mutants: {killed} killed ({counts['timeout']} by a timeout), {counts['equivalent']} "
+             f"equivalent (tests/mutation/equivalent.json), {len(unlisted)} survived unlisted, "
+             f"{counts['no-tests']} with no tests. Killed: {score:.1%} (bar {BAR:.0%})."]
+    for path in sorted({r.path for r in results}):
+        mine = [r for r in results if r.path == path]
+        dead = sum(r.outcome in ("killed", "timeout") for r in mine)
+        lines.append(f"  {path}: {dead}/{len(mine)} killed ({dead / len(mine):.0%})")
+    for r in unlisted:
+        lines.append(f"  SURVIVOR {r.path}:{r.line} {r.kind} {r.original!r} -> {r.replacement!r}\n    id: {r.id}")
+    return score >= BAR and not unlisted and not counts["no-tests"], "\n".join(lines)
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
+    parser.add_argument("--only", action="append", help="a target module (repeatable); default: every target")
+    parser.add_argument("--list", action="store_true", help="print the mutants and exit")
+    parser.add_argument("--workers", type=int, default=max(1, min(8, (os.cpu_count() or 2) - 1)))
+    parser.add_argument("--report", type=Path, help="write every result here as JSON")
+    parser.add_argument("--workdir", type=Path, help="where the worker trees go (default: a temporary folder)")
+    parser.add_argument("--again", type=Path, metavar="REPORT",
+                        help="run only the mutants that survived in an earlier --report (after adding tests)")
+    args = parser.parse_args(argv)
+    check_uncalled()
+    paths = args.only or list(TARGETS)
+    unknown = [p for p in paths if p not in TARGETS]
+    if unknown:
+        parser.error(f"not a target: {', '.join(unknown)} (targets: {', '.join(TARGETS)})")
+    mutants = [m for path in paths for m in mutants_of(path)]
+    if args.again:
+        survived = {r["id"] for r in json.loads(args.again.read_text()) if r["outcome"] == "survived"}
+        mutants = [m for m in mutants if m.id in survived]
+    if args.list:
+        for m in mutants:
+            print(f"{m.path}:{m.line} {m.kind} {m.original!r} -> {m.replacement!r}")
+        print(f"{len(mutants)} mutants")
+        return 0
+    with tempfile.TemporaryDirectory(prefix="inferroute-mutants-") as scratch:
+        workdir = args.workdir or Path(scratch)
+        workdir.mkdir(parents=True, exist_ok=True)
+        results = run(mutants, args.workers, workdir)
+    ok, summary = verdict(results, load_equivalent())
+    if args.report:
+        args.report.write_text(json.dumps([asdict(r) for r in results], indent=1))
+    print(summary)
+    return 0 if ok else 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

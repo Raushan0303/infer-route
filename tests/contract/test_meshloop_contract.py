@@ -628,20 +628,17 @@ async def test_a_rate_limited_provider_makes_meshloop_wait_the_seconds_inferrout
 
 
 @pytest.mark.asyncio
-@pytest.mark.xfail(strict=True, reason=(
-    "meshloop retries a 429 whose Retry-After is beyond the most it will wait (60 s): it waits 60 s, "
-    "twice, for a quota that resets hours later, then fails anyway. openai_compat.py:151 should give "
-    "up at once when outcome.retry_after > self.max_retry_after_s. Remove this marker once it does."))
 async def test_an_exhausted_token_quota_ends_the_run_at_once_rather_than_waiting_for_nothing(gateway, monkeypatch):
-    await gateway.set_plan(daily_tokens=1_000)
-    await gateway.quotas.consume(tenant_id_for_name(TENANT), 1_000)  # today's tokens are used up
+    await gateway.set_plan(daily_tokens=1_000_000)  # one call fits in it: a quota too small for any call is a 400
+    await gateway.quotas.consume(tenant_id_for_name(TENANT), 1_000_000)  # today's tokens are used up
     monkeypatch.setattr(gateway.quotas, "_seconds_until_midnight_utc", lambda: 5 * 3600)  # resets in 5 h
     result = await run(gateway.agent(SONNET), "When do we ship?")
 
     assert gateway.exchanges[0].body["error"]["code"] == "quota_exceeded"
     assert gateway.exchanges[0].headers["retry-after"] == str(5 * 3600)  # InferRoute's side: a delay in seconds
-    assert result.stop_reason is StopReason.ERROR and gateway.claude.bodies == []
-    assert gateway.statuses == [429] and gateway.waits == []  # meshloop's side: fails here today
+    # A run that is out of quota can be resumed once the quota resets, so it is not an error (agent-mesh ADR 0004).
+    assert result.stop_reason is StopReason.PROVIDER_UNAVAILABLE and gateway.claude.bodies == []
+    assert gateway.statuses == [429] and gateway.waits == []  # meshloop's side: no wait, no retry
 
 
 @pytest.mark.asyncio

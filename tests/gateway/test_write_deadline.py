@@ -17,6 +17,7 @@ import time
 from contextlib import asynccontextmanager
 
 import asyncpg
+import httpx
 import pytest
 
 from app.auth.audit import Actor
@@ -120,6 +121,7 @@ class HeldBody:
         self.started = asyncio.Event()  # a response has begun
         self.status: int | None = None
         self.headers: dict[str, str] = {}
+        self.body = b""  # the response body, as the app sent it
         self._sent_body = False
 
     async def receive(self):
@@ -135,6 +137,13 @@ class HeldBody:
             self.status = message["status"]
             self.headers = {k.decode(): v.decode() for k, v in message["headers"]}
             self.started.set()
+        elif message["type"] == "http.response.body":
+            self.body += message.get("body", b"")
+
+    def response(self) -> httpx.Response:
+        """What the client got, as an httpx response (for tests.chaos.faults.expect and the like)."""
+        assert self.status is not None, "no response was started"
+        return httpx.Response(self.status, headers=self.headers, content=self.body)
 
     def scope(self, path: str, key: str) -> dict:
         return {"type": "http", "asgi": {"version": "3.0"}, "http_version": "1.1", "method": "POST",
@@ -167,6 +176,7 @@ async def test_an_upsert_whose_body_arrives_after_the_deadline_is_a_408_and_stor
     await within(5, upsert)
 
     assert client.status == 408 and client.headers.get("retry-after") == "1"
+    assert client.response().json()["error"]["code"] == "request_timeout"
     await delete_tenant(app.state, harness.keys, deleting, "acme", Actor("admin"))  # the repeat
     assert acme_documents(store) == 0
 

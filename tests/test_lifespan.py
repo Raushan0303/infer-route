@@ -139,7 +139,8 @@ def test_money_and_caches_have_clients_of_their_own(monkeypatch, production_keys
     ledger = money.pop()
     assert ledger.connection_pool.connection_kwargs["port"] == 2 and ledger.connection_pool.connection_kwargs["db"] == 3
     assert cache.connection_pool.breaker is not ledger.connection_pool.breaker
-    assert (ledger.connection_pool.breaker.name, cache.connection_pool.breaker.name) == ("ledger", "cache")
+    # The cache and the classifier's cache share the gateway's Redis, so they share its breaker (SK-P21-2).
+    assert (ledger.connection_pool.breaker.name, cache.connection_pool.breaker.name) == ("ledger", "classifier, cache")
 
 
 def test_shutdown_with_mcp_off_runs_every_step(monkeypatch, production_keys):

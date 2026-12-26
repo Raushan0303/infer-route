@@ -1,0 +1,170 @@
+[
+ {
+  "id": "app/budget/estimate.py::InputBound::constant::'False'->'True'#1",
+  "why": "The default is never used: measure_input(), the only maker of an InputBound, always passes one_hour_cache_writes."
+ },
+ {
+  "id": "app/budget/estimate.py::call_bound::compare::'>'->'>='#1",
+  "why": "On a tie the bound's USD is the same either way; which of two equally dear candidates it names (CallBound.model, .provider_id) is read by nothing in app/."
+ },
+ {
+  "id": "app/budget/hold.py::BudgetHold.cover::boolean::'or'->'and'#1",
+  "why": "A hold has no reservation only when open_hold() built it without bound settings (uncapped, unserved or free), so the last clause returns for it either way."
+ },
+ {
+  "id": "app/budget/ledger.py::<module>::constant::'86_400_000'->'86400001'#1",
+  "why": "Tuning: an expired hold is remembered for a day; one millisecond more changes which late settle is taken back only for a settle landing in that millisecond."
+ },
+ {
+  "id": "app/budget/ledger.py::<module>::constant::'3_600_000'->'3600001'#1",
+  "why": "Tuning: the epoch record is pruned at most hourly; one millisecond later changes only when a record that is never read for its stale fields shrinks."
+ },
+ {
+  "id": "app/budget/ledger.py::<module>::lua::' > '->' >= '#1",
+  "why": "Pruning the expired set on every reservation, not only on one that charged an expiry, forgets an expired hold sooner, but only more than 24 h after it expired, past what _EXPIRED_MEMORY_MS promises to remember."
+ },
+ {
+  "id": "app/budget/ledger.py::<module>::lua::' <= '->' < '#1",
+  "why": "A millisecond boundary on Redis's own clock (TIME): an hourly prune that runs one millisecond later or sooner. No test can pin Redis's clock to the millisecond."
+ },
+ {
+  "id": "app/budget/ledger.py::<module>::lua::' < '->' <= '#1",
+  "why": "A millisecond boundary on Redis's clock: an epoch field dropped in the millisecond its ledger expires or the next. The ledger itself is gone either way."
+ },
+ {
+  "id": "app/budget/ledger.py::<module>::lua::' - '->' + '#3",
+  "why": "Lua's numeric for stops at the floor of its limit: (#KEYS + 1) / 3 and (#KEYS - 1) / 3 run the same scopes, since #KEYS is 3n + 1."
+ },
+ {
+  "id": "app/budget/ledger.py::<module>::lua::' - '->' + '#9",
+  "why": "Lua's numeric for stops at the floor of its limit: (#KEYS + 1) / 3 and (#KEYS - 1) / 3 run the same scopes, since #KEYS is 3n + 1."
+ },
+ {
+  "id": "app/budget/ledger.py::<module>::lua::' and '->' or '#3",
+  "why": "A reservation's member is only ever in the :pending and :expired sets of the scopes it was held in, so the ZREMs for any other scope (or for the empty member) remove nothing."
+ },
+ {
+  "id": "app/budget/ledger.py::<module>::lua::' < '->' <= '#2",
+  "why": "When the give-back leaves reserved at exactly 0, setting it to 0 again changes nothing."
+ },
+ {
+  "id": "app/budget/ledger.py::<module>::lua::' > '->' >= '#4",
+  "why": "When the log equals the ledger's spend, setting spent to the same value changes nothing."
+ },
+ {
+  "id": "app/budget/ledger.py::to_usd::constant::'9'->'10'#1",
+  "why": "Nanos are integers, so nanos / 1e9 has at most nine decimals: rounding to ten instead changes the float by less than its own precision."
+ },
+ {
+  "id": "app/budget/ledger.py::BudgetScope::constant::'0'->'1'#1",
+  "why": "The default is never used: _scope(), the only maker of a BudgetScope, always passes starts_at."
+ },
+ {
+  "id": "app/budget/ledger.py::Balance.remaining_usd::constant::'9'->'10'#1",
+  "why": "spent, reserved and the cap are each whole nano-dollars, so the difference has at most nine decimals: rounding to ten changes nothing a caller sees."
+ },
+ {
+  "id": "app/budget/ledger.py::BudgetStoreUnavailable.__init__::drop-call::'super().__init__(message)'->'pass'#1",
+  "why": "BaseException.__new__ stores the message in args whether or not __init__ passes it on, so str(error) is the message either way (tests/budget/test_ledger_edges.py checks it)."
+ },
+ {
+  "id": "app/budget/ledger.py::BudgetLedger.settle::constant::'0'->'1'#1",
+  "why": "With no reservation the member is empty, and the script never reads the held amount for an empty member."
+ },
+ {
+  "id": "app/budget/ledger.py::BudgetLedger.settle::constant::'0'->'1'#2",
+  "why": "held_here only lets the script look for the member in that scope's sets, where a reservation not held there is never found: nothing is given back either way."
+ },
+ {
+  "id": "app/budget/rebuild.py::<module>::constant::'5.0'->'10.0'#1",
+  "why": "Tuning: how long a rebuild on the request's path waits for usage_log. Tests that need it to fire set a shorter value."
+ },
+ {
+  "id": "app/budget/rebuild.py::<module>::constant::'300.0'->'600.0'#1",
+  "why": "Tuning: how long the nightly reconcile's month-wide query may run."
+ },
+ {
+  "id": "app/budget/rebuild.py::_reconcile_tenant::constant::'True'->'False'#1",
+  "why": "zip(strict=...) only matters when the lengths differ; charge_expired returns one spend per scope it is given."
+ },
+ {
+  "id": "app/budget/rebuild.py::_reconcile_tenant::constant::'True'->'False'#2",
+  "why": "zip(strict=...) only matters when the lengths differ; raise_to_log returns one value per scope it is given."
+ },
+ {
+  "id": "app/budget/rebuild.py::_reconcile_tenant::boolean::'and'->'or'#1",
+  "why": "raise_to_log without rebuild=True never returns None, and below holds only scopes the ledger was under a moment before: was < nanos unless a settle landed in between."
+ },
+ {
+  "id": "app/budget/rebuild.py::_reconcile_tenant::compare::'>'->'>='#2",
+  "why": "raise_to_log without rebuild=True never returns None, and below holds only scopes the ledger was under a moment before: was < nanos unless a settle landed in between."
+ },
+ {
+  "id": "app/budget/rebuild.py::NightlyReconcile.run_once::constant::'2'->'3'#1",
+  "why": "The reconcile lock is named for its UTC date (budget:reconcile:YYYYMMDD), so a later night takes a new key whatever the old one's lifetime; the TTL only has to outlast the night that set it, and three days does too. A tuning value, not a rule a caller or a bill sees (found once ci/mutate.py stopped skipping Redis's set())"
+ },
+ {
+  "id": "app/budget/rebuild.py::NightlyReconcile.run_once::constant::'86_400'->'86401'#1",
+  "why": "The reconcile lock is named for its UTC date (budget:reconcile:YYYYMMDD), so a later night takes a new key whatever the old one's lifetime; the TTL only has to outlast the night that set it, and two days and two seconds does too. A tuning value, not a rule a caller or a bill sees (found once ci/mutate.py stopped skipping Redis's set())"
+ },
+ {
+  "id": "app/ratelimit/quota.py::QuotaResult::constant::'False'->'True'#1",
+  "why": "Every refusal sets exceeds_limit itself (_refusal); the default is left only on a held call's result, whose exceeds_limit nothing reads."
+ },
+ {
+  "id": "app/ratelimit/quota.py::<module>::constant::'15'->'16'#1",
+  "why": "Tuning: how long a call refused only for the calls in flight is told to wait. tests/ratelimit/test_quota_edges.py checks that Retry-After is this constant; its value is a judgment (about one long call; meshloop's two retries then wait 30 s)."
+ },
+ {
+  "id": "app/ratelimit/quota.py::<module>::constant::'2'->'3'#2",
+  "why": "UNLIMITED only has to be more than any counter reaches; 2**62, 3**62 and 2**63 all are, and Lua reads each as a number above every count."
+ },
+ {
+  "id": "app/ratelimit/quota.py::<module>::constant::'62'->'63'#1",
+  "why": "UNLIMITED only has to be more than any counter reaches; 2**62, 3**62 and 2**63 all are, and Lua reads each as a number above every count."
+ },
+ {
+  "id": "app/ratelimit/quota.py::_fits_once_holds_settle::constant::'True'->'False'#1",
+  "why": "zip(strict=...) only matters when the lengths differ; used and limits are both (daily, monthly)."
+ },
+ {
+  "id": "app/ratelimit/quota.py::QuotaEnforcer._result::negate-if::'monthly_remaining == 0'->'not (monthly_remaining == 0)'#1",
+  "why": "_result's reset_at is read only on a held call's result, which nothing reads it from: a refusal's reset_at comes from _refusal."
+ },
+ {
+  "id": "app/ratelimit/quota.py::QuotaEnforcer._result::compare::'=='->'!='#1",
+  "why": "_result's reset_at is read only on a held call's result, which nothing reads it from: a refusal's reset_at comes from _refusal."
+ },
+ {
+  "id": "app/ratelimit/quota.py::QuotaEnforcer._result::constant::'0'->'1'#3",
+  "why": "_result's reset_at is read only on a held call's result, which nothing reads it from: a refusal's reset_at comes from _refusal."
+ },
+ {
+  "id": "app/ratelimit/quota.py::QuotaEnforcer._result::arithmetic::'+'->'-'#1",
+  "why": "_result's reset_at is read only on a held call's result, which nothing reads it from: a refusal's reset_at comes from _refusal."
+ },
+ {
+  "id": "app/ratelimit/quota.py::QuotaEnforcer._result::arithmetic::'+'->'-'#2",
+  "why": "_result's reset_at is read only on a held call's result, which nothing reads it from: a refusal's reset_at comes from _refusal."
+ },
+ {
+  "id": "app/ratelimit/quota.py::QuotaEnforcer._result::compare::'>'->'>='#1",
+  "why": "_result's allowed matters only for a held call, and a held call always has at least a token of room in both windows (the script refuses a full one), so > 0, >= 0 and 'or' all say True."
+ },
+ {
+  "id": "app/ratelimit/quota.py::QuotaEnforcer._result::boolean::'and'->'or'#1",
+  "why": "_result's allowed matters only for a held call, and a held call always has at least a token of room in both windows (the script refuses a full one), so > 0, >= 0 and 'or' all say True."
+ },
+ {
+  "id": "app/ratelimit/quota.py::QuotaEnforcer._result::compare::'>'->'>='#2",
+  "why": "_result's allowed matters only for a held call, and a held call always has at least a token of room in both windows (the script refuses a full one), so > 0, >= 0 and 'or' all say True."
+ },
+ {
+  "id": "app/ratelimit/outage.py::<module>::constant::'100_000'->'100001'#1",
+  "why": "Tuning: how many buckets and counters one process keeps in memory during an outage (tests/ratelimit/test_outage_edges.py checks the bound with a small value)."
+ },
+ {
+  "id": "app/ratelimit/outage.py::LocalQuotaCounters.reserve::constant::'True'->'False'#1",
+  "why": "zip(strict=...) only matters when the lengths differ; used is built from keys, and keys and limits are both (daily, monthly) at the one caller (QuotaEnforcer._without_store)."
+ }
+]

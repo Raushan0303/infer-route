@@ -172,3 +172,42 @@ async def test_a_flushall_mid_month_leaves_a_capped_tenant_at_its_cap(harness, m
     assert r.status_code == 402, r.text
     assert r.json()["error"]["spent_usd"] == pytest.approx(spent / 1e9, abs=1e-9)
     await asyncio.sleep(0)
+
+
+@pytest.mark.asyncio
+async def test_reconcile_sums_every_key_of_a_tenant_into_the_tenants_own_scopes(usage_db, ledger_redis):
+    # The tenant's month is its keys' rows and its rows without a key, together: $1 + $2 + $0.50. Each key's
+    # own scopes have its rows alone. Found by mutation testing: a sum that lost or reversed a row passed.
+    ledger = BudgetLedger(ledger_redis)
+    hour_ago = NOW - timedelta(hours=1)
+    await insert(usage_db, "t-keys", exact=1.0, key_id="key_1", at=hour_ago)
+    await insert(usage_db, "t-keys", exact=2.0, key_id="key_2", at=hour_ago)
+    await insert(usage_db, "t-keys", exact=0.5, at=hour_ago)
+
+    report = await rebuild.reconcile(ledger, now=NOW, settle_margin_s=900)
+
+    def spent(key_id):
+        return [ledger_redis.hget(scope.ledger_key, "spent") for scope in budget_scopes(
+            "t-keys", key_id, tenant_monthly_usd=None, tenant_daily_usd=None, now=NOW)]
+    tenant_month, tenant_day, key1_month, key1_day = [int(await value) for value in spent("key_1")]
+    _, _, key2_month, key2_day = [int(await value) for value in spent("key_2")]
+    assert (tenant_month, tenant_day) == (to_nanos(3.5), to_nanos(3.5))
+    assert (key1_month, key1_day, key2_month, key2_day) == (to_nanos(1.0),) * 2 + (to_nanos(2.0),) * 2
+    assert report.scopes == 6 and report.below_log_nanos == to_nanos(3.5) * 2 + to_nanos(3.0) * 2
+
+
+@pytest.mark.asyncio
+async def test_reconcile_counts_the_first_of_the_month_and_allows_a_nano_dollar_a_row(usage_db, ledger_redis):
+    # Each row rounds to a nano-dollar, so a ledger may differ from the log by one per row and not have drifted.
+    ledger = BudgetLedger(ledger_redis)
+    first = budget_scopes("t-first", None, tenant_monthly_usd=None, tenant_daily_usd=None, now=NOW)[0]
+    await insert(usage_db, "t-first", exact=1.000000002, at=datetime(2026, 12, 1, 0, 30, tzinfo=timezone.utc))
+    await ledger.settle([first], None, 1.0)  # the ledger missed 2 nanos of its one row: drift
+    level = budget_scopes("t-level", None, tenant_monthly_usd=None, tenant_daily_usd=None, now=NOW)
+    await insert(usage_db, "t-level", exact=1.0, at=NOW - timedelta(hours=1))
+    await ledger.settle(level, None, 1.000000001)  # 1 nano over in month and day: one row's rounding
+
+    report = await rebuild.reconcile(ledger, now=NOW, settle_margin_s=900)
+
+    assert report.raised == [(first.ledger_key, 2)]
+    assert (report.below_log_nanos, report.above_log_nanos) == (2, 0)

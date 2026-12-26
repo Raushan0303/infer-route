@@ -1,0 +1,46 @@
+{
+  "case": "error_502_schema_validation_failed",
+  "describes": "The provider billed a reply that broke the caller's strict schema",
+  "client_should": "not retry",
+  "request": {
+    "method": "POST",
+    "path": "/v1/chat/completions",
+    "body": {
+      "model": "claude-sonnet-5-5",
+      "messages": [
+        {
+          "role": "user",
+          "content": "hi"
+        }
+      ],
+      "max_tokens": 100
+    }
+  },
+  "response": {
+    "status": 502,
+    "headers": {
+      "content-type": "application/json",
+      "x-inferroute-billed": "yes"
+    },
+    "body": {
+      "error": {
+        "message": "anthropic answered, but the reply broke the strict JSON schema it was asked for. The provider billed the reply, so the request was not sent to another provider, which would bill again.",
+        "type": "server_error",
+        "param": null,
+        "code": "schema_validation_failed",
+        "provider": "anthropic",
+        "billed": "yes"
+      },
+      "detail": "anthropic answered, but the reply broke the strict JSON schema it was asked for. The provider billed the reply, so the request was not sent to another provider, which would bill again.",
+      "x_routing": {
+        "attempts": [
+          {
+            "provider": "anthropic",
+            "model": "claude-sonnet-5-5",
+            "outcome": "unusable_reply"
+          }
+        ]
+      }
+    }
+  }
+}

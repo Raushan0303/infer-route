@@ -1,0 +1,78 @@
+name: Nightly
+
+# What is too slow or too heavy for every push: mutation testing on the money and tenancy modules
+# (ci/mutate.py, a few thousand test runs), two gateway processes sharing one Redis and one Postgres, and
+# the previous release against today's schema (tests/smoke). `make test-nightly` and `make mutate` run
+# the same steps on a developer's machine.
+on:
+  schedule:
+    - cron: "17 2 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  nightly:
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    services:
+      redis:
+        image: redis:7
+        ports:
+          - 6390:6379
+        options: >-
+          --health-cmd "redis-cli ping"
+          --health-interval 5s
+          --health-timeout 3s
+          --health-retries 10
+      postgres-vector:
+        image: pgvector/pgvector:pg16
+        env:
+          POSTGRES_HOST_AUTH_METHOD: trust
+        ports:
+          - 5477:5432
+        options: >-
+          --health-cmd "pg_isready -U postgres"
+          --health-interval 5s
+          --health-timeout 3s
+          --health-retries 10
+      postgres-plain:
+        image: postgres:16
+        env:
+          POSTGRES_HOST_AUTH_METHOD: trust
+        ports:
+          - 5478:5432
+        options: >-
+          --health-cmd "pg_isready -U postgres"
+          --health-interval 5s
+          --health-timeout 3s
+          --health-retries 10
+    env:
+      INFERROUTE_TEST_REDIS_URL: redis://localhost:6390/0
+      INFERROUTE_TEST_REDIS_FLUSHABLE: "1"
+      INFERROUTE_TEST_POSTGRES_DSN: postgresql://postgres@localhost:5477/postgres
+      INFERROUTE_TEST_POSTGRES_PLAIN_DSN: postgresql://postgres@localhost:5478/postgres
+    steps:
+      # The whole history: the upgrade test starts the previous release (git archive HEAD~1).
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.14"
+          cache: pip
+          cache-dependency-path: requirements-dev.lock
+      - name: Install the locked dependencies
+        run: python -m pip install --require-hashes -r requirements-dev.lock
+      - name: Two gateways on shared stores, and an upgrade from the previous release
+        run: make test-nightly PYTHON=python
+      - name: Mutation testing (90% killed, every survivor in tests/mutation/equivalent.json)
+        run: make mutate PYTHON=python
+      - name: Keep the mutation report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: mutation-report
+          path: mutation-report.json
+          if-no-files-found: ignore

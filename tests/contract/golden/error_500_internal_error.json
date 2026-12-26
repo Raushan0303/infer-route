@@ -1,0 +1,36 @@
+{
+  "case": "error_500_internal_error",
+  "describes": "The gateway itself failed; the message says nothing of its insides",
+  "client_should": "retry",
+  "request": {
+    "method": "POST",
+    "path": "/v1/chat/completions",
+    "body": {
+      "model": "claude-sonnet-5-5",
+      "messages": [
+        {
+          "role": "user",
+          "content": "hi"
+        }
+      ],
+      "max_tokens": 100,
+      "namespace": "docs"
+    }
+  },
+  "response": {
+    "status": 500,
+    "headers": {
+      "content-type": "application/json",
+      "x-inferroute-billed": "no"
+    },
+    "body": {
+      "error": {
+        "message": "The gateway failed to serve this request",
+        "type": "server_error",
+        "param": null,
+        "code": "internal_error"
+      },
+      "detail": "The gateway failed to serve this request"
+    }
+  }
+}

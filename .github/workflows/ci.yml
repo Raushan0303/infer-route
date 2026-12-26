@@ -12,7 +12,7 @@ env:
   # last passed against, a commit on agent-mesh's m0/integration branch, which is on GitHub; move
   # the pin with meshloop. Installed with --no-deps: its own dependencies (httpx, pydantic)
   # come from the lock.
-  MESHLOOP_SPEC: "meshloop @ git+https://github.com/Raushan0303/agent-mesh.git@dcddf4f63955e0dac31590de2da3251152bda5d8"
+  MESHLOOP_SPEC: "meshloop @ git+https://github.com/Raushan0303/agent-mesh.git@4d3441166b3d0273fce241db4412cf29df15dbb0"
   # The release before this one: the previous-release job runs it on this release's schema, as a
   # rolling deploy does (tests/core/check_previous_release.py). Move it to each release as it ships.
   PREVIOUS_RELEASE: "720cead51c6049ea9a744e09b06bc589c6af38fd"
@@ -86,6 +86,9 @@ jobs:
           --health-retries 10
     env:
       INFERROUTE_TEST_REDIS_URL: redis://localhost:6390/0
+      # The Redis is this job's own: the suites that FLUSHALL it, flush its scripts or pause it
+      # (tests/budget/test_rebuild_postgres.py, tests/chaos/) run here, where a skip would fail the job.
+      INFERROUTE_TEST_REDIS_FLUSHABLE: "1"
       INFERROUTE_TEST_POSTGRES_DSN: postgresql://postgres@localhost:5477/postgres
       INFERROUTE_TEST_POSTGRES_PLAIN_DSN: postgresql://postgres@localhost:5478/postgres
     steps:

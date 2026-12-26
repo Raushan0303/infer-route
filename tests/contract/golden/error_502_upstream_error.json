@@ -1,0 +1,44 @@
+{
+  "case": "error_502_upstream_error",
+  "describes": "Every provider tried failed before taking the request's work",
+  "client_should": "retry",
+  "request": {
+    "method": "POST",
+    "path": "/v1/chat/completions",
+    "body": {
+      "model": "claude-sonnet-5-5",
+      "messages": [
+        {
+          "role": "user",
+          "content": "hi"
+        }
+      ],
+      "max_tokens": 100
+    }
+  },
+  "response": {
+    "status": 502,
+    "headers": {
+      "content-type": "application/json",
+      "x-inferroute-billed": "no"
+    },
+    "body": {
+      "error": {
+        "message": "All providers failed. Last: anthropic returned 500: the provider failed (HTTP 500). Its own message is kept in the gateway's log under this response's X-Request-Id",
+        "type": "server_error",
+        "param": null,
+        "code": "upstream_error"
+      },
+      "detail": "All providers failed. Last: anthropic returned 500: the provider failed (HTTP 500). Its own message is kept in the gateway's log under this response's X-Request-Id",
+      "x_routing": {
+        "attempts": [
+          {
+            "provider": "anthropic",
+            "model": "claude-sonnet-5-5",
+            "outcome": "provider_error"
+          }
+        ]
+      }
+    }
+  }
+}
