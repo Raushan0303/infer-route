@@ -112,7 +112,6 @@ app/resilience/circuit_breaker.py: error: Incompatible default for parameter "ha
 app/resilience/failover.py: error: "Exception" has no attribute "status"  [attr-defined]
 app/resilience/failover.py: error: Argument 1 to "report_billable_attempt" has incompatible type "Exception"; expected "ProviderError"  [arg-type]
 app/resilience/failover.py: error: Incompatible return value type (got "Exception", expected "ProviderError | None")  [return-value]
-app/routing/dynamic_router.py: error: Incompatible default for parameter "circuit_breakers" (default has type "None", parameter has type "dict[Any, Any]")  [assignment]
 app/routing/health_checker.py: error: "object" has no attribute "health_check"  [attr-defined]
 app/routing/pricing.py: error: Generator has incompatible item type "float | None"; expected "bool"  [misc]
 app/routing/provider_registry.py: error: Incompatible default for parameter "cost_per_1m_tokens" (default has type "None", parameter has type "float")  [assignment]
