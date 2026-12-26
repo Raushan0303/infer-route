@@ -278,6 +278,22 @@ usage_rows_sanitized_total = Counter(
     "Usage rows Postgres refused as written, stored with their text made storable (usage_log.sanitized)",
 )
 
+# Every usage row goes to the outbox first and is written in batches
+# (app/gateway/routes.py UsageWriter), so the outbox holds the rows not yet
+# in usage_log: a few hundred milliseconds' worth, or more while Postgres is away.
+usage_rows_written_total = Counter(
+    "inferroute_usage_rows_written_total",
+    "Usage rows written to usage_log (from the outbox, or straight in when the disk refused them)",
+)
+usage_outbox_rows = Gauge(
+    "inferroute_usage_outbox_rows",
+    "Usage rows waiting in the outbox for usage_log, after the writer's last pass",
+)
+usage_attempts_interrupted_total = Counter(
+    "inferroute_usage_attempts_interrupted_total",
+    "Provider calls a process died during, billed from their attempt line as attempt:interrupted rows",
+)
+
 feedback_total = Counter(
     METRIC_FEEDBACK_TOTAL,
     "Feedback submissions",
@@ -356,3 +372,11 @@ cache_write_tokens_total = Counter(METRIC_CACHE_WRITE_TOKENS, "Billed input toke
 cost_usd_total = Counter(METRIC_COST_USD, "Cost of billed calls in USD, at list prices", ["tenant_id", "model"])
 # cost_usd_total under-counts by these: calls billed at a price nobody knows.
 cost_unknown_total = Counter(METRIC_COST_UNKNOWN, "Billed calls whose cost is unknown", ["tenant_id", "model"])
+# The gateway's own paid calls, by what they were for (classifier,
+# semantic_cache, shadow). Each also leaves a usage row, purpose
+# gateway_internal, attributed to the tenant whose request caused it; not in
+# cost_usd_total, which is what tenants are billed.
+gateway_cost_usd_total = Counter("inferroute_gateway_cost_usd_total",
+                                 "Cost of the gateway's own paid calls in USD, at list prices", ["purpose"])
+gateway_cost_unknown_total = Counter("inferroute_gateway_cost_unknown_total",
+                                     "The gateway's own paid calls whose cost is unknown", ["purpose"])

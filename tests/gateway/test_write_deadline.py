@@ -89,6 +89,9 @@ class SlowPostgres:
         self._pending.append(verb)
         return "UPDATE 0" if verb == "UPDATE" else "INSERT 0 1"
 
+    async def fetchval(self, sql: str, *args):
+        return False  # the RAG store's catalog lookup for embedding_model: a table without it
+
 
 def rag_state(harness, database, embedder) -> VectorStore:
     store = VectorStore(database)

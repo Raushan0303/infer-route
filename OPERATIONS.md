@@ -104,6 +104,7 @@ Readiness runs these checks at once, each cut off after `INFERROUTE_READY_CHECK_
 | `postgres` | always | `SELECT 1` on a pooled connection; when none frees within half the timeout (the pool is busy), on a connection of the check's own | usage rows spool to the local outbox; `/v1/usage` and the admin API fail |
 | `redis` | when a budget, quota or rate limit is on | `PING` to the ledger Redis | capped tenants get 503 `limits_unavailable`; rate limits and quotas fail open (or refuse, by plan) |
 | `key_store` | keys mode | the Postgres store: a lookup in `api_keys`, asked as the `postgres` check is (a missing table is down); the JSON store: a lookup in its file | every keyed request gets 503 `key_registry_unavailable` |
+| `schema` | always | reads `schema_migrations`, asked as the `postgres` check is | this build needs a migration Postgres lacks: it is still being applied, it failed, or migrations are off here (run `python -m app.migrate`) |
 
 A verdict is reused for 1 s, and callers that arrive while one is being worked out wait for it, so
 a flood of anonymous ready checks costs each dependency at most one probe a second. Each check sets
@@ -115,14 +116,13 @@ A busy pool is not a Postgres that is down. Slow queries on a healthy server (`G
 over a long range, the nightly reconcile, a RAG search) can hold every pooled connection for
 seconds; a check that queued behind them would time out and take every instance under the same
 load out of the load balancer at once, a wider outage than the slow queries cause. So a busy pool
-is asked about on a connection of the check's own, opened and closed for it (one more connection
-per instance, for the second at most, while the pool is full). And a pool that is not open is
+is asked about on a connection of the check's own, opened and closed for it (one more
+connection per Postgres check, for the second at most, while the pool is full). And a pool that is not open is
 opened outside the check's timeout: an unready instance gets no request that would open it, and a
 connect cut off part way starts the 30 s reconnect backoff, so a connect slower than 2 s (a
 recovering primary, TLS across regions) would otherwise never finish.
 
-To add a check, add one `ReadyCheck` line to `standard_checks()` in `app/gateway/readiness.py`
-(package 13's "the schema is not behind" goes there).
+To add a check, add one `ReadyCheck` line to `standard_checks()` in `app/gateway/readiness.py`.
 
 What readiness cannot tell you: Postgres and Redis are shared, so when one of them is down, every
 instance is unready together, and the load balancer has nowhere to send traffic. That is the
@@ -135,7 +135,11 @@ unready: failover and the breakers handle them, and every instance shares the sa
 
 ## Upgrade and rollback
 
-Every schema change the gateway makes at startup is additive (`CREATE TABLE IF NOT EXISTS`, `ADD
+Schema changes are numbered migrations (`MIGRATIONS` in `app/core/database.py`), each recorded in
+`schema_migrations`. A start applies the ones Postgres lacks; with
+`INFERROUTE_MIGRATE_ON_START=false` it refuses to start on a schema that is behind, and
+`python -m app.migrate` applies them as a job before the roll-out (`--check` only looks). Every
+change is additive (`CREATE TABLE IF NOT EXISTS`, `ADD
 COLUMN IF NOT EXISTS` with a constant default, indexes built `CONCURRENTLY` in the background), so
 the release before an upgrade still runs on the upgraded schema. That is what makes a rolling
 upgrade and a rollback by image possible.
@@ -146,7 +150,12 @@ upgrade and a rollback by image possible.
    will notice, and anything marked "stop the old instances first".
 2. Take a backup and check it restores (the nightly one, if it ran within the hour; else run
    `ops/backup/pg_backup.sh` now).
-3. Add any new settings to the environment.
+3. Add any new settings to the environment. A misspelt or retired `INFERROUTE_` name is caught at the
+   start: an unknown one stops it (`INFERROUTE_UNKNOWN_SETTINGS=warn` only logs it).
+   Coming from an image that kept its keys in `/var/lib/inferroute/keys.json` (720cead and before),
+   run these with the new image and its settings before it serves, or every key is refused:
+   `python -m app.migrate`, then
+   `python -m app.admin keys import-json /var/lib/inferroute/keys.json`.
 4. Roll the new image out one instance at a time (Kubernetes `maxUnavailable: 0`, `maxSurge: 1`).
    Each new instance migrates as it starts; a migration step that fails is logged ("Postgres
    migration step ... failed") and retried in the background, and `/v1/health` with the admin
@@ -350,11 +359,14 @@ Free the outbox volume if it is full. A dropped row's cost is still counted in
 ### UsageOutboxNotDraining
 
 Usage rows have waited in an instance's local outbox for 10 minutes: Postgres refused them, or the
-replay is not running. Check Postgres first (InferRouteNotReady); the replay runs after the next
-row that reaches Postgres, and at startup, so it resumes by itself once Postgres answers. If
-Postgres is fine and the gauge does not fall, look for "Usage outbox replay stopped" in the log.
-Do not delete the outbox files: they are the only copy of those rows. Before replacing the
-instance, make sure the new one mounts the same volume.
+writer is not running. Every usage row goes through the outbox, normally for a fraction of a
+second, so the alert reads the age of the oldest row
+(`inferroute_usage_outbox_oldest_row_age_seconds`), not whether any waits. Check Postgres first
+(InferRouteNotReady); the writer tries again every `INFERROUTE_USAGE_WRITER_RETRY_S` (5 s), and at
+startup, so it resumes by itself once Postgres answers. If Postgres is fine and the age does not
+fall, look for the writer's errors in the log. Do not delete the outbox files (the path itself and
+those beside it, `.v2` and later: one per line format): they are the only copy of those rows.
+Before replacing the instance, make sure the new one mounts the same volume.
 
 ### CostUnknown
 

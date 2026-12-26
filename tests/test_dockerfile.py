@@ -160,3 +160,8 @@ def test_everything_the_app_imports_is_in_the_image():
         if not any(_normalized(d) in pinned for d in distributions.get(module, [])):
             missing[module] = sorted(files)
     assert not missing, f"imported by the app but not in requirements.lock (or not a package): {missing}"
+
+
+def test_the_image_keeps_its_keys_in_postgres():
+    # It binds 0.0.0.0, where the JSON key store is refused (app/auth/setup.py): every container shares Postgres.
+    assert _env().get("INFERROUTE_KEY_STORE") == "postgres"

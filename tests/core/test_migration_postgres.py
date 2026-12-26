@@ -120,6 +120,7 @@ async def test_rows_go_in_with_their_exact_cost_and_a_kept_rows_own_time(fresh_d
     await routes._log_usage("t_1", "anthropic", "claude-haiku-5-5", 1000, 50, cost_usd=0.0000035,
                             request_id="req_1", metadata={"campaign": "c1"})
     await routes._log_usage("t_1", "anthropic", "claude-fable-x", 10, 5, cost_usd=None, request_id="req_2")
+    await routes.flush_usage()  # rows reach usage_log in batches, off the request's path
     an_hour_ago = datetime.now(timezone.utc) - timedelta(hours=1)
     kept = await routes._insert_usage(
         UsageRow("t_1", "openai", "gpt-4o-mini", 1, 1, cost_usd=0.5, request_id="req_3"), an_hour_ago)

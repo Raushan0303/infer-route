@@ -87,6 +87,16 @@ class RecordingPool:
                 # The RAG table's primary key, as this release creates it: nothing to re-key.
                 return {"conname": "rag_documents_pkey", "columns": list(database.RAG_KEY_COLUMNS)}
 
+            async def fetch(self, sql, *args):
+                await pool._run(sql)
+                return []  # schema_migrations records no version: every migration is applied
+
+            def transaction(self):
+                @asynccontextmanager
+                async def transaction():
+                    yield
+                return transaction()
+
         self._conn = Conn()
 
     async def _run(self, sql: str) -> None:
@@ -136,7 +146,7 @@ async def test_a_reconnect_on_a_requests_path_does_not_wait_for_the_migration(mo
     assert db.migration["schema"] == "pending"
     gate.set()
     await db.wait_for_background()  # the migration it missed ran off the request path
-    assert database.SCHEMA_SQL in pool.statements
+    assert database.CORE_SCHEMA_SQL in pool.statements
     assert db.migration == {"schema": "ok", "rag": "ok", "indexes": "ok"}
 
 
@@ -150,7 +160,7 @@ async def test_a_core_schema_that_fails_at_startup_is_retried_in_the_background(
     assert await db.get_pool() is pool  # still serving: the tables may be in place already
     await asyncio.wait_for(db.wait_for_background(), timeout=1)
     assert db.migration == {"schema": "ok", "rag": "ok", "indexes": "ok"}
-    assert pool.statements.count(database.SCHEMA_SQL) == 3
+    assert pool.statements.count(database.CORE_SCHEMA_SQL) == 3
 
 
 @pytest.mark.asyncio

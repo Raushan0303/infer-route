@@ -7,6 +7,7 @@
   only logged, so no alert could see the ledger falling behind.
 """
 import asyncio
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 import fakeredis
@@ -18,7 +19,7 @@ import app.main  # noqa: F401 - registers the outbox gauge on the gateway's regi
 from app.budget.ledger import BudgetLedger
 from app.gateway import routes
 from app.gateway.usage_outbox import UsageOutbox
-from app.observability.outbox_gauge import PENDING_BYTES, register_outbox_gauge
+from app.observability.outbox_gauge import OLDEST_ROW_AGE, PENDING_BYTES, register_outbox_gauge
 from tests.budget.test_hold import DownRedis, hold_for
 
 
@@ -58,6 +59,25 @@ async def test_rows_in_a_claim_a_replay_left_unfinished_still_count(tmp_path):
 
     assert await box.replay(postgres_takes_it) == 3
     assert _pending_bytes(registry) == 0
+
+
+def test_the_age_is_the_oldest_waiting_row_s_whichever_file_holds_it(tmp_path):
+    """Busy and stuck outboxes both hold bytes; the age tells them apart. An earlier build's file counts in both."""
+    earlier = UsageOutbox(tmp_path / "usage_outbox.jsonl")
+    box = UsageOutbox(tmp_path / "usage_outbox.jsonl.v2", earlier=[earlier.path])
+    registry = CollectorRegistry()
+    register_outbox_gauge(lambda: box, registry)
+
+    def age() -> float:
+        return registry.get_sample_value(OLDEST_ROW_AGE)
+
+    assert age() == 0
+    now = datetime.now(timezone.utc)
+    box.append({"row": {"request_id": "req_2"}, "created_at": now.isoformat()})
+    assert 0 <= age() < 60
+    earlier.append({"row": {"request_id": "req_1"}, "created_at": (now - timedelta(minutes=10)).isoformat()})
+    assert 590 < age() < 660
+    assert _pending_bytes(registry) == box.path.stat().st_size + earlier.path.stat().st_size
 
 
 def test_a_new_process_reports_rows_an_earlier_one_left(tmp_path):

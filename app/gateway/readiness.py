@@ -16,8 +16,7 @@ that arrive while one is being worked out wait for it: a flood of anonymous
 ready checks costs Postgres and Redis at most one probe each per second, and
 cannot take the pool the usage rows are written through.
 
-To add a check, add one line to standard_checks(). Package 13's "the schema
-is not behind" check goes there.
+To add a check, add one line to standard_checks().
 """
 from __future__ import annotations
 
@@ -30,6 +29,7 @@ from dataclasses import dataclass, field
 import asyncpg  # type: ignore[import-untyped]  # no stubs; ci/mypy-baseline.txt lists the other modules
 
 from app.auth.store import PostgresKeyStore
+from app.core.database import refuse_schema_behind
 from app.observability.metrics import dependency_up
 
 logger = logging.getLogger("inferroute")
@@ -109,6 +109,8 @@ def standard_checks(config, *, db, limits_redis, key_registry) -> list[ReadyChec
     - postgres: usage_log is the bill of record. While Postgres is away every
       row waits in this instance's local outbox, so the instance stops taking
       traffic rather than pile them up.
+    - schema: every migration this build needs is applied. Until then its
+      queries name columns Postgres lacks: usage rows fail and wait.
     - redis: the ledger Redis, which holds USD budgets, token quotas and rate
       buckets, when any of them is on. A capped tenant's call is refused
       without it, and the rate limit and the quota fail open.
@@ -120,7 +122,8 @@ def standard_checks(config, *, db, limits_redis, key_registry) -> list[ReadyChec
     # Half the timeout for a pooled connection, the rest for a connection of the probe's own.
     acquire_s = config.ready_check_timeout_s / 2
     dsn = config.postgres_dsn
-    checks = [ReadyCheck("postgres", PostgresCheck(db, dsn, acquire_s=acquire_s))]
+    checks = [ReadyCheck("postgres", PostgresCheck(db, dsn, acquire_s=acquire_s)),
+              ReadyCheck("schema", PostgresCheck(db, dsn, acquire_s=acquire_s, ask=refuse_schema_behind))]
     if config.budget_enabled or config.quota_enabled or config.rate_limit_enabled:
         checks.append(ReadyCheck("redis", lambda: limits_redis.ping()))
     if config.auth_mode == "keys":
@@ -129,7 +132,6 @@ def standard_checks(config, *, db, limits_redis, key_registry) -> list[ReadyChec
                 db, dsn, acquire_s=acquire_s, query=("SELECT 1 FROM api_keys WHERE key_hash = $1", _NO_SUCH_KEY_HASH))))
         else:
             checks.append(ReadyCheck("key_store", lambda: key_registry.store.find_by_hash(_NO_SUCH_KEY_HASH)))
-    # Package 13 adds its schema check here, as one more ReadyCheck.
     return checks
 
 
@@ -154,11 +156,13 @@ class PostgresCheck:
     """
 
     def __init__(self, db, dsn: str, *, acquire_s: float, query: tuple[str, ...] = ("SELECT 1",),
+                 ask: Callable[[asyncpg.Connection], Awaitable[object]] | None = None,
                  connect: Callable[[str], Awaitable[asyncpg.Connection]] = asyncpg.connect):
         self._db = db
         self._dsn = dsn
         self._acquire_s = acquire_s
-        self._sql, *self._args = query
+        sql, *args = query
+        self._ask = ask or (lambda conn: conn.fetchval(sql, *args))
         self._connect = connect
         self._opening: asyncio.Future | None = None
 
@@ -170,7 +174,7 @@ class PostgresCheck:
             await self._ask_on_own_connection()
             return
         try:
-            await conn.fetchval(self._sql, *self._args)
+            await self._ask(conn)
         finally:
             await pool.release(conn)
 
@@ -185,7 +189,7 @@ class PostgresCheck:
     async def _ask_on_own_connection(self) -> None:
         conn = await self._connect(self._dsn)
         try:
-            await conn.fetchval(self._sql, *self._args)
+            await self._ask(conn)
         except BaseException:  # a timeout's cancellation included: close at once, without a goodbye
             conn.terminate()
             raise

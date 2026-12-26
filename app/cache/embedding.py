@@ -2,6 +2,7 @@ import asyncio
 import logging
 import httpx
 from app.core.config import settings
+from app.gateway.billing_context import report_gateway_embedding
 
 logger = logging.getLogger("inferroute")
 
@@ -38,7 +39,13 @@ class EmbeddingService:
             )
         resp.raise_for_status()
         data = resp.json()
-        return data["data"][0]["embedding"]
+        embedding = data["data"][0]["embedding"]
+        # A paid call the gateway makes for itself: its row, attributed to the request's tenant (MON-08).
+        tokens = (data.get("usage") or {}).get("prompt_tokens")
+        await report_gateway_embedding("semantic_cache", provider="openai", model=self._model, text=text,
+                                       tokens=tokens if isinstance(tokens, int) else None,
+                                       bytes_per_token=settings.budget_bytes_per_token)
+        return embedding
 
     @property
     def dim(self) -> int:

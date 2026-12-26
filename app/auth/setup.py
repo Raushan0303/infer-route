@@ -1,10 +1,14 @@
 """Building the authenticator from settings, and refusing configurations that are unsafe to serve."""
+import asyncio
 import logging
+import os
+from pathlib import Path
 
 from app.auth.authenticator import Authenticator, FailedAuthThrottle, is_loopback_host
+from app.auth.keys import utc_now
 from app.auth.registry import KeyRegistry
-from app.auth.store import build_key_store
-from app.core.config import settings as default_settings
+from app.auth.store import JsonFileKeyStore, KeyFileContents, build_key_store
+from app.core.config import check_setting_names, settings as default_settings
 
 logger = logging.getLogger("inferroute")
 
@@ -17,7 +21,13 @@ class UnsafeAuthConfig(RuntimeError):
 
 
 def check_auth_settings(settings=default_settings) -> None:
-    """Refuse configurations that are unsafe to serve; warn about weaker choices."""
+    """Refuse configurations that are unsafe to serve; warn about weaker choices.
+
+    Every entry point runs it before it binds (server.py, app/serve.py) and
+    the lifespan runs it first, so the settings' names and the state checks
+    are here too.
+    """
+    check_setting_names(settings)
     if settings.auth_mode == "open":
         _check_open_mode(settings)
     elif settings.tenant_id_secret == _DEFAULT_TENANT_SECRET:
@@ -45,6 +55,10 @@ def check_auth_settings(settings=default_settings) -> None:
         if readonly == settings.admin_token:
             # The admin token is checked first, so the "read-only" token would change everything.
             raise UnsafeAuthConfig("INFERROUTE_ADMIN_READONLY_TOKEN is the admin token: give it a value of its own")
+    if settings.metrics_token:
+        # It reads every tenant's spend, and a scrape guesses at the gateway's speed like any bearer.
+        _refuse_short_token("INFERROUTE_METRICS_TOKEN", settings.metrics_token)
+    _check_durable_state(settings)
 
 
 def _refuse_short_token(name: str, value: str) -> None:
@@ -52,6 +66,30 @@ def _refuse_short_token(name: str, value: str) -> None:
         raise UnsafeAuthConfig(
             f"{name} is shorter than {_SHORT_ADMIN_TOKEN} characters, short enough to guess: "
             "set a long random value (e.g. `python -c \"import secrets; print(secrets.token_urlsafe(48))\"`)")
+
+
+def _check_durable_state(settings) -> None:
+    """Off loopback the gateway serves others, so what it must keep may not live where only this host sees it (OP-04).
+
+    The JSON key store is one file on one host: a key revoked through
+    another instance kept working on this one for ever, and a new container
+    started with no keys. A relative outbox path lands in whatever directory
+    the process started in, which a container's restart throws away with
+    the usage rows waiting there.
+    """
+    if is_loopback_host(settings.gateway_host):
+        return
+    if settings.key_store == "json":
+        raise UnsafeAuthConfig(
+            f"INFERROUTE_KEY_STORE=json keeps the keys in a file on this host, and the gateway serves "
+            f"{settings.gateway_host!r}: another instance never sees a key revoked here, and a new container starts "
+            "with none. Set INFERROUTE_KEY_STORE=postgres and issue the keys there (`python -m app.admin`), or bind "
+            "127.0.0.1")
+    if not os.path.isabs(settings.usage_outbox_path):
+        raise UnsafeAuthConfig(
+            f"INFERROUTE_USAGE_OUTBOX_PATH is {settings.usage_outbox_path!r}, a relative path: the usage rows waiting "
+            "for Postgres would sit in whichever directory the process started in. Give an absolute path on a "
+            "volume that outlives the container (the image uses /var/lib/inferroute/usage_outbox.jsonl)")
 
 
 def _check_open_mode(settings) -> None:
@@ -66,6 +104,43 @@ def _check_open_mode(settings) -> None:
             "gateway and spend its provider keys: list the origins of your own pages instead")
     logger.warning('auth_mode "open": every caller is trusted and spends this gateway\'s provider keys, so only '
                    "callers on this machine are served. For local development only.")
+
+
+async def warn_of_keys_only_in_the_key_file(registry: KeyRegistry, settings=default_settings) -> int:
+    """With the Postgres store, warn when the JSON key file holds active keys Postgres lacks: how many.
+
+    An earlier image kept its keys in that file, on its volume. With
+    INFERROUTE_KEY_STORE=postgres they are not looked up there, so each of
+    their callers gets a 401, which a client does not retry; this names the
+    file and the command that copies them over. Run in the background (it
+    asks Postgres once per key): it never stops the start.
+    """
+    if settings.key_store != "postgres":
+        return 0
+    path = Path(settings.key_store_path)
+    try:
+        contents = await asyncio.to_thread(_key_file_contents, path)
+        if contents is None:
+            return 0
+        # Active, as the authenticator judges it: an expired key's caller gets 401 whichever store holds it,
+        # so counting it overstated who is affected and kept the warning on after every live key was copied.
+        now = utc_now()
+        missing = [r for r in contents.keys
+                   if r.is_active(now) and await registry.store.find_by_hash(r.key_hash) is None]
+    except Exception as e:
+        logger.warning("Could not compare the key file %s with the Postgres key store (%s: %s)", path,
+                       type(e).__name__, e)
+        return 0
+    if missing:
+        logger.warning("%d active keys in %s are not in Postgres, where INFERROUTE_KEY_STORE=postgres looks them "
+                       "up: their callers get 401. Copy them with `python -m app.admin keys import-json %s`",
+                       len(missing), path, path)
+    return len(missing)
+
+
+def _key_file_contents(path: Path) -> KeyFileContents | None:
+    """What the key file holds; None when there is no file."""
+    return JsonFileKeyStore(path).contents() if path.is_file() else None
 
 
 def build_key_registry(settings=default_settings, database=None) -> KeyRegistry:

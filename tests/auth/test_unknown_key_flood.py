@@ -230,9 +230,11 @@ class ReadThenWaitRegistry(CountingRegistry):
     def __init__(self, store):
         super().__init__(store)
         self.gate = asyncio.Event()
+        self.records_read = 0
 
     async def lookup(self, key_hash):
         record = await super().lookup(key_hash)
+        self.records_read += 1
         await self.gate.wait()
         return record
 
@@ -245,7 +247,7 @@ async def test_a_call_after_forget_starts_its_own_lookup(tmp_path, clock):
     auth = authenticator(registry, clock)
     real, record = await registry.issue("ws-a", "agent")
     before = asyncio.create_task(status(auth, real, FLOODER))
-    await asyncio.sleep(0)
+    await until(lambda: registry.records_read == 1)  # the store reads in a thread: the revocation could win
     await registry.revoke(record.key_id)
     auth.forget(record.key_hash)
     after = asyncio.create_task(status(auth, real, FLOODER))
@@ -262,7 +264,7 @@ async def test_a_lookup_under_way_when_forget_runs_is_not_cached(tmp_path, clock
     auth = authenticator(registry, clock)
     real, record = await registry.issue("ws-a", "agent")
     before = asyncio.create_task(status(auth, real, FLOODER))
-    await asyncio.sleep(0)
+    await until(lambda: registry.records_read == 1)  # the store reads in a thread: the revocation could win
     await registry.revoke(record.key_id)
     auth.forget(record.key_hash)
     registry.gate.set()

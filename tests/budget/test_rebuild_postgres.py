@@ -82,6 +82,28 @@ def _drift(direction: str) -> float:
 
 
 @pytest.mark.asyncio
+async def test_a_rebuild_counts_the_rows_still_in_the_outbox_or_refuses(usage_db, monkeypatch):
+    """Rows wait for a batch: a ledger rebuilt from usage_log alone would be short of the calls just billed."""
+    month = budget_scopes("t-waiting", None, tenant_monthly_usd=None, tenant_daily_usd=None, now=NOW)[0]
+
+    def bill(usd: float) -> None:
+        routes._outbox.append({"row": {"tenant_id": "t-waiting", "provider": "p", "model": "m", "input_tokens": 1,
+                                       "output_tokens": 1, "cost_usd": usd}, "created_at": NOW.isoformat()})
+
+    bill(1.5)
+    assert await rebuild.spent_in_log(month) == 0
+    assert await routes.spent_on_record(month) == to_nanos(1.5)
+
+    async def refuse(rows):
+        raise ConnectionRefusedError("Postgres takes no writes")
+
+    bill(2.0)
+    monkeypatch.setattr(routes, "_insert_batch", refuse)
+    with pytest.raises(RuntimeError, match="could not be written"):  # never $1.50, which the tenant is past
+        await routes.spent_on_record(month)
+
+
+@pytest.mark.asyncio
 async def test_reconcile_raises_a_ledger_below_the_log_and_only_reports_one_above(usage_db, ledger_redis):
     ledger = BudgetLedger(ledger_redis)
     now = NOW
@@ -133,7 +155,7 @@ async def test_a_flushall_mid_month_leaves_a_capped_tenant_at_its_cap(harness, m
     monkeypatch.setattr(routes, "_log_usage", REAL_LOG_USAGE)
     harness.sonnet()
     harness.keys_mode()
-    harness.set_state(budget_ledger=BudgetLedger(ledger_redis, spend_log=rebuild.spent_in_log))
+    harness.set_state(budget_ledger=BudgetLedger(ledger_redis, spend_log=routes.spent_on_record))
     await harness.keys.set_tenant_limits("acme", Limits(monthly_usd=0.05))
     key = await harness.issue("acme")
     statuses = []
@@ -142,7 +164,7 @@ async def test_a_flushall_mid_month_leaves_a_capped_tenant_at_its_cap(harness, m
     assert statuses[-1] == 402 and set(statuses[:-1]) == {200}
     month = budget_scopes(tenant_id_for_name("acme"), None, tenant_monthly_usd=None, tenant_daily_usd=None)[0]
     spent = int(await ledger_redis.hget(month.ledger_key, "spent"))
-    assert spent == await rebuild.spent_in_log(month)  # every billed call has its row
+    assert spent == await routes.spent_on_record(month)  # every billed call has its row, in usage_log or on its way
 
     await ledger_redis.flushall()
 

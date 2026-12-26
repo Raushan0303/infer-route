@@ -1703,6 +1703,258 @@ Seven low findings the wave-3 reviews left open. Each was reproduced at 5d8e87d 
 - Default taken 2026-12-26, owner to confirm: the carry waits at most 5 s for the lock (the migrations' `lock_timeout`), then fails with nothing carried, rather than hold up the gateways' inserts queued behind it.
 - Default taken 2026-12-26, owner to confirm: the paid rerun needs a gateway that is up, not one whose Postgres and Redis answer.
 
+## Package 11 (BILL-OF-RECORD): what changed and why
+
+usage_log is to be the bill of record: an invoice is built from its rows alone. At 720cead it could not be. Each gap was reproduced first with a probe through the real app, or with a bite check on the tests that should have caught it. A plain reply took 1.09 s when Postgres took 1 s to answer, because the route waited for the INSERT (PERF-03). A process killed during a provider call left nothing behind, so the call was never billed (OP-06). A row had no unit prices, price version or region. A call that two models billed for, a server-side fallback, was one row under the model that answered, with both models' tokens added up. There was no export and no way to close a month (MON-05). The classifier ran on an `"auto"` call and left no row (MON-08). An embeddings call moved usage_log's cost but not Prometheus spend (OBS-07). The outbox's tests still passed with its fsync removed, and also with its check for a file renamed under an append removed (Q-04). Each fix has a test that fails with the fix taken out and passes once the file is put back byte for byte (40 bite checks, every one biting. A 41st, taking out the close route's own admin-only check, does not bite: the middleware already refuses a read-only admin's POST, so the route's check is a second layer).
+
+**Every row goes to the outbox first, and Postgres gets them in batches (PERF-03)**
+
+- `_log_usage` appends the row to the outbox (fsynced, under its lock, with the time it was made) and returns. A background writer (`UsageWriter`, one per process) writes the outbox to usage_log in batches: when 200 rows wait (`INFERROUTE_USAGE_BATCH_MAX_ROWS`) or 250 ms after the first one came in (`INFERROUTE_USAGE_BATCH_MAX_WAIT_MS`). A batch is one `executemany`, which is atomic. If Postgres refuses one row of it (a duplicate row id, a value it will not take), the batch is written row by row, so one bad row does not hold back the others. While Postgres is away the writer tries again every `INFERROUTE_USAGE_WRITER_RETRY_S` (5 s), or sooner when a row comes in (then after the 250 ms batch window, so an outage costs at most a pass per window).
+- If the disk refuses the append, the row goes straight to Postgres, as before. The row is never lost to a full disk while Postgres is up.
+- At shutdown the writer stops, and one last pass gets `INFERROUTE_USAGE_FLUSH_TIMEOUT_S` (5 s). What it leaves waits in the outbox for the next start, as rows did before.
+- The metrics keep their meaning: `inferroute_usage_rows_spooled_total` counts rows a write failed for, once each, and `_replayed_total` counts those rows written later. New: `inferroute_usage_rows_written_total`, the gauges `inferroute_usage_outbox_rows` and `inferroute_usage_outbox_oldest_row_age_seconds` (after each writer pass), and `inferroute_usage_attempts_interrupted_total`.
+
+**A provider call leaves a row even when its process dies during it (OP-06)**
+
+- Before each provider attempt (each step of the failover chain, and each embeddings call), the gateway writes an attempt line to its process's journal and fsyncs it. The journal is `<outbox>.attempts.<pid>.<ns>`, beside the outbox. The line holds the tenant, key, request, model and the most the attempt can cost, plus the row id that the attempt's usage row will carry. When the call ends, an end line follows (not fsynced: if it is lost, the row id dedupes). The process holds its journal's flock for as long as it lives.
+- A journal whose lock can be taken belongs to a dead process. The writer's pass takes such journals, under the replay lock and before it claims the outbox. Only once every outbox row has been written does it bill each attempt still open as an `attempt:interrupted` row. That row is priced at the attempt's bound, with `cost_status` `unconfirmed`, and carries the attempt's row id. So a call whose real row did reach usage_log (`idx_usage_log_row_id`) is not billed twice, and a call with no final line is never dropped.
+- On SIGTERM, readiness flips and the drain and graceful timeout run as package 12 built them. What is new: each step of the lifespan's shutdown is bounded by `INFERROUTE_SHUTDOWN_STEP_TIMEOUT_S` (10 s). A step that hangs, such as a Redis close, is logged and abandoned, and the next step runs, so the usage flush always gets its turn.
+
+**Each row says how its cost was worked out, and a month can be exported and closed (MON-05)**
+
+- New usage_log columns: `purpose` (`tenant`, or `gateway_internal`), `part`, `cache_write_1h_tokens`, `unit_prices` (JSONB: USD per million tokens for each kind of token, with the region multiplier and long-context tier already applied), `price_version` (a fingerprint of the price tables, such as `prices-060c4a1a190f`, which changes when any price does), `region` (the provider's `inference_geo`), `billing_period` and `belongs_to_period`. New table: `usage_periods`.
+- A call that several models billed for is a row per model, with each model's own tokens, cost and unit prices. `part` 0 keeps the attempt's row id; each later part has a row id of its own, made with it. All of a call's rows go to the outbox in one write, so a crash keeps every part or none (and then the open attempt bills the call at its bound). `/v1/usage` counts `requests` on part 0 only, so a call is still counted once.
+- `GET /v1/admin/usage/export?tenant=&period=YYYY-MM&format=json|csv` (admin and read-only admin) streams one tenant's rows for one calendar month in UTC, with totals: rows, calls, cost, the gateway's own cost, unpriced, unconfirmed and late rows, and the price versions used. CSV carries `X-InferRoute-Period-Closed`. `GET /v1/admin/usage/periods` lists closed months.
+- `POST /v1/admin/usage/periods/{period}/close` (admin only; 409 `period_not_over` for a month not yet over; closing again is a 200 with `already_closed` true) records the close and writes an audit entry (`usage_period.close`). It locks usage_log for the length of that short transaction, so an insert in flight lands before the close. A trigger on usage_log then does two things. It refuses an UPDATE of a row in a closed month. It bills a row that arrives later for that month in the next open month, with `belongs_to_period` naming its own month. Every writer is held to it, since it lives in Postgres.
+
+**The gateway's own calls are billed rows, and Prometheus agrees with usage_log (MON-08, OBS-07)**
+
+- The LLM classifier's call, the semantic cache's embeddings and a shadow call are each priced. Each is written as a row with `purpose` `gateway_internal` and `routing_decision` `system:classifier`, `system:semantic_cache` or `system:shadow`, attributed to the tenant and request that caused it. Each is counted in `inferroute_gateway_cost_usd_total{purpose}` (or `_unknown_total`). By default they do not count against the tenant's caps, `/v1/usage` or the ledger's rebuild and reconcile. `INFERROUTE_GATEWAY_INTERNAL_COUNTS_AGAINST_CAPS=true` makes them count in all three. A failure to book one never changes what the call decided.
+- Embeddings, `attempt:unanswered` and `attempt:interrupted` rows now move `inferroute_cost_usd_total` (or `_cost_unknown_total`), as chat rows do. A test runs a mixed workload and checks the two agree to the cent.
+
+**The outbox's durability is tested (Q-04)**
+
+- One test spies on fsync and checks that the append is synced after its row is written. Another runs a second process whose append waited out a claim, and checks that the row goes to the new outbox, not to the claim. A third has one process append 400 rows while another replays, and checks every row arrives once. A fourth kills a replay with SIGKILL partway through, and checks the next replay writes the whole claim (the already-written rows again, which the row id dedupes).
+
+**Found in review, and fixed**
+
+Each was reproduced first with a probe, and each fix has a test that fails with the fix taken out (21 more bite checks, every one biting).
+
+- A rolling deploy lost rows. A build up to 720cead keeps rows in `INFERROUTE_USAGE_OUTBOX_PATH` and replays that file after every row it writes; it made a row of each line and dropped one with the new fields (`TypeError: ... unexpected keyword argument 'purpose'`). An old worker sharing the outbox dropped every row a new one kept (probe: 0 rows written, dropped counter 1). This build now keeps its rows in `<INFERROUTE_USAGE_OUTBOX_PATH>.v2`, which no older build claims, and drains `<INFERROUTE_USAGE_OUTBOX_PATH>` first, under that file's own replay lock (an older worker's replay takes the same lock): an older build's lines are rows this build can read. After the fix the probe's old worker sees nothing, and the next new pass writes both workers' rows.
+- A refused batch could stall the outbox for good. The batch's row-by-row fallback shared one 5 s deadline, so on a Postgres slower than about 25 ms a round trip each pass was cut off at about the same row, and the next began again at the top (probe: 149 of 400 rows, then no progress). Each row now gets its own deadline, and a pass that Postgres leaves partway keeps only the rows it did not write, so the next pass starts after them.
+- An outage made every retry pass expensive. Each pass read the whole claim, rewrote it, and counted every waiting row on the event loop (probe: 360,000 rows waiting, the loop held 450 to 550 ms every 5 s). A pass now reads a claim a batch at a time, as far as it writes; one that wrote nothing leaves the claim untouched; the outbox is claimed only once no claim waits (so an outage no longer leaves a claim file per pass); and the depth gauge counts only what was appended since its last count, in a thread. The same probe now holds the loop 2 to 3 ms.
+- A busy process's attempt journal never shrank. It was emptied only at a moment with no call in flight, which a loaded process almost never has (probe: 443 bytes a call, 8.9 MB after 20,000 calls). Past 256 KiB it is now replaced by one holding only the attempts still open (probe: 220 KB after 20,000 calls).
+- That compaction then ran at every call's end once the open attempts alone passed 256 KiB (about 700 calls in flight, or about 28 with the most metadata a request may carry): each end rewrote and fsynced every open attempt, on the event loop (probe: 2,000 compactions in 2,000 calls, 3 ms a call with 700 in flight). The next compaction now waits until the journal has doubled since the last one, so a rewrite costs about one begin line per call and the file stays within twice the open attempts (probe: 4 compactions in 2,000 calls, 0.05 ms a call).
+- A replay could take a living process's new journal for a dead one's: the journal was opened, then locked, in two steps. A journal (new, or compacted) is now made under a name the replay does not look at, locked, fsynced, and renamed into place, and the replay checks that the name still names the file it locked.
+- A row that came in while the writer waited to retry did not wake it, so after an outage rows waited out the retry timer (probe: 2.8 s with a 3 s retry). Now it wakes, after the batch window (probe: 0.05 s).
+- A worker whose pass found another worker's pass holding the replay lock waited out the outage retry (`INFERROUTE_USAGE_WRITER_RETRY_S`, 5 s), though nothing was down; the other pass had claimed the outbox before the row came in, so it did not write it either (probe: lock released at 0.20 s, row written at 3.1 s with a 3 s retry). A pass now says when a lock was busy, and the writer then looks again after the batch window (probe: row written at 0.21 s).
+- The row ids of a fallback's later parts were derived from part 0's, with a comment saying this kept a replay from writing them twice. It did not: a replay reuses the id stored in the outbox. The derivation is gone. What did matter: each part was its own outbox write, and the attempt closed with the first, so a crash between two writes lost the later parts. They are now one write.
+
+**What a caller will notice**
+
+- A reply no longer waits for Postgres. A row reaches usage_log within about 250 ms, so `/v1/usage` can lag the reply by that much. While another worker's pass is still writing (a backlog), a row follows about 250 ms after that pass ends; while Postgres is away, rows wait until it is back.
+- A server-side fallback is a row per model. `requests` still counts the call once.
+- New rows: `gateway_internal` rows (in the export, and not in `/v1/usage` by default), and `attempt:interrupted` rows with `cost_status` `unconfirmed`.
+- New admin routes for export and period close. A row of a closed month cannot be updated.
+
+**Settings to add (the lead copies these into `.env.example`)**
+
+- `INFERROUTE_USAGE_BATCH_MAX_ROWS=200`, `INFERROUTE_USAGE_BATCH_MAX_WAIT_MS=250`, `INFERROUTE_USAGE_WRITER_RETRY_S=5`, `INFERROUTE_USAGE_FLUSH_TIMEOUT_S=5`, `INFERROUTE_GATEWAY_INTERNAL_COUNTS_AGAINST_CAPS=false`, `INFERROUTE_SHUTDOWN_STEP_TIMEOUT_S=10`.
+- Schema, added at startup in one block at the end of `SCHEMA_SQL` ("bill of record (package 11)"): the eight columns, `usage_periods`, the function `usage_log_billing_period()` and its trigger, and the online index `idx_usage_log_tenant_period`. Package 13 moves this block under its version table as it stands.
+
+**Tests changed on purpose**
+
+- `tests/conftest.py`: the outbox fixture also gives each test its own writer and spooled set, and closes the journal afterwards.
+- `tests/gateway/test_usage_log.py`, `test_usage_row_deadline.py`, `test_see_failures.py`, `test_usage_log_postgres.py`, `tests/core/test_migration_postgres.py`: rows reach Postgres in a batch now. The fakes have `executemany`, and the tests call `flush_usage()` before they look. The INSERT's arguments include the new columns. `_keep_for_later` is gone (the outbox is appended to directly). The deadline tests state the writer's behaviour, and the cut-off test sets the batch to 2 rows.
+- `tests/gateway/test_usage_log.py`: the two full-disk tests make the disk refuse at `UsageOutbox._append_lines`, which every append now goes through (a call's rows are one write), instead of at `append`.
+- `tests/gateway/test_stream_withdrawn_text.py`: a reply two models billed for is now two rows.
+- `tests/core/test_schema.py`: the new usage columns.
+- `tests/gateway/test_route_access.py`: rules for the three new admin routes, and the walk's empty Postgres answers the closed-periods read.
+- `tests/gateway/test_attempt_journal.py`: the subprocess and file lock moved into plain helpers (lint).
+- New: `tests/gateway/test_attempt_journal.py`, `test_usage_writer.py`, `test_usage_export.py`, `test_usage_export_postgres.py`, `test_gateway_internal_usage.py`, `test_spend_reconciles.py`, `test_outbox_durability.py`, `test_outbox_rollout.py`, `test_outbox_passes.py`, and `tests/test_shutdown_steps.py`.
+
+**Defaults taken**
+
+- Default taken 2026-12-26, owner to confirm: usage_log is the bill of record, and the export is built from it alone.
+- Default taken 2026-12-26, owner to confirm: an attempt line is written, and fsynced, before each provider call.
+- Default taken 2026-12-26, owner to confirm: a row with no final line is billed at the hold's upper bound, flagged `unconfirmed`, never dropped.
+- Default taken 2026-12-26, owner to confirm: batches of 200 rows or 250 ms.
+- Default taken 2026-12-26, owner to confirm: the export is a GET admin route with JSON and CSV. Closing a month makes its rows read-only, and late rows go to the next open month with a pointer to their own.
+- Default taken 2026-12-26, owner to confirm: `gateway_internal` rows do not count against caps by default.
+- Default taken 2026-12-26, owner to confirm: a close applies to every tenant at once, and a month closes only once it is over. DELETE stays allowed on closed rows, so retention (`INFERROUTE_USAGE_RETENTION_DAYS`) can still purge them.
+- Default taken 2026-12-26, owner to confirm: the price version is a hash of the price tables, not a hand-kept number, so it cannot be forgotten when a price changes.
+- Default taken 2026-12-26, owner to confirm: the attempt line's fsync runs on the event loop (about a millisecond on a local disk), like the outbox's own.
+- Default taken 2026-12-26, owner to confirm: an embeddings call cancelled mid-flight ends its attempt as failed. It is not billed at its bound, as an unanswered chat attempt is.
+- Default taken 2026-12-26, owner to confirm: the graceful timeout stays at package 12's 30 s. The new per-step bound keeps one hung step from eating the time the flush needs.
+- Default taken 2026-12-26, owner to confirm: the outbox's file name carries its line format (`<INFERROUTE_USAGE_OUTBOX_PATH>.v2`), rather than each line a version, so that an older build, which has no version check, never claims a line it cannot read. A rolling deploy needs nothing else. A rollback to a build up to 720cead leaves the rows in `.v2` waiting (not dropped) until a build of this format or later runs again: drain first (`flush_usage`) or roll forward.
+
+**Left for later**
+
+- Outbox and journal lines carry no version of their own: the outbox's file name does (`.v2`, above). Package 13's line versions take this over. A later line format that an older build cannot read needs a new suffix, with the current file among the `earlier` ones it drains (`routes.usage_outbox_at`).
+- A crash in the instant a journal is made or compacted can leave its staged copy (`.<outbox>.attempts.<pid>.<ns>.tmp`, a few KB) behind. Nothing reads it, and nothing removes it yet.
+- The gateway's own calls write no attempt line, so a crash during a classifier call leaves no row for it.
+- `ci/mypy-baseline.txt` has 4 entries that no longer occur. `python ci/mypy_baseline.py --write` drops them; they were left to spare the lead a conflict.
+
+## Package 13 (STATE-AND-SCHEMA): what changed and why
+
+Some state the gateway needs lived where only one process or one host could see it. The schema had no version, and settings were never checked. Each gap was reproduced first at 720cead with a probe (`probe_base.py`):
+
+- The JSON key store started on `0.0.0.0`, and the image used it.
+- The outbox path was relative by default.
+- MCP registrations and the keyword index were lost at every restart (a BM25 search after a restart found nothing).
+- A bare `get_pool()`, such as the admin CLI's, built nine tables.
+- There was no version table, and nothing said which model made a RAG vector.
+- Settings were never checked. A misspelt cap, a cap of -5, a rate-limit capacity of -1, a reservation TTL of 0, a similarity of 7, routing policy `bogus`, a RAG dimension of 768 and a 3-character metrics token were all taken.
+- The upstream timeouts were fixed at 10 s and 120 s. Postgres had no connect timeout (asyncpg waits 60 s).
+
+Each fix has a test that fails with the fix taken out and passes once the file is put back byte for byte. That is 34 bite checks, and every one bites. One of them, the start-up log line of the outbox, bit only after its test was changed to run the lifespan instead of calling the helper.
+
+**State that must outlive a process (OP-04)**
+
+- **The JSON key store.** It is refused unless the gateway binds a loopback address. A key revoked through one instance kept working on another, and a new container started with no keys. The image now sets `INFERROUTE_KEY_STORE=postgres`.
+- **Upgrading an image deployment from 720cead.** That image kept its keys in `/var/lib/inferroute/keys.json` on its volume, and the Postgres store never reads that file: without a step, every caller gets a 401, which meshloop does not retry. Before the new image serves, in the new image and with its settings, run `python -m app.migrate`, then copy the file into Postgres: `python -m app.admin keys import-json /var/lib/inferroute/keys.json`. The import does not create tables: on a Postgres the gateway has never migrated it stops with `relation "api_keys" does not exist`, and changes nothing. It copies the keys (hashes only), plans, provisioning tokens, retired tenant names and the audit log in one transaction, leaves out what Postgres already has (so a second run copies nothing), and audits itself as `keys.import`. While the file still holds active keys (neither revoked nor expired) that Postgres lacks, each start logs how many and the command.
+- **The outbox path.** Off loopback, a relative `INFERROUTE_USAGE_OUTBOX_PATH` is refused: the rows waiting in it would sit in whatever directory the process started in. At start, the gateway logs where the outbox is and how many rows wait there, so a lost volume shows at once.
+- **MCP registrations.** They persist in Postgres, in the new table `mcp_replicas` (tool, replica, endpoint). Both register routes save the registration and answer with `persisted`. At start the gateway loads every saved registration, and retries until Postgres answers. A retried load adds only the replicas this process does not know: one re-registered (or removed) while Postgres was away keeps its new endpoint and its health.
+- **Taking a registration back.** Since a registration now outlives a restart, `DELETE /v1/mcp/replicas/{replica_id}` (admin only; `?tool=<name>` for one tool, else every tool the replica serves) removes it from this process and from Postgres. It answers `{"status": "removed", "replica", "tools", "persisted"}`: `persisted` false means Postgres was not reached and the next start loads it again. 404 when no replica of that id is registered; 503 when none is here and Postgres was not reached. Other instances drop it at their next start.
+- **The keyword index.** At start, `VectorStore.warm()` loads documents from Postgres into memory, newest first across tenants, each tenant up to its caps, and all of them together up to `INFERROUTE_RAG_WARM_MAX_BYTES` (256 MiB; 0 loads none). It reads them in batches of 200 through a cursor. Before, keyword search knew only what this process had seen. A document upserted since the start is never replaced by the older copy, and stays in memory longer than the loaded ones when a cap pushes documents out. If the load fails, it is tried again after 30 s, then twice as long each time, up to 10 minutes.
+
+**Migrations are numbered and recorded (OP-07)**
+
+- **What a migration is.** The schema is a list of numbered migrations in `app/core/database.py`:
+  1. the core tables;
+  2. package 11's bill-of-record block, as it stood;
+  3. `mcp_replicas`;
+  4. the RAG tables (needs pgvector);
+  5. `rag_documents.embedding_model` (needs pgvector).
+  
+  A migration only adds (expand, then contract). A drop or a rename comes in a later release, once no instance of the previous release still runs.
+- **How one is applied.** Each migration runs in one transaction together with its row in the new table `schema_migrations` (version, name, applied_at, applied_by). That transaction holds an advisory lock and a 5 s `lock_timeout`. A start with nothing to apply reads the versions and takes no lock.
+- **A database from before the version table.** It is adopted in place: each step checks the catalog and adds only what is missing.
+- **The one-off job.** `python -m app.migrate` applies the migrations and waits for the online indexes. `python -m app.migrate --check` only reports. Both print JSON lines: exit 0 when the schema is current, 1 when it is behind or the run failed, 2 for bad usage.
+- **The off switch.** Startup still migrates, unless `INFERROUTE_MIGRATE_ON_START=0`. With it off, a schema that is behind, or whose version cannot be read, stops the start with `SchemaBehind`, and nothing is created. If Postgres is away at start, the gateway starts without it, as before. Its first reconnect then reads the schema's version before any request gets the pool. While the schema is behind, the pool is closed and the reconnect backoff runs, as if Postgres were down; the next reconnect after `python -m app.migrate` serves. That reconnect also reads the online indexes, so `/health` shows their state (`ok`, or which are missing) rather than `pending` for the life of the process.
+- **A released migration is never edited.** A database that recorded a version never runs it again, so an edit reaches new databases only. `tests/core/test_schema.py` pins each released migration's SHA-256 and fails on an edit. A schema change is a new migration, appended to `MIGRATIONS`.
+- **Bare pools.** A pool that is not the gateway's own (the admin CLI's) never migrates.
+- **The readiness hook.** `app.core.database.schema_status(database=None, *, timeout_s=2.0)` returns `SchemaStatus` with `missing`, `rag_missing`, `newer`, `error` and `current`. `schema_is_current(database=None)` returns a bool. Both are read-only and bounded. They are for `/health/ready` (package 14), which the lead wires at the merge.
+- **The index lock.** A second instance whose index build finds the lock taken now says "building elsewhere", waits for the lock, then checks each index itself. Before, it said "ok" at once, though the other build could fail. It polls `pg_try_advisory_lock` because a waiting `pg_advisory_lock` holds a snapshot. `CREATE INDEX CONCURRENTLY` waits for every snapshot, so the two deadlocked.
+- **The RAG re-key.** The re-key of the RAG table (package 3) runs whenever the table exists. Before, a later RAG migration held off by a lock skipped it too.
+- **Outbox lines carry their format.** Each line is `{"v": n, "row": ...}`. `app/gateway/usage_row.py`:
+  - `OUTBOX_LINE_FIELDS` lists the fields of each format: format 1 is 720cead's 19 fields, format 2 adds package 11's six. A test pins `UsageRow`'s fields to the newest format, so adding a field without a new format fails CI.
+  - Each format keeps its own file, `<INFERROUTE_USAGE_OUTBOX_PATH>.v<n>`. Format 1 is the path itself, as package 11 began. A build drains every older format's file, and an older format's dead process has its open attempts billed.
+  - A line of a newer format, which can only arrive by hand, is moved to that format's file, never dropped.
+  - A line naming a field its format lacks is not a row, and is dropped with a log line.
+- **The previous-release check.** A new CI job, `previous-release`, checks out the previous release (`PREVIOUS_RELEASE` in `.github/workflows/ci.yml`, 720cead now) and runs `tests/core/check_previous_release.py`. That check migrates a fresh database with this release. It then starts the previous release on it, has it bill a usage row, issue a key and store a RAG document, and reads each back with this release. The file is named `check_*` so the main run does not collect it.
+
+**Settings are checked (OP-10)**
+
+- **Unknown names.** An `INFERROUTE_` variable that names no setting stops the start, and the error names the setting it was probably meant to be: `INFERROUTE_BUDGET_DEFUALT_MONTHLY_USD (did you mean INFERROUTE_BUDGET_DEFAULT_MONTHLY_USD?)`. `INFERROUTE_UNKNOWN_SETTINGS=warn` logs it instead. The check covers `app.serve`, the app's lifespan and `python -m app.migrate`. The test harness's own names (`INFERROUTE_TEST_*`, `INFERROUTE_REQUIRE_MESHLOOP`) and a client's names for the gateway (`INFERROUTE_API_KEY`, which README's quick start exports and meshloop's `inferroute` preset reads, and `INFERROUTE_BASE_URL`) are not settings, and are passed over: a gateway sharing a shell or a compose env with a client must start. A `.env` file with an unknown name was already refused by pydantic-settings.
+- **Retired settings.** `FAIR_QUEUE_ENABLED`, `EVAL_SAMPLE_RATE` and `MCP_HEALTH_CHECK_INTERVAL` do nothing. They still parse, so an old env file starts, but setting one logs a warning.
+- **Invalid values.** These are refused at start:
+  - caps and TTLs below their floor;
+  - a port outside 1 to 65535;
+  - a similarity outside (0, 1];
+  - a routing policy or tracing service outside their lists;
+  - a RAG dimension other than the column's 1536;
+  - a RAG embedding model outside `[A-Za-z0-9._:/@+-]` (it becomes a column default);
+  - a metrics token under 32 characters.
+- **The hard-coded timeouts are settings.** `INFERROUTE_UPSTREAM_CONNECT_TIMEOUT_S` (10) and `INFERROUTE_UPSTREAM_READ_TIMEOUT_S` (120) reach every provider adapter: OpenAI, Groq, both Claude adapters, vLLM and the classifier. `INFERROUTE_POSTGRES_CONNECT_TIMEOUT_S` (10) and `INFERROUTE_POSTGRES_COMMAND_TIMEOUT_S` (30) reach the pool. Before, the command timeout was fixed in code, and there was no connect timeout.
+- `Settings` uses `model_config = SettingsConfigDict(...)` instead of the deprecated `class Config`. The unused `ProviderConfig` model is gone.
+
+**Each RAG vector says which model made it (X-RAG-EMBED-MODEL)**
+
+- `rag_documents.embedding_model` (migration 5) is added with a constant default: the model configured when it is added. That is instant on a table of any size. The rows already stored, and each row the previous release writes during a rolling deploy, read as made with that model.
+- An upsert stamps the store's model. Dense search compares a query only with vectors of its own model, in Postgres and in the in-memory fallback. Until migration 5 is in, the store uses the SQL without the column.
+- At start, vectors of another model stop the gateway with `OtherEmbeddingModels`, which names each model and its count. Before, changing `INFERROUTE_RAG_EMBEDDING_MODEL` hid every stored document from dense search without a word. `INFERROUTE_RAG_OTHER_EMBEDDING_MODELS=hide` starts anyway, with them left out and a warning.
+
+**What a caller will notice**
+
+- `POST /v1/mcp/tools/{tool_name}/register` and `POST /v1/mcp/servers/register` answer with `persisted`: true when Postgres keeps the registration, false when only this process does.
+- New: `DELETE /v1/mcp/replicas/{replica_id}` (admin only) takes a registration back.
+- New: `python -m app.admin keys import-json <path>` copies a JSON key file into the Postgres store.
+- A gateway off loopback with `INFERROUTE_KEY_STORE=json`, or with a relative outbox path, does not start.
+- A misspelt or invalid `INFERROUTE_` setting stops the start.
+- A RAG store holding another model's vectors stops the start.
+- With `INFERROUTE_MIGRATE_ON_START=0`, a schema that is behind stops the start.
+- The image keeps its keys in Postgres.
+
+**Settings to add (the lead copies these into `.env.example`)**
+
+- `INFERROUTE_UNKNOWN_SETTINGS=refuse` (or `warn`)
+- `INFERROUTE_MIGRATE_ON_START=true`
+- `INFERROUTE_POSTGRES_CONNECT_TIMEOUT_S=10`
+- `INFERROUTE_POSTGRES_COMMAND_TIMEOUT_S=30`
+- `INFERROUTE_UPSTREAM_CONNECT_TIMEOUT_S=10`
+- `INFERROUTE_UPSTREAM_READ_TIMEOUT_S=120`
+- `INFERROUTE_RAG_OTHER_EMBEDDING_MODELS=refuse` (or `hide`)
+- `INFERROUTE_RAG_WARM_MAX_BYTES=268435456` (256 MiB; 0 loads none at start)
+- Off loopback: `INFERROUTE_KEY_STORE=postgres`, and an absolute `INFERROUTE_USAGE_OUTBOX_PATH` on a volume.
+- Remove `INFERROUTE_FAIR_QUEUE_ENABLED`, `INFERROUTE_EVAL_SAMPLE_RATE` and `INFERROUTE_MCP_HEALTH_CHECK_INTERVAL` if they are set.
+
+**Tests changed on purpose**
+
+- `tests/core/test_schema.py`:
+  - the schema text is now built from `MIGRATIONS`;
+  - the lock test checks `MIGRATION_LOCK`;
+  - the `lock_timeout` check reads `Database._apply`;
+  - the statement count includes `embedding_model`.
+  
+  New: the migrations are numbered in order and only add, and each released migration's hash is pinned.
+- `tests/gateway/test_route_access.py`: a row for `DELETE /v1/mcp/replicas/{replica_id}` (admin only).
+- `tests/core/test_database_backoff.py`: the fake connection has `fetch` and `transaction()`, and the tests use `CORE_SCHEMA_SQL`.
+- `tests/auth/test_setup.py`:
+  - `config()` sets a relative outbox path;
+  - `test_keys_mode_on_any_host_starts` uses the Postgres key store and an absolute outbox path, since the JSON store is now refused there.
+- `tests/rag/test_store.py`, `tests/rag/test_store_postgres.py`, `tests/gateway/test_write_deadline.py`: the fakes answer the store's column check (`fetchval`), and a patched `_write_document` takes the new keyword.
+- New:
+  - `tests/core/test_settings.py`
+  - `tests/core/test_schema_versions_postgres.py`
+  - `tests/test_state_at_start.py`
+  - `tests/mcp/test_registry_postgres.py`
+  - `tests/gateway/test_mcp_registrations_kept.py`
+  - `tests/rag/test_store_state_postgres.py`
+  - `tests/gateway/test_outbox_line_versions.py`
+  - `tests/core/check_previous_release.py` with `tests/previous_release_driver.py`
+  - `tests/mcp/test_registry_load.py`, `tests/auth/test_key_import_postgres.py`
+  - tests for the timeouts in `tests/test_lifespan.py` and for the key store in `tests/test_dockerfile.py`
+
+**Defaults taken**
+
+- Default taken 2026-12-26, owner to confirm: a version table, `schema_migrations`, and a one-off job, `python -m app.migrate`. Startup also migrates unless `INFERROUTE_MIGRATE_ON_START=0`. With it off, a schema that is behind stops the start.
+- Default taken 2026-12-26, owner to confirm: unknown `INFERROUTE_` names stop the start, and `INFERROUTE_UNKNOWN_SETTINGS=warn` makes them a warning.
+- Default taken 2026-12-26, owner to confirm: the JSON key store is refused unless the gateway binds loopback.
+- Default taken 2026-12-26, owner to confirm: MCP registrations persist in Postgres.
+- Default taken 2026-12-26, owner to confirm: a relative outbox path is refused off loopback. The outbox stays a local file, on a volume.
+- Default taken 2026-12-26, owner to confirm: RAG rows from before the column take the model configured when migration 5 runs.
+- Default taken 2026-12-26, owner to confirm: other models' vectors stop the start (`refuse`), rather than being hidden.
+- Default taken 2026-12-26, owner to confirm: the three retired settings still parse, with a warning, for one release.
+- Default taken 2026-12-26, owner to confirm: the start loads the newest documents first across tenants, each tenant up to its memory caps and all of them up to 256 MiB (`INFERROUTE_RAG_WARM_MAX_BYTES`), in the background.
+- Default taken 2026-12-26, owner to confirm: removing an MCP registration is an admin route, `DELETE /v1/mcp/replicas/{replica_id}`; other instances drop it at their next start.
+- Default taken 2026-12-26, owner to confirm: moving keys to Postgres is a command the operator runs (`keys import-json <path>`, the path always named), and the start only warns about keys left in the file; it never imports by itself.
+- Default taken 2026-12-26, owner to confirm: a released migration is guarded by a hash pinned in a test, not by a checksum stored in `schema_migrations`.
+- Default taken 2026-12-26, owner to confirm: the previous release for the CI job is 720cead. Move `PREVIOUS_RELEASE` at each release.
+
+**Left for later**
+
+- The semantic cache keys its entries without the embedding model. A change of model there is package 19's.
+- The keyword index is loaded at start only. A document another instance upserts later is found by dense search, and by this instance's keyword search only after a restart.
+- A tenant deletion that runs while the start is loading documents can bring that tenant's documents back into this process's memory until the next restart. Postgres no longer holds them.
+- `.env.example` and README's settings table are still kept by hand. They should be generated from `Settings`.
+- `default_strategy` is read by nothing.
+- Package 11's note on line versions (its "Left for later") is done here.
+- A registration removed through one instance stays in the other instances' memory until they restart, as a new registration reaches them only at their next start.
+- A tenant's documents that did not fit `INFERROUTE_RAG_WARM_MAX_BYTES` at start are found by keyword search only once they are upserted again. Loading a tenant's index on its first keyword query would cover them.
+
+## Packages 11 and 13 meet 14, 18 and 20: what the merge changed
+
+Built side by side from 720cead, these packages needed more than a textual merge.
+
+- Package 18's `mcp_tools` columns are migration 6 ("MCP grants"), not lines in migration 1, which a database that has it never runs again.
+- `GET /v1/health/ready` has a fourth check, `schema`: an instance whose build needs a migration Postgres lacks is not ready (`down: SchemaBehind`) until it is in.
+- `keys import-json` carries each plan's and each key's MCP grant.
+- The outbox alert read "any bytes waiting for 10 minutes". Since package 11 every row goes through the outbox, so on a busy gateway some row waits at every scrape, and the alert would have paged on a healthy one. UsageOutboxNotDraining now reads the age of the oldest row (over 300 s for 5 minutes). `inferroute_usage_outbox_oldest_row_age_seconds` is measured on disk at each scrape, as `_pending_bytes` is, so it is right while the writer is stuck too, and both count an earlier build's outbox file.
+- A ledger Redis lost is rebuilt from usage_log, and since package 11 a row waits in the outbox for a batch first, so a FLUSHALL right after a tenant spent its cap rebuilt it at $0 of $0.048 spent. The existing test for it needs `INFERROUTE_TEST_REDIS_FLUSHABLE=1` and was skipped in package 11's runs. A rebuild now writes this instance's waiting rows first (`routes.spent_on_record`), and refuses the call (503 `limits_unavailable`) when they cannot be written, as when usage_log cannot be read. Another instance's rows of the last batch window (250 ms) are still missed until the nightly reconcile.
+- `DELETE /v1/mcp/replicas/{replica_id}` answers 404 `mcp_disabled` with MCP off, as the other MCP routes do (it was a 503, which clients retry).
+- `INFERROUTE_BENCH_` names belong to `benchmarks/rerun_routing_quality.sh`, which starts a gateway in its own environment: they do not stop the start.
+
 ## What an existing caller will notice (changed on purpose)
 
 1. A call without an `ir_` key gets a 401. For local use, `INFERROUTE_AUTH_MODE=open`.
@@ -1737,12 +1989,16 @@ Seven low findings the wave-3 reviews left open. Each was reproduced at 5d8e87d 
 30. A stream that ends with `streamed_text_withdrawn` after its reply finished is charged the reply's cost. Before, it was charged an estimate.
 31. A chat with a `namespace` is also charged for its retrieval's embedding, which leaves a `rag:query` usage row under the same request id. This holds even when the chat is then refused for its budget. A retrieval the RAG cache answers makes no embedding call, so it is charged nothing and leaves no row (section 17).
 32. `/v1/rag/query` and a chat's retrieval charge the embedding what the provider billed for it, with `cost_status` `priced`. Before, they always charged the bound, `estimated`. A query the RAG cache answers is free and leaves no `rag:query` row; before, `/v1/rag/query` charged it the bound and wrote a row.
+33. A reply no longer waits for Postgres: its usage row reaches usage_log in a batch, within about 250 ms (or about 250 ms after another worker's pass that is still writing ends), so `/v1/usage` can lag a reply by that much (package 11).
+34. A call that several models billed for (a server-side fallback) is a usage row per model, each with its own tokens, cost and unit prices; `/v1/usage` still counts it as one request.
+35. The gateway's own calls (the classifier, the semantic cache's embeddings, shadow traffic) leave `gateway_internal` rows for the tenant whose request caused them. They are left out of `/v1/usage` and the caps unless `INFERROUTE_GATEWAY_INTERNAL_COUNTS_AGAINST_CAPS` is on.
+36. A call whose process died while the provider had it is billed at its bound, as an `attempt:interrupted` row with `cost_status` `unconfirmed`. A row of a closed month cannot be updated, and a late row for it is billed in the next open month.
 
 ## Found and left for later
 
 - **meshloop** (read-only from here): `src/meshloop/providers/openai_compat.py:151` retries a 429 even when its `Retry-After` is longer than the most it will wait (`max_retry_after_s`, 60 s). An exhausted daily quota then costs two 60-second waits before the run fails anyway. It should give up at once when `outcome.retry_after > self.max_retry_after_s`. The contract test for this is a strict xfail, so it will fail loudly the day meshloop is fixed, as a reminder to drop the marker.
 - **CI's meshloop pin**: `.github/workflows/ci.yml` installs agent-mesh `dcddf4f`, a commit on its `m0/integration` branch on GitHub (package 4). Move the pin when meshloop moves, and when that branch merges into agent-mesh's master.
-- **The classifier's own cost** now runs inside the hold but is still not added to the tenant's cost or usage row. Whether tenants pay for routing overhead is a product decision.
+- **The classifier's own cost** is a `gateway_internal` usage row for the tenant since package 11, not charged to its caps unless `INFERROUTE_GATEWAY_INTERNAL_COUNTS_AGAINST_CAPS` is on. Whether tenants pay for routing overhead is still the owner's call.
 - **Tenant ids are derived from the secret**: keys mode refuses the default, but changing a real secret still starts every tenant afresh. Section 15 (RO-3-rest) lists what a stable stored id takes.
 - **OpenAI's patch-based image models** are not in the catalog, so their images are bounded by the largest catalog figure, which their own cap (patches times a per-model multiplier, in OpenAI's vision guide) can exceed. They have no price either, so a capped tenant cannot reach them; a token quota's hold for them can be low, and the quota still counts the tokens billed.
 - `.env.example` was left alone (env files were out of bounds for this work): it does not list the two secrets or the metrics token.

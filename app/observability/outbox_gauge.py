@@ -1,15 +1,23 @@
-"""inferroute_usage_outbox_pending_bytes: how much of the bill waits on local disk for Postgres.
+"""How much of the bill waits on local disk for Postgres, and since when.
+
+- inferroute_usage_outbox_pending_bytes: the size of the rows that wait.
+- inferroute_usage_outbox_oldest_row_age_seconds: how long the oldest of
+  them has waited. Every usage row goes through the outbox
+  (app/gateway/routes.py UsageWriter), so a busy gateway nearly always has
+  some bytes there; what tells a stuck outbox from a busy one is this age.
 
 The outbox's counters (spooled, replayed, dropped) start again at zero with
-each process, while the file outlives restarts, so "spooled - replayed" says
-nothing after a deploy (OP-03, OBS-08). This gauge is measured on the disk at
-each scrape instead: it is right after a restart, and it only reads file
-sizes (a few stat calls), so a scrape stays cheap however long Postgres was
-away.
+each process, while the files outlive restarts, so "spooled - replayed" says
+nothing after a deploy (OP-03, OBS-08). These are measured on the disk at
+each scrape instead: they are right after a restart, and while the writer
+itself is stuck (a gauge the writer set would keep its last value). A scrape
+reads file sizes and one line of each file, so it stays cheap however long
+Postgres was away.
 """
 from __future__ import annotations
 
 from collections.abc import Callable, Iterator
+from datetime import datetime, timezone
 
 from prometheus_client.core import GaugeMetricFamily
 from prometheus_client.registry import REGISTRY, Collector, CollectorRegistry
@@ -17,8 +25,10 @@ from prometheus_client.registry import REGISTRY, Collector, CollectorRegistry
 from app.gateway.usage_outbox import UsageOutbox
 
 PENDING_BYTES = "inferroute_usage_outbox_pending_bytes"
-_HELP = ("Bytes of usage rows waiting in the local outbox for Postgres (above 0 for long: Postgres is refusing "
-         "rows, or the replay is stuck); measured on disk at each scrape")
+OLDEST_ROW_AGE = "inferroute_usage_outbox_oldest_row_age_seconds"
+_PENDING_HELP = "Bytes of usage rows waiting in the local outbox for Postgres; measured on disk at each scrape"
+_AGE_HELP = ("Age of the oldest usage row waiting in the local outbox, 0 when none waits (minutes: Postgres is refusing "
+             "rows, or the writer is stuck); measured on disk at each scrape")
 
 
 class OutboxGauge(Collector):
@@ -28,11 +38,16 @@ class OutboxGauge(Collector):
         self._outbox = outbox
 
     def describe(self) -> Iterator[GaugeMetricFamily]:
-        # Its name, so registering it does not measure the disk (REGISTRY would collect() to find out).
-        yield GaugeMetricFamily(PENDING_BYTES, _HELP)
+        # Their names, so registering it does not measure the disk (REGISTRY would collect() to find out).
+        yield GaugeMetricFamily(PENDING_BYTES, _PENDING_HELP)
+        yield GaugeMetricFamily(OLDEST_ROW_AGE, _AGE_HELP)
 
     def collect(self) -> Iterator[GaugeMetricFamily]:
-        yield GaugeMetricFamily(PENDING_BYTES, _HELP, value=self._outbox().pending_bytes())
+        outbox = self._outbox()
+        yield GaugeMetricFamily(PENDING_BYTES, _PENDING_HELP, value=outbox.pending_bytes())
+        oldest = outbox.oldest_row_at()
+        age = (datetime.now(timezone.utc) - oldest).total_seconds() if oldest else 0.0
+        yield GaugeMetricFamily(OLDEST_ROW_AGE, _AGE_HELP, value=max(0.0, age))
 
 
 def register_outbox_gauge(outbox: Callable[[], UsageOutbox], registry: CollectorRegistry = REGISTRY) -> OutboxGauge:

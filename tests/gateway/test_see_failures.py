@@ -327,20 +327,25 @@ async def test_a_usage_replay_started_by_a_request_does_not_log_under_that_reque
                         class Conn:
                             async def execute(self, sql, *args):
                                 return None
+
+                            async def executemany(self, sql, many):
+                                return None
                         yield Conn()
                     return conn()
             return Pool()
 
     routes._outbox.append({"row": {"tenant_id": "t", "provider": "p", "model": "m", "input_tokens": 1,
-                                   "output_tokens": 1, "request_id": "req_old"},
+                                   "output_tokens": 1, "request_id": "req_old",
+                                   "row_id": "0b5f7c1e-7d0a-4e7e-8a43-6c1d2f3a4b5c"},
                            "created_at": "2026-12-24T09:30:00+00:00"})
     monkeypatch.setattr(routes, "db", AcceptingDB())
+    routes._spooled.add("0b5f7c1e-7d0a-4e7e-8a43-6c1d2f3a4b5c")  # kept through an outage
     token = bind_request_state({"request_id": "req_now"})
     try:
         routes.start_usage_replay()
     finally:
         unbind_request_state(token)
-    await routes._replay_task
+    await routes._writer._task  # the writer runs off the request path (it was routes._replay_task)
     lines = [json.loads(text) for text in capsys.readouterr().out.splitlines() if text.startswith("{")]
     [wrote] = [line for line in lines if "usage rows kept" in line["message"]]
     assert "request_id" not in wrote

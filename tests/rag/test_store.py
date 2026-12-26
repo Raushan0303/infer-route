@@ -152,6 +152,9 @@ class _EarlierKeyTable:
     async def fetch(self, *args):
         return []
 
+    async def fetchval(self, *args):
+        return False  # a table the release before made: no embedding_model column yet
+
 
 @pytest.mark.asyncio
 async def test_an_upsert_says_whether_postgres_took_the_documents():
@@ -206,3 +209,16 @@ async def test_a_batch_is_written_in_id_order_with_the_last_version_of_a_repeate
 
     assert table.inserted == [("a", "a"), ("b", "b"), ("c", "c last")]
     assert (await store.get_document("tenant_a", "faq", "c")).content == "c last"  # memory agrees
+
+
+@pytest.mark.asyncio
+async def test_with_postgres_away_dense_search_skips_vectors_of_another_model():
+    # X-RAG-EMBED-MODEL: memory holds what upserts left, and a vector of another model cannot be compared.
+    store = VectorStore(_UnreachableDatabase(), embedding_model="text-embedding-3-small")
+    store._remember("tenant_a", "faq", [
+        Document(id="other", content="x", embedding=[1.0, 0.0], embedding_model="text-embedding-ada-002"),
+        Document(id="same", content="y", embedding=[1.0, 0.0], embedding_model="text-embedding-3-small")])
+    assert [doc_id for doc_id, _ in await store.query_dense("tenant_a", "faq", [1.0, 0.0])] == ["same"]
+    upserted = Document(id="mine", content="z", embedding=[0.0, 1.0])
+    await store.upsert("tenant_a", "faq", [upserted])
+    assert upserted.embedding_model == "text-embedding-3-small"  # stamped with the store's model

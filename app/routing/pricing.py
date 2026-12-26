@@ -55,6 +55,7 @@ Sources (USD per 1M tokens):
     line 72: "the same 1.1x multiplier as on the Claude API"); "global" is the
     standard rate. A region a row does not list has an unknown cost.
 """
+import hashlib
 from dataclasses import dataclass
 from typing import Literal
 
@@ -296,13 +297,51 @@ def _usage_cost_usd(price: ModelPrice, usage: InferRouteUsage) -> float | None:
     return total * multiplier / 1_000_000
 
 
+def _price_version() -> str:
+    """A fingerprint of every price table here: it changes whenever a rate, a snapshot or a multiplier does.
+
+    Each usage row carries it (usage_log.price_version), so a row says which
+    table priced it, and an invoice can be checked against that table even
+    after the rates move. Worked out, not written by hand: a hand-kept
+    version is the one thing a price change forgets.
+    """
+    tables = repr((sorted(MODEL_PRICES.items()), sorted(SNAPSHOTS.items()), sorted(EMBEDDING_PRICES.items())))
+    return "prices-" + hashlib.sha256(tables.encode()).hexdigest()[:12]
+
+
+def unit_prices_of(price: ModelPrice, usage: InferRouteUsage) -> dict[str, float | None] | None:
+    """The USD per 1M tokens each kind of token was billed at, as charged: long-context tier and region applied.
+
+    None when the region's multiplier is unknown (the cost is unknown too).
+    """
+    multiplier = price.geo_multiplier(usage.inference_geo)
+    if multiplier is None:
+        return None
+    rates = price.rates_for(usage.input_tokens)
+
+    def scaled(rate: float | None) -> float | None:
+        return None if rate is None else round(rate * multiplier, 10)
+
+    return {"input": scaled(rates.input), "output": scaled(rates.output), "cache_read": scaled(rates.cache_read),
+            "cache_write_5m": scaled(rates.cache_write), "cache_write_1h": scaled(rates.cache_write_1h)}
+
+
+def embedding_unit_prices(model: str) -> dict[str, float | None] | None:
+    price = EMBEDDING_PRICES.get(model)
+    return None if price is None else {"input": price.base.input}
+
+
 @dataclass(frozen=True)
 class PricedPart:
-    """One model's share of a call: what it used, and what that cost (None: price unknown)."""
+    """One model's share of a call: what it used, and what that cost (None: price unknown).
+
+    unit_prices: the rates it was billed at, USD per 1M tokens (unit_prices_of); None when unpriced.
+    """
 
     model: str
     usage: InferRouteUsage
     usd: float | None
+    unit_prices: dict[str, float | None] | None = None
 
 
 def priced_parts(model: str, usage: InferRouteUsage, provider=None,
@@ -319,7 +358,8 @@ def priced_parts(model: str, usage: InferRouteUsage, provider=None,
     for part_model, part_usage in parts:
         price = price_for(part_model, provider)
         priced.append(PricedPart(part_model, part_usage,
-                                 None if price is None else _usage_cost_usd(price, part_usage)))
+                                 None if price is None else _usage_cost_usd(price, part_usage),
+                                 None if price is None else unit_prices_of(price, part_usage)))
     return priced
 
 
@@ -334,6 +374,10 @@ def cost_of_call(model: str, usage: InferRouteUsage, provider=None,
                  billed_usage: list[ModelUsage] | None = None) -> CallCost:
     """What one billed upstream call cost: every token at its own model's own rate."""
     return total_cost(priced_parts(model, usage, provider, billed_usage))
+
+
+# Which price table priced a row (usage_log.price_version). Module level: the tables above never change at run time.
+PRICE_VERSION = _price_version()
 
 
 def embedding_cost(model: str, tokens: int) -> CallCost:

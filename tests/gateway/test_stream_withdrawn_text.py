@@ -155,11 +155,16 @@ async def test_a_stream_ended_for_withdrawn_text_is_charged_what_the_provider_bi
     plain = await harness.chat(key, model=SONNET, tools=tools, max_tokens=1000)
     assert plain.status_code == 200
 
-    # The stream's row and charge are the plain call's: both attempts, priced at their own rates. They
+    # The stream's rows and charge are the plain call's: both attempts, priced at their own rates. They
     # were an estimate from the first attempt alone, and a capped tenant was charged its whole reservation.
-    stream_row, plain_row = harness.usage_rows
-    fields = ("input_tokens", "output_tokens", "cost_usd", "cost_status")
-    assert [stream_row[f] for f in fields] == [plain_row[f] for f in fields] == [
-        400_000, 640, pytest.approx(plain.json()["cost_usd"]), "priced"]
-    assert (stream_row["routing_decision"], stream_row["model"]) == ("stream:upstream_error", SONNET_5)
+    # Changed on purpose (MON-05): each model's part is a row of its own, where both were added up in one.
+    stream_rows, plain_rows = harness.usage_rows[:2], harness.usage_rows[2:]
+    fields = ("model", "part", "input_tokens", "output_tokens", "cost_usd", "cost_status")
+    assert [[row[f] for f in fields] for row in stream_rows] == [[row[f] for f in fields] for row in plain_rows]
+    assert sum(row["input_tokens"] for row in stream_rows) == 400_000
+    assert sum(row["output_tokens"] for row in stream_rows) == 640
+    assert sum(row["cost_usd"] for row in stream_rows) == pytest.approx(plain.json()["cost_usd"])
+    assert {row["cost_status"] for row in stream_rows} == {"priced"}
+    assert [row["routing_decision"] for row in stream_rows] == ["stream:upstream_error"] * 2
+    assert stream_rows[-1]["model"] == SONNET_5
     assert (spent_by_the_stream, held) == (to_nanos(plain.json()["cost_usd"]), 0)

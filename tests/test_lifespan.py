@@ -189,3 +189,13 @@ def test_a_passing_health_probe_leaves_a_cooled_breaker_to_its_one_test_call(cli
         return [await breaker.can_execute() for _ in range(5)]
 
     assert client.portal.call(opened_cooled_and_probed) == [True, False, False, False, False]
+
+
+def test_every_provider_adapter_gets_the_upstream_timeouts_from_the_settings(production_keys, monkeypatch):
+    # They were hard-coded (10 s to connect, 120 s of silence): an operator could not shorten either.
+    monkeypatch.setattr(settings, "upstream_connect_timeout_s", 3.0)
+    monkeypatch.setattr(settings, "upstream_read_timeout_s", 45.0)
+    with TestClient(app, base_url="http://127.0.0.1"):
+        for provider_id, provider in registered().items():
+            timeout = provider.adapter._client.timeout
+            assert (timeout.connect, timeout.read) == (3.0, 45.0), provider_id

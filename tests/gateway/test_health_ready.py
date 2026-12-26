@@ -114,11 +114,11 @@ class _Registry:
 
 
 @pytest.mark.parametrize("fields, names", [
-    ({"auth_mode": "keys"}, ["postgres", "redis", "key_store"]),
-    ({"auth_mode": "open"}, ["postgres", "redis"]),
+    ({"auth_mode": "keys"}, ["postgres", "schema", "redis", "key_store"]),
+    ({"auth_mode": "open"}, ["postgres", "schema", "redis"]),
     ({"auth_mode": "open", "budget_enabled": False, "quota_enabled": False, "rate_limit_enabled": False},
-     ["postgres"]),
-    ({"auth_mode": "open", "budget_enabled": False, "quota_enabled": False}, ["postgres", "redis"]),
+     ["postgres", "schema"]),
+    ({"auth_mode": "open", "budget_enabled": False, "quota_enabled": False}, ["postgres", "schema", "redis"]),
 ])
 def test_the_checks_follow_the_settings(fields, names):
     checks = standard_checks(Settings(**fields), db=Database(), limits_redis=object(), key_registry=_Registry())
@@ -298,7 +298,7 @@ async def test_a_saturated_pool_on_the_real_postgres_stays_ready_and_the_key_sto
             verdict = await Readiness(checks, timeout_s=1.0).verdict()
         finally:
             await asyncio.gather(*holders)
-        assert verdict.checks == {"postgres": "ok", "key_store": "ok"}
+        assert verdict.checks == {"postgres": "ok", "schema": "ok", "key_store": "ok"}
     finally:
         await db.close()
 
@@ -314,6 +314,23 @@ async def test_the_postgres_key_store_is_down_while_its_table_is_missing(fresh_d
                                                      key_registry=KeyRegistry(PostgresKeyStore(db)))}
         assert await _outcome(checks["postgres"]) == "ok"
         assert await _outcome(checks["key_store"]) == "down: UndefinedTableError"
+    finally:
+        await db.close()
+
+
+@pytest.mark.asyncio
+async def test_an_instance_whose_schema_is_behind_is_not_ready_until_the_migration_is_in(fresh_dsn):
+    db = await migrated(fresh_dsn)
+    try:
+        config = Settings(auth_mode="open", postgres_dsn=fresh_dsn,
+                          budget_enabled=False, quota_enabled=False, rate_limit_enabled=False)
+        schema = {c.name: c for c in standard_checks(config, db=db, limits_redis=None, key_registry=None)}["schema"]
+        assert await _outcome(schema) == "ok"
+        pool = await db.get_pool()
+        await pool.execute("DELETE FROM schema_migrations WHERE version = 6")  # as before this release
+        assert await _outcome(schema) == "down: SchemaBehind"
+        await db.migrate()
+        assert await _outcome(schema) == "ok"
     finally:
         await db.close()
 

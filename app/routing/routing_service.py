@@ -6,6 +6,7 @@ import anyio
 
 from app.adapters.errors import FailureKind, ProviderError, ProviderUnreachable
 from app.adapters.stream_events import StreamEvent, StreamStart
+from app.gateway.billing_context import journaled
 from app.gateway.models import InferRouteRequest, InferRouteResponse
 from app.routing.provider_registry import ProviderRegistry
 from app.routing.config_registry import (
@@ -416,7 +417,11 @@ class RoutingService:
     def _execute(self, plan: RoutePlan, action, extra_headers: dict | None):
         # observed() records each attempt (span, counters, the access line's
         # provider) under the model it asks for; model_at picks the breaker.
-        return self._failover_chain.execute(plan.providers, observed(action, model_for=plan.model_for),
+        # journaled() writes its attempt line first, so a crash during the
+        # call still leaves a usage row (app/gateway/billing_context.py).
+        attempt = journaled(observed(action, model_for=plan.model_for), model_for=plan.model_for,
+                            request=plan.request)
+        return self._failover_chain.execute(plan.providers, attempt,
                                             caller_errors_fail_over=not plan.pinned,
                                             model_for=plan.model_at,
                                             tenant=(extra_headers or {}).get(TENANT_HEADER),

@@ -135,12 +135,17 @@ tests:
   - name: rows wait in the outbox
     interval: 1m
     input_series:
-      # gw-1: Postgres comes back after 5 minutes and the replay empties the outbox.
-      - series: 'inferroute_usage_outbox_pending_bytes{instance="gw-1:8070"}'
-        values: '0 2048 4096 4096 4096 0 0 0 0 0 0 0 0 0'
+      # gw-1: Postgres comes back after 7 minutes and the replay empties the outbox.
+      - series: 'inferroute_usage_outbox_oldest_row_age_seconds{instance="gw-1:8070"}'
+        values: '0 60 120 180 240 300 360 420 0 0 0 0 0 0'
       # gw-2: the rows stay.
-      - series: 'inferroute_usage_outbox_pending_bytes{instance="gw-2:8070"}'
-        values: '0 2048 2048 2048 2048 2048 2048 2048 2048 2048 2048 2048 2048 2048'
+      - series: 'inferroute_usage_outbox_oldest_row_age_seconds{instance="gw-2:8070"}'
+        values: '0+60x13'
+      # gw-3: busy and healthy: some row, a fraction of a second old, waits at every scrape.
+      - series: 'inferroute_usage_outbox_oldest_row_age_seconds{instance="gw-3:8070"}'
+        values: '0.2x13'
+      - series: 'inferroute_usage_outbox_pending_bytes{instance="gw-3:8070"}'
+        values: '2048x13'
     alert_rule_test:
       - eval_time: 10m
         alertname: UsageOutboxNotDraining
@@ -151,7 +156,7 @@ tests:
           - exp_labels: {severity: page, instance: "gw-2:8070"}
             exp_annotations:
               summary: "Usage rows have waited in the local outbox for 10 minutes on gw-2:8070"
-              description: "2kiB of billing rows are on this instance's disk, not in usage_log."
+              description: "The oldest billing row on this instance's disk has waited 12m 0s for usage_log."
               runbook: "OPERATIONS.md#usageoutboxnotdraining"
 
   - name: a call is billed at an unknown price

@@ -122,13 +122,14 @@ groups:
           runbook: "OPERATIONS.md#usagerowsdropped"
 
       - alert: UsageOutboxNotDraining
-        expr: inferroute_usage_outbox_pending_bytes > 0
-        for: 10m
+        # Not "bytes > 0": every row goes through the outbox, so a busy gateway nearly always has some there.
+        expr: inferroute_usage_outbox_oldest_row_age_seconds > 300
+        for: 5m
         labels:
           severity: page
         annotations:
           summary: "Usage rows have waited in the local outbox for 10 minutes on {{ $labels.instance }}"
-          description: "{{ $value | humanize1024 }}B of billing rows are on this instance's disk, not in usage_log."
+          description: "The oldest billing row on this instance's disk has waited {{ $value | humanizeDuration }} for usage_log."
           runbook: "OPERATIONS.md#usageoutboxnotdraining"
 
       - alert: CostUnknown

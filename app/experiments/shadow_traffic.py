@@ -2,6 +2,7 @@ import asyncio
 import logging
 import time
 from app.core.config import settings
+from app.gateway.billing_context import report_gateway_reply
 from app.observability.metrics import shadow_traffic_total
 
 logger = logging.getLogger("inferroute")
@@ -29,6 +30,7 @@ class ShadowTrafficManager:
             try:
                 response = await adapter.complete(request)
                 latency = (time.monotonic() - start) * 1000
+                await report_gateway_reply("shadow", response)  # a paid call: its row (MON-08)
                 self._results.append({
                     "provider": self._target_provider,
                     "content": response.content,

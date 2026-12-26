@@ -1,7 +1,13 @@
+import difflib
+import logging
+import os
+from collections.abc import Mapping
 from typing import Literal
 
-from pydantic_settings import BaseSettings
-from pydantic import BaseModel, Field, field_validator
+from pydantic_settings import BaseSettings, SettingsConfigDict
+from pydantic import Field, field_validator
+
+logger = logging.getLogger("inferroute")
 
 # The shortest usage_log retention: this month's rows and all of last month's.
 # The budget ledger's rebuild and nightly reconcile sum this month's rows to
@@ -10,25 +16,25 @@ from pydantic import BaseModel, Field, field_validator
 MIN_USAGE_RETENTION_DAYS = 62
 
 
-class ProviderConfig(BaseModel):
-    name: str
-    adapter_class: str
-    base_url: str
-    api_key: str = ""
-    weight: float = 1.0
-    health_check_interval: int = 10
-    health_check_endpoint: str = "/v1/models"
-    max_connections: int = 100
-    connect_timeout: int = 10
-    read_timeout: int = 120
+# The width of rag_documents.embedding (vector(1536), app/core/database.py):
+# a vector of any other size cannot be stored or compared with it.
+RAG_EMBEDDING_COLUMN_DIM = 1536
+ENV_PREFIX = "INFERROUTE_"
 
 
 class Settings(BaseSettings):
+    model_config = SettingsConfigDict(env_file=".env", env_prefix=ENV_PREFIX)
+
     # The address the gateway binds (app/serve.py, and server.py in
     # development). Loopback by default: serving the network is a deliberate
     # choice, and auth_mode "open" refuses it.
     gateway_host: str = "127.0.0.1"
-    gateway_port: int = 8070
+    gateway_port: int = Field(default=8070, ge=1, le=65535)
+    # An INFERROUTE_ environment variable that names no setting (a typo, or a
+    # setting since removed) stops the start: a misspelt cap would otherwise
+    # leave every tenant uncapped in silence. "warn" logs it and starts.
+    # (A .env file's unknown names are refused by pydantic-settings itself.)
+    unknown_settings: Literal["refuse", "warn"] = "refuse"
     # Shutdown under the production entrypoint (app/serve.py). On SIGTERM,
     # health answers 503 and requests are still served for shutdown_drain_s,
     # so a load balancer moves away before the listener closes; then requests
@@ -41,6 +47,10 @@ class Settings(BaseSettings):
     # as down past this; they run at once, so GET /v1/health/ready answers
     # within about this long. A load balancer's probe timeout must be longer.
     ready_check_timeout_s: float = Field(default=2.0, gt=0)
+    # Then the lifespan's shutdown closes each part (app/main.py _shutdown):
+    # each step gets at most this long, so one client that hangs on close
+    # cannot hold the process until the container's SIGKILL.
+    shutdown_step_timeout_s: float = Field(default=10.0, gt=0)
 
     # HMAC secret for deriving opaque tenant IDs from tenant names and keys
     # (app/gateway/tenancy.py). Set a long random value per deployment BEFORE
@@ -92,8 +102,8 @@ class Settings(BaseSettings):
     # Failed authentications one client address may make per window; past
     # that, until the window ends, it may offer only ir_ keys (429 otherwise),
     # so the admin and metrics tokens cannot be guessed at the gateway's speed.
-    auth_failure_limit: int = 20
-    auth_failure_window_s: float = 60.0
+    auth_failure_limit: int = Field(default=20, gt=0)
+    auth_failure_window_s: float = Field(default=60.0, gt=0)
     # Unknown ir_ keys one client address may present per window of the same
     # length. Past that, until the window ends, a key this instance has not
     # seen exist is a 429 with no key-store lookup (SEC-G10). Keys are 256
@@ -107,12 +117,32 @@ class Settings(BaseSettings):
     open_mode_allowed_hosts: str = "localhost,127.0.0.1,::1"
     key_store: Literal["json", "postgres"] = "json"  # postgres in production
     key_store_path: str = ".inferroute/keys.json"
-    # Usage rows Postgres could not take wait here, and are written when it is
-    # back (app/gateway/usage_outbox.py). Every worker of one gateway shares it.
+    # Every usage row waits beside this path (fsynced) until it is in
+    # usage_log: this build writes `<path>.v2` and drains `<path>`, which
+    # older builds write (app/gateway/routes.py _outbox); the attempt
+    # journals sit beside them. Every worker of one gateway shares the
+    # directory; it must be on a volume that outlives the container, or
+    # rows waiting at a crash are lost with it.
     usage_outbox_path: str = ".inferroute/usage_outbox.jsonl"
+    # Every usage row goes to the outbox first, and the writer moves them to
+    # usage_log in batches, off the reply path (PERF-03): a pass starts once
+    # this many rows have come in, or this long after the first, whichever
+    # comes first. While Postgres is away a pass is tried again every
+    # usage_writer_retry_s (sooner when a row comes in). At shutdown the last
+    # pass gets usage_flush_timeout_s; what it leaves waits for the next start.
+    usage_batch_max_rows: int = Field(default=200, ge=1)
+    usage_batch_max_wait_ms: int = Field(default=250, ge=0)
+    usage_writer_retry_s: float = Field(default=5.0, gt=0)
+    usage_flush_timeout_s: float = Field(default=5.0, ge=0)
+    # The gateway's own paid calls (the classifier, the semantic cache's
+    # embeddings, shadow traffic) leave usage rows (purpose gateway_internal)
+    # attributed to the tenant whose request caused them. Off: they are not
+    # charged to the tenant's budget, nor counted in /v1/usage or a ledger
+    # rebuild. On: they are, like the tenant's own calls.
+    gateway_internal_counts_against_caps: bool = False
     # How long one instance reuses a key lookup. A key revoked through another
     # instance keeps working here for up to this long.
-    key_cache_ttl_s: float = 30.0
+    key_cache_ttl_s: float = Field(default=30.0, ge=0)
     # The most time a write that a tenant's key let in may take, counted from
     # the moment the key was checked: reading its body, its embedding call and
     # its store write together (app/gateway/write_deadline.py). Past it the
@@ -126,19 +156,19 @@ class Settings(BaseSettings):
     # a body is held in memory, parsed and validated, so an unbounded one lets
     # a single caller exhaust the gateway. Chat carries images as data URLs
     # (Anthropic's own request limit is 32 MB).
-    max_body_bytes_chat: int = 32 * 1024 * 1024
-    max_body_bytes_embeddings: int = 8 * 1024 * 1024  # /v1/embeddings and /v1/rag/*
-    max_body_bytes_default: int = 1024 * 1024
+    max_body_bytes_chat: int = Field(default=32 * 1024 * 1024, gt=0)
+    max_body_bytes_embeddings: int = Field(default=8 * 1024 * 1024, gt=0)  # /v1/embeddings and /v1/rag/*
+    max_body_bytes_default: int = Field(default=1024 * 1024, gt=0)
 
     # --- USD budgets (app/budget) ---
     budget_enabled: bool = True
     # Caps for tenants whose own policy sets none. None = uncapped.
-    budget_default_monthly_usd: float | None = None
-    budget_default_daily_usd: float | None = None
+    budget_default_monthly_usd: float | None = Field(default=None, ge=0)
+    budget_default_daily_usd: float | None = Field(default=None, ge=0)
     # A reservation whose request never settles (a crashed instance) is
     # forgotten after this long. Longer than any request can run.
-    budget_reservation_ttl_s: int = 900
-    budget_store_timeout_s: float = 2.0
+    budget_reservation_ttl_s: int = Field(default=900, gt=0)
+    budget_store_timeout_s: float = Field(default=2.0, gt=0)
     # The input bound counts this many UTF-8 bytes per token. 1 is a true
     # upper bound: a byte-level tokenizer never makes more tokens than bytes,
     # and dense text (base64, CJK, emoji) runs well past one token per two
@@ -148,10 +178,10 @@ class Settings(BaseSettings):
     # The least one image is held at. Each model is held at the most one image
     # can bill on it (the catalog's max_image_tokens: gpt-4o-mini 48,169, and
     # a model the catalog lacks the same) when that is higher.
-    budget_tokens_per_image: int = 5000
+    budget_tokens_per_image: int = Field(default=5000, gt=0)
     # Output assumed when a request sets no max_tokens and its provider has no
     # default of its own (the Anthropic adapter has one).
-    budget_assumed_output_tokens: int = 16384
+    budget_assumed_output_tokens: int = Field(default=16384, gt=0)
     # The ledger's own Redis (app/budget/ledger.py): it also holds the token
     # quotas and the rate buckets, every counter that limits a tenant. Empty =
     # redis_url, beside the caches, with a warning at startup. Give it a Redis
@@ -170,9 +200,9 @@ class Settings(BaseSettings):
     # Several vLLM replicas behind the "vllm" provider (app/routing/replicas.py).
     # Empty = the single vllm_base_url, exactly as before.
     vllm_replica_urls: str = ""
-    vllm_routing_policy: str = "prefix_aware"  # round_robin | least_outstanding | prefix_aware
-    prefix_chars: int = 2048
-    bounded_load_eps: float = 0.25
+    vllm_routing_policy: Literal["round_robin", "least_outstanding", "prefix_aware"] = "prefix_aware"
+    prefix_chars: int = Field(default=2048, gt=0)
+    bounded_load_eps: float = Field(default=0.25, ge=0)
 
     redis_url: str = "redis://localhost:6379/0"
     # The gateway's Redis connections (app/main.py, _redis_client): at most this
@@ -191,6 +221,15 @@ class Settings(BaseSettings):
     redis_breaker_cooldown_s: float = Field(default=5.0, gt=0)
 
     postgres_dsn: str = "postgresql://postgres:postgres@localhost:5432/inferroute"
+    # A connect gives up after postgres_connect_timeout_s (asyncpg's own default
+    # is 60 s, so a host that drops packets held a start for a minute); one
+    # statement after postgres_command_timeout_s (the index builds have their own).
+    postgres_connect_timeout_s: float = Field(default=10.0, gt=0)
+    postgres_command_timeout_s: float = Field(default=30.0, gt=0)
+    # Startup applies the schema migrations this build needs (app/core/migrations.py).
+    # Off: the one-off job `python -m app.migrate` applies them, and a start
+    # that finds the schema behind this build refuses to serve.
+    migrate_on_start: bool = True
 
     default_strategy: str = "intelligence_aware"
     # The tier "auto" sends a prompt the classifier calls "medium" (most real
@@ -215,7 +254,11 @@ class Settings(BaseSettings):
     # hits can tell one tenant that another sent the same prefix lately.
     anthropic_cache_per_tenant: bool = False
     anthropic_refusal_fallbacks: bool = True    # fallbacks: "default" on models that offer it
-    anthropic_default_max_tokens: int = 16000   # when the caller sets no output limit
+    anthropic_default_max_tokens: int = Field(default=16000, gt=0)  # when the caller sets no output limit
+    # Every provider call (OpenAI, Groq, vLLM, Claude): how long a connect may
+    # take, and how long the reply may go silent (between two chunks of a stream).
+    upstream_connect_timeout_s: float = Field(default=10.0, gt=0)
+    upstream_read_timeout_s: float = Field(default=120.0, gt=0)
 
     # Model catalogs: the model each provider serves for "auto"/"default", and
     # comma-separated globs of the other names it serves exactly. A request
@@ -227,14 +270,14 @@ class Settings(BaseSettings):
     vllm_default_model: str = "email-classifier:latest"
     vllm_models: str = ""
 
-    ewma_alpha: float = 0.3
+    ewma_alpha: float = Field(default=0.3, gt=0, le=1)
 
     cache_enabled: bool = True
-    cache_ttl_seconds: int = 3600
-    cache_ttl_jitter: float = 0.1
-    cache_similarity_threshold: float = 0.95
+    cache_ttl_seconds: int = Field(default=3600, gt=0)
+    cache_ttl_jitter: float = Field(default=0.1, ge=0, lt=1)
+    cache_similarity_threshold: float = Field(default=0.95, gt=0, le=1)  # a cosine similarity
     cache_embedding_model: str = "text-embedding-3-small"
-    cache_embedding_dim: int = 1536
+    cache_embedding_dim: int = Field(default=1536, gt=0)
     # The semantic cache embeds each eligible prompt before the call. Empty
     # base URL = OpenAI's API, used only when the OpenAI key is set; with
     # neither there is no semantic cache (the exact cache stays on). Another
@@ -243,16 +286,16 @@ class Settings(BaseSettings):
     cache_embedding_api_key: str = ""
     # The most an embedding may cost a request: a slow or unreachable endpoint
     # (egress blocked by a firewall) is a cache miss after this, not a stall.
-    cache_embedding_timeout_s: float = 2.0
+    cache_embedding_timeout_s: float = Field(default=2.0, gt=0)
 
     rate_limit_enabled: bool = True
-    rate_limit_capacity: int = 100
-    rate_limit_refill_rate: float = 10.0
-    rate_limit_cost_per_request: int = 1
+    rate_limit_capacity: int = Field(default=100, gt=0)
+    rate_limit_refill_rate: float = Field(default=10.0, gt=0)
+    rate_limit_cost_per_request: int = Field(default=1, gt=0)
 
     quota_enabled: bool = True
-    quota_daily_token_limit: int = 1_000_000
-    quota_monthly_token_limit: int = 10_000_000
+    quota_daily_token_limit: int = Field(default=1_000_000, gt=0)
+    quota_monthly_token_limit: int = Field(default=10_000_000, gt=0)
     # While Redis cannot be asked: "local" counts in this process (a limit
     # then holds per process, so up to N times looser with N processes);
     # "closed" refuses with a 503 limits_unavailable and a Retry-After. A
@@ -261,18 +304,20 @@ class Settings(BaseSettings):
     rate_limit_on_store_outage: Literal["local", "closed"] = "local"
     quota_on_store_outage: Literal["local", "closed"] = "closed"
 
+    # Retired: no code reads it (RETIRED_SETTINGS). Kept so that an env file
+    # that still sets it starts, with a warning.
     fair_queue_enabled: bool = True
 
-    circuit_breaker_failure_threshold: int = 5
-    circuit_breaker_cooldown_seconds: int = 15
-    circuit_breaker_half_open_max_calls: int = 1
+    circuit_breaker_failure_threshold: int = Field(default=5, gt=0)
+    circuit_breaker_cooldown_seconds: int = Field(default=15, gt=0)
+    circuit_breaker_half_open_max_calls: int = Field(default=1, gt=0)
     # A half-open test call with no verdict for this long reopens the breaker,
     # for a new test after the cooldown. It bounds a lost test call (one that
     # ended on a path that records nothing), not the longest call: Claude's
     # calls stream, and their 120 s read timeout applies between chunks, so a
     # healthy long reply can outlast it. Then one more test call goes out after
     # the cooldown; the first is not cut off, and its success still closes the breaker.
-    circuit_breaker_half_open_timeout_s: float = 150.0
+    circuit_breaker_half_open_timeout_s: float = Field(default=150.0, gt=0)
     # Besides failure_threshold failures in a row, a breaker opens when at
     # least this share of the calls in the last window failed, once the
     # window holds circuit_breaker_minimum_calls calls: a provider failing
@@ -287,15 +332,15 @@ class Settings(BaseSettings):
     # Background provider probes (app/routing/health_checker.py). A provider
     # leaves routing only after this many failed probes in a row, and comes
     # back on the first probe that succeeds.
-    health_check_interval_s: float = 10.0
-    health_check_failure_threshold: int = 3
-    health_check_timeout_s: float = 5.0
+    health_check_interval_s: float = Field(default=10.0, gt=0)
+    health_check_failure_threshold: int = Field(default=3, gt=0)
+    health_check_timeout_s: float = Field(default=5.0, gt=0)
 
     # Attempts in flight to providers, in this process: a backstop under
     # gateway_max_in_flight (each request makes one attempt at a time), so it
     # used to be the only cap, at 50, and one tenant's calls took every slot.
     # Past it, a call is a 503 gateway_overloaded.
-    retry_budget_max_concurrent: int = 512
+    retry_budget_max_concurrent: int = Field(default=512, gt=0)
 
     # --- Fair share (app/resilience/in_flight.py, app/resilience/upstream_share.py) ---
     # Calls to a model route (chat, embeddings, RAG) in flight in this
@@ -323,46 +368,69 @@ class Settings(BaseSettings):
 
     # Off by default: an experiment silently moves traffic to another model.
     experiments_enabled: bool = False
-    ab_split_percentage: float = 0.5
+    ab_split_percentage: float = Field(default=0.5, ge=0, le=1)
     ab_variant_a_provider: str = "openai"
     ab_variant_b_provider: str = "anthropic"
 
     shadow_traffic_enabled: bool = False  # off by default: every shadow call is billed
-    shadow_traffic_percentage: float = 0.1
+    shadow_traffic_percentage: float = Field(default=0.1, ge=0, le=1)
     shadow_target_provider: str = "vllm"
 
     drift_detection_enabled: bool = True
-    drift_detection_interval: int = 300
-    drift_threshold: float = 0.1
+    drift_detection_interval: int = Field(default=300, gt=0)
+    drift_threshold: float = Field(default=0.1, gt=0)
 
-    eval_sample_rate: float = 0.1
+    eval_sample_rate: float = 0.1  # retired (RETIRED_SETTINGS)
     # Feedback (POST /v1/feedback): Postgres keeps every entry; this process
     # keeps only the newest ones in memory, for stats while Postgres is away.
     # A comment is a sentence or two, not a document.
-    feedback_memory_max_entries: int = 1000
-    feedback_max_comment_chars: int = 2000
+    feedback_memory_max_entries: int = Field(default=1000, gt=0)
+    feedback_max_comment_chars: int = Field(default=2000, gt=0)
 
     rag_enabled: bool = True
-    rag_embedding_model: str = "text-embedding-3-small"
-    rag_embedding_dim: int = 1536
-    rag_top_k: int = 10
-    rag_rerank_top_k: int = 5
-    rag_cache_ttl: int = 1800
+    # Each stored document records the model its vector was made with, and
+    # dense search compares a query only with vectors of this model. A store
+    # that holds documents of another model (the setting was changed) refuses
+    # the start, since their vectors cannot be compared with this model's:
+    # set the model back, or re-embed or delete them. "hide" starts anyway,
+    # with those documents left out of dense search (keyword search still
+    # finds them) until they are re-embedded.
+    # (A model name's characters only: it becomes the column's default, app/core/database.py.)
+    rag_embedding_model: str = Field(default="text-embedding-3-small", max_length=128,
+                                     pattern=r"^[A-Za-z0-9][A-Za-z0-9._:/@+-]*$")
+    rag_other_embedding_models: Literal["refuse", "hide"] = "refuse"
+    rag_embedding_dim: int = RAG_EMBEDDING_COLUMN_DIM
+    rag_top_k: int = Field(default=10, gt=0)
+    rag_rerank_top_k: int = Field(default=5, gt=0)
+    rag_cache_ttl: int = Field(default=1800, gt=0)
     # The most retrieved text one chat request gets (UTF-8 bytes; the rest of
     # the context is cut). Its cost is reserved on top of the request's bound.
-    rag_max_context_bytes: int = 64 * 1024
+    rag_max_context_bytes: int = Field(default=64 * 1024, gt=0)
     # Limits on text sent to the embedding model (/v1/embeddings, /v1/rag/*),
     # which the gateway's own key pays for. OpenAI takes at most 2048 inputs
     # and 8192 tokens per input; 32 KiB is about that many tokens.
-    embedding_max_inputs: int = 2048
-    embedding_max_input_bytes: int = 32 * 1024
+    embedding_max_inputs: int = Field(default=2048, gt=0)
+    embedding_max_input_bytes: int = Field(default=32 * 1024, gt=0)
     # What one tenant's documents may hold of this process's memory (the
     # keyword index, and dense search while Postgres is away). Past either
     # cap the tenant's oldest documents leave memory; Postgres keeps them.
     # Bytes are what each document's objects hold, sized one by one: its id,
     # text, keyword-index tokens, embedding and metadata (app/rag/store.py).
-    rag_memory_max_documents_per_tenant: int = 2000
-    rag_memory_max_bytes_per_tenant: int = 64 * 1024 * 1024
+    rag_memory_max_documents_per_tenant: int = Field(default=2000, gt=0)
+    rag_memory_max_bytes_per_tenant: int = Field(default=64 * 1024 * 1024, gt=0)
+    # What the start loads from Postgres into that memory, for all tenants
+    # together (the newest documents first; 0 loads none, and keyword search
+    # then finds only what is upserted after the start).
+    rag_warm_max_bytes: int = Field(default=256 * 1024 * 1024, ge=0)
+
+    @field_validator("rag_embedding_dim")
+    @classmethod
+    def _fits_the_vector_column(cls, dim: int) -> int:
+        # The column is vector(1536): every upsert and query of another size fails.
+        if dim != RAG_EMBEDDING_COLUMN_DIM:
+            raise ValueError(f"rag_embedding_dim is {RAG_EMBEDDING_COLUMN_DIM}: rag_documents.embedding is "
+                             f"vector({RAG_EMBEDDING_COLUMN_DIM}), and a vector of another size cannot be stored")
+        return dim
 
     # MCP tools, off unless the operator turns them on. With them on, a tenant
     # may list and call only the tools its plan grants (the plan's limits
@@ -371,9 +439,9 @@ class Settings(BaseSettings):
     # Empty = no tool until granted; "*" = every registered tool.
     mcp_enabled: bool = False
     mcp_default_tools: str = ""
-    mcp_health_check_interval: int = 30
-    mcp_circuit_breaker_threshold: int = 3
-    mcp_circuit_breaker_cooldown: int = 10
+    mcp_health_check_interval: int = 30  # retired (RETIRED_SETTINGS)
+    mcp_circuit_breaker_threshold: int = Field(default=3, gt=0)
+    mcp_circuit_breaker_cooldown: int = Field(default=10, gt=0)
 
     # Log lines (app/observability/logs.py): JSON lines on stdout by default,
     # each with its request's ids; "text" reads better on a laptop. The level
@@ -382,7 +450,7 @@ class Settings(BaseSettings):
     log_level: Literal["DEBUG", "INFO", "WARNING", "ERROR"] = "INFO"
 
     tracing_enabled: bool = True
-    tracing_service: str = "langfuse"
+    tracing_service: Literal["langfuse", "langsmith"] = "langfuse"
     otlp_exporter_endpoint: str = "http://localhost:4318/v1/traces"  # empty = no OTLP export
     # Tenants (registry names, comma-separated) whose prompt and answer text
     # go onto their traces, OpenTelemetry and Langfuse alike; "*" = every
@@ -401,9 +469,57 @@ class Settings(BaseSettings):
     langsmith_project: str = "infer-route"
     langsmith_endpoint: str = "https://api.smith.langchain.com"
 
-    class Config:
-        env_file = ".env"
-        env_prefix = "INFERROUTE_"
+
+
+# Settings no code reads any more: an env file that still sets one starts,
+# with a warning that it has no effect.
+RETIRED_SETTINGS = {
+    "fair_queue_enabled": "the fair queue was replaced by per-tenant in-flight limits (package 5)",
+    "eval_sample_rate": "nothing samples requests for evaluation",
+    "mcp_health_check_interval": "MCP replicas are marked by their calls' failures, not by a probe",
+}
+# INFERROUTE_ names that are not settings: the test harness's (tests/, the
+# Makefile, CI) and the benchmark script's (benchmarks/rerun_routing_quality.sh),
+# which starts a gateway in its own environment.
+_NOT_SETTINGS = ("INFERROUTE_TEST_", "INFERROUTE_REQUIRE_MESHLOOP", "INFERROUTE_BENCH_")
+# A client's names for reaching the gateway (README's quick start, meshloop's
+# inferroute preset): they share a shell, a compose env or a ConfigMap with
+# the gateway, which must start beside them.
+_CLIENT_NAMES = frozenset({"INFERROUTE_API_KEY", "INFERROUTE_BASE_URL"})
+
+
+class UnknownSettings(RuntimeError):
+    """An INFERROUTE_ environment variable names no setting."""
+
+
+def unknown_setting_names(environ: Mapping[str, str]) -> list[str]:
+    """The INFERROUTE_ names in `environ` that name no setting (environment names are case-insensitive)."""
+    known = {ENV_PREFIX + name.upper() for name in Settings.model_fields}
+    return sorted(name for name in environ
+                  if name.upper().startswith(ENV_PREFIX) and name.upper() not in known
+                  and not name.upper().startswith(_NOT_SETTINGS) and name.upper() not in _CLIENT_NAMES)
+
+
+def check_setting_names(config: "Settings", environ: Mapping[str, str] | None = None) -> None:
+    """Refuse (or, with unknown_settings "warn", log) INFERROUTE_ names that set nothing; warn about retired ones."""
+    environ = os.environ if environ is None else environ
+    unknown = unknown_setting_names(environ)
+    if unknown:
+        message = ("these environment variables name no setting, so they change nothing: "
+                   + "; ".join(_with_suggestion(name) for name in unknown)
+                   + ". Fix or remove them (INFERROUTE_UNKNOWN_SETTINGS=warn starts anyway)")
+        if getattr(config, "unknown_settings", "refuse") == "refuse":
+            raise UnknownSettings(message)
+        logger.warning(message)
+    for name, why in RETIRED_SETTINGS.items():
+        if name in getattr(config, "model_fields_set", ()):
+            logger.warning("%s%s is set but has no effect: %s. Remove it", ENV_PREFIX, name.upper(), why)
+
+
+def _with_suggestion(name: str) -> str:
+    known = [ENV_PREFIX + field.upper() for field in Settings.model_fields]
+    close = difflib.get_close_matches(name.upper(), known, n=1, cutoff=0.8)
+    return f"{name} (did you mean {close[0]}?)" if close else name
 
 
 settings = Settings()

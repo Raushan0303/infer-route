@@ -32,6 +32,9 @@ TEXT_COLUMN_WIDTHS = {
     "requested_model": 256,
     "finish_reason": 32,
     "cost_status": 16,
+    "purpose": 32,
+    "price_version": 32,
+    "region": 32,
 }
 REPLACEMENT_CHARACTER = "\ufffd"
 
@@ -45,6 +48,40 @@ EARLIER_OUTBOX_ARGS = (
 )
 # The namespace of the row ids derived for such rows (uuid5).
 _EARLIER_ROW_IDS = uuid.UUID("5d0b2a3e-6c1f-4f7e-9a2b-0c8e4d6f1a37")
+
+# The outbox's line formats (OP-07), oldest first: each one's row fields. A
+# line is {"v": <format>, "row": {...}, "created_at": ...}; a line with no
+# "v" was written before lines carried one, in its file's format. Each
+# format has a file of its own, `<INFERROUTE_USAGE_OUTBOX_PATH>.v<n>` (format
+# 1, the path itself: app/gateway/routes.py usage_outbox_at), and a build
+# writes its newest and drains every older one, so an older build never
+# claims a line it cannot read. A change to UsageRow's fields is a new
+# format: tests/gateway/test_outbox_line_versions.py fails until it is listed
+# here (C-OUTBOX-ROUND1-LINES was such a change, made without one).
+OUTBOX_LINE_FIELDS: dict[int, tuple[str, ...]] = {
+    1: ("tenant_id", "provider", "model", "input_tokens", "output_tokens", "cost_usd", "cache_hit",
+        "routing_decision", "trace_id", "request_id", "key_id", "requested_model", "cache_read_tokens",
+        "cache_write_tokens", "finish_reason", "metadata", "cost_status", "sanitized", "row_id"),
+    # The bill of record (package 11).
+    2: ("tenant_id", "provider", "model", "input_tokens", "output_tokens", "cost_usd", "cache_hit",
+        "routing_decision", "trace_id", "request_id", "key_id", "requested_model", "cache_read_tokens",
+        "cache_write_tokens", "finish_reason", "metadata", "cost_status", "sanitized", "row_id",
+        "purpose", "part", "cache_write_1h_tokens", "unit_prices", "price_version", "region"),
+}
+OUTBOX_LINE_VERSION = max(OUTBOX_LINE_FIELDS)
+
+
+class LineFromNewerBuild(Exception):
+    """An outbox line in a format this build does not know: a newer build's row, never to be dropped here."""
+
+    def __init__(self, version: int):
+        super().__init__(f"an outbox line of format {version}; this build reads up to {OUTBOX_LINE_VERSION}")
+        self.version = version
+
+
+def outbox_file(path: str, version: int) -> str:
+    """The outbox file that keeps lines of format `version`, for INFERROUTE_USAGE_OUTBOX_PATH `path`."""
+    return path if version == 1 else f"{path}.v{version}"
 
 
 def _unstorable(char: str) -> bool:
@@ -64,7 +101,16 @@ class UsageRow:
 
     cost_usd None: the cost is unknown (NULL). cost_status says how the cost
     was arrived at, as x_routing.cost_status does: priced, estimated (the
-    provider never reported the usage), unknown, or not_billed (a cache hit).
+    provider never reported the usage), unknown, not_billed (a cache hit), or
+    unconfirmed (a call its process died during, billed at its bound:
+    attempt:interrupted).
+
+    The bill of record (MON-05): `purpose` is "tenant" for the tenant's own
+    calls and "gateway_internal" for a call the gateway made for itself
+    because of the tenant's request; `part` numbers the models that billed
+    for one call (0 first); `unit_prices` are the rates each token was billed
+    at (USD per 1M, region applied), `price_version` the price table's
+    fingerprint and `region` where the provider ran it (usage.inference_geo).
     """
 
     tenant_id: str
@@ -87,6 +133,12 @@ class UsageRow:
     # True when Postgres refused the row as written and this copy went in instead.
     sanitized: bool = False
     row_id: str = field(default_factory=lambda: str(uuid.uuid4()))
+    purpose: str = "tenant"
+    part: int = 0
+    cache_write_1h_tokens: int = 0
+    unit_prices: dict[str, float | None] | None = None
+    price_version: str | None = None
+    region: str | None = None
 
     def insert_args(self) -> list:
         """The values for _USAGE_INSERT (app/gateway/routes.py), in its column order."""
@@ -97,6 +149,8 @@ class UsageRow:
             self.cache_write_tokens, self.finish_reason, json.dumps(self.metadata),
             # cost_usd_exact: the same cost with ten decimals (cost_usd keeps six on older tables).
             self.cost_usd, self.sanitized, self.row_id, self.cost_status,
+            self.purpose, self.part, self.cache_write_1h_tokens,
+            None if self.unit_prices is None else json.dumps(self.unit_prices), self.price_version, self.region,
         ]
 
     def storable(self) -> tuple["UsageRow", list[str]]:
@@ -121,10 +175,21 @@ class UsageRow:
         return asdict(self)
 
     @classmethod
-    def from_outbox(cls, data: dict) -> "UsageRow":
-        """A row the outbox kept. Raises TypeError for a line that is not one."""
+    def from_outbox(cls, data: dict, version: int | None = None) -> "UsageRow":
+        """A row the outbox kept, in line format `version` (None: a line written before lines carried one).
+
+        A field of a later format takes its default. Raises LineFromNewerBuild
+        for a format this build does not know, and TypeError for a line that
+        is not a row (or names a field its format does not have).
+        """
+        if version is not None and (not isinstance(version, int) or version < 1):
+            raise TypeError(f"an outbox line's format is a positive number, not {version!r}")
+        if version is not None and version > OUTBOX_LINE_VERSION:
+            raise LineFromNewerBuild(version)
         if not isinstance(data, dict):
             raise TypeError("an outbox row is a JSON object")
+        if version is not None and not data.keys() <= set(OUTBOX_LINE_FIELDS[version]):
+            raise TypeError(f"fields format {version} does not have: {sorted(data.keys() - set(OUTBOX_LINE_FIELDS[version]))}")
         return cls(**data)
 
     @classmethod

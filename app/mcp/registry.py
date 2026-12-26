@@ -1,5 +1,7 @@
 import logging
 from dataclasses import dataclass, field
+
+from app.core.database import POOL_ACQUIRE_TIMEOUT_S, Database, UndefinedTableError
 from app.observability.metrics import mcp_replica_health
 
 logger = logging.getLogger("inferroute")
@@ -14,11 +16,27 @@ class MCPReplica:
     in_flight: int = 0
 
 
-class MCPRegistry:
+_SAVE = """INSERT INTO mcp_replicas (tool_name, replica_id, endpoint) VALUES ($1, $2, $3)
+    ON CONFLICT (tool_name, replica_id) DO UPDATE SET endpoint = EXCLUDED.endpoint, registered_at = NOW()"""
 
-    def __init__(self):
+
+class MCPRegistry:
+    """The MCP replicas each tool may be served by: in memory for routing, and in Postgres (mcp_replicas) to outlive a restart.
+
+    A registration lived in a dict only, so every restart or deploy forgot
+    every server the operator had registered, and a tool call got a 404
+    until someone registered it again (OP-04). Each instance loads the table
+    at start (load()); one registered through another instance reaches this
+    one at its next start.
+    """
+
+    def __init__(self, database: Database | None = None):
         self._replicas: dict[str, dict[str, MCPReplica]] = {}
         self._rr_index: dict[str, int] = {}
+        self._db = database  # None: memory only (tests)
+        # (tool, replica) pairs removed by this process: a start-time load that
+        # read them before the removal must not bring them back.
+        self._removed: set[tuple[str, str]] = set()
 
     def register(self, tool_name: str, replica_id: str, endpoint: str):
         if tool_name not in self._replicas:
@@ -27,12 +45,96 @@ class MCPRegistry:
 
         replica = MCPReplica(replica_id=replica_id, tool_name=tool_name, endpoint=endpoint)
         self._replicas[tool_name][replica_id] = replica
+        self._removed.discard((tool_name, replica_id))
         mcp_replica_health.labels(tool_name=tool_name, replica_id=replica_id).set(1)
         logger.info("MCP replica registered: tool=%s replica=%s", tool_name, replica_id)
+
+    async def keep(self, tool_names: list[str], replica_id: str, endpoint: str) -> bool:
+        """Store the registration of `replica_id` for each of `tool_names` in Postgres, in one transaction.
+
+        True when Postgres has it. False when it could not be stored: it then
+        lives in this process only, until the next restart, and is logged.
+        """
+        if self._db is None:
+            return False
+        try:
+            pool = await self._db.get_pool()
+            async with pool.acquire(timeout=POOL_ACQUIRE_TIMEOUT_S) as conn, conn.transaction():
+                for tool_name in tool_names:
+                    await conn.execute(_SAVE, tool_name, replica_id, endpoint)
+        except Exception as e:
+            logger.warning("MCP replica %s of %s not stored in Postgres (this process only, until it restarts): "
+                           "%s: %s", replica_id, tool_names, type(e).__name__, e)
+            return False
+        return True
+
+    async def load(self) -> int:
+        """Register each replica Postgres has that this process does not know (at start): how many.
+
+        0 when its table is not there. Raises when Postgres cannot be asked,
+        so that the caller tries again. A replica this process registered or
+        removed meanwhile (the load is retried while Postgres is away) is
+        newer than the row and stays as it is: re-registering it would put an
+        old endpoint back, and mark a failing replica healthy.
+        """
+        if self._db is None:
+            return 0
+        pool = await self._db.get_pool()
+        try:
+            async with pool.acquire(timeout=POOL_ACQUIRE_TIMEOUT_S) as conn:
+                rows = await conn.fetch("SELECT tool_name, replica_id, endpoint FROM mcp_replicas "
+                                        "ORDER BY registered_at")
+        except UndefinedTableError:
+            logger.warning("Postgres has no mcp_replicas table yet (run `python -m app.migrate`): "
+                           "MCP registrations are kept in this process only")
+            return 0
+        unknown = [row for row in rows if not self._has_seen(row["tool_name"], row["replica_id"])]
+        for row in unknown:
+            self.register(row["tool_name"], row["replica_id"], row["endpoint"])
+        return len(unknown)
+
+    def _has_seen(self, tool_name: str, replica_id: str) -> bool:
+        """Whether this process registered or removed the replica of the tool."""
+        return replica_id in self._replicas.get(tool_name, {}) or (tool_name, replica_id) in self._removed
+
+    async def remove(self, replica_id: str, tool_name: str | None = None) -> tuple[list[str], bool]:
+        """Remove the replica (of `tool_name`, or of every tool) here and from Postgres.
+
+        Returns the tools it served, and whether Postgres no longer has it
+        (False: Postgres was not reached, so the next start loads it again).
+        Since registrations outlive a restart, only this takes one back:
+        a mistaken endpoint, or a host that changed hands, would otherwise
+        get tenants' tool arguments at every start, for ever.
+        """
+        tools = {tool for tool, replicas in self._replicas.items()
+                 if replica_id in replicas and tool_name in (None, tool)}
+        for tool in tools:
+            self.deregister(tool, replica_id)
+        if self._db is None:  # memory only: no Postgres holds it
+            return sorted(tools), True
+        try:
+            pool = await self._db.get_pool()
+            async with pool.acquire(timeout=POOL_ACQUIRE_TIMEOUT_S) as conn:
+                rows = await conn.fetch("DELETE FROM mcp_replicas WHERE replica_id = $1 "
+                                        "AND ($2::text IS NULL OR tool_name = $2) RETURNING tool_name",
+                                        replica_id, tool_name)
+        except Exception as e:
+            logger.warning("MCP replica %s not removed from Postgres (the next start loads it again): %s: %s",
+                           replica_id, type(e).__name__, e)
+            return sorted(tools), False
+        return sorted(tools | {row["tool_name"] for row in rows}), True
 
     def deregister(self, tool_name: str, replica_id: str):
         if tool_name in self._replicas and replica_id in self._replicas[tool_name]:
             del self._replicas[tool_name][replica_id]
+            self._removed.add((tool_name, replica_id))
+            if not self._replicas[tool_name]:  # a tool no replica serves is no longer listed
+                del self._replicas[tool_name]
+                self._rr_index.pop(tool_name, None)
+            try:
+                mcp_replica_health.remove(tool_name, replica_id)
+            except KeyError:
+                pass
             logger.info("MCP replica deregistered: tool=%s replica=%s", tool_name, replica_id)
 
     def knows(self, tool_name: str) -> bool:
