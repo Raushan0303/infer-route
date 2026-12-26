@@ -263,6 +263,8 @@ MAX_METADATA_KEY_CHARS = 64
 MAX_METADATA_VALUE_CHARS = 512
 # usage_log.requested_model is VARCHAR(256).
 MAX_MODEL_CHARS = 256
+# `user` and `safety_identifier`: an end user's id, never megabytes (SEC-G15).
+MAX_END_USER_ID_CHARS = 256
 # A RAG namespace: a short name, not free text. It keys the RAG store and its
 # cache, and an unchecked one let a caller send megabytes of it per request.
 NAMESPACE_SHAPE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:-]{0,63}")
@@ -344,7 +346,9 @@ class InferRouteRequest(_Strict):
     parallel_tool_calls: bool | None = None
     response_format: ResponseFormat | None = None
     reasoning_effort: ReasoningEffort | None = None
-    user: str | None = None
+    # Accepted as OpenAI's API takes it, and never sent on: providers are told
+    # the tenant's upstream ID instead (routes._named_upstream, SEC-G12).
+    user: str | None = Field(default=None, max_length=MAX_END_USER_ID_CHARS)
 
     n: int | None = None
     logprobs: bool | None = None
@@ -369,7 +373,7 @@ class InferRouteRequest(_Strict):
     # OpenAI's own fields, sent only when OpenAI serves the call (OPENAI_FIELDS
     # in app/adapters/openai.py says what other providers do with each).
     service_tier: str | None = None
-    safety_identifier: str | None = None
+    safety_identifier: str | None = Field(default=None, max_length=MAX_END_USER_ID_CHARS)
     prompt_cache_key: str | None = None
     prompt_cache_retention: Literal["in_memory", "24h"] | None = None
     verbosity: Literal["low", "medium", "high"] | None = None

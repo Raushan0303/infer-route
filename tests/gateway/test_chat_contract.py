@@ -429,7 +429,8 @@ async def test_a_meshloop_tool_turn_round_trips_through_the_real_anthropic_adapt
     sent = fake.last_body
     # The gateway's default cache breakpoint follows the system prompt (G5).
     assert sent["system"] == [{"type": "text", "text": "You are a file agent.", "cache_control": {"type": "ephemeral"}}]
-    assert "metadata" not in sent  # InferRoute's metadata stays in the gateway (no `user` was sent)
+    # InferRoute's metadata stays in the gateway; Claude's metadata names the tenant's upstream ID only (SEC-G12).
+    assert list(sent["metadata"]) == ["user_id"] and sent["metadata"]["user_id"].startswith("u_")
     assert sent["messages"][2]["content"][0]["type"] == "tool_result"
     assert body["choices"][0]["finish_reason"] == "tool_calls"
     assert body["choices"][0]["message"]["tool_calls"][0]["function"] == {

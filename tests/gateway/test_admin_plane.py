@@ -204,6 +204,7 @@ async def test_a_key_with_scopes_is_refused_on_the_routes_outside_them(plane):
     plane.set_state(mcp_gateway=FakeMCPGateway())
     mcp = await call(plane, "POST", "/v1/mcp/tools/search/invoke", rag_only, {"payload": {}})
     assert error(mcp) == (403, "insufficient_scope")
+    await plane.keys.set_tenant_limits("acme", Limits(mcp_tools=("*",)))  # MCP tools are granted by the plan
     every, _ = await plane.keys.issue("acme", "all")  # no scopes: every route, as before scopes existed
     assert (await call(plane, "POST", "/v1/embeddings", every, {"input": "x"})).status_code == 200
     assert (await call(plane, "POST", "/v1/mcp/tools/search/invoke", every, {"payload": {}})).status_code == 200

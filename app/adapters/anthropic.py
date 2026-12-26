@@ -383,12 +383,14 @@ class AnthropicAdapter:
         prompt_caching: bool = True,
         refusal_fallbacks: bool = True,
         default_max_tokens: int = 16000,
+        cache_per_tenant: bool = False,
     ):
         self._provider_id = provider_id
         self._model = model
         self._model_mapping = model_mapping or {}
         self._api_key = api_key
         self._prompt_caching = prompt_caching
+        self._cache_per_tenant = cache_per_tenant
         self._refusal_fallbacks = refusal_fallbacks
         self._default_max_tokens = default_max_tokens
         timeout = anthropic.Timeout(read_timeout, connect=connect_timeout, write=30, pool=5)
@@ -585,6 +587,7 @@ class AnthropicAdapter:
         breakpoint is on the very last block (Claude refuses the pair when
         their lifetimes differ, and the automatic one would add nothing).
         """
+        system = self._scoped_to_tenant(params, system, request)
         ttl = None if not self._prompt_caching or request.prompt_cache == "off" else request.prompt_cache or "5m"
         placed = bool(_placed_breakpoints(params, system))
         if ttl is not None and not placed:
@@ -598,6 +601,29 @@ class AnthropicAdapter:
         if automatic is not None:
             params["cache_control"] = _gateway_mark(automatic)
         self._check_breakpoints(_placed_breakpoints(params, system), automatic)
+
+    def _scoped_to_tenant(self, params: dict, system: list[dict], request: InferRouteRequest) -> list[dict]:
+        """`system` with the tenant's cache-scope block in front, when each tenant's cache is kept apart.
+
+        Claude's prompt cache is per workspace, and every tenant shares the
+        gateway's: a reply's cached_tokens told tenant B whether anyone had
+        sent the same prefix in the last minutes (X-PROMPTCACHE-SIDECHANNEL).
+        With INFERROUTE_ANTHROPIC_CACHE_PER_TENANT, every cached prefix holds
+        the tenant's upstream ID (the request's `user`, which the gateway
+        sets: routes._named_upstream) in a first system block, so no two
+        tenants share an entry. Claude reads tools before system, so a
+        breakpoint the client put on a tool, which would cache the tools
+        alone, moves to that block: the same tools are cached, with the scope.
+        Tenants then also stop sharing the saving on a common prefix.
+        """
+        if not self._cache_per_tenant or not request.user:
+            return system
+        scope: dict = {"type": "text", "text": f"Prompt-cache scope {request.user}; not part of the instructions."}
+        moved = [tool.pop("cache_control") for tool in params.get("tools") or () if "cache_control" in tool]
+        if moved:
+            # One mark for all of them: the longest lifetime, which keeps 1-hour marks ahead of 5-minute ones.
+            scope["cache_control"] = next((m for m in moved if m.get("ttl") == "1h"), moved[-1])
+        return [scope, *system]
 
     def _check_breakpoints(self, lifetimes: list[str], automatic: str | None) -> None:
         """Refuse, before a paid call, the breakpoints Claude would refuse: more than 4, or 1h after 5m."""

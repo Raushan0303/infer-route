@@ -159,9 +159,14 @@ async def test_malformed_tokens_never_reach_the_store(auth, registry):
 
 @pytest.mark.asyncio
 async def test_the_cache_is_bounded(registry, clock):
-    auth = Authenticator(mode="keys", registry=registry, max_cached=3, clock=clock)
+    # Unknown keys have a cache of their own, so they never push a real key out (SEC-G10).
+    auth = Authenticator(mode="keys", registry=registry, max_cached=3, max_unknown_cached=3, clock=clock)
     for _ in range(5):
         await refused(auth, f"Bearer {new_api_key()}")
+    assert len(auth._unknown_cache) == 3 and len(auth._cache) == 0
+    for number in range(5):
+        api_key, _ = await registry.issue("acme", f"k{number}")
+        await auth.authenticate(f"Bearer {api_key}")
     assert len(auth._cache) == 3
 
 

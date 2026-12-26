@@ -144,7 +144,14 @@ def redact(text: str, *secrets: str) -> str:
 
 
 class ProviderError(Exception):
-    """An upstream call failed. `message` is already safe to show the caller."""
+    """An upstream call failed.
+
+    `message` is free of the adapter's key. When the provider wrote it
+    (`provider_text`, set by from_status), it goes to the gateway's log and
+    the caller reads a fixed text instead (app/gateway/errors.py, SEC-G18):
+    a provider's error can name internal hosts, org ids or other secrets.
+    Every other message is the gateway's own words.
+    """
 
     def __init__(
         self,
@@ -180,6 +187,7 @@ class ProviderError(Exception):
         # A finished reply the provider billed and the caller must not get:
         # its usage, without its content (unusable_reply).
         self.billed = billed
+        self.provider_text = False  # `message` is the provider's own words (from_status)
 
     @property
     def billable(self) -> bool:
@@ -207,8 +215,10 @@ class ProviderError(Exception):
         # the model: messages on chat, input on embeddings.
         if code is None and is_context_overflow(status, message):
             code, param = CONTEXT_LENGTH_EXCEEDED, param or overflow_param
-        return cls(provider_id, classify_status(status, code, error_type), status, message,
-                   error_type=error_type, code=code, param=param, retry_after_s=retry_after_s)
+        error = cls(provider_id, classify_status(status, code, error_type), status, message,
+                    error_type=error_type, code=code, param=param, retry_after_s=retry_after_s)
+        error.provider_text = True
+        return error
 
     @property
     def overloaded(self) -> bool:

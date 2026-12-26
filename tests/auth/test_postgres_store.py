@@ -61,7 +61,7 @@ class FakeDatabase:
 def key_row(**overrides):
     row = {"key_id": "key_1", "key_hash": "a" * 64, "tenant": "acme", "name": "prod", "created_at": CREATED,
            "revoked_at": None, "limits": json.dumps({"monthly_usd": 5.0}), "allowed_models": ["claude-*"],
-           "expires_at": None, "scopes": None}
+           "expires_at": None, "scopes": None, "mcp_tools": None}
     return {**row, **overrides}
 
 
@@ -78,7 +78,8 @@ async def test_add_key_stores_the_hash_limits_and_allowlist():
     assert_tenant_locked_and_checked(conn.calls[1:3], "acme")
     method, sql, args = conn.calls[3]
     assert sql.startswith("INSERT INTO api_keys") and "$7::jsonb" in sql
-    assert args == ("key_1", "a" * 64, "acme", "prod", CREATED, None, '{"monthly_usd": 5.0}', ["claude-*"], None, None)
+    assert args == ("key_1", "a" * 64, "acme", "prod", CREATED, None, '{"monthly_usd": 5.0}', ["claude-*"], None, None,
+                    None)  # the last: mcp_tools, a column beside limits (tests/auth/test_grant_storage.py)
     assert conn.calls[4][1].startswith("INSERT INTO audit_log") and conn.calls[4][2][:3] == (CREATED, "admin",
                                                                                            "test.change")
 
@@ -115,7 +116,8 @@ async def test_list_keys_filters_by_tenant():
 
 @pytest.mark.asyncio
 async def test_tenant_policies_upsert():
-    conn = FakeConnection(rows=[{"tenant": "acme", "limits": {"requests_per_minute": 60}, "updated_at": CREATED}])
+    conn = FakeConnection(rows=[{"tenant": "acme", "limits": {"requests_per_minute": 60}, "updated_at": CREATED,
+                                 "mcp_tools": None}])
     store = PostgresKeyStore(FakeDatabase(conn))
     await store.set_tenant(TenantPolicy(tenant="acme", limits=Limits(requests_per_minute=60), updated_at=CREATED),
                            AUDIT)

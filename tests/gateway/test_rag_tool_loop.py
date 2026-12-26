@@ -10,6 +10,7 @@ import pytest
 
 from app.adapters.anthropic import AnthropicAdapter
 from app.gateway.models import ToolCall
+from app.rag.fencing import PREAMBLE
 from app.rag.rag_service import RetrievedDocuments
 from tests.adapters.anthropic_fake import FakeAnthropic, message, text, tool_use
 from tests.gateway.app_harness import reply
@@ -48,7 +49,7 @@ async def test_turn_two_of_a_tool_loop_sends_the_question_with_the_same_context(
 
     assert second.status_code == 200
     sent_1, sent_2 = (request.messages[0].content for request in adapter.requests)
-    assert sent_1.startswith("Context:\nRefunds take 5 days.")
+    assert sent_1.startswith(PREAMBLE) and "Refunds take 5 days." in sent_1
     assert sent_2 == sent_1  # the same bytes on every turn: the model keeps its documents, Claude its cache
     assert retrieval.queries == ["refund time for order 7?"] * 2
     assert second.json()["x_rag"]["sources"] == [{"doc_id": "refunds", "score": 0.9, "source": "policy.md"}]

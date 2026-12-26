@@ -154,7 +154,7 @@ class JsonFileKeyStore:
             _refuse_deleted(data, record.tenant)
             if any(k["key_id"] == record.key_id or k["key_hash"] == record.key_hash for k in data["keys"]):
                 raise KeyStoreError("a key with this id or hash already exists")
-            data["keys"].append(record.to_dict(include_hash=True))
+            data["keys"].append(record.to_stored())
             _append_audit(data, audit)
 
         await self._update(add)
@@ -195,7 +195,7 @@ class JsonFileKeyStore:
                 return
             current = _parse_iso(entry.get("expires_at"))
             entry["expires_at"] = min(old_expires_at, current).isoformat() if current else old_expires_at.isoformat()
-            data["keys"].append(replacement.to_dict(include_hash=True))
+            data["keys"].append(replacement.to_stored())
             found.append(KeyRecord.from_dict(entry))
             _append_audit(data, audit)
 
@@ -210,7 +210,7 @@ class JsonFileKeyStore:
         def set_policy(data: dict) -> None:
             _refuse_deleted(data, policy.tenant)
             data["tenants"] = [t for t in data["tenants"] if t["tenant"] != policy.tenant]
-            data["tenants"].append(policy.to_dict())
+            data["tenants"].append(policy.to_stored())
             _append_audit(data, audit)
 
         await self._update(set_policy)
@@ -222,7 +222,7 @@ class JsonFileKeyStore:
             _refuse_deleted(data, policy.tenant)
             if any(t["tenant"] == policy.tenant for t in data["tenants"]):
                 return
-            data["tenants"].append(policy.to_dict())
+            data["tenants"].append(policy.to_stored())
             _append_audit(data, audit)
             created.append(True)
 
@@ -399,8 +399,11 @@ def _deletion_audit(audit: AuditEntry, deletion: TenantDeletion) -> AuditEntry:
 # Postgres
 # --------------------------------------------------------------------------
 
-_KEY_COLUMNS = "key_id, key_hash, tenant, name, created_at, revoked_at, limits, allowed_models, expires_at, scopes"
-_INSERT_KEY = f"INSERT INTO api_keys ({_KEY_COLUMNS}) VALUES ($1, $2, $3, $4, $5, $6, $7::jsonb, $8, $9, $10)"
+_KEY_COLUMNS = ("key_id, key_hash, tenant, name, created_at, revoked_at, limits, allowed_models, expires_at, scopes, "
+                "mcp_tools")
+_INSERT_KEY = f"INSERT INTO api_keys ({_KEY_COLUMNS}) VALUES ($1, $2, $3, $4, $5, $6, $7::jsonb, $8, $9, $10, $11)"
+# The plan's MCP grant is a column of its own, beside "limits" (keys.py STORED_APART).
+_TENANT_COLUMNS = "tenant, limits, updated_at, mcp_tools"
 _TOKEN_COLUMNS = "token_id, token_hash, name, tenant_prefix, scopes, created_at, expires_at, revoked_at"
 _AUDIT_COLUMNS = "at, actor, action, tenant, subject, request_id, detail"
 _INSERT_AUDIT = f"INSERT INTO audit_log ({_AUDIT_COLUMNS}) VALUES ($1, $2, $3, $4, $5, $6, $7::jsonb)"
@@ -432,8 +435,8 @@ async def _retire_if_used(conn, tenant: str, tenant_id: str, at: datetime, *, us
 
 def _key_args(record: KeyRecord) -> tuple:
     return (record.key_id, record.key_hash, record.tenant, record.name, record.created_at, record.revoked_at,
-            json.dumps(record.limits.to_dict()), list(record.allowed_models), record.expires_at,
-            list(record.scopes) if record.scopes is not None else None)
+            json.dumps(record.limits.stored_dict()), list(record.allowed_models), record.expires_at,
+            list(record.scopes) if record.scopes is not None else None, record.limits.stored_mcp_tools)
 
 
 def _audit_args(audit: AuditEntry) -> tuple:
@@ -504,16 +507,18 @@ class PostgresKeyStore:
         return await self._transaction(rotate)
 
     async def get_tenant(self, tenant: str) -> TenantPolicy | None:
-        row = await self._fetchrow("SELECT tenant, limits, updated_at FROM tenant_limits WHERE tenant = $1", tenant)
+        row = await self._fetchrow(f"SELECT {_TENANT_COLUMNS} FROM tenant_limits WHERE tenant = $1", tenant)
         return _tenant_from_row(row) if row else None
 
     async def set_tenant(self, policy: TenantPolicy, audit: AuditEntry) -> None:
         async def set_policy(conn) -> None:
             await _lock_live_tenant(conn, policy.tenant)
             await conn.execute(
-                """INSERT INTO tenant_limits (tenant, limits, updated_at) VALUES ($1, $2::jsonb, $3)
-                   ON CONFLICT (tenant) DO UPDATE SET limits = EXCLUDED.limits, updated_at = EXCLUDED.updated_at""",
-                policy.tenant, json.dumps(policy.limits.to_dict()), policy.updated_at,
+                f"""INSERT INTO tenant_limits ({_TENANT_COLUMNS}) VALUES ($1, $2::jsonb, $3, $4)
+                   ON CONFLICT (tenant) DO UPDATE SET limits = EXCLUDED.limits, updated_at = EXCLUDED.updated_at,
+                   mcp_tools = EXCLUDED.mcp_tools""",
+                policy.tenant, json.dumps(policy.limits.stored_dict()), policy.updated_at,
+                policy.limits.stored_mcp_tools,
             )
             await conn.execute(_INSERT_AUDIT, *_audit_args(audit))
 
@@ -523,9 +528,10 @@ class PostgresKeyStore:
         async def create(conn) -> bool:
             await _lock_live_tenant(conn, policy.tenant)
             created = await conn.fetchrow(
-                """INSERT INTO tenant_limits (tenant, limits, updated_at) VALUES ($1, $2::jsonb, $3)
+                f"""INSERT INTO tenant_limits ({_TENANT_COLUMNS}) VALUES ($1, $2::jsonb, $3, $4)
                    ON CONFLICT (tenant) DO NOTHING RETURNING tenant""",
-                policy.tenant, json.dumps(policy.limits.to_dict()), policy.updated_at)
+                policy.tenant, json.dumps(policy.limits.stored_dict()), policy.updated_at,
+                policy.limits.stored_mcp_tools)
             if created is None:
                 return False
             await conn.execute(_INSERT_AUDIT, *_audit_args(audit))
@@ -534,7 +540,7 @@ class PostgresKeyStore:
         return await self._transaction(create)
 
     async def list_tenants(self) -> list[TenantPolicy]:
-        rows = await self._fetch("SELECT tenant, limits, updated_at FROM tenant_limits ORDER BY tenant")
+        rows = await self._fetch(f"SELECT {_TENANT_COLUMNS} FROM tenant_limits ORDER BY tenant")
         return [_tenant_from_row(row) for row in rows]
 
     async def delete_tenant(self, tenant: str, tenant_id: str, audit: AuditEntry, *,
@@ -627,7 +633,7 @@ def _key_from_row(row) -> KeyRecord:
     return KeyRecord(
         key_id=row["key_id"], key_hash=row["key_hash"].strip(), tenant=row["tenant"], name=row["name"],
         created_at=row["created_at"], revoked_at=row["revoked_at"],
-        limits=Limits.from_dict(_json_column(row["limits"])),
+        limits=Limits.from_stored(_json_column(row["limits"]), row["mcp_tools"]),
         allowed_models=tuple(row["allowed_models"] or ()),
         expires_at=row["expires_at"],
         scopes=tuple(row["scopes"]) if row["scopes"] is not None else None,
@@ -648,7 +654,7 @@ def _audit_from_row(row) -> AuditEntry:
 
 
 def _tenant_from_row(row) -> TenantPolicy:
-    return TenantPolicy(tenant=row["tenant"], limits=Limits.from_dict(_json_column(row["limits"])),
+    return TenantPolicy(tenant=row["tenant"], limits=Limits.from_stored(_json_column(row["limits"]), row["mcp_tools"]),
                         updated_at=row["updated_at"])
 
 

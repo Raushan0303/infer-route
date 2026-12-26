@@ -33,7 +33,7 @@ from pydantic import BaseModel, ValidationError
 from pydantic.fields import FieldInfo
 from starlette.exceptions import HTTPException as StarletteHTTPException
 
-from app.adapters.errors import FailureKind, ProviderError, redact
+from app.adapters.errors import CONTEXT_LENGTH_EXCEEDED, FailureKind, ProviderError, redact
 from app.budget.estimate import UnpricedModel
 from app.budget.ledger import BudgetExceeded, BudgetStoreUnavailable
 from app.core.config import settings
@@ -125,8 +125,17 @@ async def request_validation_handler(request: Request, exc: RequestValidationErr
     return await gateway_error_handler(request, error)
 
 
+_SECRET_SETTING_SUFFIXES = ("_key", "_token", "_secret")
+
+
 def _configured_keys() -> tuple[str, ...]:
-    return (settings.openai_api_key, settings.anthropic_api_key, settings.groq_api_key)
+    """Every secret in the settings, found by its name, so one added later is redacted too (SEC-G18).
+
+    It was the three provider keys; the semantic cache's embedding key and
+    the gateway's own tokens and secrets were not.
+    """
+    return tuple(value for name, value in vars(settings).items()
+                 if name.endswith(_SECRET_SETTING_SUFFIXES) and isinstance(value, str) and len(value) >= 8)
 
 
 def _safe(text: str) -> str:
@@ -276,9 +285,46 @@ def from_validation_error(exc: ValidationError) -> GatewayError:
                         code="invalid_value", param=loc or None)
 
 
+# What a caller reads in place of a provider's own error text (SEC-G18), by
+# the provider's status. The text itself is logged, under the request's id.
+_PROVIDER_STATUS_WORDS = {
+    400: "refused the request as invalid",
+    401: "refused the gateway's credentials",
+    402: "refused the call for the gateway's account (billing)",
+    403: "refused the call for the gateway's account (permission)",
+    404: "does not know the model or resource the request names",
+    408: "timed out reading the request",
+    409: "refused the request as conflicting",
+    413: "refused the request as too large",
+    422: "could not process the request",
+    429: "is rate-limiting the gateway",
+    529: "is overloaded",
+}
+
+
+def _provider_words(e: ProviderError) -> str:
+    """The message a caller reads for `e`: the gateway's own words, or a fixed text where the provider wrote it.
+
+    A provider's error text can name internal hosts, org or project ids and
+    keys the gateway does not know to redact (a vLLM server's, a proxy's).
+    The fixed text keeps what a caller acts on: the status, and the code and
+    param, which the error carries in its own fields.
+    """
+    if not e.provider_text:
+        return _safe(e.message)
+    logger.warning("Provider %s answered %s (type %s, code %s, param %s): %s", e.provider_id, e.status,
+                   e.error_type, e.code, e.param, _safe(e.message))
+    if e.code == CONTEXT_LENGTH_EXCEEDED:
+        return "the prompt is longer than the model's context window"
+    words = _PROVIDER_STATUS_WORDS.get(e.status) or (
+        "is unavailable" if e.status in (502, 503, 504) else f"failed (HTTP {e.status})")
+    return (f"the provider {words}. Its own message is kept in the gateway's log under this response's "
+            "X-Request-Id")
+
+
 def _from_provider_error(e: ProviderError) -> GatewayError:
     return GatewayError(
-        e.status, _safe(e.message),
+        e.status, _provider_words(e),
         error_type=e.error_type or "invalid_request_error",
         code=e.code, param=e.param,
         extra={"provider": e.provider_id},
@@ -324,7 +370,7 @@ def _only_busy(errors: list[Exception]) -> bool:
 
 def _describe(e: Exception) -> str:
     if isinstance(e, ProviderError):
-        return f"{e.provider_id} returned {e.status}: {_safe(e.message)}"
+        return f"{e.provider_id} returned {e.status}: {_provider_words(e)}"
     # Not a provider's answer: its text may name internal hosts and ports.
     return "an error inside the gateway"
 

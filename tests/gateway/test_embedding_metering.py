@@ -20,6 +20,7 @@ from app.gateway.models import InferRouteUsage
 from app.gateway.tenancy import tenant_id_for_name
 from app.rag.embeddings import EmbeddingCall, RAGEmbeddingService
 from app.rag.rag_service import RAGService, RetrievedDocuments
+from app.rag.fencing import PREAMBLE
 from app.rag.retriever import HybridRetriever
 from app.rag.store import Document, UpsertResult, VectorStore
 from tests.gateway.app_harness import FakeAdapter, reply
@@ -224,6 +225,7 @@ async def test_a_chat_whose_retrieval_the_rag_cache_answers_pays_for_no_embeddin
         await embedding.close()
 
     assert len(calls) == 1 and len(adapter.requests) == 2
-    assert all(sent.messages[-1].content.startswith("Context:\nrefunds within 30 days") for sent in adapter.requests)
+    assert all(sent.messages[-1].content.startswith(PREAMBLE) and "refunds within 30 days" in sent.messages[-1].content
+               for sent in adapter.requests)
     assert [row["routing_decision"] for row in harness.usage_rows] == ["rag:query", "direct", "direct"]
     assert await month_ledger(harness) == (sum(to_nanos(row["cost_usd"]) for row in harness.usage_rows), 0)

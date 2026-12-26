@@ -106,17 +106,17 @@ def check_key_name(name: str) -> str:
     return name.strip()
 
 
-def check_model_patterns(patterns) -> tuple[str, ...]:
+def check_model_patterns(patterns, *, what: str = "model", field_name: str = "allowed_models") -> tuple[str, ...]:
     if patterns is None:
         return ()
     if isinstance(patterns, str) or not all(isinstance(p, str) for p in patterns):
-        raise ValueError("allowed_models is a list of model names or globs")
+        raise ValueError(f"{field_name} is a list of {what} names or globs")
     cleaned = tuple(p.strip() for p in patterns if p.strip())
     if any(len(p) > _MAX_MODEL_PATTERN_CHARS for p in cleaned):
-        raise ValueError(f"a model pattern is at most {_MAX_MODEL_PATTERN_CHARS} characters")
+        raise ValueError(f"a {what} pattern is at most {_MAX_MODEL_PATTERN_CHARS} characters")
     # Stored with the key and listed with it: the same rule as a key name.
     if any(_CONTROL_OR_SURROGATE.search(p) for p in cleaned):
-        raise ValueError("a model pattern holds no control characters and no lone surrogates")
+        raise ValueError(f"a {what} pattern holds no control characters and no lone surrogates")
     return cleaned
 
 
@@ -176,6 +176,14 @@ _INT_LIMITS = ("requests_per_minute", "daily_tokens", "monthly_tokens", "max_in_
 _USD_LIMITS = ("daily_usd", "monthly_usd")
 # What a limit does while Redis cannot be asked: "local" or "closed" (app/ratelimit/outage.py).
 _OUTAGE_CHOICES = ("rate_limit_on_outage", "quota_on_outage")
+# Lists of names or globs. An empty list is a value of its own: "none".
+_PATTERN_LIMITS = ("mcp_tools",)
+# Stored next to "limits", never in it: the key file's "mcp_tools" entry, and
+# a column of its own in Postgres. 720cead and earlier refuse a stored limit
+# they do not know, so one plan's grant inside "limits" made every key in a
+# key file unreadable to them (and that tenant's keys 500s on Postgres), in a
+# fleet part-way through an upgrade or after a rollback (SK18-1).
+STORED_APART = _PATTERN_LIMITS
 
 
 @dataclass(frozen=True)
@@ -192,6 +200,10 @@ class Limits:
     max_in_flight: int | None = None
     rate_limit_on_outage: str | None = None  # None: INFERROUTE_RATE_LIMIT_ON_STORE_OUTAGE
     quota_on_outage: str | None = None  # None: INFERROUTE_QUOTA_ON_STORE_OUTAGE
+    # The MCP tools (names or globs) a caller may list and call (app/mcp/grants.py).
+    # On a plan: what the tenant is granted; None there means INFERROUTE_MCP_DEFAULT_TOOLS.
+    # On a key: a further filter, so a key never reaches a tool its plan does not grant.
+    mcp_tools: tuple[str, ...] | None = None
 
     @classmethod
     def from_dict(cls, data: dict | None) -> "Limits":
@@ -200,19 +212,39 @@ class Limits:
         unknown = set(data) - {f.name for f in fields(cls)}
         if unknown:
             raise ValueError(f"unknown limit(s): {', '.join(sorted(unknown))}")
-        values: dict[str, int | float | str] = {}
+        values: dict[str, int | float | str | tuple[str, ...]] = {}
         for name, value in data.items():
             if value is None:
                 continue
-            if name in _OUTAGE_CHOICES:
+            if name in _PATTERN_LIMITS:
+                values[name] = _pattern_limit(name, value)
+            elif name in _OUTAGE_CHOICES:
                 values[name] = _outage_choice(name, value)
             else:
                 values[name] = _int_limit(name, value) if name in _INT_LIMITS else _usd_limit(name, value)
         return cls(**values)  # type: ignore[arg-type]  # each value was checked for its field above
 
     def to_dict(self) -> dict:
-        """Only the limits that are set."""
-        return {f.name: getattr(self, f.name) for f in fields(self) if getattr(self, f.name) is not None}
+        """Only the limits that are set, as JSON writes them."""
+        return {f.name: list(value) if isinstance(value, tuple) else value
+                for f in fields(self) if (value := getattr(self, f.name)) is not None}
+
+    def stored_dict(self) -> dict:
+        """to_dict without the limits STORED_APART: the "limits" a version that predates them can read."""
+        return {name: value for name, value in self.to_dict().items() if name not in STORED_APART}
+
+    @property
+    def stored_mcp_tools(self) -> list[str] | None:
+        """The MCP grant as stored next to "limits"; None when unset."""
+        return None if self.mcp_tools is None else list(self.mcp_tools)
+
+    @classmethod
+    def from_stored(cls, data: dict | None, mcp_tools) -> "Limits":
+        """The limits a store holds: its "limits" and, next to them, the MCP grant (None: not set)."""
+        merged = dict(data or {})
+        if mcp_tools is not None:
+            merged["mcp_tools"] = mcp_tools
+        return cls.from_dict(merged)
 
     def over(self, defaults: "Limits") -> "Limits":
         """These limits, with `defaults` filling every one that is not set."""
@@ -230,6 +262,12 @@ def _int_limit(name: str, value) -> int:
     if isinstance(value, bool) or not isinstance(value, int) or value < 1:
         raise ValueError(f"{name} must be a whole number of at least 1")
     return value
+
+
+def _pattern_limit(name: str, value) -> tuple[str, ...]:
+    if not isinstance(value, (list, tuple)):
+        raise ValueError(f"{name} is a list of tool names or globs")
+    return check_model_patterns(value, what="tool", field_name=name)
 
 
 def _outage_choice(name: str, value) -> str:
@@ -287,6 +325,13 @@ class KeyRecord:
             data["key_hash"] = self.key_hash
         return data
 
+    def to_stored(self) -> dict:
+        """The key file's entry: the limits STORED_APART go next to "limits", where 720cead does not look."""
+        data = {**self.to_dict(include_hash=True), "limits": self.limits.stored_dict()}
+        if self.limits.mcp_tools is not None:
+            data["mcp_tools"] = self.limits.stored_mcp_tools
+        return data
+
     @classmethod
     def from_dict(cls, data: dict) -> "KeyRecord":
         return cls(
@@ -296,7 +341,7 @@ class KeyRecord:
             key_hash=data["key_hash"],
             created_at=_parse_time(data["created_at"]),
             revoked_at=_parse_time(data.get("revoked_at")),
-            limits=Limits.from_dict(data.get("limits")),
+            limits=Limits.from_stored(data.get("limits"), data.get("mcp_tools")),
             allowed_models=tuple(data.get("allowed_models") or ()),
             expires_at=_parse_time(data.get("expires_at")),
             scopes=tuple(data["scopes"]) if data.get("scopes") is not None else None,
@@ -363,9 +408,16 @@ class TenantPolicy:
         return {"tenant": self.tenant, "limits": self.limits.to_dict(),
                 "updated_at": _format_time(self.updated_at)}
 
+    def to_stored(self) -> dict:
+        """The key file's entry: the limits STORED_APART go next to "limits", where 720cead does not look."""
+        data = {**self.to_dict(), "limits": self.limits.stored_dict()}
+        if self.limits.mcp_tools is not None:
+            data["mcp_tools"] = self.limits.stored_mcp_tools
+        return data
+
     @classmethod
     def from_dict(cls, data: dict) -> "TenantPolicy":
-        return cls(tenant=data["tenant"], limits=Limits.from_dict(data.get("limits")),
+        return cls(tenant=data["tenant"], limits=Limits.from_stored(data.get("limits"), data.get("mcp_tools")),
                    updated_at=_parse_time(data["updated_at"]))
 
 

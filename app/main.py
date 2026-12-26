@@ -230,6 +230,7 @@ async def lifespan(app: FastAPI):
     if settings.anthropic_api_key:
         anthropic_options = dict(
             prompt_caching=settings.anthropic_prompt_caching,
+            cache_per_tenant=settings.anthropic_cache_per_tenant,
             refusal_fallbacks=settings.anthropic_refusal_fallbacks,
             default_max_tokens=settings.anthropic_default_max_tokens,
         )

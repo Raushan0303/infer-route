@@ -17,6 +17,10 @@ Two sources, one ID format:
   (tenant_id_for_key), as before the key registry existed.
 - auth_mode "keys": the tenant is the one the key registry assigns the key
   to (tenant_id_for_name), so every key of a tenant shares its counters.
+
+What leaves the gateway names a tenant by a third value, upstream_id_for:
+providers (Claude's metadata.user_id, OpenAI's user) and MCP tool servers
+see that, never the tenant ID the gateway's own metrics and logs carry.
 """
 
 import hashlib
@@ -49,3 +53,24 @@ def tenant_id_for_key(api_key: str, secret: str | None = None) -> str:
 def tenant_id_for_name(tenant: str, secret: str | None = None) -> str:
     """Return the opaque tenant ID for a tenant named in the key registry."""
     return _opaque(_NAME_DOMAIN + tenant.encode(), secret)
+
+
+UPSTREAM_PREFIX = "u_"
+_UPSTREAM_HEX_CHARS = 32  # 128 bits; "u_" + 32 hex is well inside OpenAI's and Claude's id limits
+# Its own domain, so an upstream ID never equals a tenant ID even when both
+# come from the same secret.
+_UPSTREAM_DOMAIN = b"upstream-id\x00"
+
+
+def upstream_id_for(tenant_id: str, secret: str | None = None) -> str:
+    """The opaque ID a provider or tool server is told for `tenant_id` (SEC-G12).
+
+    One per tenant and stable, so a provider can act on one abusive tenant
+    rather than suspend the gateway's whole account. A keyed hash of the
+    tenant ID: whoever reads the provider's logs cannot match it to the
+    gateway's metrics or logs without the secret, INFERROUTE_UPSTREAM_ID_SECRET
+    (the tenant ID secret when that is unset). Never the key or the name.
+    """
+    key = (secret if secret is not None else settings.upstream_id_secret or settings.tenant_id_secret).encode()
+    digest = hmac.new(key, _UPSTREAM_DOMAIN + tenant_id.encode(), hashlib.sha256).hexdigest()
+    return UPSTREAM_PREFIX + digest[:_UPSTREAM_HEX_CHARS]
