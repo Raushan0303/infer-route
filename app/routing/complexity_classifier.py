@@ -132,6 +132,7 @@ class ComplexityClassifier:
 
     async def _llm_classify(self, prompt: str) -> tuple[str, float]:
         """Use a fast cheap LLM to classify complexity. Returns (complexity, confidence)."""
+        from app.gateway.billing_context import report_gateway_reply
         from app.gateway.models import InferRouteRequest, InferRouteMessage
 
         try:
@@ -146,6 +147,7 @@ class ComplexityClassifier:
             )
 
             response = await self._adapter.complete(request)
+            await report_gateway_reply("classifier", response)  # a paid call: its row (MON-08)
             content = (response.content or "").strip()
 
             # Parse JSON response

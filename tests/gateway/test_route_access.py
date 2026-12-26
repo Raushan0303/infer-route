@@ -18,6 +18,7 @@ from app.auth.authenticator import Authenticator, FailedAuthThrottle
 from app.auth.keys import PROVISIONING_SCOPES
 from app.core.config import settings
 from app.evals.feedback import FeedbackStore
+from app.gateway import usage_export
 from app.experiments.ab_router import ABRouter
 from app.main import app
 from app.mcp.registry import MCPRegistry
@@ -156,6 +157,11 @@ RULES: dict[tuple[str, str], Rule] = {
     ("POST", "/v1/admin/provisioning-tokens/{token_id}/revoke"): Rule(ADMIN, Call(
         "/v1/admin/provisioning-tokens/ptk_unknown/revoke")),
     ("GET", "/v1/admin/audit"): Rule(ADMIN, Call("/v1/admin/audit"), readonly=True),
+    # The bill (package 11). Each call is answered before Postgres would be needed, or from the empty one below.
+    ("GET", "/v1/admin/usage/export"): Rule(ADMIN, Call("/v1/admin/usage/export?tenant=acme&period=not-a-month"),
+                                            readonly=True),
+    ("GET", "/v1/admin/usage/periods"): Rule(ADMIN, Call("/v1/admin/usage/periods"), readonly=True),
+    ("POST", "/v1/admin/usage/periods/{period}/close"): Rule(ADMIN, Call("/v1/admin/usage/periods/2999-01/close")),
 }
 
 # (who, caller) -> the (status, error code) that refuses the caller; absent: let in.
@@ -235,6 +241,9 @@ class TenantRowsDatabase:
     async def execute(self, sql, *args):
         return "DELETE 0"
 
+    async def fetch(self, sql, *args):
+        return []
+
 
 class FakeEmbedder:
     model = settings.rag_embedding_model
@@ -262,6 +271,7 @@ async def walk(harness, request):
     Served at the root unless the test is parametrized with a root_path.
     """
     harness.sonnet()
+    harness.monkeypatch.setattr(usage_export, "db", TenantRowsDatabase())  # the closed periods: none
     store = VectorStore()
     embedder = FakeEmbedder()
     harness.set_state(

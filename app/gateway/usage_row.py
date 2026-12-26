@@ -32,6 +32,9 @@ TEXT_COLUMN_WIDTHS = {
     "requested_model": 256,
     "finish_reason": 32,
     "cost_status": 16,
+    "purpose": 32,
+    "price_version": 32,
+    "region": 32,
 }
 REPLACEMENT_CHARACTER = "\ufffd"
 
@@ -64,7 +67,16 @@ class UsageRow:
 
     cost_usd None: the cost is unknown (NULL). cost_status says how the cost
     was arrived at, as x_routing.cost_status does: priced, estimated (the
-    provider never reported the usage), unknown, or not_billed (a cache hit).
+    provider never reported the usage), unknown, not_billed (a cache hit), or
+    unconfirmed (a call its process died during, billed at its bound:
+    attempt:interrupted).
+
+    The bill of record (MON-05): `purpose` is "tenant" for the tenant's own
+    calls and "gateway_internal" for a call the gateway made for itself
+    because of the tenant's request; `part` numbers the models that billed
+    for one call (0 first); `unit_prices` are the rates each token was billed
+    at (USD per 1M, region applied), `price_version` the price table's
+    fingerprint and `region` where the provider ran it (usage.inference_geo).
     """
 
     tenant_id: str
@@ -87,6 +99,12 @@ class UsageRow:
     # True when Postgres refused the row as written and this copy went in instead.
     sanitized: bool = False
     row_id: str = field(default_factory=lambda: str(uuid.uuid4()))
+    purpose: str = "tenant"
+    part: int = 0
+    cache_write_1h_tokens: int = 0
+    unit_prices: dict[str, float | None] | None = None
+    price_version: str | None = None
+    region: str | None = None
 
     def insert_args(self) -> list:
         """The values for _USAGE_INSERT (app/gateway/routes.py), in its column order."""
@@ -97,6 +115,8 @@ class UsageRow:
             self.cache_write_tokens, self.finish_reason, json.dumps(self.metadata),
             # cost_usd_exact: the same cost with ten decimals (cost_usd keeps six on older tables).
             self.cost_usd, self.sanitized, self.row_id, self.cost_status,
+            self.purpose, self.part, self.cache_write_1h_tokens,
+            None if self.unit_prices is None else json.dumps(self.unit_prices), self.price_version, self.region,
         ]
 
     def storable(self) -> tuple["UsageRow", list[str]]:

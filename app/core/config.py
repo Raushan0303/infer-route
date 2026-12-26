@@ -37,6 +37,10 @@ class Settings(BaseSettings):
     # grace period must be longer than the two together.
     shutdown_drain_s: int = Field(default=5, ge=0)
     graceful_shutdown_timeout_s: int = Field(default=30, ge=0)
+    # Then the lifespan's shutdown closes each part (app/main.py _shutdown):
+    # each step gets at most this long, so one client that hangs on close
+    # cannot hold the process until the container's SIGKILL.
+    shutdown_step_timeout_s: float = Field(default=10.0, gt=0)
 
     # HMAC secret for deriving opaque tenant IDs from tenant names and keys
     # (app/gateway/tenancy.py). Set a long random value per deployment BEFORE
@@ -93,9 +97,29 @@ class Settings(BaseSettings):
     open_mode_allowed_hosts: str = "localhost,127.0.0.1,::1"
     key_store: Literal["json", "postgres"] = "json"  # postgres in production
     key_store_path: str = ".inferroute/keys.json"
-    # Usage rows Postgres could not take wait here, and are written when it is
-    # back (app/gateway/usage_outbox.py). Every worker of one gateway shares it.
+    # Every usage row waits beside this path (fsynced) until it is in
+    # usage_log: this build writes `<path>.v2` and drains `<path>`, which
+    # older builds write (app/gateway/routes.py _outbox); the attempt
+    # journals sit beside them. Every worker of one gateway shares the
+    # directory; it must be on a volume that outlives the container, or
+    # rows waiting at a crash are lost with it.
     usage_outbox_path: str = ".inferroute/usage_outbox.jsonl"
+    # Every usage row goes to the outbox first, and the writer moves them to
+    # usage_log in batches, off the reply path (PERF-03): a pass starts once
+    # this many rows have come in, or this long after the first, whichever
+    # comes first. While Postgres is away a pass is tried again every
+    # usage_writer_retry_s (sooner when a row comes in). At shutdown the last
+    # pass gets usage_flush_timeout_s; what it leaves waits for the next start.
+    usage_batch_max_rows: int = Field(default=200, ge=1)
+    usage_batch_max_wait_ms: int = Field(default=250, ge=0)
+    usage_writer_retry_s: float = Field(default=5.0, gt=0)
+    usage_flush_timeout_s: float = Field(default=5.0, ge=0)
+    # The gateway's own paid calls (the classifier, the semantic cache's
+    # embeddings, shadow traffic) leave usage rows (purpose gateway_internal)
+    # attributed to the tenant whose request caused them. Off: they are not
+    # charged to the tenant's budget, nor counted in /v1/usage or a ledger
+    # rebuild. On: they are, like the tenant's own calls.
+    gateway_internal_counts_against_caps: bool = False
     # How long one instance reuses a key lookup. A key revoked through another
     # instance keeps working here for up to this long.
     key_cache_ttl_s: float = 30.0

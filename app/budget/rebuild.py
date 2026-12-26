@@ -23,6 +23,7 @@ from datetime import datetime, timedelta, timezone
 from decimal import Decimal
 
 from app.budget.ledger import NANOS_PER_USD, BudgetLedger, BudgetScope, budget_scopes, to_usd
+from app.core.config import settings
 from app.core.database import db
 from app.observability.metrics import (
     budget_ledger_drift_usd,
@@ -40,20 +41,29 @@ REBUILD_QUERY_TIMEOUT_S = 5.0
 RECONCILE_QUERY_TIMEOUT_S = 300.0
 
 _COST = "COALESCE(cost_usd_exact, cost_usd)"
-_SPENT_SQL = (f"SELECT COALESCE(SUM({_COST}), 0) FROM usage_log "
+# {cost} is _counted_cost(): what the ledger is charged for a row.
+_SPENT_SQL = ("SELECT COALESCE(SUM({cost}), 0) FROM usage_log "
               "WHERE tenant_id = $1 AND created_at >= $2 AND created_at < $3")
 _KEY_SPENT_SQL = _SPENT_SQL + " AND key_id = $4"
 
 # Per tenant and key: the month's and the day's spend and row count, up to the cutoff.
-_RECONCILE_SQL = f"""
+_RECONCILE_SQL = """
 SELECT tenant_id, key_id,
-       COALESCE(SUM({_COST}), 0) AS month_usd, COUNT(*) AS month_rows,
-       COALESCE(SUM({_COST}) FILTER (WHERE created_at >= $2), 0) AS day_usd,
+       COALESCE(SUM({cost}), 0) AS month_usd, COUNT(*) AS month_rows,
+       COALESCE(SUM({cost}) FILTER (WHERE created_at >= $2), 0) AS day_usd,
        COUNT(*) FILTER (WHERE created_at >= $2) AS day_rows
 FROM usage_log
 WHERE created_at >= $1 AND created_at < $3
 GROUP BY tenant_id, key_id
 """
+
+
+def _counted_cost() -> str:
+    """A row's cost as its ledger counts it: the gateway's own calls (purpose gateway_internal, package 11)
+    are not charged to the tenant unless INFERROUTE_GATEWAY_INTERNAL_COUNTS_AGAINST_CAPS is on."""
+    if settings.gateway_internal_counts_against_caps:
+        return _COST
+    return f"CASE WHEN purpose = 'gateway_internal' THEN 0 ELSE {_COST} END"
 
 
 def _nanos(usd) -> int:
@@ -66,6 +76,7 @@ async def spent_in_log(scope: BudgetScope) -> int:
     ends = datetime.fromtimestamp(scope.resets_at, timezone.utc)
     sql, args = (_KEY_SPENT_SQL, [scope.tenant_id, starts, ends, scope.key_id]) if scope.key_id else \
         (_SPENT_SQL, [scope.tenant_id, starts, ends])
+    sql = sql.format(cost=_counted_cost())
     async with asyncio.timeout(REBUILD_QUERY_TIMEOUT_S):
         pool = await db.get_pool()
         async with pool.acquire() as conn:
@@ -121,7 +132,7 @@ async def _logged_by_scope(now: datetime, cutoff: datetime) -> list[tuple[Budget
     async with asyncio.timeout(RECONCILE_QUERY_TIMEOUT_S):
         pool = await db.get_pool()
         async with pool.acquire() as conn:
-            rows = await conn.fetch(_RECONCILE_SQL, month_start, day_start, cutoff, timeout=RECONCILE_QUERY_TIMEOUT_S)
+            rows = await conn.fetch(_RECONCILE_SQL.format(cost=_counted_cost()), month_start, day_start, cutoff, timeout=RECONCILE_QUERY_TIMEOUT_S)
     totals: dict[str, _Logged] = defaultdict(_Logged)
     scopes: dict[str, BudgetScope] = {}
     for row in rows:

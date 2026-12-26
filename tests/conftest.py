@@ -103,8 +103,12 @@ def _usage_outbox_per_test(monkeypatch, tmp_path):
     unreachable) never replay into another test's database fake."""
     from app.gateway import routes
     from app.gateway.usage_outbox import UsageOutbox
-    monkeypatch.setattr(routes, "_outbox", UsageOutbox(tmp_path / "usage_outbox.jsonl"))
-    monkeypatch.setattr(routes, "_replay_task", None)
+    outbox = UsageOutbox(tmp_path / "usage_outbox.jsonl")
+    monkeypatch.setattr(routes, "_outbox", outbox)
+    monkeypatch.setattr(routes, "_writer", routes.UsageWriter())  # each test its own batch writer
+    monkeypatch.setattr(routes, "_spooled", set())
+    yield
+    outbox.attempts.close()  # this process's journal lock, released
 
 
 @pytest.fixture(autouse=True)

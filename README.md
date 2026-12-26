@@ -641,6 +641,9 @@ The bearer is the admin token (`INFERROUTE_ADMIN_TOKEN`, the break-glass token: 
 | `GET` | `/v1/admin/provisioning-tokens` | admin, read-only admin | List them (`include_revoked=true` adds revoked ones) |
 | `POST` | `/v1/admin/provisioning-tokens/{token_id}/revoke` | admin | Revoke one |
 | `GET` | `/v1/admin/audit?tenant=&limit=` | admin, read-only admin | The audit log, newest first: who (`admin`, `provisioner:<token_id>`, `cli`), what, which tenant and key, the request id |
+| `GET` | `/v1/admin/usage/export?tenant=&period=YYYY-MM&format=json\|csv` | admin, read-only admin | One tenant's bill for one calendar month (UTC), built from usage_log alone: a row per model billed, with its unit prices, price version, region and purpose, and the totals. A row that came in after its month was closed is billed in the next open month and says which month it belongs to |
+| `GET` | `/v1/admin/usage/periods` | admin, read-only admin | The closed months, when and by whom each was closed, its row count and cost |
+| `POST` | `/v1/admin/usage/periods/{period}/close` | admin | Close a month that is over (409 `period_not_over` otherwise): its rows become read-only and later rows for it go to the next open month. Closing it again changes nothing |
 
 ### RAG endpoints
 
@@ -1010,7 +1013,7 @@ GET /v1/usage?start=2026-12-01&end=2026-12-25&group_by=metadata.campaign
 
 Tokens count billed calls only: cache hits are counted in `cache_hits` and cost nothing. `cost_usd` sums the calls whose price was known, and `unpriced_requests` counts the others, so a non-zero count means the cost is a lower bound. `budget` is the live USD ledger; `daily`, `monthly` and `reset_at` are the token quota, which is reserved before each call (its input plus its output cap) and corrected to the tokens used after it, so concurrent calls cannot overrun it.
 
-The rows live in Postgres. While it is down, the reply still comes (200) with `"usage_store": "unavailable"` and `totals` and `groups` null; the budget and quota (Redis) are live as ever. No row is lost meanwhile: a row Postgres cannot take waits in a local outbox (`INFERROUTE_USAGE_OUTBOX_PATH`, shared by the workers of one gateway) with the time it was made, and goes in once Postgres takes rows again (`inferroute_usage_rows_spooled_total`, `_replayed_total`, `_dropped_total`). Costs are stored to 10 decimals in `cost_usd_exact`; an older table's `cost_usd` keeps its 6, and readers take `COALESCE(cost_usd_exact, cost_usd)`.
+The rows live in Postgres. While it is down, the reply still comes (200) with `"usage_store": "unavailable"` and `totals` and `groups` null; the budget and quota (Redis) are live as ever. No row is lost meanwhile: every row goes first to a local outbox (beside `INFERROUTE_USAGE_OUTBOX_PATH`, as `<path>.v2`, shared by the workers of one gateway, fsynced) with the time it was made, and a background writer puts it in usage_log in batches (`INFERROUTE_USAGE_BATCH_MAX_ROWS`, `INFERROUTE_USAGE_BATCH_MAX_WAIT_MS`), so a slow or absent Postgres never holds a reply; rows wait there until Postgres takes them again (`inferroute_usage_rows_spooled_total`, `_replayed_total`, `_written_total`, `_dropped_total`, and the `inferroute_usage_outbox_rows` gauge). A call that several models billed for (a server-side fallback) is a row per model, counted once in `requests`; the gateway's own calls (the classifier, the semantic cache's embeddings, shadow traffic) are rows with purpose `gateway_internal`, left out of a tenant's totals unless `INFERROUTE_GATEWAY_INTERNAL_COUNTS_AGAINST_CAPS` is on. Costs are stored to 10 decimals in `cost_usd_exact`; an older table's `cost_usd` keeps its 6, and readers take `COALESCE(cost_usd_exact, cost_usd)`.
 
 ### Settings
 

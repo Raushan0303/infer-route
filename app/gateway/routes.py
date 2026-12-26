@@ -3,6 +3,8 @@ import json
 import math
 import time
 import logging
+from collections.abc import AsyncIterator
+from contextvars import ContextVar
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from typing import Any
@@ -15,8 +17,9 @@ from pydantic import ValidationError
 from app.adapters.errors import ProviderError
 from app.auth.authenticator import Principal, default_tenant_limits
 from app.auth.keys import Limits
-from app.budget.estimate import bound_counts_a_fallback, token_bound
+from app.budget.estimate import UnpricedModel, attempt_bound_usd, bound_counts_a_fallback, token_bound
 from app.budget.hold import BoundSettings, BudgetHold, open_hold, open_spend_hold
+from app.budget.ledger import BudgetStoreUnavailable, budget_scopes
 from app.cache.policy import CachePolicy
 from app.gateway.access import (
     admin_named_tenant_id,
@@ -50,7 +53,15 @@ from app.gateway.models import (
 from app.gateway.openai_format import chat_completion, routing_block
 from app.gateway.request_caps import check_chat_counts
 from app.gateway.streaming import ChatCompletionStream, EventStreamResponse, StreamResult
-from app.gateway.usage_outbox import UsageOutbox
+from app.gateway.attempt_journal import OrphanJournal, journal_glob
+from app.gateway.billing_context import (
+    GATEWAY_INTERNAL,
+    BillingContext,
+    GatewayCall,
+    current_billing,
+    set_billing,
+)
+from app.gateway.usage_outbox import BatchCutShort, ReplayResult, UsageOutbox
 from app.gateway.usage_row import UsageRow
 from app.observability.access_log import note, noted
 from app.observability.logs import start_outside_request
@@ -64,10 +75,14 @@ from app.observability.metrics import (
     time_to_first_token,
     unanswered_attempts_total,
     unusable_replies_total,
+    usage_attempts_interrupted_total,
+    usage_outbox_oldest_row_age_seconds,
+    usage_outbox_rows,
     usage_rows_dropped_total,
     usage_rows_replayed_total,
     usage_rows_sanitized_total,
     usage_rows_spooled_total,
+    usage_rows_written_total,
 )
 from app.observability.trace_context import TraceContext
 from app.observability.usage_metrics import record_billed_usage
@@ -81,7 +96,16 @@ from app.resilience.billable_attempts import collect_billable_attempts
 from app.resilience.in_flight import default_requests_per_minute
 from app.resilience.upstream_share import WEIGHT_HEADER, plan_weight
 from app.routing.model_pinning import is_auto_model, parse_model, serving_providers
-from app.routing.pricing import CallCost, PricedPart, embedding_cost, price_for, priced_parts, total_cost
+from app.routing.pricing import (
+    PRICE_VERSION,
+    CallCost,
+    PricedPart,
+    embedding_cost,
+    embedding_unit_prices,
+    price_for,
+    priced_parts,
+    total_cost,
+)
 
 logger = logging.getLogger("inferroute")
 router = APIRouter()
@@ -316,9 +340,10 @@ def _chat_token_bound(request: Request, internal_request: InferRouteRequest) -> 
 _USAGE_INSERT = """INSERT INTO usage_log
     (tenant_id, provider, model, input_tokens, output_tokens, total_tokens, cost_usd, cache_hit,
      routing_decision, trace_id, request_id, key_id, requested_model, cache_read_tokens,
-     cache_write_tokens, finish_reason, metadata, cost_usd_exact, sanitized, row_id, cost_status, created_at)
+     cache_write_tokens, finish_reason, metadata, cost_usd_exact, sanitized, row_id, cost_status,
+     purpose, part, cache_write_1h_tokens, unit_prices, price_version, region, created_at)
     VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17::jsonb, $18, $19,
-            $20::uuid, $21, COALESCE($22::timestamptz, NOW()))"""
+            $20::uuid, $21, $22, $23, $24, $25::jsonb, $26, $27, COALESCE($28::timestamptz, NOW()))"""
 
 # Failures that say this row cannot go in as it is (a value out of range, a
 # broken constraint). Every other failure (Postgres down, unreachable, timing
@@ -328,15 +353,30 @@ _USAGE_INSERT = """INSERT INTO usage_log
 # asyncpg's client-side DataError.
 _ROW_REJECTED = (asyncpg.DataError, asyncpg.IntegrityConstraintViolationError, ValueError, TypeError, KeyError)
 
-# The longest a request's usage row waits for Postgres (the pool, then the
-# INSERT) before it goes to the outbox. A stream's books are written under the
-# close's 15 s deadline (streaming.CLOSE_TIMEOUT_S), and a stall that reached
-# it used to cancel the INSERT and lose the row (MON-03): this ends first,
-# with a TimeoutError the outbox takes like any other failure.
+# The longest one write to usage_log waits for Postgres (the pool, then the
+# INSERT of a batch, or of one row the disk could not keep): past it the
+# rows wait in the outbox for the next pass. A stalled Postgres must not hold
+# the writer, or a stream's close (streaming.CLOSE_TIMEOUT_S), for ever (MON-03).
 USAGE_INSERT_TIMEOUT_S = 5.0
 
-_outbox = UsageOutbox(settings.usage_outbox_path)
-_replay_task: asyncio.Task | None = None
+# The outbox file is named for its line format. A build up to 720cead keeps
+# rows in INFERROUTE_USAGE_OUTBOX_PATH itself, and its replay drops a line
+# with fields it does not know (the bill-of-record ones: TypeError). During a
+# rolling deploy old and new workers share that directory, so this build
+# writes `<path>.v2`, which no older build claims, and drains `<path>` as
+# well: an older build's lines are rows this one can read.
+USAGE_OUTBOX_FORMAT_SUFFIX = ".v2"
+
+
+def usage_outbox_at(path: str) -> UsageOutbox:
+    """The outbox for INFERROUTE_USAGE_OUTBOX_PATH `path`: this build's file, draining the one older builds keep."""
+    return UsageOutbox(f"{path}{USAGE_OUTBOX_FORMAT_SUFFIX}", earlier=[path])
+
+
+_outbox = usage_outbox_at(settings.usage_outbox_path)
+# Rows a write to usage_log failed for, so far (their row ids): written later,
+# they count as replayed (inferroute_usage_rows_replayed_total).
+_spooled: set[str] = set()
 
 
 async def _insert_usage(row: UsageRow, created_at: datetime | None = None) -> bool:
@@ -382,6 +422,60 @@ async def _insert_storable(row: UsageRow, created_at: datetime | None = None) ->
     return int(added)
 
 
+def _given_row_id(row_id: str | None) -> dict[str, Any]:
+    """UsageRow's row_id keyword, when the call has one (an attempt line's); else UsageRow makes a new id."""
+    return {"row_id": row_id} if row_id else {}
+
+
+class _RowsCutShort(Exception):
+    """Postgres stopped answering after the first `done` rows of a batch went in (`added` of them new)."""
+
+    def __init__(self, done: int, added: int, error: Exception):
+        super().__init__(str(error))
+        self.done, self.added, self.error = done, added, error
+
+
+async def _insert_batch(rows: list[tuple[UsageRow, datetime | None]]) -> int:
+    """INSERT `rows` in one round trip; the rows added. Raises when Postgres is away (the rows wait).
+
+    executemany is atomic: one row it refuses (a row_id usage_log has, from
+    a replay cut off after its INSERT; a value Postgres cannot keep) undoes
+    the batch, which then goes in one row at a time, each as _insert_storable
+    decides.
+    """
+    if not rows:
+        return 0
+    try:
+        async with asyncio.timeout(USAGE_INSERT_TIMEOUT_S):
+            pool = await db.get_pool()
+            async with pool.acquire() as conn:
+                await conn.executemany(_USAGE_INSERT, [[*row.insert_args(), at] for row, at in rows])
+        return len(rows)
+    except _ROW_REJECTED:
+        return await _insert_one_by_one(rows)
+
+
+async def _insert_one_by_one(rows: list[tuple[UsageRow, datetime | None]]) -> int:
+    """A refused batch, row by row; the rows added. Each row gets USAGE_INSERT_TIMEOUT_S of its own.
+
+    One deadline for the whole batch cut each pass off at about the same
+    row on a slow Postgres (200 round trips of 30 ms are 6 s), and the next
+    pass started again at the top, re-paying for every row it had written:
+    the outbox never drained. Raises _RowsCutShort when Postgres stops
+    answering partway, so the next pass starts after the rows written.
+    """
+    added = 0
+    for done, (row, at) in enumerate(rows):
+        try:
+            async with asyncio.timeout(USAGE_INSERT_TIMEOUT_S):
+                added += await _insert_storable(row, at)
+        except Exception as e:
+            if not done:
+                raise
+            raise _RowsCutShort(done, added, e) from e
+    return added
+
+
 async def _log_usage(tenant_id: str, provider: str, model: str,
                      input_tokens: int, output_tokens: int,
                      cache_hit: bool = False, routing_decision: str = "",
@@ -389,52 +483,89 @@ async def _log_usage(tenant_id: str, provider: str, model: str,
                      request_id: str | None = None, key_id: str | None = None,
                      requested_model: str | None = None, cache_read_tokens: int = 0,
                      cache_write_tokens: int = 0, finish_reason: str | None = None,
-                     metadata: dict[str, str] | None = None, cost_status: str | None = None):
-    """One usage_log row per billed call (a served request, or an attempt that got no answer).
+                     metadata: dict[str, str] | None = None, cost_status: str | None = None,
+                     row_id: str | None = None, purpose: str = "tenant", part: int = 0,
+                     cache_write_1h_tokens: int = 0, unit_prices: dict | None = None,
+                     price_version: str | None = None, region: str | None = None):
+    """One usage_log row per billed call (a served request, an attempt that got no answer, a model's part).
 
     The billing and attribution record. `model` is the model that served the
     call, `requested_model` the one the caller named. cost_usd None = cost
-    unknown (NULL); cost_status says how it was arrived at. Never raises. While
-    Postgres is away the row waits in the local outbox, and goes in, with the
-    time it was made, once Postgres takes rows again.
+    unknown (NULL); cost_status says how it was arrived at. row_id: the id
+    the call's attempt line carries (app/gateway/attempt_journal.py), or a
+    new one. Never raises, and never waits for Postgres: the row is fsynced
+    to the outbox and written in a batch (UsageWriter), with the time it was
+    made.
     """
     row = UsageRow(
         tenant_id=tenant_id, provider=provider, model=model, input_tokens=input_tokens,
         output_tokens=output_tokens, cost_usd=cost_usd, cache_hit=cache_hit, routing_decision=routing_decision,
         trace_id=trace_id, request_id=request_id, key_id=key_id, requested_model=requested_model,
         cache_read_tokens=cache_read_tokens, cache_write_tokens=cache_write_tokens, finish_reason=finish_reason,
-        metadata=metadata or {}, cost_status=cost_status,
+        metadata=metadata or {}, cost_status=cost_status, purpose=purpose, part=part,
+        cache_write_1h_tokens=cache_write_1h_tokens, unit_prices=unit_prices, price_version=price_version,
+        region=region, **_given_row_id(row_id),
     )
+    together = _kept_together.get()
+    if together is not None:
+        together.append(row)  # kept with the call's other rows, when _kept_in_one_write ends
+        return
+    await _record(row)
+
+
+# The rows of one call, while _kept_in_one_write collects them.
+_kept_together: ContextVar[list[UsageRow] | None] = ContextVar("usage_rows_kept_together", default=None)
+
+
+@asynccontextmanager
+async def _kept_in_one_write() -> AsyncIterator[None]:
+    """The rows _log_usage makes in here are kept at the end, in one outbox write (_record)."""
+    rows: list[UsageRow] = []
+    token = _kept_together.set(rows)
+    try:
+        yield
+    finally:
+        _kept_together.reset(token)
+        if rows:
+            await _record(*rows)
+
+
+async def _record(*rows: UsageRow) -> None:
+    """Keep one call's `rows` for the writer, on disk, in one write; rows the disk refuses go straight to Postgres.
+
+    One write, so a crash keeps every row of the call or none, and the
+    call's attempt, ended only after it, bills the call at its bound when
+    none was kept. Ending the attempt with the first of several rows left a
+    moment in which a crash lost the others.
+    """
+    made = datetime.now(timezone.utc).isoformat()
+    try:
+        _outbox.append_all([{"row": row.to_outbox(), "created_at": made} for row in rows])
+    except OSError as disk_error:
+        for row in rows:
+            await _insert_now(row, disk_error)
+    else:
+        _writer.notify(len(rows))
+    # Only now: a crash from here on finds the rows, not an open attempt.
+    for row in rows:
+        _outbox.attempts.end(row.row_id)
+
+
+async def _insert_now(row: UsageRow, disk_error: OSError) -> None:
+    """The outbox could not keep `row`: write it at once, on the request's path, as before the outbox came first."""
+    logger.error("The usage outbox %s could not keep the row for request %s (%s): writing it to Postgres "
+                 "directly", _outbox.path, row.request_id, disk_error)
     try:
         async with asyncio.timeout(USAGE_INSERT_TIMEOUT_S):
-            await _insert_storable(row)
-    except asyncio.CancelledError as cancelled:
-        # Shutdown, or a deadline around the caller (a stream's close): the
-        # cancel goes on, and the row goes to the outbox first. Its INSERT may
-        # have gone in; the replay then finds its row_id and writes it once.
-        _keep_for_later(row, cancelled)
-        raise
-    except TimeoutError:
-        _keep_for_later(row, TimeoutError(f"no answer in {USAGE_INSERT_TIMEOUT_S:g} s"))
-        return
-    except Exception as e:
-        _keep_for_later(row, e)
-        return
-    start_usage_replay()  # Postgres answered: write any rows it missed
-
-
-def _keep_for_later(row: UsageRow, error: BaseException) -> None:
-    kept = {"row": row.to_outbox(), "created_at": datetime.now(timezone.utc).isoformat()}
-    try:
-        _outbox.append(kept)
-    except OSError as disk_error:
+            added = await _insert_storable(row)
+    except BaseException as error:
         usage_rows_dropped_total.inc()
-        logger.error("Usage row for request %s LOST: Postgres is unavailable (%s) and the outbox %s "
-                     "could not keep it (%s)", row.request_id, error, _outbox.path, disk_error)
+        logger.error("Usage row for request %s LOST: the outbox %s could not keep it (%s) and Postgres did not "
+                     "take it (%s)", row.request_id, _outbox.path, disk_error, error)
+        if not isinstance(error, Exception):
+            raise
         return
-    usage_rows_spooled_total.inc()
-    logger.warning("Postgres is unavailable (%s): the usage row for request %s waits in %s and is written "
-                   "when Postgres is back", error, row.request_id, _outbox.path)
+    usage_rows_written_total.inc(added)
 
 
 def _drop(request_id: str | None, error: Exception) -> None:
@@ -463,44 +594,343 @@ def _drop_unreadable(kept, error: Exception) -> None:
                  type(error).__name__, error, json.dumps(kept)[:2000])
 
 
+class UsageWriter:
+    """Moves rows from the outbox to usage_log in batches, off every request's path (PERF-03).
+
+    Each pass starts once usage_batch_max_rows rows have come in, or
+    usage_batch_max_wait_ms after the first, whichever comes first, and
+    writes everything the outbox holds (every worker's rows: the replay lock
+    lets one pass run at a time, across processes). While Postgres is away a
+    pass leaves the rows where they are, and the writer tries again every
+    usage_writer_retry_s, or sooner when a new row comes in (then after the
+    batch window, so an outage costs at most a pass per window, and a pass
+    that finds Postgres away reads one batch). A pass that finds another
+    worker's pass holding the replay lock tries again after the batch
+    window: that pass claimed the outbox before this worker's rows came in
+    and will not write them, and nothing is down.
+    """
+
+    def __init__(self) -> None:
+        self._task: asyncio.Task | None = None
+        self._wake: asyncio.Event | None = None
+        self._arrived = 0  # rows appended since the current pass began
+        self._retrying = False  # waiting out usage_writer_retry_s: the last pass left rows
+
+    def notify(self, rows: int = 1) -> None:
+        """`rows` were appended."""
+        self._arrived += rows
+        if not self._running():
+            self._start()
+        elif self._wake is not None and (self._retrying or self._arrived >= settings.usage_batch_max_rows):
+            self._wake.set()
+
+    def kick(self) -> None:
+        """Write what the outbox holds now (startup: rows an earlier process kept), unless a pass is under way."""
+        if not self._running() and (_outbox.pending() or _outbox_has_orphans()):
+            self._start()
+
+    async def stop(self) -> None:
+        """For shutdown and tests: a pass cut off here keeps the rows it did not write for the next one."""
+        task, self._task = self._task, None
+        if task is not None and not task.done() and task.get_loop() is asyncio.get_running_loop():
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+
+    def _running(self) -> bool:
+        task = self._task
+        return task is not None and not task.done() and task.get_loop() is asyncio.get_running_loop()
+
+    def _start(self) -> None:
+        # Outside the request that started it, which it outlives: its lines carry no request's ids.
+        self._task = start_outside_request(self._run())
+
+    async def _run(self) -> None:
+        self._wake = wake = asyncio.Event()
+        wait_s = settings.usage_batch_max_wait_ms / 1000
+        while True:
+            if self._arrived < settings.usage_batch_max_rows:
+                await _wait(wake, wait_s)
+            wake.clear()
+            self._arrived = 0
+            result = await _replay_pass()
+            if self._arrived:
+                continue  # rows came in during the pass
+            if not _outbox.pending():
+                return
+            if result.busy:
+                continue  # another worker's pass is under way: look again after the batch window
+            # Postgres is away, or another process's pass holds the outbox:
+            # later, or once a row comes in (Postgres may be back), after
+            # the batch window that follows.
+            self._retrying = True
+            try:
+                await _wait(wake, settings.usage_writer_retry_s)
+            finally:
+                self._retrying = False
+            wake.clear()
+
+
+async def _wait(event: asyncio.Event, seconds: float) -> None:
+    try:
+        async with asyncio.timeout(seconds):
+            await event.wait()
+    except TimeoutError:
+        pass
+
+
+def _outbox_has_orphans() -> bool:
+    return any(_outbox.path.parent.glob(journal_glob(_outbox.path))) if _outbox.path.parent.exists() else False
+
+
+_writer = UsageWriter()
+
+
 def start_usage_replay() -> None:
-    """Replay the outbox in the background, one replay per process at a time: nobody waits on it."""
-    global _replay_task
-    if not _outbox.pending() or (_replay_task is not None and not _replay_task.done()):
-        return
-    # Outside the request that started it, which it outlives: its lines carry no request's ids.
-    _replay_task = start_outside_request(replay_usage_outbox())
+    """Write the rows the outbox holds (an earlier process's, at startup) in the background: nobody waits on it."""
+    _writer.kick()
 
 
 async def stop_usage_replay() -> None:
-    """For shutdown: a replay cut off here keeps the rows it did not write for the next one."""
-    if _replay_task is not None and not _replay_task.done():
-        _replay_task.cancel()
-        await asyncio.gather(_replay_task, return_exceptions=True)
+    """For shutdown: one last bounded pass, so the rows of the last few hundred milliseconds reach usage_log.
+
+    Whatever it does not write stays in the outbox for the next start.
+    """
+    await _writer.stop()
+    try:
+        async with asyncio.timeout(settings.usage_flush_timeout_s):
+            await replay_usage_outbox()
+    except TimeoutError:
+        logger.warning("Usage rows still in the outbox %s at shutdown: written at the next start", _outbox.path)
+
+
+async def flush_usage() -> int:
+    """Write everything the outbox holds now, and wait for it (tests, and an operator's drain). Rows written."""
+    await _writer.stop()
+    return await replay_usage_outbox()
 
 
 async def replay_usage_outbox() -> int:
-    """Write the rows the outbox kept while Postgres was away. Returns how many went in. Never raises."""
+    """One pass: every row the outbox holds, then the open attempts of dead processes. Rows written. Never raises."""
+    return (await _replay_pass()).written
+
+
+async def _replay_pass() -> ReplayResult:
+    """replay_usage_outbox(), saying also whether the pass finished, or found another pass under way."""
     written = 0
 
-    async def write(kept: dict) -> None:
+    async def write_batch(lines: list[dict]) -> None:
         nonlocal written
+        rows: list[tuple[UsageRow, datetime | None]] = []
+        line_of: list[int] = []  # the index in `lines` of each row
+        for index, kept in enumerate(lines):
+            try:
+                rows.append(_kept_row(kept))
+                line_of.append(index)
+            except (KeyError, TypeError, ValueError) as e:
+                _drop_unreadable(kept, e)
         try:
-            row, created_at = _kept_row(kept)
-        except (KeyError, TypeError, ValueError) as e:
-            _drop_unreadable(kept, e)
-            return
-        added = await _insert_storable(row, created_at)
+            added = await _insert_batch(rows)
+        except _RowsCutShort as cut:
+            written += cut.added
+            _note_written(rows[:cut.done], cut.added)
+            _note_spooled(rows[cut.done:], cut.error)
+            raise BatchCutShort(line_of[cut.done]) from cut.error
+        except Exception as e:
+            _note_spooled(rows, e)
+            raise
         written += added
-        usage_rows_replayed_total.inc(added)
+        _note_written(rows, added)
 
+    async def bill_interrupted(orphans: list[OrphanJournal]) -> int:
+        nonlocal written
+        added = await _bill_interrupted(orphans)
+        written += added
+        return added
+
+    result = ReplayResult(0, False)
     try:
-        await _outbox.replay(write)
+        result = await _outbox.replay_batches(write_batch, settings.usage_batch_max_rows,
+                                              settle_orphans=bill_interrupted)
     except OSError as e:
-        logger.warning("Usage outbox replay failed, retried after the next row: %s", e)
-    if written:
-        logger.info("Wrote %d usage rows kept while Postgres was away", written)
-    return written
+        logger.warning("Usage outbox pass failed, retried later: %s", e)
+    await _publish_outbox_depth()
+    return ReplayResult(written, result.finished, busy=result.busy)
+
+
+def _note_spooled(rows: list[tuple[UsageRow, datetime | None]], error: Exception) -> None:
+    new = [row for row, _ in rows if row.row_id not in _spooled]
+    if not new:
+        return
+    _spooled.update(row.row_id for row in new)
+    usage_rows_spooled_total.inc(len(new))
+    logger.warning("Postgres is unavailable (%s): %d usage rows wait in %s (requests %s) and are written when it "
+                   "is back", error, len(new), _outbox.path, ", ".join(str(row.request_id) for row in new[:5]))
+
+
+def _note_written(rows: list[tuple[UsageRow, datetime | None]], added: int) -> None:
+    usage_rows_written_total.inc(added)
+    waited = [row for row, _ in rows if row.row_id in _spooled]
+    if waited:
+        _spooled.difference_update(row.row_id for row in waited)
+        usage_rows_replayed_total.inc(len(waited))
+        logger.info("Wrote %d usage rows kept while Postgres was away", len(waited))
+
+
+async def _publish_outbox_depth() -> None:
+    try:
+        waiting = await asyncio.to_thread(_outbox.waiting)  # file reads: off the event loop
+    except OSError:
+        return
+    usage_outbox_rows.set(waiting.rows)
+    age = (datetime.now(timezone.utc) - waiting.oldest).total_seconds() if waiting.oldest else 0.0
+    usage_outbox_oldest_row_age_seconds.set(max(0.0, age))
+
+
+def interrupted_row(attempt: dict) -> tuple[UsageRow, datetime]:
+    """The usage row for a call whose process died while the provider had it: billed at its bound, unconfirmed.
+
+    The provider may have run it and billed it, and no process lived to say
+    what for: never free. Its row id is the one the call's own row would
+    have had, so a call whose row did reach usage_log is not billed twice.
+    """
+    row = UsageRow(
+        tenant_id=attempt["tenant_id"], provider=attempt["provider"],
+        model=attempt.get("model") or attempt.get("requested_model") or "", input_tokens=0, output_tokens=0,
+        cost_usd=attempt.get("bound_usd"), routing_decision="attempt:interrupted",
+        trace_id=attempt.get("trace_id") or "", request_id=attempt.get("request_id"), key_id=attempt.get("key_id"),
+        requested_model=attempt.get("requested_model"), metadata=attempt.get("metadata") or {},
+        cost_status="unconfirmed", row_id=attempt["row_id"], price_version=PRICE_VERSION,
+    )
+    return row, datetime.fromisoformat(attempt["created_at"])
+
+
+async def _bill_interrupted(orphans: list[OrphanJournal]) -> int:
+    """Bill every attempt the dead processes left open; each journal goes once its rows are in. Rows added.
+
+    Postgres going away stops it: the journals stay, for the next pass, and
+    an attempt billed already is refused then by its row id.
+    """
+    added = 0
+    for orphan in orphans:
+        try:
+            for attempt in orphan.open_attempts():
+                added += await _bill_one_interrupted(attempt)
+        except Exception as e:
+            logger.warning("Billing the calls of a process that died (%s) stopped, retried later: %s",
+                           orphan.path.name, e)
+            break
+        orphan.remove()
+    return added
+
+
+async def _bill_one_interrupted(attempt: dict) -> int:
+    try:
+        row, created_at = interrupted_row(attempt)
+    except (KeyError, TypeError, ValueError) as e:
+        logger.error("An attempt line is not an attempt and was dropped (%s: %s): %s",
+                     type(e).__name__, e, json.dumps(attempt)[:2000])
+        return 0
+    async with asyncio.timeout(USAGE_INSERT_TIMEOUT_S):
+        inserted = await _insert_storable(row, created_at)
+    if inserted:  # 0: its own row was written before its process died (a lost end line)
+        usage_rows_written_total.inc(inserted)
+        usage_attempts_interrupted_total.inc()
+        record_billed_usage(row.tenant_id, [PricedPart(row.model, InferRouteUsage(input_tokens=0, output_tokens=0),
+                                                       row.cost_usd)])
+        logger.warning("Billed request %s's call to %s at its bound ($%s, unconfirmed): its process died while "
+                       "the provider had it", row.request_id, row.provider, row.cost_usd)
+    return inserted
+
+
+def _billing_context(request: Request, principal: Principal, requested_model: str | None,
+                     metadata: dict[str, str]) -> BillingContext:
+    """Who pays for the provider calls this request makes, and where their attempt lines go."""
+    return BillingContext(
+        tenant_id=principal.tenant_id, key_id=principal.key_id,
+        request_id=getattr(request.state, "request_id", None), trace_id=getattr(request.state, "trace_id", ""),
+        requested_model=requested_model, metadata=metadata, journal=_outbox.attempts, bound_for=_attempt_bound,
+        record_internal=lambda call: _record_gateway_call(request, principal, call),
+    )
+
+
+def _attempt_bound(route_request, provider, model: str | None) -> float | None:
+    """What one attempt can cost (its attempt line's bound, billed if its process dies); None when unpriced."""
+    if not isinstance(route_request, InferRouteRequest):
+        return None
+    bounds = _bound_settings()
+    try:
+        return attempt_bound_usd(route_request, provider, model or provider.default_model,
+                                 bytes_per_token=bounds.bytes_per_token, tokens_per_image=bounds.tokens_per_image,
+                                 assumed_output_tokens=bounds.assumed_output_tokens)
+    except UnpricedModel:
+        return None
+
+
+def _priced_as(part: PricedPart | None, usage: InferRouteUsage) -> dict:
+    """How a row was priced: its unit prices, the price table's version, and where the call ran."""
+    return {"unit_prices": part.unit_prices if part else None, "price_version": PRICE_VERSION if part else None,
+            "region": usage.inference_geo, "cache_write_1h_tokens": usage.cache_write_1h_tokens}
+
+
+async def _log_call(parts: list[PricedPart], usage: InferRouteUsage, cost: CallCost, *, tenant_id: str,
+                    provider: str, model: str, row_id: str | None, finish_reason: str | None = None,
+                    **fields) -> None:
+    """The usage rows for one billed call: one, or one per model that billed for it (MON-05).
+
+    A server-side fallback (one model declined, another answered) used to be
+    one row under the answering model with every model's tokens and cost
+    added up: an invoice could not say what each model billed, at which
+    rates. Each part is a row now, `part` 0 first; finish_reason goes on the
+    last, the model that answered. Part 0 carries the call's row id (its
+    attempt line's); each later part has an id of its own, made with it and
+    kept with it in the outbox. All of them are kept in one write (_kept_in_one_write).
+    """
+    if len(parts) <= 1:
+        await _log_usage(tenant_id, provider, model, usage.input_tokens, usage.output_tokens, cost_usd=cost.usd,
+                         cost_status=cost.status, cache_read_tokens=usage.cache_read_tokens,
+                         cache_write_tokens=usage.cache_write_tokens, finish_reason=finish_reason, row_id=row_id,
+                         **_priced_as(parts[0] if parts else None, usage), **fields)
+        return
+    async with _kept_in_one_write():
+        for index, part in enumerate(parts):
+            await _log_usage(tenant_id, provider, part.model, part.usage.input_tokens, part.usage.output_tokens,
+                             cost_usd=part.usd, cost_status="priced" if part.usd is not None else "unknown",
+                             cache_read_tokens=part.usage.cache_read_tokens,
+                             cache_write_tokens=part.usage.cache_write_tokens,
+                             finish_reason=finish_reason if index == len(parts) - 1 else None,
+                             row_id=row_id if index == 0 else None, part=index, **_priced_as(part, part.usage),
+                             **fields)
+
+
+async def _record_gateway_call(request: Request, principal: Principal, call: GatewayCall) -> None:
+    """A paid call the gateway made for itself, because of this request: its rows, purpose gateway_internal (MON-08).
+
+    Charged to the tenant's budget only when the gateway's own calls count
+    against caps (INFERROUTE_GATEWAY_INTERNAL_COUNTS_AGAINST_CAPS, off).
+    """
+    await _log_call(call.parts, call.usage, call.cost, tenant_id=principal.tenant_id, provider=call.provider,
+                    model=call.model, row_id=None, routing_decision=f"system:{call.kind}", purpose=GATEWAY_INTERNAL,
+                    trace_id=getattr(request.state, "trace_id", ""),
+                    request_id=getattr(request.state, "request_id", None), key_id=principal.key_id,
+                    requested_model=call.model)
+    if settings.gateway_internal_counts_against_caps and call.cost.usd:
+        await _charge_budget(request, principal, call.cost.usd)
+
+
+async def _charge_budget(request: Request, principal: Principal, usd: float) -> None:
+    """Add `usd` to the tenant's (and key's) spend, with no reservation: a cost found after the call."""
+    ledger = getattr(request.app.state, "budget_ledger", None)
+    if ledger is None:
+        return
+    caps = _tenant_caps(principal)
+    scopes = budget_scopes(principal.tenant_id, principal.key_id, tenant_monthly_usd=caps.monthly_usd,
+                           tenant_daily_usd=caps.daily_usd, key_monthly_usd=principal.key_limits.monthly_usd,
+                           key_daily_usd=principal.key_limits.daily_usd)
+    try:
+        await ledger.settle(scopes, None, usd)
+    except BudgetStoreUnavailable as e:
+        logger.warning("Budget store unavailable: the gateway's own $%.6f for tenant %s is in usage_log but not "
+                       "in its ledger (%s)", usd, principal.tenant_id, e)
 
 
 def _bound_settings() -> BoundSettings:
@@ -728,6 +1158,7 @@ class _StreamAccounting:
         self._quota = quota
         self._cost: CallCost | None = None
         self._parts: list[PricedPart] = []
+        self._billing = current_billing()  # the stream's books are written after the route returned
 
     def summary(self, result: StreamResult) -> tuple[CallCost, dict]:
         cost = self._price(result)
@@ -755,20 +1186,13 @@ class _StreamAccounting:
                 record(result, cost, routing_decision)
             except Exception:
                 logger.exception("Recording a stream's %s failed", record.__name__)
-        await _log_usage(
-            self._principal.tenant_id, result.provider_id, self._model(result),
-            usage.input_tokens, usage.output_tokens,
-            cache_hit=False, routing_decision=routing_decision,
+        await _log_call(
+            self._parts, usage, cost, tenant_id=self._principal.tenant_id, provider=result.provider_id,
+            model=self._model(result), row_id=self._billing.row_id_for_reply() if self._billing else None,
+            finish_reason=result.finish_reason, cache_hit=False, routing_decision=routing_decision,
             trace_id=getattr(self._request.state, "trace_id", ""),
-            cost_usd=cost.usd,
-            request_id=getattr(self._request.state, "request_id", None),
-            key_id=self._principal.key_id,
-            requested_model=self._internal_request.model,
-            cache_read_tokens=usage.cache_read_tokens,
-            cache_write_tokens=usage.cache_write_tokens,
-            finish_reason=result.finish_reason,
-            metadata=self._metadata,
-            cost_status=cost.status,
+            request_id=getattr(self._request.state, "request_id", None), key_id=self._principal.key_id,
+            requested_model=self._internal_request.model, metadata=self._metadata,
         )
 
     @staticmethod
@@ -860,6 +1284,9 @@ async def _billable_attempts_paid_for(request: Request, principal: Principal, in
                 account = _account_unusable if attempt.billed is not None else _account_unanswered
                 with anyio.CancelScope(shield=True):
                     await account(request, principal, internal_request, hold, quota, metadata, attempt)
+            billing = current_billing()
+            if billing is not None:
+                billing.end_unbilled_failures()
 
 
 async def _account_unusable(request: Request, principal: Principal, internal_request: InferRouteRequest,
@@ -880,12 +1307,11 @@ async def _account_unusable(request: Request, principal: Principal, internal_req
     record_billed_usage(principal.tenant_id, parts)
     _note_attempt_cost(cost)
     unusable_replies_total.labels(provider=reply.provider, code=attempt.code or "").inc()
-    await _log_usage(
-        principal.tenant_id, reply.provider, reply.model, reply.usage.input_tokens, reply.usage.output_tokens,
-        routing_decision="attempt:unusable", trace_id=getattr(request.state, "trace_id", ""), cost_usd=cost.usd,
-        request_id=getattr(request.state, "request_id", None), key_id=principal.key_id,
-        requested_model=internal_request.model, cache_read_tokens=reply.usage.cache_read_tokens,
-        cache_write_tokens=reply.usage.cache_write_tokens, metadata=metadata, cost_status=cost.status,
+    await _log_call(
+        parts, reply.usage, cost, tenant_id=principal.tenant_id, provider=reply.provider, model=reply.model,
+        row_id=_failure_row_id(attempt), routing_decision="attempt:unusable",
+        trace_id=getattr(request.state, "trace_id", ""), request_id=getattr(request.state, "request_id", None),
+        key_id=principal.key_id, requested_model=internal_request.model, metadata=metadata,
     )
 
 
@@ -902,12 +1328,22 @@ async def _account_unanswered(request: Request, principal: Principal, internal_r
     await quota.settle_held()
     _note_attempt_cost(CallCost(usd=None, status="unknown"))  # as its usage row: billed, amount unknown
     unanswered_attempts_total.labels(provider=attempt.provider_id).inc()
+    # As its usage row says: billed, amount unknown (OBS-07: spend dashboards saw nothing of it).
+    record_billed_usage(principal.tenant_id, [PricedPart(model, InferRouteUsage(input_tokens=0, output_tokens=0),
+                                                         None)])
     await _log_usage(
         principal.tenant_id, attempt.provider_id, model, 0, 0,
         routing_decision="attempt:unanswered", trace_id=getattr(request.state, "trace_id", ""), cost_usd=None,
         request_id=getattr(request.state, "request_id", None), key_id=principal.key_id,
         requested_model=internal_request.model, metadata=metadata, cost_status="unknown",
+        row_id=_failure_row_id(attempt), price_version=PRICE_VERSION,
     )
+
+
+def _failure_row_id(attempt: ProviderError) -> str | None:
+    """The row id the attempt's line carries, so its row and a crash's row for it are one row."""
+    billing = current_billing()
+    return billing.row_id_for_failure(attempt, attempt.provider_id) if billing is not None else None
 
 
 def _note_attempt_cost(cost: CallCost) -> None:
@@ -1030,6 +1466,8 @@ async def chat_completions(request: Request, response_headers: Response):
     _check_model_allowed(request, principal, internal_request.model)
     tenant_id = principal.tenant_id
     extra_headers = _routing_headers(request, tenant_id)
+    # Not reset when the route returns: a stream's calls and books come after.
+    set_billing(_billing_context(request, principal, internal_request.model, metadata))
 
     # RAG augmentation setup (only if namespace provided and RAG service available)
     rag_transform = None
@@ -1104,20 +1542,13 @@ async def chat_completions(request: Request, response_headers: Response):
         await quota.settle(response.usage)
     else:  # a cache hit cost nothing, so it uses no quota either
         await quota.release()
-    await _log_usage(
-        tenant_id, response.provider, response.model,
-        response.usage.input_tokens, response.usage.output_tokens,
-        cache_hit=not billed, routing_decision=routing_decision,
-        trace_id=getattr(request.state, "trace_id", ""),
-        cost_usd=cost.usd,
-        request_id=getattr(request.state, "request_id", None),
-        key_id=principal.key_id,
-        requested_model=internal_request.model,
-        cache_read_tokens=response.usage.cache_read_tokens,
-        cache_write_tokens=response.usage.cache_write_tokens,
-        finish_reason=response.finish_reason,
-        metadata=metadata,
-        cost_status=cost.status,
+    billing = current_billing()
+    await _log_call(
+        parts, response.usage, cost, tenant_id=tenant_id, provider=response.provider, model=response.model,
+        row_id=billing.row_id_for_reply() if billed and billing is not None else None,
+        finish_reason=response.finish_reason, cache_hit=not billed, routing_decision=routing_decision,
+        trace_id=getattr(request.state, "trace_id", ""), request_id=getattr(request.state, "request_id", None),
+        key_id=principal.key_id, requested_model=internal_request.model, metadata=metadata,
     )
 
     # Record A/B outcome — only for billed calls actually served by the
@@ -1445,12 +1876,16 @@ async def _charged_embedding(request: Request, principal: Principal, model: str,
     """
     tokens_bound = sum(math.ceil(len(t.encode()) / settings.budget_bytes_per_token) for t in texts)
     quota = await _reserve_quota(request, principal, tokens_bound)
+    billing = current_billing() or _billing_context(request, principal, model, {})
+    attempt = None
     try:
         hold = await open_spend_hold(
             getattr(request.app.state, "budget_ledger", None),
             tenant_id=principal.tenant_id, key_id=principal.key_id, tenant_limits=_tenant_caps(principal),
             key_limits=principal.key_limits, model=model, bound_usd=embedding_cost(model, tokens_bound).usd)
         async with hold:  # left without a settle, it gives the whole hold back
+            # Its attempt line first, as for a chat call: a crash during the call still leaves a row.
+            attempt = billing.begin("openai", model, embedding_cost(model, tokens_bound).usd)
             result, call = await embed()
             if call is not None:
                 usage = InferRouteUsage(input_tokens=call.tokens if call.tokens is not None else tokens_bound,
@@ -1459,19 +1894,26 @@ async def _charged_embedding(request: Request, principal: Principal, model: str,
                 await hold.settle(cost.usd)
     except BaseException as e:
         await quota.release()
+        if attempt is not None:
+            billing.end(attempt)  # it failed, so it billed nothing (a cancel is the one gap: see CHANGES)
         if isinstance(e, Exception):
             raise from_routing_failure(e) from None
         raise
     if call is None:
+        billing.end(attempt)  # the RAG cache answered: no call was made
         await quota.release()
         return result, None
     await quota.settle(usage)
     charged = CallCost(cost.usd, cost.status if call.tokens is not None or cost.usd is None else "estimated")
+    # In Prometheus spend too, as chat is (OBS-07): usage_log had it, the dashboards did not.
+    record_billed_usage(principal.tenant_id, [PricedPart(model, usage, cost.usd)])
+    attempt.billed = True
     await _log_usage(
         principal.tenant_id, "openai", model, usage.input_tokens, 0, routing_decision=purpose,
         trace_id=getattr(request.state, "trace_id", ""), cost_usd=cost.usd,
         request_id=getattr(request.state, "request_id", None), key_id=principal.key_id, requested_model=model,
-        cost_status=charged.status,
+        cost_status=charged.status, row_id=attempt.row_id, unit_prices=embedding_unit_prices(model),
+        price_version=PRICE_VERSION,
     )
     return result, _EmbeddingCharge(usage.input_tokens, charged)
 

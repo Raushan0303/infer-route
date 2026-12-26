@@ -6,11 +6,12 @@ failover, a long lock), the deadline cancelled the INSERT, and a cancel is
 not an Exception, so _log_usage's outbox never saw the row. The ledger had
 the charge and usage_log never got the call, with no log line and no metric.
 
-Now the INSERT has its own deadline, well inside the close's: a stall
-becomes a TimeoutError, and the row is kept for later like any other
-failure. A cancel that lands anyway (shutdown, or the close's deadline) also
-keeps the row before it goes on. Keeping a row whose INSERT may have gone in
-is safe: the replay writes each row_id once (idx_usage_log_row_id).
+Now every row is in the outbox, fsynced, before anything talks to Postgres
+(PERF-03), so a stall cannot reach the row at all: _log_usage returns at
+once, and the writer's INSERT has its own deadline. A writer pass that
+stalls, or is cancelled (shutdown), leaves its rows in the outbox. Keeping a
+row whose INSERT may have gone in is safe: a replay writes each row_id once
+(idx_usage_log_row_id).
 """
 import asyncio
 import json
@@ -39,6 +40,10 @@ class StalledDB:
                 db.inserts_started += 1
                 await asyncio.Event().wait()
 
+            async def executemany(self, sql, many):
+                db.inserts_started += 1
+                await asyncio.Event().wait()
+
         class Pool:
             @asynccontextmanager
             async def acquire(self):
@@ -54,8 +59,10 @@ def outbox(monkeypatch, tmp_path):
 
 
 def _lines(outbox: UsageOutbox) -> list[str]:
-    """The request id of each row the outbox keeps, in order."""
-    return [json.loads(line)["row"]["request_id"] for line in outbox.path.read_text().splitlines() if line]
+    """The request id of each row the outbox keeps, in order: in the claims a pass left, then in the outbox."""
+    files = [*outbox._claims(), outbox.path]
+    return [json.loads(line)["row"]["request_id"] for path in files if path.exists()
+            for line in path.read_text().splitlines() if line]
 
 
 def test_the_insert_deadline_ends_before_the_stream_close_deadline():
@@ -71,6 +78,8 @@ async def test_a_stalled_insert_keeps_the_row_in_the_outbox_at_its_deadline(monk
 
     await asyncio.wait_for(routes._log_usage("t_1", "anthropic", "claude-sonnet-5-5", 100, 10,
                                              cost_usd=0.0003, request_id="req_stalled"), 5)
+    assert db.inserts_started == 0  # the row's request never waits on Postgres
+    await asyncio.wait_for(routes.flush_usage(), 5)  # the writer's pass ends at its deadline
 
     assert db.inserts_started == 1
     assert _lines(outbox) == ["req_stalled"]
@@ -80,9 +89,10 @@ async def test_a_stalled_insert_keeps_the_row_in_the_outbox_at_its_deadline(monk
 async def test_a_row_whose_insert_is_cancelled_is_kept_before_the_cancel_goes_on(monkeypatch, outbox):
     # The stream close's own deadline (move_on_after, shielded), cut short.
     monkeypatch.setattr(routes, "db", StalledDB())
+    await routes._log_usage("t_1", "anthropic", "claude-sonnet-5-5", 100, 10, cost_usd=0.0003,
+                            request_id="req_cancelled")
     with anyio.move_on_after(0.05, shield=True) as close_deadline:
-        await routes._log_usage("t_1", "anthropic", "claude-sonnet-5-5", 100, 10, cost_usd=0.0003,
-                                request_id="req_cancelled")
+        await routes.flush_usage()
     assert close_deadline.cancelled_caught
     assert _lines(outbox) == ["req_cancelled"]
 
@@ -90,7 +100,8 @@ async def test_a_row_whose_insert_is_cancelled_is_kept_before_the_cancel_goes_on
 @pytest.mark.asyncio
 async def test_a_cancelled_insert_is_still_a_cancel(monkeypatch, outbox):
     monkeypatch.setattr(routes, "db", StalledDB())
-    task = asyncio.ensure_future(routes._log_usage("t_1", "p", "m", 1, 1, request_id="req_shutdown"))
+    await routes._log_usage("t_1", "p", "m", 1, 1, request_id="req_shutdown")
+    task = asyncio.ensure_future(routes.flush_usage())
     await asyncio.sleep(0.01)
     task.cancel()
     with pytest.raises(asyncio.CancelledError):
@@ -116,6 +127,7 @@ async def test_a_connect_the_deadline_cuts_starts_the_reconnect_backoff(monkeypa
 
     for request_id in ("req_1", "req_2", "req_3"):
         await asyncio.wait_for(routes._log_usage("t_1", "p", "m", 1, 1, request_id=request_id), 5)
+        await asyncio.wait_for(routes.flush_usage(), 5)
 
-    assert len(attempts) == 1  # the next two rows met the backoff, and went straight to the outbox
+    assert len(attempts) == 1  # the next two passes met the backoff, and left the rows in the outbox
     assert _lines(outbox) == ["req_1", "req_2", "req_3"]

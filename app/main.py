@@ -1,5 +1,6 @@
 from collections.abc import Callable
 from contextlib import asynccontextmanager
+import asyncio
 import inspect
 import logging
 from fastapi import FastAPI
@@ -13,6 +14,7 @@ from app.core.redis_store import redis_client as _breaker_redis_client
 from app.gateway.admin import admin_router
 from app.gateway.catalog import catalog_router
 from app.gateway.routes import router as gateway_router, start_usage_replay, stop_usage_replay
+from app.gateway.usage_export import usage_export_router
 from app.gateway.usage_retention import UsageRetention
 from app.gateway.usage import usage_router
 from app.gateway.errors import GatewayError, add_framework_error_handlers, gateway_error_handler
@@ -497,14 +499,24 @@ async def lifespan(app: FastAPI):
 
 
 async def _shutdown(steps: list[tuple[str, Callable[[], object] | None]]) -> None:
-    """Run each shutdown step in order. A step that fails is logged, and the rest still run."""
+    """Run each shutdown step in order. A step that fails, or outlasts shutdown_step_timeout_s, is logged, and the rest still run.
+
+    Bounded (OP-06): a client whose close hangs (a Postgres or Redis that
+    stopped answering) held the process until the container's SIGKILL, and
+    every step after it (the last usage rows' write among them) never ran.
+    A synchronous step (the tracing flush) cannot be cut off here.
+    """
     for what, step in steps:
         if not step:
             continue
         try:
             result = step()
             if inspect.isawaitable(result):
-                await result
+                async with asyncio.timeout(settings.shutdown_step_timeout_s):
+                    await result
+        except TimeoutError:
+            logger.warning("Shutdown step %r took more than %.0f s, abandoned, continuing", what,
+                           settings.shutdown_step_timeout_s)
         except Exception as e:
             logger.warning("Shutdown step %r failed, continuing: %s: %s", what, type(e).__name__, e)
 
@@ -548,6 +560,7 @@ app.include_router(gateway_router)
 app.include_router(catalog_router)
 app.include_router(usage_router)
 app.include_router(admin_router)
+app.include_router(usage_export_router)
 
 
 # A plain def, so FastAPI runs it in its thread pool: rendering every series

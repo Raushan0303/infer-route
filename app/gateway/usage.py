@@ -25,6 +25,7 @@ from app.auth.authenticator import Principal, default_tenant_limits
 from app.auth.keys import Limits
 from app.auth.store import KeyStoreError
 from app.budget.ledger import BudgetStoreUnavailable, budget_scopes
+from app.core.config import settings
 from app.core.database import db
 from app.gateway.access import current_principal, readable_tenant_id
 from app.gateway.errors import GatewayError
@@ -44,7 +45,7 @@ _GROUP_SQL = {
 
 _USAGE_SQL = """
 SELECT {group} AS group_key,
-       COUNT(*) AS requests,
+       COUNT(*) FILTER (WHERE COALESCE(part, 0) = 0) AS requests,
        COUNT(*) FILTER (WHERE COALESCE(cache_hit, FALSE)) AS cache_hits,
        COALESCE(SUM(input_tokens) FILTER (WHERE NOT COALESCE(cache_hit, FALSE)), 0) AS input_tokens,
        COALESCE(SUM(output_tokens) FILTER (WHERE NOT COALESCE(cache_hit, FALSE)), 0) AS output_tokens,
@@ -53,10 +54,19 @@ SELECT {group} AS group_key,
        COALESCE(SUM(COALESCE(cost_usd_exact, cost_usd)), 0) AS cost_usd,
        COUNT(*) FILTER (WHERE COALESCE(cost_usd_exact, cost_usd) IS NULL) AS unpriced_requests
 FROM usage_log
-WHERE tenant_id = $1 AND created_at >= $2 AND created_at < $3
+WHERE tenant_id = $1 AND created_at >= $2 AND created_at < $3{counted}
 GROUP BY 1
 ORDER BY 1
 """
+
+def counted_purposes_sql() -> str:
+    """The rows a tenant's spend counts: the gateway's own calls only when they count against caps.
+
+    A call billed by several models (a server-side fallback) has a row per
+    model, `part` 0 first, so `requests` counts part 0 only.
+    """
+    return "" if settings.gateway_internal_counts_against_caps else " AND purpose <> 'gateway_internal'"
+
 
 _COUNTS = ("requests", "cache_hits", "input_tokens", "output_tokens", "cache_read_tokens",
            "cache_write_tokens", "unpriced_requests")
@@ -84,7 +94,7 @@ class UsageQuery:
             group = "metadata ->> $4"
         else:
             group = _GROUP_SQL[self.group_by]
-        return _USAGE_SQL.format(group=group), args
+        return _USAGE_SQL.format(group=group, counted=counted_purposes_sql()), args
 
 
 def _date(value: str | None, param: str, default: date) -> date:

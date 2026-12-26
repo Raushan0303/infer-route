@@ -229,6 +229,74 @@ CREATE INDEX IF NOT EXISTS idx_api_keys_tenant ON api_keys(tenant);
 CREATE INDEX IF NOT EXISTS idx_audit_log_tenant ON audit_log(tenant, id);
 CREATE INDEX IF NOT EXISTS idx_routing_configs_tenant ON routing_configs(tenant_id);
 CREATE UNIQUE INDEX IF NOT EXISTS idx_routing_configs_lookup ON routing_configs(tenant_id, config_id);
+
+-- The bill of record (package 11, MON-05): everything an invoice needs is on
+-- the row, and a billing period can be closed. Kept together here, in one
+-- block, for package 13's versioned migrations.
+-- purpose: 'tenant' for the tenant's own calls, 'gateway_internal' for a
+-- call the gateway made for itself because of the tenant's request (the
+-- classifier, the semantic cache's embeddings, shadow traffic). part: the
+-- models that billed for one call, one row each, 0 first. unit_prices: USD
+-- per 1M tokens of each kind, as billed (region and long-context tier
+-- applied); price_version: the price table's fingerprint; region: where the
+-- provider ran the call (usage.inference_geo). Constant defaults or none:
+-- each is instant on a table of any size.
+ALTER TABLE usage_log ADD COLUMN IF NOT EXISTS purpose VARCHAR(32) NOT NULL DEFAULT 'tenant';
+ALTER TABLE usage_log ADD COLUMN IF NOT EXISTS part SMALLINT NOT NULL DEFAULT 0;
+ALTER TABLE usage_log ADD COLUMN IF NOT EXISTS cache_write_1h_tokens INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE usage_log ADD COLUMN IF NOT EXISTS unit_prices JSONB;
+ALTER TABLE usage_log ADD COLUMN IF NOT EXISTS price_version VARCHAR(32);
+ALTER TABLE usage_log ADD COLUMN IF NOT EXISTS region VARCHAR(32);
+-- The period (a UTC calendar month, 'YYYY-MM') a row is billed in, set by
+-- the trigger below: the month it was made, or, when that month is closed
+-- (a row replayed late from an outbox), the first open month after it, with
+-- belongs_to_period saying which month it was made in. NULL on rows written
+-- before: their period is their created_at's month.
+ALTER TABLE usage_log ADD COLUMN IF NOT EXISTS billing_period CHAR(7);
+ALTER TABLE usage_log ADD COLUMN IF NOT EXISTS belongs_to_period CHAR(7);
+
+-- Closed periods (POST /v1/admin/usage/periods/{period}/close), with what
+-- they held when they were closed. A closed period takes no new row and its
+-- rows cannot be changed.
+CREATE TABLE IF NOT EXISTS usage_periods (
+    period CHAR(7) PRIMARY KEY,
+    closed_at TIMESTAMPTZ NOT NULL,
+    closed_by VARCHAR(128) NOT NULL,
+    row_count BIGINT NOT NULL,
+    cost_usd NUMERIC(20, 10) NOT NULL
+);
+
+CREATE OR REPLACE FUNCTION usage_log_billing_period() RETURNS trigger LANGUAGE plpgsql AS $fn$
+DECLARE
+    made_in CHAR(7);
+    billed_in CHAR(7);
+BEGIN
+    IF TG_OP = 'UPDATE' THEN
+        IF EXISTS (SELECT 1 FROM usage_periods WHERE period = COALESCE(
+                OLD.billing_period, to_char(OLD.created_at AT TIME ZONE 'UTC', 'YYYY-MM'))) THEN
+            RAISE EXCEPTION 'usage_log row % is billed in a closed period', OLD.id
+                USING ERRCODE = 'object_not_in_prerequisite_state';
+        END IF;
+        RETURN NEW;
+    END IF;
+    made_in := to_char(COALESCE(NEW.created_at, NOW()) AT TIME ZONE 'UTC', 'YYYY-MM');
+    billed_in := made_in;
+    WHILE EXISTS (SELECT 1 FROM usage_periods WHERE period = billed_in) LOOP
+        billed_in := to_char(to_date(billed_in, 'YYYY-MM') + INTERVAL '1 month', 'YYYY-MM');
+    END LOOP;
+    NEW.billing_period := billed_in;
+    NEW.belongs_to_period := CASE WHEN billed_in <> made_in THEN made_in END;
+    RETURN NEW;
+END
+$fn$;
+
+DO $$ BEGIN
+    IF NOT EXISTS (SELECT FROM pg_trigger WHERE tgrelid = 'usage_log'::regclass
+                   AND tgname = 'usage_log_billing_period') THEN
+        CREATE TRIGGER usage_log_billing_period BEFORE INSERT OR UPDATE ON usage_log
+            FOR EACH ROW EXECUTE FUNCTION usage_log_billing_period();
+    END IF;
+END $$;
 """)
 
 
@@ -261,6 +329,8 @@ ONLINE_INDEXES = {
                               "WHERE later.row_id = earlier.row_id AND later.id > earlier.id"),
     "idx_usage_log_tenant_created": OnlineIndex("usage_log(tenant_id, created_at)"),
     "idx_usage_log_request_id": OnlineIndex("usage_log(request_id)"),
+    # The admin export reads one tenant's period (app/gateway/usage_export.py).
+    "idx_usage_log_tenant_period": OnlineIndex("usage_log(tenant_id, billing_period)"),
 }
 _INDEX_LOCK = 7349002  # a session advisory lock: one instance builds indexes at a time
 _INDEX_BUILD_TIMEOUT_S = 6 * 3600  # a concurrent build of a large table's index takes minutes, not 30 s

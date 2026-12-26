@@ -5,7 +5,10 @@ from app.core.database import ONLINE_INDEXES, RAG_SCHEMA_SQL, SCHEMA_SQL, loggab
 from app.gateway.routes import _USAGE_INSERT
 
 NEW_USAGE_COLUMNS = ("request_id", "key_id", "requested_model", "cache_read_tokens", "cache_write_tokens",
-                     "finish_reason", "metadata", "cost_usd_exact", "sanitized", "row_id", "cost_status")
+                     "finish_reason", "metadata", "cost_usd_exact", "sanitized", "row_id", "cost_status",
+                     # The bill of record (package 11).
+                     "purpose", "part", "cache_write_1h_tokens", "unit_prices", "price_version", "region",
+                     "billing_period", "belongs_to_period")
 NEW_FEEDBACK_COLUMNS = ("tenant_id",)
 
 

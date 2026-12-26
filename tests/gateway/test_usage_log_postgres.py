@@ -12,6 +12,7 @@ import pytest
 import pytest_asyncio
 
 from app.adapters.errors import ProviderError
+from app.core.config import settings
 from app.core.database import DatabaseUnavailable
 from app.gateway import routes, usage
 from app.gateway.usage_outbox import UsageOutbox
@@ -44,6 +45,7 @@ def logged(harness, monkeypatch, usage_db):
 
 
 async def _rows(db) -> list:
+    await routes.flush_usage()  # rows reach usage_log in batches, off the request's path
     pool = await db.get_pool()
     async with pool.acquire() as conn:
         return await conn.fetch("SELECT * FROM usage_log ORDER BY id")
@@ -108,9 +110,9 @@ async def test_a_row_postgres_refuses_as_written_goes_in_sanitized(logged, usage
 
 @pytest.mark.asyncio
 async def test_a_kept_row_postgres_refuses_goes_in_sanitized_when_replayed(usage_db):
-    routes._keep_for_later(UsageRow("t_1", "anthropic", "claude-sonnet-5-5", 100, 10, cost_usd=0.0003,
-                                    request_id="req_kept", metadata={"campaign": "q4\u0000"}),
-                           ConnectionError("Postgres went away"))
+    kept = UsageRow("t_1", "anthropic", "claude-sonnet-5-5", 100, 10, cost_usd=0.0003, request_id="req_kept",
+                    metadata={"campaign": "q4\u0000"})
+    routes._outbox.append({"row": kept.to_outbox(), "created_at": "2026-12-26T08:00:00+00:00"})
     assert await routes.replay_usage_outbox() == 1
     [row] = await _rows(usage_db)
     assert (row["request_id"], row["sanitized"]) == ("req_kept", True)
@@ -129,6 +131,7 @@ async def _kept_while_away(monkeypatch, usage_db, request_ids) -> None:
     for request_id in request_ids:
         await REAL_LOG_USAGE("t_1", "anthropic", "claude-sonnet-5-5", 100, 10, cost_usd=0.0003,
                              request_id=request_id)
+    await routes._writer.stop()
     monkeypatch.setattr(routes, "db", usage_db)
     assert routes._outbox.pending()
 
@@ -136,19 +139,19 @@ async def _kept_while_away(monkeypatch, usage_db, request_ids) -> None:
 @pytest.mark.asyncio
 async def test_a_replay_cut_off_right_after_an_insert_writes_that_row_once(usage_db, monkeypatch, caplog):
     await _kept_while_away(monkeypatch, usage_db, ["req_a", "req_b", "req_c"])
-    real_insert = routes._insert_usage
+    monkeypatch.setattr(settings, "usage_batch_max_rows", 2)
+    real_insert = routes._insert_batch
 
-    async def shutdown_after_req_b(row, created_at=None):
-        added = await real_insert(row, created_at)
-        if row.request_id == "req_b":
-            raise asyncio.CancelledError  # the INSERT went in; the outbox never heard back
-        return added
+    async def shutdown_after_the_first_batch(rows):
+        await real_insert(rows)
+        raise asyncio.CancelledError  # the INSERT went in; the outbox never heard back
 
-    monkeypatch.setattr(routes, "_insert_usage", shutdown_after_req_b)
+    monkeypatch.setattr(routes, "_insert_batch", shutdown_after_the_first_batch)
     with pytest.raises(asyncio.CancelledError):
         await routes.replay_usage_outbox()
-    monkeypatch.setattr(routes, "_insert_usage", real_insert)
-    assert await routes.replay_usage_outbox() == 1  # req_c; req_b was in already
+    monkeypatch.setattr(routes, "_insert_batch", real_insert)
+    # Changed on purpose: rows go in two at a time here, so the cut came after req_a and req_b.
+    assert await routes.replay_usage_outbox() == 1  # req_c; req_a and req_b were in already
     assert [row["request_id"] for row in await _rows(usage_db)] == ["req_a", "req_b", "req_c"]
     assert not routes._outbox.pending()
     # Skipped as written already, not refused: nothing is reported lost.
@@ -178,6 +181,7 @@ async def test_a_row_that_clashes_on_another_key_is_reported_lost_not_taken_for_
     dropped_before = usage_rows_dropped_total._value.get()
 
     await REAL_LOG_USAGE("t_live", "anthropic", "claude-sonnet-5-5", 100, 10, cost_usd=0.0003, request_id="req_1")
+    await routes.flush_usage()
 
     assert usage_rows_dropped_total._value.get() == dropped_before + 1
     (lost,) = [r.getMessage() for r in caplog.records if r.levelno >= logging.ERROR]
