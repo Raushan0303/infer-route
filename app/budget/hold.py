@@ -20,7 +20,7 @@ import anyio
 from app.budget.estimate import CallBound, UnpricedModel, attempt_bound_usd, call_bound
 from app.budget.ledger import BudgetLedger, BudgetScope, BudgetStoreUnavailable, Reservation, budget_scopes
 from app.gateway.models import InferRouteRequest
-from app.observability.metrics import limit_checks_without_store_total
+from app.observability.metrics import budget_settle_failures_total, limit_checks_without_store_total
 from app.routing.strategies import ProviderHealth
 
 logger = logging.getLogger("inferroute")
@@ -151,6 +151,7 @@ class BudgetHold:
                 for top_up in self._top_ups:  # the cost is charged once, above; these are given back
                     await self._ledger.settle([], top_up, 0.0)
             except BudgetStoreUnavailable as e:
+                budget_settle_failures_total.inc()
                 self._log_settle_failure(actual_usd, e)
 
     def _log_settle_failure(self, actual_usd: float, error: Exception) -> None:

@@ -1,0 +1,237 @@
+# InferRoute's alert rules (package 14: OP-03, OBS-08, MON-09).
+#
+# Loaded by prometheus.yml (rule_files). Each alert's `runbook` names the
+# section of OPERATIONS.md that says what it means and what to do. Every
+# metric named here is one the gateway exports, which
+# tests/observability/test_alert_rules.py checks against the code, and
+# ops/prometheus/alerts.test.yml is promtool's unit test of each rule
+# (`promtool test rules ops/prometheus/alerts.test.yml`).
+#
+# severity: "page" wakes someone (money or the bill is being lost, or no
+# request can be served); "ticket" is for working hours. Where pages go is
+# ops/alertmanager/alertmanager.yml.
+#
+# Thresholds are defaults taken 2026-12-26 for the owner to confirm, to be
+# tuned on real traffic (package 22).
+#
+# "Any rise in W" on a counter is written
+#     (x unless x offset W) + 0 and on (instance, job) (python_info offset W)
+#     or increase(x[W])
+# not increase(x[W]) alone. increase() needs two samples of a series, so a
+# series first scraped at 4 (a labelled counter is made by its first inc())
+# and still at 4 shows no rise, and the alert never fired. The first line is
+# each series that did not exist W ago, at its whole value: every count it
+# holds was made inside the window. It counts only where a scrape of the
+# instance succeeded W ago (python_info, which the client library exports on
+# every scrape): after Prometheus was away, or the scrape failed (a wrong
+# metrics token), every series looks new, and their old totals are no rise.
+# `+ 0` drops the metric name, so `or` sees the same labels on both sides and
+# counts no series twice. Still unseen: counts a restarted process made
+# before its first scrape, when no scrape of its instance succeeded in the
+# W before (it was down that long); its next rise is seen.
+
+groups:
+  - name: inferroute-availability
+    rules:
+      - alert: InferRouteDown
+        expr: up{job="inferroute"} == 0
+        for: 2m
+        labels:
+          severity: page
+        annotations:
+          summary: "Prometheus cannot scrape InferRoute at {{ $labels.instance }}"
+          description: "The gateway process is gone, not listening, or refusing the metrics token."
+          runbook: "OPERATIONS.md#inferroutedown"
+
+      - alert: InferRouteNotReady
+        expr: inferroute_dependency_up == 0
+        for: 2m
+        labels:
+          severity: page
+        annotations:
+          summary: "{{ $labels.dependency }} is down for InferRoute at {{ $labels.instance }}"
+          description: "Readiness has failed for 2 minutes: the load balancer sends this instance no traffic."
+          runbook: "OPERATIONS.md#inferroutenotready"
+
+      - alert: KeyStoreUnavailable
+        expr: |
+          sum(
+            (
+              inferroute_http_responses_total{cause="key_store_unavailable"}
+                unless inferroute_http_responses_total{cause="key_store_unavailable"} offset 5m
+            ) + 0
+              and on (instance, job) (python_info{job="inferroute"} offset 5m)
+            or increase(inferroute_http_responses_total{cause="key_store_unavailable"}[5m])
+          ) > 0
+        labels:
+          severity: page
+        annotations:
+          summary: "Requests are refused because the key store cannot be read"
+          description: "{{ $value | humanize }} requests got 503 key_registry_unavailable in 5 minutes."
+          runbook: "OPERATIONS.md#keystoreunavailable"
+
+  - name: inferroute-providers
+    rules:
+      - alert: ProviderErrorRatioHigh
+        # Failures the provider caused (an error, no answer, a reply that could not be used) over every
+        # attempt, per provider; only once the provider gets at least 20 attempts in 5 minutes, so a
+        # single failure at night does not page.
+        expr: |
+          (
+            sum by (provider) (rate(inferroute_provider_attempts_total{outcome=~"provider_error|unanswered|unusable_reply"}[5m]))
+              /
+            sum by (provider) (rate(inferroute_provider_attempts_total[5m]))
+          ) > 0.10
+          and
+          sum by (provider) (increase(inferroute_provider_attempts_total[5m])) >= 20
+        for: 10m
+        labels:
+          severity: ticket
+        annotations:
+          summary: "{{ $labels.provider }} fails {{ $value | humanizePercentage }} of its attempts"
+          description: "Failover hides most of this from callers, at the price of latency and a second attempt."
+          runbook: "OPERATIONS.md#providererrorratiohigh"
+
+      - alert: CircuitBreakerOpen
+        expr: inferroute_circuit_breaker_state == 1
+        for: 2m
+        labels:
+          severity: ticket
+        annotations:
+          summary: "The circuit breaker for {{ $labels.provider }} has been open for 2 minutes"
+          description: "No traffic goes to {{ $labels.provider }}; its calls fail over to the other providers."
+          runbook: "OPERATIONS.md#circuitbreakeropen"
+
+  - name: inferroute-billing
+    rules:
+      - alert: UsageRowsDropped
+        expr: |
+          (
+            (
+              inferroute_usage_rows_dropped_total
+                unless inferroute_usage_rows_dropped_total offset 10m
+            ) + 0
+              and on (instance, job) (python_info{job="inferroute"} offset 10m)
+            or increase(inferroute_usage_rows_dropped_total[10m])
+          ) > 0
+        labels:
+          severity: page
+        annotations:
+          summary: "Usage rows were lost on {{ $labels.instance }}"
+          description: "{{ $value | humanize }} billing rows were dropped in 10 minutes: Postgres refused them as invalid, or it was away and the outbox could not keep them."
+          runbook: "OPERATIONS.md#usagerowsdropped"
+
+      - alert: UsageOutboxNotDraining
+        expr: inferroute_usage_outbox_pending_bytes > 0
+        for: 10m
+        labels:
+          severity: page
+        annotations:
+          summary: "Usage rows have waited in the local outbox for 10 minutes on {{ $labels.instance }}"
+          description: "{{ $value | humanize1024 }}B of billing rows are on this instance's disk, not in usage_log."
+          runbook: "OPERATIONS.md#usageoutboxnotdraining"
+
+      - alert: CostUnknown
+        expr: |
+          sum by (model) (
+            (
+              inferroute_cost_unknown_total
+                unless inferroute_cost_unknown_total offset 1h
+            ) + 0
+              and on (instance, job) (python_info{job="inferroute"} offset 1h)
+            or increase(inferroute_cost_unknown_total[1h])
+          ) > 0
+        labels:
+          severity: ticket
+        annotations:
+          summary: "Calls to {{ $labels.model }} were billed at an unknown price"
+          description: "cost_usd was null for {{ $value | humanize }} calls in an hour: spend metrics and budgets under-count them."
+          runbook: "OPERATIONS.md#costunknown"
+
+      - alert: SpendPerHourHigh
+        expr: sum(increase(inferroute_cost_usd_total[1h])) > 50
+        labels:
+          severity: ticket
+        annotations:
+          summary: "Spend in the last hour is ${{ $value | printf \"%.2f\" }}, above $50"
+          description: "Every tenant together, at list prices. See which tenant on the dashboard's spend panel."
+          runbook: "OPERATIONS.md#spendperhourhigh"
+
+  - name: inferroute-limits
+    rules:
+      - alert: LimitChecksFailingOpen
+        expr: |
+          sum by (limit) (
+            (
+              inferroute_limit_checks_failed_open_total
+                unless inferroute_limit_checks_failed_open_total offset 5m
+            ) + 0
+              and on (instance, job) (python_info{job="inferroute"} offset 5m)
+            or increase(inferroute_limit_checks_failed_open_total[5m])
+          ) > 0
+        labels:
+          severity: page
+        annotations:
+          summary: "{{ $labels.limit }} checks are letting requests through uncounted"
+          description: "Redis could not be asked, so {{ $value | humanize }} requests in 5 minutes passed their {{ $labels.limit }} limit unchecked."
+          runbook: "OPERATIONS.md#limitchecksfailingopen"
+
+      - alert: BudgetStoreErrors
+        expr: |
+          sum(
+            (
+              inferroute_limit_checks_without_store_total{limit="budget"}
+                unless inferroute_limit_checks_without_store_total{limit="budget"} offset 5m
+            ) + 0
+              and on (instance, job) (python_info{job="inferroute"} offset 5m)
+            or increase(inferroute_limit_checks_without_store_total{limit="budget"}[5m])
+          ) > 0
+          or
+          sum(
+            (
+              inferroute_budget_settle_failures_total
+                unless inferroute_budget_settle_failures_total offset 5m
+            ) + 0
+              and on (instance, job) (python_info{job="inferroute"} offset 5m)
+            or increase(inferroute_budget_settle_failures_total[5m])
+          ) > 0
+        labels:
+          severity: page
+        annotations:
+          summary: "The budget ledger cannot be reached"
+          description: "Capped tenants get 503 limits_unavailable, and settled costs are missing from the ledger."
+          runbook: "OPERATIONS.md#budgetstoreerrors"
+
+      - alert: LedgerRedisBreakerOpen
+        expr: inferroute_redis_breaker_open{client="ledger"} == 1
+        for: 1m
+        labels:
+          severity: page
+        annotations:
+          summary: "The ledger Redis has stopped answering {{ $labels.instance }}"
+          description: "Budgets, quotas and rate limits are not being checked against Redis."
+          runbook: "OPERATIONS.md#ledgerredisbreakeropen"
+
+      - alert: BudgetLedgerDrift
+        expr: inferroute_budget_ledger_drift_usd{direction="ledger_below_log"} > 1
+        labels:
+          severity: ticket
+        annotations:
+          summary: "The budget ledger was ${{ $value | printf \"%.2f\" }} below usage_log at the last reconcile"
+          description: "The reconcile raised the ledger to the log; find out why spend went missing."
+          runbook: "OPERATIONS.md#budgetledgerdrift"
+
+      - alert: BudgetReconcileStale
+        # One instance a night takes the lock and reconciles; every instance exports the last success
+        # any of them recorded in the ledger Redis (app/budget/rebuild.py), so the cluster's newest is
+        # the one that counts. 0 everywhere: the reconcile is off (or Redis was never read).
+        expr: |
+          time() - max by (job) (inferroute_budget_reconcile_last_success_timestamp_seconds) > 26 * 3600
+          and
+          max by (job) (inferroute_budget_reconcile_last_success_timestamp_seconds) > 0
+        labels:
+          severity: ticket
+        annotations:
+          summary: "The nightly budget reconcile has not finished on any instance for over a day"
+          description: "Ledger drift is not being caught."
+          runbook: "OPERATIONS.md#budgetreconcilestale"

@@ -103,6 +103,8 @@ RULES: dict[tuple[str, str], Rule] = {
     ("GET", "/redoc"): Rule(ADMIN, Call("/redoc")),
     ("GET", "/metrics"): Rule(SCRAPER, Call("/metrics")),
     ("GET", "/v1/health"): Rule(ANYONE, Call("/v1/health"), reads=True),
+    ("GET", "/v1/health/live"): Rule(ANYONE, Call("/v1/health/live"), reads=True),
+    ("GET", "/v1/health/ready"): Rule(ANYONE, Call("/v1/health/ready"), reads=True),
     ("POST", "/v1/chat/completions"): Rule(TENANTS, Call("/v1/chat/completions", _chat(A_SECRET))),
     ("POST", "/v1/feedback"): Rule(TENANTS, Call("/v1/feedback", {"trace_id": A_SECRET, "thumbs": "down"})),
     ("GET", "/v1/feedback/stats"): Rule(KEYED, Call("/v1/feedback/stats"), reads=True, names_tenant=True,

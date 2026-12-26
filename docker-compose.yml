@@ -39,8 +39,18 @@ services:
       - "127.0.0.1:9090:9090"
     volumes:
       - ./prometheus.yml:/etc/prometheus/prometheus.yml
+      # The alert rules alone: their promtool tests sit beside them in ops/prometheus.
+      - ./ops/prometheus/alerts.yml:/etc/prometheus/rules/inferroute.yml:ro
       # The /metrics bearer token: see prometheus.yml.
       - ./.inferroute/prometheus:/etc/prometheus/secrets:ro
+
+  alertmanager:
+    image: prom/alertmanager:v0.28.1
+    ports:
+      - "127.0.0.1:9093:9093"
+    volumes:
+      # Its receiver is a placeholder: fill it in before relying on a page (OPERATIONS.md, "Alerts").
+      - ./ops/alertmanager/alertmanager.yml:/etc/alertmanager/alertmanager.yml:ro
 
   grafana:
     image: grafana/grafana:latest
@@ -49,6 +59,10 @@ services:
     environment:
       # Grafana's login: admin, and this password.
       - GF_SECURITY_ADMIN_PASSWORD=${GRAFANA_ADMIN_PASSWORD:?set GRAFANA_ADMIN_PASSWORD (README, Quick Start)}
+    volumes:
+      # The Prometheus data source and the InferRoute dashboard, provisioned at start.
+      - ./ops/grafana/provisioning:/etc/grafana/provisioning:ro
+      - ./ops/grafana/dashboards:/var/lib/grafana/dashboards:ro
     depends_on:
       - prometheus
 

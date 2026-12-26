@@ -3,11 +3,15 @@ from app.main import app
 
 
 def test_health_endpoint():
+    # Changed on purpose (package 14): /v1/health answers as ready, and here
+    # Postgres is at a closed port (tests/conftest.py), so it is a 503. The
+    # process itself answers: liveness is a 200.
     with TestClient(app) as client:
+        live = client.get("/v1/health/live")
         resp = client.get("/v1/health")
-        assert resp.status_code == 200
-        data = resp.json()
-        assert data["service"] == "inferroute"
+    assert live.status_code == 200 and live.json()["service"] == "inferroute"
+    assert resp.status_code == 503
+    assert resp.json()["service"] == "inferroute" and resp.json()["status"] == "not_ready"
 
 
 def test_chat_completions_returns_valid_status():

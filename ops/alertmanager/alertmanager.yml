@@ -1,0 +1,36 @@
+# Where InferRoute's alerts go (ops/prometheus/alerts.yml). The receiver is a placeholder for the
+# owner to fill: a Slack or PagerDuty integration, or any webhook. Until it is filled in, alerts
+# are visible in Alertmanager (http://127.0.0.1:9093) and Prometheus, and are sent nowhere.
+#
+# Default taken 2026-12-26, owner to confirm: severity "page" goes to the on-call receiver at once
+# and repeats every hour; "ticket" is grouped and repeats every 12 hours.
+route:
+  receiver: on-call
+  group_by: [alertname, instance]
+  group_wait: 30s
+  group_interval: 5m
+  repeat_interval: 1h
+  routes:
+    - matchers: ['severity="ticket"']
+      receiver: tickets
+      repeat_interval: 12h
+
+receivers:
+  # OWNER: replace each webhook with the real integration, for example
+  #   slack_configs: [{api_url_file: /etc/alertmanager/secrets/slack_url, channel: "#inferroute"}]
+  #   pagerduty_configs: [{routing_key_file: /etc/alertmanager/secrets/pagerduty_key}]
+  # Keep secrets in files (mounted, gitignored), never in this file.
+  - name: on-call
+    webhook_configs:
+      - url: http://alert-receiver.invalid/inferroute/page
+        send_resolved: true
+  - name: tickets
+    webhook_configs:
+      - url: http://alert-receiver.invalid/inferroute/ticket
+        send_resolved: true
+
+inhibit_rules:
+  # While the scrape is down, every other alert from that instance is noise.
+  - source_matchers: ['alertname="InferRouteDown"']
+    target_matchers: ['alertname!="InferRouteDown"']
+    equal: [instance]

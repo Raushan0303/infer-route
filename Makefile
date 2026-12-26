@@ -1,4 +1,4 @@
-.PHONY: help venv lock check-lock lint test test-services test-ci ci dev infra gateway serve stop clean \
+.PHONY: help venv lock check-lock lint check-alerts test test-services test-ci ci dev infra gateway serve stop clean \
 	test-routing test-cache test-resilience test-ratelimit test-rag test-mcp
 
 # bash, not /bin/sh (dash on Ubuntu has no `source`), and a recipe stops at its first failing command.
@@ -55,6 +55,13 @@ lint: ## actionlint on the workflow, ruff, and mypy against its baseline (ci/myp
 	$(PYTHON) -m ruff check --no-cache .
 	$(PYTHON) ci/mypy_baseline.py
 
+# promtool from a Prometheus release (ci/install_promtool.sh fetches the one CI uses).
+PROMTOOL ?= promtool
+
+check-alerts: ## Check the alert rules and run their unit tests with promtool (ops/prometheus/)
+	$(PROMTOOL) check rules ops/prometheus/alerts.yml
+	$(PROMTOOL) test rules ops/prometheus/alerts.test.yml
+
 test: ## Run the test suite; the Redis, Postgres and meshloop tests skip when theirs is missing
 	$(PYTHON) -m pytest tests/ -q
 
@@ -68,7 +75,7 @@ test-ci: ## CI's test step: every service and meshloop required (services from C
 	$(PYTHON) -c 'import meshloop; print("meshloop", meshloop.__version__, "imported from", meshloop.__file__)'; \
 	$(PYTHON) -m pytest tests/ -q -rs
 
-ci: check-lock lint test-ci ## The steps of .github/workflows/ci.yml after its installs, in its order, here
+ci: check-lock lint check-alerts test-ci ## The steps of .github/workflows/ci.yml after its installs, in its order, here
 
 test-routing: ## Run only routing tests
 	$(PYTHON) -m pytest tests/routing/ -v

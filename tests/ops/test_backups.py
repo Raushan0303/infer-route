@@ -1,0 +1,314 @@
+"""The nightly backup and the restore drill (package 14, OP-11), run against the test Postgres.
+
+Both need pg_dump and pg_restore at least as new as the server: on PATH, or
+in the folder INFERROUTE_TEST_PG_BIN names. Each test makes its own databases
+(the drill makes and drops two; the backup test uses tests/postgres_server.py's)
+and never touches another.
+"""
+import asyncio
+import importlib.util
+import os
+import shutil
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+import asyncpg
+import pytest
+import pytest_asyncio
+
+from tests.postgres_server import migrated, server_dsn
+
+REPO = Path(__file__).resolve().parents[2]
+BACKUP = REPO / "ops" / "backup" / "pg_backup.sh"
+DAY_S = 24 * 3600
+
+
+def _pg_bin() -> str | None:
+    folder = os.environ.get("INFERROUTE_TEST_PG_BIN")
+    found = shutil.which("pg_dump", path=folder) if folder else shutil.which("pg_dump")
+    if not found or not (shutil.which("pg_restore", path=folder) if folder else shutil.which("pg_restore")):
+        pytest.skip("pg_dump and pg_restore are not on PATH and INFERROUTE_TEST_PG_BIN names no folder with them")
+    return str(Path(found).parent)
+
+
+def _drill():
+    spec = importlib.util.spec_from_file_location("restore_drill", REPO / "ops" / "backup" / "restore_drill.py")
+    module = importlib.util.module_from_spec(spec)
+    sys.modules["restore_drill"] = module  # dataclasses look the module up by name
+    spec.loader.exec_module(module)
+    return module
+
+
+@pytest.mark.asyncio
+async def test_the_restore_drill_restores_every_row_and_the_gateway_runs_on_the_copy():
+    server = server_dsn("INFERROUTE_TEST_POSTGRES_DSN")
+    report = await _drill().run_drill(server, rows=60, pg_bin=_pg_bin())
+    assert report.differences == []
+    assert report.checks == {
+        "every_table_has_its_rows": True,
+        "every_tenants_usage_totals_match": True,
+        "the_source_had_usage_to_compare": True,
+        "migration_runs_on_the_restored_database": True,
+        "a_key_issued_before_the_backup_authenticates": True,
+        "rows_written_after_the_backup_are_carried_once": True,
+        "a_new_usage_row_goes_in_after_the_restored_and_carried_ones": True,
+    }
+    assert report.ok and report.dump_bytes > 0
+
+
+def test_the_drill_hands_the_password_to_pg_tools_in_their_environment_not_their_arguments():
+    target, env = _drill().libpq_args("postgresql://drill:s3cr%40t@db.internal:5432/inferroute")
+    assert target == "postgresql://drill@db.internal:5432/inferroute"
+    assert env["PGPASSWORD"] == "s3cr@t"
+
+
+def _age(path: Path, days: float) -> None:
+    then = time.time() - days * DAY_S
+    os.utime(path, (then, then))
+
+
+@pytest.mark.asyncio
+async def test_the_nightly_backup_writes_a_restorable_dump_and_keeps_30_days(fresh_dsn, tmp_path):
+    pg_bin = _pg_bin()
+    db = await migrated(fresh_dsn)
+    await db.close()
+    folder = tmp_path / "backups"
+    folder.mkdir()
+    old, recent = folder / "inferroute-20261101T020000Z.dump", folder / "inferroute-20261127T020000Z.dump"
+    unrelated = folder / "notes.txt"
+    for path, days in ((old, 30.5), (recent, 29.5), (unrelated, 400)):
+        path.write_text("x")
+        _age(path, days)
+
+    target, env = _drill().libpq_args(fresh_dsn)
+    result = await asyncio.to_thread(
+        subprocess.run, ["bash", str(BACKUP)], capture_output=True, text=True, timeout=120,
+        env={**env, "BACKUP_DSN": target, "BACKUP_DIR": str(folder), "PG_BIN": pg_bin})
+    assert result.returncode == 0, result.stderr
+
+    written = sorted(set(folder.glob("inferroute-*.dump")) - {recent})
+    assert len(written) == 1, "one new dump"
+    assert not old.exists(), "a dump past 30 days is removed"
+    assert recent.exists() and unrelated.exists(), "a dump inside 30 days, and any other file, stay"
+    assert not list(folder.glob(".*.partial")), "no partial dump is left behind"
+    listing = await asyncio.to_thread(
+        subprocess.run, [str(Path(pg_bin) / "pg_restore"), "--list", str(written[0])], capture_output=True,
+        text=True, timeout=60)
+    assert listing.returncode == 0 and "TABLE public usage_log" in listing.stdout
+
+
+def test_the_backup_refuses_a_retention_that_is_not_a_number_of_days(tmp_path):
+    result = subprocess.run(["bash", str(BACKUP)], capture_output=True, text=True, timeout=30,
+                            env={**os.environ, "BACKUP_DSN": "postgresql://x@127.0.0.1:1/x",
+                                 "BACKUP_DIR": str(tmp_path), "BACKUP_KEEP_DAYS": "0"})
+    assert result.returncode == 2 and "BACKUP_KEEP_DAYS" in result.stderr
+    assert list(tmp_path.iterdir()) == []
+
+
+def _fake_tools(folder: Path, *, pg_dump: str, pg_restore: str) -> str:
+    """A PG_BIN whose pg_dump and pg_restore are these shell bodies ($@ is the arguments)."""
+    folder.mkdir()
+    for name, body in (("pg_dump", pg_dump), ("pg_restore", pg_restore)):
+        tool = folder / name
+        tool.write_text(f"#!/usr/bin/env bash\n{body}\n")
+        tool.chmod(0o755)
+    return str(folder)
+
+
+# The fake pg_dump writes to the path after --file, as the real one does.
+_WRITE_HALF_A_DUMP = 'while [ "$1" != "--file" ]; do shift; done; printf "PGDMP half" > "$2"'
+
+
+def _run_backup(tmp_path: Path, pg_bin: str) -> tuple[subprocess.CompletedProcess, Path]:
+    folder = tmp_path / "backups"
+    result = subprocess.run(["bash", str(BACKUP)], capture_output=True, text=True, timeout=60,
+                            env={"PATH": os.environ.get("PATH", ""), "BACKUP_DSN": "postgresql://x@db/x",
+                                 "BACKUP_DIR": str(folder), "PG_BIN": pg_bin})
+    return result, folder
+
+
+def test_a_dump_cut_short_is_never_kept_as_a_backup(tmp_path):
+    """pg_dump writes half a file and fails (a full disk, a dropped connection): nothing is left behind."""
+    pg_bin = _fake_tools(tmp_path / "bin", pg_dump=f"{_WRITE_HALF_A_DUMP}; exit 1", pg_restore="exit 0")
+    result, folder = _run_backup(tmp_path, pg_bin)
+    assert result.returncode != 0
+    assert list(folder.iterdir()) == []
+
+
+@pytest.mark.asyncio
+async def test_a_dump_cut_short_in_its_data_is_never_kept_as_a_backup(fresh_dsn, tmp_path):
+    """pg_dump says it finished, but its file stops halfway through the data: the backup fails, keeps nothing.
+
+    The real pg_dump and pg_restore: pg_dump's output is cut to half, as a disk that filled up
+    under a dump whose exit status was lost would leave it. `pg_restore --list`, which the script
+    used to check with, reads only the table of contents and passes such a file.
+    """
+    real = Path(_pg_bin())
+    conn = await asyncpg.connect(fresh_dsn)
+    try:  # enough data that half the dump is past its table of contents
+        await conn.execute("CREATE TABLE filler AS SELECT g AS id, md5(g::text) AS v FROM generate_series(1, 100000) g")
+    finally:
+        await conn.close()
+    pg_bin = _fake_tools(
+        tmp_path / "bin",
+        pg_dump=(f'"{real / "pg_dump"}" "$@" || exit 1\n'
+                 'while [ "$1" != "--file" ]; do shift; done\n'
+                 'size=$(wc -c < "$2"); head -c $((size / 2)) "$2" > "$2.cut" && mv "$2.cut" "$2"'),
+        pg_restore=f'exec "{real / "pg_restore"}" "$@"')
+    target, env = _drill().libpq_args(fresh_dsn)
+    folder = tmp_path / "backups"
+    result = await asyncio.to_thread(
+        subprocess.run, ["bash", str(BACKUP)], capture_output=True, text=True, timeout=120,
+        env={**env, "BACKUP_DSN": target, "BACKUP_DIR": str(folder), "PG_BIN": pg_bin})
+    assert result.returncode != 0, result.stdout
+    assert "could not read" in result.stderr or "end of file" in result.stderr, result.stderr
+    assert list(folder.iterdir()) == []
+
+
+# -- the rollback's carry (OPERATIONS.md, "Upgrade and rollback", step 2) ------------------------------
+#
+# The step used to say `COPY (SELECT * FROM usage_log ...)` into the restored database. That carries each
+# row's id while the restored sequence stays where the backup left it: the gateway's next rows hit
+# usage_log_pkey, which it treats as a row Postgres refuses, and drops (probe_rollback_copy.py: 4 of 4).
+
+
+def _carry():
+    spec = importlib.util.spec_from_file_location("carry_usage_rows", REPO / "ops" / "backup" / "carry_usage_rows.py")
+    module = importlib.util.module_from_spec(spec)
+    sys.modules["carry_usage_rows"] = module
+    spec.loader.exec_module(module)
+    return module
+
+
+def _row(n: int, row_id: str | None = None):
+    from app.gateway.usage_row import UsageRow
+    fields = {"row_id": row_id} if row_id else {}
+    return UsageRow(tenant_id="t_rollback", provider="anthropic", model="claude-sonnet-5-5", input_tokens=10 + n,
+                    output_tokens=5, cost_usd=0.01, request_id=f"req_rollback_{n}", **fields)
+
+
+async def _insert(conn, row) -> int:
+    from app.gateway.routes import _USAGE_INSERT
+    return await conn.fetchval(_USAGE_INSERT + " RETURNING id", *row.insert_args(), None)
+
+
+@pytest_asyncio.fixture
+async def restored_and_replaced(fresh_dsn):
+    """Two migrated databases: the restored backup (3 rows) and the one it replaces (those 3, then 5 more)."""
+    from tests.postgres_server import create_database, drop_database
+
+    server = server_dsn("INFERROUTE_TEST_POSTGRES_DSN")
+    replaced = await create_database(server)
+    try:
+        for dsn in (fresh_dsn, replaced):
+            await (await migrated(dsn)).close()
+        backed_up = [_row(n) for n in range(3)]
+        restored_conn, replaced_conn = await asyncpg.connect(fresh_dsn), await asyncpg.connect(replaced)
+        try:
+            for row in backed_up:
+                await _insert(restored_conn, row)
+                await _insert(replaced_conn, row)
+            for n in range(3, 8):  # written after the backup
+                await _insert(replaced_conn, _row(n))
+        finally:
+            await restored_conn.close()
+            await replaced_conn.close()
+        yield fresh_dsn, replaced
+    finally:
+        await drop_database(server, replaced)
+
+
+@pytest.mark.asyncio
+async def test_the_rollback_carry_brings_every_row_once_and_the_gateways_next_rows_go_in(restored_and_replaced):
+    from datetime import datetime, timezone
+
+    restored, replaced = restored_and_replaced
+    report = await _carry().carry_usage_rows(replaced, restored, since=datetime(2000, 1, 1, tzinfo=timezone.utc))
+    assert (report.read, report.inserted) == (8, 5), "the backup's 3 rows are offered again and skipped"
+    conn = await asyncpg.connect(restored)
+    try:
+        requests = [r["request_id"] for r in await conn.fetch("SELECT request_id FROM usage_log ORDER BY id")]
+        assert requests == [f"req_rollback_{n}" for n in range(8)]
+        new_ids = [await _insert(conn, _row(100 + n)) for n in range(4)]  # no usage_log_pkey violation
+        assert new_ids == [report.next_id + n for n in range(4)]
+    finally:
+        await conn.close()
+
+
+@pytest.mark.asyncio
+async def test_the_carry_moves_the_id_sequence_past_ids_someone_already_copied(restored_and_replaced):
+    """The old step 2 was already run (every column, id included): the carry still makes the database safe."""
+    from datetime import datetime, timezone
+
+    restored, replaced = restored_and_replaced
+    source, target = await asyncpg.connect(replaced), await asyncpg.connect(restored)
+    try:
+        copied = await source.fetch("SELECT * FROM usage_log WHERE id > 3 ORDER BY id")
+        await target.copy_records_to_table("usage_log", records=[tuple(r) for r in copied],
+                                           columns=list(copied[0].keys()))
+    finally:
+        await source.close()
+    try:
+        report = await _carry().carry_usage_rows(replaced, restored, since=datetime(2000, 1, 1, tzinfo=timezone.utc))
+        assert report.inserted == 0 and report.next_id > 8
+        assert await _insert(target, _row(100)) == report.next_id
+    finally:
+        await target.close()
+
+
+async def _requests(dsn: str) -> list[str]:
+    conn = await asyncpg.connect(dsn)
+    try:
+        return [r["request_id"] for r in await conn.fetch("SELECT request_id FROM usage_log ORDER BY request_id")]
+    finally:
+        await conn.close()
+
+
+@pytest.mark.asyncio
+async def test_a_second_carry_after_the_switch_brings_the_rows_written_meanwhile(restored_and_replaced):
+    """The gateways move to the restored database one at a time, so the ones not yet moved write to the
+    replaced one after the first carry. Re-running the carry once every gateway has moved brings those rows
+    over, once each, while the moved gateways' own rows stay put (OPERATIONS.md, Rollback step 2)."""
+    from datetime import datetime, timezone
+
+    restored, replaced = restored_and_replaced
+    since = datetime(2000, 1, 1, tzinfo=timezone.utc)
+    await _carry().carry_usage_rows(replaced, restored, since=since)
+    source, target = await asyncpg.connect(replaced), await asyncpg.connect(restored)
+    try:
+        for n in range(20, 23):  # a gateway not yet moved
+            await _insert(source, _row(n))
+        for n in range(30, 32):  # a gateway already moved
+            await _insert(target, _row(n))
+    finally:
+        await source.close()
+        await target.close()
+    report = await _carry().carry_usage_rows(replaced, restored, since=since)
+    assert (report.read, report.inserted) == (11, 3)
+    expected = sorted(f"req_rollback_{n}" for n in [*range(8), 20, 21, 22, 30, 31])
+    assert await _requests(restored) == expected
+
+
+@pytest.mark.asyncio
+async def test_the_carry_never_moves_the_id_sequence_back_under_a_gateway_insert_in_flight(restored_and_replaced):
+    """A re-run with nothing left to carry, while a gateway on the restored database holds the next id in an
+    uncommitted insert. max(id) cannot see that id: a sequence set to max(id) hands it out again, and the
+    gateway's next row is refused on usage_log_pkey (a billing row dropped)."""
+    from datetime import datetime, timezone
+
+    restored, replaced = restored_and_replaced
+    since = datetime(2000, 1, 1, tzinfo=timezone.utc)
+    await _carry().carry_usage_rows(replaced, restored, since=since)
+    gateway = await asyncpg.connect(restored)
+    try:
+        in_flight = gateway.transaction()
+        await in_flight.start()
+        held = await _insert(gateway, _row(100))
+        report = await _carry().carry_usage_rows(replaced, restored, since=since)
+        await in_flight.commit()
+        assert await _insert(gateway, _row(101)) > held  # no usage_log_pkey violation
+        assert report.inserted == 0 and report.next_id > held
+    finally:
+        await gateway.close()

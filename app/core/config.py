@@ -37,6 +37,10 @@ class Settings(BaseSettings):
     # grace period must be longer than the two together.
     shutdown_drain_s: int = Field(default=5, ge=0)
     graceful_shutdown_timeout_s: int = Field(default=30, ge=0)
+    # Each readiness probe (Postgres, the ledger Redis, the key store) counts
+    # as down past this; they run at once, so GET /v1/health/ready answers
+    # within about this long. A load balancer's probe timeout must be longer.
+    ready_check_timeout_s: float = Field(default=2.0, gt=0)
 
     # HMAC secret for deriving opaque tenant IDs from tenant names and keys
     # (app/gateway/tenancy.py). Set a long random value per deployment BEFORE

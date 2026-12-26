@@ -38,7 +38,7 @@ SONNET = ("claude-sonnet-5-5", ("claude-*",))
 # Every app.state attribute a test may depend on; all are reset per test.
 _STATE = ("rate_limiter", "quota_enforcer", "budget_ledger", "cache_pipeline", "rag_service", "shadow_traffic",
           "tracing_ctx", "ab_router", "db", "registry", "routing_service", "auth", "key_registry",
-          "config_registry", "mcp_gateway", "mcp_registry")
+          "config_registry", "mcp_gateway", "mcp_registry", "readiness")
 
 
 def reply(content="ok", model="claude-sonnet-5-5", provider="anthropic", **fields) -> InferRouteResponse:

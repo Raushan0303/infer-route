@@ -9,10 +9,11 @@ file change and waits forever for open requests on shutdown.
 
 On SIGTERM (what `docker stop` and Kubernetes send):
 
-1. /v1/health answers 503 "shutting_down" at once, and for
-   INFERROUTE_SHUTDOWN_DRAIN_S requests are still served while each kept-alive
-   connection is closed after its next reply, so a load balancer still routing
-   here sees the flip and moves away without a refused connection;
+1. /v1/health/live and /v1/health/ready (and /v1/health) answer 503
+   "shutting_down" at once, and for INFERROUTE_SHUTDOWN_DRAIN_S requests are
+   still served while each kept-alive connection is closed after its next
+   reply, so a load balancer still routing here sees the flip and moves away
+   without a refused connection;
 2. the listener closes, and requests in flight get up to
    INFERROUTE_GRACEFUL_SHUTDOWN_TIMEOUT_S to finish before they are cancelled;
 3. the lifespan's shutdown runs (closes clients, flushes traces, stops the
@@ -22,7 +23,7 @@ A second SIGINT skips the waiting. The container's stop grace period must be
 longer than steps 1 and 2 together, or SIGKILL cuts step 3 off.
 
 `python -m app.serve --health` is the image's HEALTHCHECK: exit 0 when
-/v1/health answers 200 on this container's port, 1 otherwise.
+/v1/health/live answers 200 on this container's port, 1 otherwise.
 """
 from __future__ import annotations
 
@@ -41,7 +42,10 @@ from app.core.config import Settings, settings
 if TYPE_CHECKING:
     from fastapi import FastAPI
 
-HEALTH_PATH = "/v1/health"
+# Liveness, not readiness: a Postgres or Redis outage makes every instance
+# unready at once, and an orchestrator that restarts unhealthy containers
+# would restart them all, cutting off the requests they were serving.
+HEALTH_PATH = "/v1/health/live"
 HEALTH_PROBE_TIMEOUT_S = 3.0
 # Addresses that mean "every interface": the health probe reaches them on loopback.
 _WILDCARD_HOSTS = {"": "127.0.0.1", "0.0.0.0": "127.0.0.1", "::": "::1"}
@@ -96,7 +100,7 @@ def health_url(config: Settings = settings) -> str:
 
 
 def probe_health(config: Settings = settings) -> int:
-    """0 when this gateway's health answers 200, else 1: a 503 while shutting down, no answer, a timeout."""
+    """0 when this gateway's liveness answers 200, else 1: a 503 while shutting down, no answer, a timeout."""
     # No proxy: an HTTP_PROXY in the container's environment must not carry a loopback probe elsewhere.
     opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
     try:

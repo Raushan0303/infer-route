@@ -1720,20 +1720,56 @@ def _sees_health_details(request: Request) -> bool:
     return authenticator.is_operator(request.headers.get("authorization"), address=client_address(request))
 
 
-@router.get("/v1/health")
-async def health(request: Request, response: Response):
-    """Liveness for anyone; providers, MCP replicas and the migration state for the operator."""
-    if getattr(request.app.state, "shutting_down", False):
-        # Set by the production entrypoint on SIGTERM (app/serve.py): a load
-        # balancer sees the 503 while requests are still served, and moves away.
+def _shutting_down(request: Request) -> bool:
+    # Set by the production entrypoint on SIGTERM (app/serve.py): a load
+    # balancer sees the 503 while requests are still served, and moves away.
+    return getattr(request.app.state, "shutting_down", False)
+
+
+@router.get("/v1/health/live")
+async def health_live(request: Request, response: Response):
+    """Liveness: the process answers. No dependency is asked, so an outage elsewhere never restarts it."""
+    if _shutting_down(request):
         response.status_code = 503
         return {"status": "shutting_down", "service": "inferroute"}
-    routing_service = request.app.state.routing_service
-    if routing_service is None:
-        return {"status": "starting", "service": "inferroute"}
-    if not _sees_health_details(request):
-        return {"status": "ok", "service": "inferroute"}
+    return {"status": "ok", "service": "inferroute"}
 
+
+async def _readiness(request: Request) -> tuple[str, dict[str, str]]:
+    """("ok" | "not_ready" | "starting" | "shutting_down", each check's outcome) (app/gateway/readiness.py)."""
+    if _shutting_down(request):
+        return "shutting_down", {}
+    if request.app.state.routing_service is None:
+        return "starting", {}
+    readiness = getattr(request.app.state, "readiness", None)
+    if readiness is None:  # an app whose lifespan did not run (a test's) has no dependency to ask
+        return "ok", {}
+    verdict = await readiness.verdict()
+    return ("ok" if verdict.ready else "not_ready"), verdict.checks
+
+
+@router.get("/v1/health/ready")
+async def health_ready(request: Request, response: Response):
+    """Readiness: 503 while a dependency is down or shutdown has begun. The operator also sees each check."""
+    status, checks = await _readiness(request)
+    if status != "ok":
+        response.status_code = 503
+    body: dict[str, object] = {"status": status, "service": "inferroute"}
+    if checks and _sees_health_details(request):
+        body["checks"] = checks  # which dependency is down: the operator's, like the details below
+    return body
+
+
+@router.get("/v1/health")
+async def health(request: Request, response: Response):
+    """Readiness, as /v1/health/ready answers it; providers, MCP replicas and the migration state for the operator."""
+    status, checks = await _readiness(request)
+    if status != "ok":
+        response.status_code = 503
+    if status in ("shutting_down", "starting") or not _sees_health_details(request):
+        return {"status": status, "service": "inferroute"}
+
+    routing_service = request.app.state.routing_service
     providers = routing_service.get_provider_status()
 
     cache_status = "disabled"
@@ -1746,8 +1782,9 @@ async def health(request: Request, response: Response):
         mcp_status = mcp_registry.get_status()
 
     return {
-        "status": "ok",
+        "status": status,
         "service": "inferroute",
+        "checks": checks,
         "providers": providers,
         "cache": cache_status,
         "mcp_replicas": mcp_status,

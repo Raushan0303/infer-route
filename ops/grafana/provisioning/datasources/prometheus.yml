@@ -1,0 +1,11 @@
+# Grafana's Prometheus data source, provisioned at start (docker-compose.yml mounts this folder).
+# The dashboard (ops/grafana/dashboards/inferroute.json) names it by its uid.
+apiVersion: 1
+datasources:
+  - name: Prometheus
+    uid: prometheus
+    type: prometheus
+    access: proxy
+    url: http://prometheus:9090
+    isDefault: true
+    editable: false

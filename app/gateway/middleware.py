@@ -20,9 +20,10 @@ from app.ratelimit.token_bucket import BucketSize
 
 logger = logging.getLogger("inferroute")
 
-# Reachable without a key: liveness. It answers anyone with its status only;
-# the details are for the operator (app/gateway/routes.py health()).
-PUBLIC_PATHS = frozenset({"/v1/health"})
+# Reachable without a key: liveness and readiness, for a load balancer. They
+# answer anyone with their status only; the details are for the operator
+# (app/gateway/routes.py health()).
+PUBLIC_PATHS = frozenset({"/v1/health", "/v1/health/live", "/v1/health/ready"})
 # The Prometheus scrape: every tenant's spend, so in keys mode it needs the
 # metrics token or the admin token, never a tenant's key.
 METRICS_PATH = "/metrics"
