@@ -16,10 +16,12 @@ from prometheus_client import REGISTRY
 from app.adapters.errors import ProviderError, ProviderUnreachable
 from app.auth.keys import Limits
 from app.core.config import settings
+from app.gateway.streaming import finishing_streams_done, stop_finishing_streams
 from app.gateway.tenancy import tenant_id_for_name
 from app.main import app
 from app.resilience.in_flight import tenant_in_flight_limit
 from tests.gateway.app_harness import SONNET, FakeAdapter, reply
+from tests.gateway.test_streaming import leave_after
 
 
 class HeldForA(FakeAdapter):
@@ -131,6 +133,79 @@ async def test_a_stream_holds_its_place_for_its_whole_life(harness):
     assert (await harness.chat(b)).status_code == 200
     finish.set()
     assert (await streaming).status_code == 200
+    assert (await harness.chat(a)).status_code == 200
+
+
+async def _hang_up_mid_stream(harness, api_key: str) -> None:
+    """Open a stream with `api_key`, read its first content, and go away while the provider still writes."""
+    body = {"model": SONNET[0], "messages": [{"role": "user", "content": "hi"}], "stream": True}
+    received = await leave_after(body, chunks=2, spec_version="2.3",
+                                 headers=[(b"authorization", f"Bearer {api_key}".encode())])
+    assert len(received) == 2
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("ends", ["the_reply_ends", "it_breaks_off", "shutdown_cuts_it"])
+async def test_a_stream_whose_client_hung_up_keeps_its_place_until_the_providers_stream_ends(harness, ends):
+    """Hanging up freed the place while the provider wrote on: a tenant limited to 2 held 100 of its connections."""
+    a, b = await _tenants(harness, Limits(max_in_flight=2))
+    finish = asyncio.Event()
+    paused = stream_events_with_a_pause(reply(content="a long answer"), finish)
+    if ends == "it_breaks_off":
+        paused[-1] = ProviderError.unavailable("anthropic", "the stream broke off")
+    adapter = FakeAdapter(paused, paused, reply())
+    harness.providers(anthropic=(*SONNET, adapter))
+
+    await _hang_up_mid_stream(harness, a)
+    await _hang_up_mid_stream(harness, a)
+    assert adapter.open_streams == 2  # both still being written, and billed
+    refused = [await harness.chat(a, stream=True) for _ in range(5)]
+    assert [r.status_code for r in refused] == [429] * 5
+    assert refused[0].json()["error"]["code"] == "tenant_concurrency_limit"
+    assert adapter.open_streams == 2
+    assert (await harness.chat(b)).status_code == 200
+    assert REGISTRY.get_sample_value("inferroute_gateway_calls_in_flight") == 2
+
+    if ends == "shutdown_cuts_it":
+        await stop_finishing_streams()
+    finish.set()
+    await finishing_streams_done(timeout_s=5)
+    assert adapter.open_streams == 0
+    assert REGISTRY.get_sample_value("inferroute_gateway_calls_in_flight") == 0
+    assert (await harness.chat(a)).status_code == 200
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("held_by", ["key", "gateway"])
+async def test_a_hung_up_stream_counts_against_its_key_and_the_gateways_ceiling_too(harness, monkeypatch, held_by):
+    harness.keys_mode()
+    small = await harness.issue("tenant-a", "small", limits=Limits(max_in_flight=1 if held_by == "key" else None))
+    other = await harness.issue("tenant-a", "other")
+    if held_by == "gateway":
+        monkeypatch.setattr(settings, "gateway_max_in_flight", 1)
+    finish = asyncio.Event()
+    adapter = FakeAdapter(stream_events_with_a_pause(reply(content="a long answer"), finish), reply())
+    harness.providers(anthropic=(*SONNET, adapter))
+
+    await _hang_up_mid_stream(harness, small)
+    refused = await harness.chat(small)
+    expected = (429, "tenant_concurrency_limit") if held_by == "key" else (503, "gateway_overloaded")
+    assert (refused.status_code, refused.json()["error"]["code"]) == expected
+    if held_by == "key":
+        assert (await harness.chat(other)).status_code == 200
+    finish.set()
+    await finishing_streams_done(timeout_s=5)
+    assert (await harness.chat(small)).status_code == 200
+
+
+@pytest.mark.asyncio
+async def test_with_finishing_off_hanging_up_closes_the_providers_stream_and_gives_the_place_back(harness, monkeypatch):
+    monkeypatch.setattr(settings, "finish_after_client_leaves", False)
+    a, _ = await _tenants(harness, Limits(max_in_flight=1))
+    adapter = FakeAdapter(stream_events_with_a_pause(reply(content="a long answer"), asyncio.Event()), reply())
+    harness.providers(anthropic=(*SONNET, adapter))
+    await _hang_up_mid_stream(harness, a)
+    assert adapter.open_streams == 0
     assert (await harness.chat(a)).status_code == 200
 
 

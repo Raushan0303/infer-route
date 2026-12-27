@@ -12,7 +12,7 @@ The counts are this process's. Several gateway processes each hold a tenant
 to its limit, so a tenant can have that many calls in flight on each.
 """
 import math
-from collections.abc import Iterable
+from collections.abc import Callable, Iterable
 
 from app.auth.keys import Limits
 from app.core.config import settings
@@ -25,6 +25,29 @@ REQUESTS_PER_MINUTE_PER_CALL_IN_FLIGHT = 20
 MIN_TENANT_IN_FLIGHT = 2
 
 GATEWAY = "*"  # the key of the process-wide count in a refusal
+
+
+class CallPlace:
+    """One call's place in the counts, given back once, by the last part of the call still using it.
+
+    The response holds it first. A stream whose client left holds it too,
+    until the provider's stream ends (app/gateway/streaming.py): the provider
+    is still writing for this tenant, over one of the gateway's connections.
+    """
+
+    def __init__(self, give_back: Callable[[], None]):
+        self._give_back = give_back
+        self._holders = 1
+
+    def hold(self) -> None:
+        """One more part of the call needs the place. Call it while another still holds it."""
+        self._holders += 1
+
+    def release(self) -> None:
+        """This part of the call is over; the last one to say so gives the place back."""
+        self._holders -= 1
+        if self._holders == 0:
+            self._give_back()
 
 
 def default_requests_per_minute() -> float:

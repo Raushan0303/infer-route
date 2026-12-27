@@ -3,7 +3,11 @@
 Pure ASGI, just inside authentication: it needs the caller, and it runs
 before the route reads the body, so a refused call costs no parsing (PERF-13).
 A call holds its place until its response has been sent in full: a stream
-counts for its whole life, not only until its first event (PERF-02).
+counts for its whole life, not only until its first event (PERF-02). A
+stream whose client left counts until the provider's stream ends: it is read
+to its end in the background (app/gateway/streaming.py), over a provider
+connection. Given back at the hang-up, the place let a tenant limited to 2
+calls hold all 100 of a provider's connections, and other tenants got a 503.
 """
 from starlette.responses import JSONResponse
 from starlette.routing import get_route_path
@@ -17,10 +21,13 @@ from app.observability.metrics import (
     gateway_overloaded_total,
     tenant_concurrency_rejected_total,
 )
-from app.resilience.in_flight import GATEWAY, InFlight, default_requests_per_minute, tenant_in_flight_limit
+from app.resilience.in_flight import GATEWAY, CallPlace, InFlight, default_requests_per_minute, tenant_in_flight_limit
 
 # The routes that call a model, and so hold the provider's and the gateway's capacity.
 MODEL_ROUTES = frozenset({"/v1/chat/completions", "/v1/embeddings", "/v1/rag/query", "/v1/rag/upsert"})
+
+# The call's CallPlace, in its request's state: a stream finishing after its client left holds it on.
+PLACE_STATE_KEY = "in_flight_place"
 
 # A call in flight ends within seconds, so a second is a fair first wait.
 RETRY_AFTER_S = 1
@@ -69,10 +76,15 @@ class InFlightLimitMiddleware:
             await _refusal(principal, full, scopes)(scope, receive, send)
             return
         gateway_calls_in_flight.inc()
+        place = CallPlace(lambda: self._leave(scopes))
+        scope["state"][PLACE_STATE_KEY] = place
         try:
             await self.app(scope, receive, send)
         finally:
             # Also on a cancel (the client went away): a place never given
             # back would shrink the tenant's limit until a restart.
-            self.in_flight.leave(scopes)
-            gateway_calls_in_flight.dec()
+            place.release()
+
+    def _leave(self, scopes: list[tuple[str, int]]) -> None:
+        self.in_flight.leave(scopes)
+        gateway_calls_in_flight.dec()

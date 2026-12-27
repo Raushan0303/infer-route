@@ -3,7 +3,8 @@
 usage_log is the billing and attribution record, so a row is never dropped
 because the database is slow or down: every row is appended to a
 JSON-lines file, fsynced, with the time it was made, before the reply goes
-out, and a writer moves the rows to usage_log in batches (replay_batches(),
+out (a thread writes the rows, one sync for all the calls that wait for one:
+app/gateway/group_commit.py), and a writer moves the rows to usage_log in batches (replay_batches(),
 app/gateway/routes.py UsageWriter). While Postgres is away they wait here.
 
 Beside the outbox, each process keeps its attempt journal
@@ -44,6 +45,7 @@ carries its own row_id, fixed before its first INSERT, and usage_log skips
 a row_id it has (app/gateway/usage_row.py), so the row is stored once. No
 row is lost.
 """
+import asyncio
 import fcntl
 import glob
 import json
@@ -52,14 +54,25 @@ import os
 import shutil
 import time
 from collections.abc import Awaitable, Callable, Iterable
+from concurrent.futures import Future
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
-from typing import IO
+from typing import IO, TypeVar
 
-from app.gateway.attempt_journal import AttemptJournal, OrphanJournal, journal_glob, take_orphans
+from app.gateway.attempt_journal import (
+    AttemptJournal,
+    OrphanJournal,
+    dead_journals,
+    journal_glob,
+    open_attempts,
+    take_orphans,
+)
+from app.gateway.group_commit import GroupCommit, write_lines
 
 logger = logging.getLogger("inferroute")
+
+T = TypeVar("T")
 
 
 @dataclass(frozen=True)
@@ -98,6 +111,7 @@ class UsageOutbox:
         # Older builds' outbox files (their lines readable here), drained before this one's.
         self._earlier = [UsageOutbox(older) for older in earlier]
         self._lines = _LineCounter()
+        self._commits: GroupCommit[list[str]] = GroupCommit(self._append_groups, "usage-outbox")
 
     @property
     def path(self) -> Path:
@@ -111,6 +125,10 @@ class UsageOutbox:
         """Whether an attempt journal lies beside this file or an earlier one (a living process's, or a dead one's)."""
         return any(any(path.parent.glob(journal_glob(path))) for path in self.paths() if path.parent.exists())
 
+    def has_dead_journals(self) -> bool:
+        """Whether a process that is gone left a journal here, or beside an earlier build's file, not billed yet."""
+        return any(dead_journals(path) for path in self.paths() if path.parent.exists())
+
     def pending(self) -> bool:
         """Whether any row waits: in the outbox, in a claim no replay has finished, or in an earlier build's file."""
         return _has_rows(self._path) or bool(self._claims()) or any(older.pending() for older in self._earlier)
@@ -118,14 +136,18 @@ class UsageOutbox:
     def waiting(self) -> Waiting:
         """How many rows wait, and when the oldest was made: what the depth metrics show.
 
+        A call that a dead process left open is one: its row is made, and
+        written, only once Postgres answers (RUN-P6).
+
         Reads only what was appended since the last call (a file it has
         counted is counted again only when it was replaced), so it stays
         cheap while an outage's rows pile up. Blocking file reads: call it off
         the event loop.
         """
         files = [*self._claims(), self._path]
-        made = [when for when in map(_first_made_at, files) if when is not None]
-        rows = self._lines.count(files)
+        interrupted = self._interrupted()
+        made = [when for when in (*map(_first_made_at, files), *map(_made_at, interrupted)) if when is not None]
+        rows = self._lines.count(files) + len(interrupted)
         for older in self._earlier:
             theirs = older.waiting()
             rows += theirs.rows
@@ -133,28 +155,61 @@ class UsageOutbox:
         return Waiting(rows, min(made, default=None))
 
     def oldest_row_at(self) -> datetime | None:
-        """When the oldest row that waits was made (None: none waits). Reads one line of each file."""
+        """When the oldest row that waits was made (None: none waits).
+
+        Reads one line of each file, and the journals of dead processes.
+        """
         made = [_first_made_at(path) for path in (*self._claims(), self._path)]
+        made += map(_made_at, self._interrupted())
         made += [older.oldest_row_at() for older in self._earlier]
         return min((when for when in made if when is not None), default=None)
 
     def pending_bytes(self) -> int:
-        """The size on disk of every row that waits (the outbox, unfinished claims, earlier builds' files): 0 when none does."""
+        """The size on disk of every row that waits: 0 when none does.
+
+        The outbox, unfinished claims, the journals dead processes left calls
+        open in, and earlier builds' files.
+        """
         total = sum(older.pending_bytes() for older in self._earlier)
-        for path in (self._path, *self._claims()):
+        for path in (self._path, *self._claims(), *(path for path, _ in self._interrupted_in())):
             try:
                 total += path.stat().st_size
             except FileNotFoundError:  # written and removed by a replay since it was listed
                 pass
         return total
 
-    def append(self, row: dict) -> None:
-        """Keep `row` (JSON-serialisable) until a replay writes it; fsynced. Raises OSError when the disk refuses."""
-        self.append_all([row])
+    def _interrupted_in(self) -> list[tuple[Path, list[dict]]]:
+        """The journals of dead processes beside this file, each with the attempts left open in it (never none).
 
-    def append_all(self, rows: list[dict]) -> None:
-        """Keep `rows` in one write, fsynced: a crash keeps all of them or none (a torn last line is dropped)."""
-        self._append_lines([json.dumps(row, separators=(",", ":")) for row in rows])
+        One that cannot be read is left out: a bad file must not fail the
+        whole /metrics scrape, or a pass. The replay, which tries it again
+        until it goes, logs it each time.
+        """
+        found = []
+        for path in dead_journals(self._path) if self._path.parent.exists() else ():
+            try:
+                attempts = open_attempts(path)
+            except OSError:  # billed and removed by a replay since it was listed, or the disk cannot read it
+                continue
+            if attempts:
+                found.append((path, attempts))
+        return found
+
+    def _interrupted(self) -> list[dict]:
+        return [attempt for _, attempts in self._interrupted_in() for attempt in attempts]
+
+    def append_soon(self, rows: list[dict]) -> "Future[None]":
+        """Keep `rows` (JSON-serialisable) until a replay writes them: the future is done once they are on disk.
+
+        Await it with group_commit.on_disk(); it raises OSError when the disk
+        refuses. They go in one write: a crash keeps all of them or none (a
+        torn last line is dropped).
+        """
+        return self._commits.submit([json.dumps(row, separators=(",", ":")) for row in rows])
+
+    def append(self, row: dict) -> None:
+        """append_soon() of one row, waited for here: for a caller with no event loop to hold up."""
+        self.append_soon([row]).result()
 
     async def replay(self, write: Callable[[dict], Awaitable[None]]) -> int:
         """Hand every kept row to `write`, one at a time, oldest first; returns how many it took.
@@ -221,7 +276,7 @@ class UsageOutbox:
         written, claimed = 0, False
         while True:
             if not self._claims():
-                if claimed or not self._claim():
+                if claimed or not await _in_thread(self._claim):  # it waits for the lock an append syncs under
                     break
                 claimed = True
             for claim in self._claims():
@@ -246,14 +301,14 @@ class UsageOutbox:
                     await write_batch(batch)
                 except BatchCutShort as cut:
                     # The rows before the one it stopped at are in: keep the rest.
-                    _keep_from(claim, starts[cut.done] if cut.done < len(starts) else f.tell())
+                    await _in_thread(_keep_from, claim, starts[cut.done] if cut.done < len(starts) else f.tell())
                     logger.warning("Usage outbox replay stopped after %d rows of a batch, the rest kept for "
                                    "later: %s", cut.done, cut.__cause__)
                     return written + cut.done, False
                 except BaseException as e:
                     # This batch was not written, or its INSERT was cut off:
                     # keep it (at least once) with every row after it.
-                    _keep_from(claim, batch_at)
+                    await _in_thread(_keep_from, claim, batch_at)
                     if not isinstance(e, Exception):
                         raise  # cancelled (shutdown): the rest waits in the claim
                     logger.warning("Usage outbox replay stopped, the rows of %s from this batch on kept for "
@@ -263,17 +318,18 @@ class UsageOutbox:
         claim.unlink(missing_ok=True)
         return written, True
 
+    def _append_groups(self, groups: list[list[str]]) -> None:
+        self._append_lines([line for lines in groups for line in lines])
+
     def _append_lines(self, lines: list[str]) -> None:
         self._path.parent.mkdir(parents=True, exist_ok=True)
         while True:
-            with open(self._path, "a", encoding="utf-8") as f:
+            with open(self._path, "ab", buffering=0) as f:
                 fcntl.flock(f, fcntl.LOCK_EX)
                 try:
                     if not self._names(f):
                         continue  # renamed by a replay while we waited: open the new file
-                    f.write("".join(line + "\n" for line in lines))
-                    f.flush()
-                    os.fsync(f.fileno())
+                    write_lines(f, lines, sync=True)
                     return
                 finally:
                     fcntl.flock(f, fcntl.LOCK_UN)
@@ -316,6 +372,24 @@ class UsageOutbox:
             return False
 
 
+async def _in_thread(work: Callable[..., T], *args) -> T:
+    """`work(*args)` on a thread, off the event loop, and over when this returns, even when this is cancelled.
+
+    A pass holds the replay lock while it works on the claims: a cancelled
+    one must not let go of it with a thread still at work on them.
+    """
+    running = asyncio.ensure_future(asyncio.to_thread(work, *args))
+    cancelled: asyncio.CancelledError | None = None
+    while not running.done():
+        try:
+            await asyncio.shield(running)
+        except asyncio.CancelledError as e:
+            cancelled = e
+    if cancelled is not None:
+        raise cancelled
+    return running.result()
+
+
 class _LineCounter:
     """Counts the lines of files that only grow, or are replaced whole, reading each byte once.
 
@@ -347,6 +421,8 @@ class _LineCounter:
             known_inode, known_head, counted, lines = self._seen.get(path, (-1, b"", 0, 0))
             if (inode, head[:len(known_head)]) != (known_inode, known_head) or len(head) < len(known_head):
                 counted, lines = 0, 0  # a different file under this name
+            if os.fstat(f.fileno()).st_size < counted:
+                counted, lines = 0, 0  # a write the disk refused was cut back (group_commit.write_lines)
             f.seek(counted)
             for chunk in iter(lambda: f.read(1 << 20), b""):
                 lines += chunk.count(b"\n")
@@ -372,7 +448,7 @@ def _next_batch(f: IO[bytes], claim: Path, size: int) -> tuple[list[dict], list[
         lines_read += 1
         try:
             rows.append(json.loads(line))
-        except ValueError:  # not JSON, or not UTF-8
+        except (ValueError, RecursionError):  # not JSON, not UTF-8, or brackets past the parser's stack
             logger.error("Dropped an unreadable line from the usage outbox %s", claim)
             continue
         starts.append(start)
@@ -384,9 +460,18 @@ def _first_made_at(path: Path) -> datetime | None:
     try:
         with open(path, encoding="utf-8") as f:
             first = f.readline()
-        return datetime.fromisoformat(json.loads(first)["created_at"]) if first.strip() else None
-    except (FileNotFoundError, ValueError, KeyError, TypeError):
+        return _made_at(json.loads(first)) if first.strip() else None
+    except (FileNotFoundError, ValueError, RecursionError):
         return None
+
+
+def _made_at(kept: dict) -> datetime | None:
+    """When a kept row, or an attempt, was made (its "created_at"); None when it does not say, time zone and all."""
+    try:
+        made = datetime.fromisoformat(kept["created_at"])
+    except (ValueError, KeyError, TypeError):
+        return None
+    return made if made.tzinfo is not None else None  # one without a zone cannot be compared with the others
 
 
 def _has_rows(path: Path) -> bool:

@@ -1783,8 +1783,8 @@ Each was reproduced first with a probe, and each fix has a test that fails with 
 - Default taken 2026-12-26, owner to confirm: `gateway_internal` rows do not count against caps by default.
 - Default taken 2026-12-26, owner to confirm: a close applies to every tenant at once, and a month closes only once it is over. DELETE stays allowed on closed rows, so retention (`INFERROUTE_USAGE_RETENTION_DAYS`) can still purge them.
 - Default taken 2026-12-26, owner to confirm: the price version is a hash of the price tables, not a hand-kept number, so it cannot be forgotten when a price changes.
-- Default taken 2026-12-26, owner to confirm: the attempt line's fsync runs on the event loop (about a millisecond on a local disk), like the outbox's own.
-- Default taken 2026-12-26, owner to confirm: an embeddings call cancelled mid-flight ends its attempt as failed. It is not billed at its bound, as an unanswered chat attempt is.
+- Default taken 2026-12-26, owner to confirm: the attempt line's fsync runs on the event loop (about a millisecond on a local disk), like the outbox's own. (Replaced: a thread writes and syncs both now, see "Lane flow".)
+- Default taken 2026-12-26, owner to confirm: an embeddings call cancelled mid-flight ends its attempt as failed. It is not billed at its bound, as an unanswered chat attempt is. (Replaced: it is billed at its bound now, see "Lane flow".)
 - Default taken 2026-12-26, owner to confirm: the graceful timeout stays at package 12's 30 s. The new per-step bound keeps one hung step from eating the time the flush needs.
 - Default taken 2026-12-26, owner to confirm: the outbox's file name carries its line format (`<INFERROUTE_USAGE_OUTBOX_PATH>.v2`), rather than each line a version, so that an older build, which has no version check, never claims a line it cannot read. A rolling deploy needs nothing else. A rollback to a build up to 720cead leaves the rows in `.v2` waiting (not dropped) until a build of this format or later runs again: drain first (`flush_usage`) or roll forward.
 
@@ -2013,7 +2013,7 @@ One logical call is now paid for once. Inside the gateway, an attempt a provider
 - Default taken 2026-12-26, owner to confirm: when the client leaves, a call already sent to a provider is finished in the background (bounded by its deadline; a stream by `STREAM_MAX_S`) and billed from its real usage; a call not yet sent is cancelled. "Sent" is per call: after a first attempt went out and failed, a client that leaves while the next one waits for a connection lets it finish.
 - Default taken 2026-12-26, owner to confirm: a stream sends an SSE comment every 15 s while no data flows, and runs at most 1800 s; at shutdown, streams finishing after their clients left get 10 s.
 - Default taken 2026-12-26, owner to confirm: the `"auto"` classifier gets 2 s in all, then the call goes on as `medium`.
-- Default taken 2026-12-26, owner to confirm: `X-InferRoute-Billed` speaks of the model call. A chat with a `namespace` whose retrieval embedding was billed, and whose provider then failed without running the call, says `no`: the embedding is charged on its own `rag:query` row, and a retry is answered by the RAG cache. A chat whose retrieval embedding got no answer says `no` too (a 502 `upstream_error`): no model was called, and the embedding's hold is given back.
+- Default taken 2026-12-26, owner to confirm: `X-InferRoute-Billed` speaks of the model call. A chat with a `namespace` whose retrieval embedding was billed, and whose provider then failed without running the call, says `no`: the embedding is charged on its own `rag:query` row, and a retry is answered by the RAG cache. A chat whose retrieval embedding got no answer says `no` too (a 502 `upstream_error`): no model was called, and the embedding's hold is given back. (Since lane flow that embedding is booked on a row of its own; the header still says `no`.)
 - Default taken 2026-12-26, owner to confirm: a call cut off (by its deadline, or a client that left with `finish_after_client_leaves` off) while any request it sent is still in doubt says at least `maybe`, even when no attempt was booked for it. A request stops being in doubt only when its answer shows no provider billed it (a status of 400 or more, an answer that is not HTTP, a kept connection closed unread); a 200 stays in doubt until its attempt is on the books. A transport that reports no steps (a test's `MockTransport`) marks nothing sent, as before.
 - Default taken 2026-12-26, owner to confirm: once a provider's reply is in hand, the gateway's bookkeeping around it (the breaker's success record, the retry-budget slot given back, the Claude SDK closing the reply's stream) runs shielded from a cancel, so a deadline or a client that leaves during it cannot drop a reply the provider billed. The reply is then served, or charged as `cancelled_after_reply` at the next wait, even though the deadline has passed: a reply a few hundred milliseconds late beats one paid for and thrown away. Each shielded step must bound its own I/O: the Claude close has 5 s; the breaker and the retry budget are in memory today, and a shared breaker added later (Redis, say) must carry its own timeout, or a stuck one would hold calls past their deadline.
 - Default taken 2026-12-26, owner to confirm: a client that left before anything was sent is logged as a 499 `client_closed_request` (nginx's status for it; nobody reads the reply), cause `client_closed`; a deadline that passed before any provider had the call is cause `deadline`, a new value in package 10's fixed list.
@@ -2021,8 +2021,8 @@ One logical call is now paid for once. Inside the gateway, an attempt a provider
 **Left for later**
 
 - The optional Idempotency-Key (a short-lived result store, so a retried `maybe` could be answered with the first call's reply) is not built, as asked.
-- An embeddings call that timed out (`/v1/embeddings`, `/v1/rag/query`, a RAG upsert) is now billed `maybe`, but the tenant's hold is still given back whole and no usage row is written, as before. The `maybe` is true there (the embeddings API may have billed the gateway's key) and is what keeps a client from paying twice; the hold given back costs the gateway the embedding, a fraction of a cent, never the tenant twice. Charging it as chat's unanswered attempts are needs the embeddings path to report attempts the same way. A chat's retrieval no longer says `maybe` for it (SK-P6-2).
-- `/v1/rag/query` and a RAG upsert whose store failed after the embedding was billed: the upsert marks `yes`; the query, whose embedding and search run as one step, says `no`.
+- An embeddings call that timed out (`/v1/embeddings`, `/v1/rag/query`, a RAG upsert) is now billed `maybe`, but the tenant's hold is still given back whole and no usage row is written, as before. The `maybe` is true there (the embeddings API may have billed the gateway's key) and is what keeps a client from paying twice; the hold given back costs the gateway the embedding, a fraction of a cent, never the tenant twice. Charging it as chat's unanswered attempts are needs the embeddings path to report attempts the same way. (Done in lane flow.) A chat's retrieval no longer says `maybe` for it (SK-P6-2).
+- `/v1/rag/query` and a RAG upsert whose store failed after the embedding was billed: the upsert marks `yes`; the query, whose embedding and search run as one step, says `no`. (Done in lane flow: `yes`, and charged.)
 - The plan's "each attempt gets what is left of the deadline" is met by cancelling: the deadline cuts off whatever attempt runs when it passes. Each attempt's read timeout is still its own, so a read timeout shorter than what is left ends that attempt first (a 504 billed `maybe`, as before).
 - meshloop's side of the contract (not retrying `maybe` and `yes`, and pausing the run) is built in meshloop's own worktree; this suite's strict xfail turns into a plain test once the checkout it imports reads either header.
 
@@ -2123,6 +2123,71 @@ Packages 11, 13, 17 and 18 changed five of the mutated modules after package 21 
 
 One was a fault, not a gap: a key lookup that failed after its caller had left was logged as an unhandled error on Python 3.14, where `asyncio.shield` reports it. `Authenticator._lookup` waits for the shared lookup instead.
 
+## Lane flow: streams, embeddings and the disk (what changed and why)
+
+**A stream its client left keeps its in-flight place**
+
+- Before: hanging up freed the tenant's place at once, while the gateway read the provider's stream to its end in the background to learn the usage. A tenant limited to 2 calls held 100 provider streams, and another tenant's call got a 503 after 5 s.
+- Now the place is given back when the provider's stream ends, however it ends. That holds for the tenant's, the key's and the gateway's count, and for the calls-in-flight gauge. The same probe ends with 2 provider streams, 110 refusals (429), and the other tenant served at once.
+- `CallPlace` (`app/resilience/in_flight.py`) counts who still needs the place; the last one to let go gives it back.
+
+**A stream that ends early is billed for its input too**
+
+- Before: OpenAI's wire format reports usage only at the end, so a stream that broke off, was left past its grace, or was cut by a shutdown was booked with 0 input tokens. A prompt of about 88,000 tokens cost $0.000072.
+- Now, when the provider has not said, the input is estimated from the request the provider got (retrieved context included), at 4 bytes a token plus a few for each message. The row says `cost_status: estimated`, and the budget, the quota, the metrics and the trace use the same figure. The same prompt is booked as 99,007 tokens.
+- An image in that prompt is counted as a typical one: 85 tokens at `detail: low`, else 765 (OpenAI's gpt-4o price for a 1024 x 1024 image); gpt-4o-mini has its own, larger figures. The first version of this change used the most any image can bill, so a one-pixel image on gpt-4.1 was booked at 48,169 tokens.
+- The estimate counts the text itself (`app/gateway/input_estimate.py`) and takes nothing from the budget's bound, so a larger hold never means a larger charge. A one-word prompt is estimated at 8 tokens. (The second version of this change borrowed the bound's allowances: 26 tokens for that prompt, and 435 once lane money raised them.)
+- The shared fake provider can start a stream as Claude does or as OpenAI does, and the stream billing tests run in both shapes. `tests/gateway/test_openai_stream_billing.py` runs the real OpenAI adapter against a server on 127.0.0.1.
+
+**An embeddings call that got no answer is booked**
+
+- Before: it answered `X-InferRoute-Billed: maybe`, but left no usage row and gave the whole hold back.
+- Now it is booked as a chat attempt is: an `attempt:unanswered` row, the budget and the token quota charged at the call's bound. This covers `/v1/embeddings`, `/v1/rag/query`, a RAG upsert, and the retrieval of a chat with a `namespace`.
+- A call cancelled while it waits (an upsert's write deadline, a shutdown) is booked the same way, and an upsert cut off there says `maybe`.
+- A `/v1/rag/query`, or a chat's retrieval, whose store fails after the embedding was answered used to be free. Now it gets its `rag:query` row at the embedding's real cost, and `/v1/rag/query` says `X-InferRoute-Billed: yes`. The chat still says `no`: no model was called. One cancelled while the store searches is booked at the embedding's bound.
+- A streamed chat's retrieval now runs within the call's deadline, as a plain chat's does, and stops when the client leaves. Before, a stream with `X-Request-Timeout: 0.3` and a store that hung was still waiting after 100 s. Now it is a 504 `request_deadline_exceeded`, billed `no`.
+
+**Embedding calls are observed like chat calls**
+
+- Each one now counts in `inferroute_provider_attempts_total` and its duration histogram, has a span, logs a WARNING line when it fails, and puts its provider, model and cost on the access line. The semantic cache's own embeddings are not covered.
+
+**The disk no longer holds the event loop**
+
+- Before: each call made two blocking fsyncs on the event loop, one for its attempt line and one for its usage row. While the disk worked, no other request or stream moved.
+- Now a thread per file writes the lines (`app/gateway/group_commit.py`): it takes what every waiting call handed over, writes it once and syncs it once. A call still waits for its own lines: the provider is not called before the attempt line is on disk, and the reply does not go out before the usage row is.
+- Measured with a 50 ms fsync, 64 calls, 16 at once, in process: 8.5 calls a second and 128 syncs before, 71 and 8 now. The longest the event loop stood still was 943 ms before, 36 ms now.
+- A write the disk refuses part way is cut back, so its torn line cannot take the next line with it. A call cancelled while it waits for the disk makes no provider call, and leaves no open attempt: a client that leaves in that moment gets a 499, billed `no`. A usage row whose request is cancelled during the sync is still kept.
+
+**A dead process's calls are billed by an idle instance too**
+
+- Before: the replay started only if Postgres answered at startup. After that it waited for a new call, and the outbox gauges read 0 meanwhile.
+- Now it starts either way, and tries again every `INFERROUTE_USAGE_WRITER_RETRY_S` until nothing is left. Calls that a dead process left open count in `inferroute_usage_outbox_rows`, `_pending_bytes` and `_oldest_row_age_seconds`, so `UsageOutboxNotDraining` can fire for them.
+- A dead process's journal that the disk damaged does not stop anything. A line that cannot be read is dropped with an ERROR, and the calls around it are billed. That includes a line of nothing but brackets, too deep for the JSON parser, in a journal or in the outbox. A journal that cannot be read at all stays on disk, is left out of the gauges, is logged as an ERROR at each try, and holds up no other journal. The same goes for one the process may not open (another user's file, say), which used to be passed over in silence; the next pass after its permissions are put right bills it. (In the first version of this change one bad byte failed the whole `/metrics` scrape, the writer and the ledger rebuild.)
+- An error nobody foresaw during a pass is logged, and the writer tries again. It used to end the writer until the next call.
+
+**Each usage row says what the caps were charged**
+
+- `usage_log.charged_usd` (migration 7, a nullable column) is what the budget ledger was charged for the call. It differs from the cost where a capped tenant's cost was unknown (the attempt's bound, or the whole hold) or estimated (the whole hold). A lost ledger can then be rebuilt to what it held; lane money sums it.
+- NULL means the charge was the cost: every older row, and a call of an uncapped tenant whose cost is unknown. Rows for the gateway's own calls store 0 unless they count against the caps, also when two models billed for one call.
+- The outbox has a new line format, so this build writes `<INFERROUTE_USAGE_OUTBOX_PATH>.v3`, and drains the path itself and `.v2`.
+- Roll back to an earlier build only while Postgres answers, so that each instance writes what waits as it stops. An earlier build does not read `.v3`: rows and attempt journals left there are not lost, but wait until a build with this format runs again.
+
+**Defaults taken**
+
+- Default taken 2026-12-26, owner to confirm: a missing input count is estimated at 4 bytes a token. English prose is close to that; code and CJK text use more tokens, so there the estimate is low. An uncapped tenant is charged the estimate, a capped one its whole hold as before.
+- Default taken 2026-12-26, owner to confirm: an image in that estimate is taken for 1024 x 1024, since its size is not read, and a model whose image price the catalog does not have is estimated at gpt-4o's. A larger image is booked too low, a tiny one too high.
+- Default taken 2026-12-26, owner to confirm: a chat whose retrieval embedding got no answer pays for that embedding, while the reply's `X-InferRoute-Billed` stays `no`, because the header speaks of the model call.
+- Default taken 2026-12-26, owner to confirm: an embeddings call cancelled while it waits is billed at its bound even if it was still connecting. The client does not say whether the request had gone out.
+- Default taken 2026-12-26, owner to confirm: when the disk refuses an attempt line, the call still goes ahead, as before. Only a crash during that call would leave no row.
+
+**Left for later**
+
+- An embedding call's span is named `chat text-embedding-3-small`, and its metric's `model_family` is `other`: the observer (`app/observability/attempts.py`) knows chat only.
+- A chat's complexity classifier (`auto` only) still runs before the call's deadline starts, within its own `INFERROUTE_CLASSIFIER_TIMEOUT_S`.
+- A journal that cannot be read is logged at every pass, so a busy instance writes that ERROR several times a second until someone fixes the file.
+- The access log is still written on the event loop.
+- The usage writer and the replay still live in `routes.py`.
+
 ## What an existing caller will notice (changed on purpose)
 
 1. A call without an `ir_` key gets a 401. For local use, `INFERROUTE_AUTH_MODE=open`.
@@ -2168,6 +2233,12 @@ One was a fault, not a gap: a key lookup that failed after its caller had left w
 41. A client that leaves before its call was sent cancels it; one that leaves after has it finished and billed from the provider's usage, a stream too, where a stream was cut and charged an estimate.
 42. A silent stream gets `: keep-alive` SSE comment lines every 15 s, and a stream ends after 1800 s with an error event.
 43. An `"auto"` call waits at most 2 s for the LLM classifier.
+44. A stream you leave still holds its place in your in-flight limit until the provider's stream ends, so leaving many streams at once can answer 429.
+45. A stream that ends early on an OpenAI-compatible provider is charged for its input, marked `estimated`.
+46. An embeddings call that times out is charged at its bound and shows in `/v1/usage` as an unpriced request.
+47. A RAG upsert cut off while it was embedding answers `X-InferRoute-Billed: maybe` and `x-should-retry: false`.
+48. `/v1/rag/query` whose store fails after the embedding was billed answers `X-InferRoute-Billed: yes` and `x-should-retry: false`, and the embedding is charged.
+49. A streamed chat with a `namespace` whose document search is slow ends with a 504 at the call's deadline, as a plain chat does.
 
 ## Found and left for later
 

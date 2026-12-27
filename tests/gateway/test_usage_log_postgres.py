@@ -203,3 +203,14 @@ async def test_rows_an_earlier_build_kept_go_in_once_even_when_replayed_twice(us
              json.loads(row["metadata"])) for row in await _rows(usage_db)]
     assert rows == [("req_a", 100, "0.0003000000", None, {"campaign": "q4"}),
                     ("req_b", 100, "0.0003000000", None, {"campaign": "q4"})]
+
+
+@pytest.mark.asyncio
+async def test_what_the_caps_were_charged_is_stored_beside_an_unknown_cost(logged, usage_db):
+    """What app/budget/rebuild.py restores a lost ledger from (MONEY-N4)."""
+    await routes._log_usage("t_1", "openai", "gpt-4o", 0, 0, cost_usd=None, cost_status="unknown",
+                            charged_usd=0.1234567891)
+    await routes._log_usage("t_1", "openai", "gpt-4o", 10, 1, cost_usd=0.5)
+    unanswered, served = await _rows(usage_db)
+    assert unanswered["cost_usd_exact"] is None and str(unanswered["charged_usd"]) == "0.1234567891"
+    assert served["charged_usd"] is None

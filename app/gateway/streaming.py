@@ -34,8 +34,9 @@ Package 6 (PAY-ONCE) adds three things:
   reader finishes it in the background, and the stream is billed from the
   usage the provider reports, not an estimate from what was relayed
   (finish_after_client_leaves; app/gateway/call_deadline.py says the same
-  for a plain call). Shutdown gives those still running finishing_streams_grace_s
-  to end, then ends the rest (drain_finishing_streams).
+  for a plain call). Until then it keeps its place in the tenant's in-flight
+  limit (app/gateway/in_flight.py). Shutdown gives those still running
+  finishing_streams_grace_s to end, then ends the rest (drain_finishing_streams).
 - A stream runs at most stream_max_s from the request's arrival. Past it the
   gateway ends it with an error event that says it may be billed.
 """
@@ -65,6 +66,7 @@ from app.core.config import settings
 from app.gateway.errors import STREAM_CUT_OFF_MAYBE_BILLED, GatewayError, from_stream_failure
 from app.gateway.models import FinishReason, InferRouteResponse, InferRouteUsage
 from app.gateway.openai_format import usage_block
+from app.resilience.in_flight import CallPlace
 from app.routing.pricing import CallCost
 from app.routing.routing_service import OpenedStream
 
@@ -235,9 +237,10 @@ class ChatCompletionStream:
 
     def __init__(self, opened: OpenedStream, accounting: StreamAccounting, *, include_usage: bool,
                  started_at: float, keepalive_s: float | None = None, max_s: float | None = None,
-                 finish_after_client_leaves: bool | None = None):
+                 finish_after_client_leaves: bool | None = None, place: CallPlace | None = None):
         self._opened = opened
         self._accounting = accounting
+        self._place = place  # the call's place in its tenant's in-flight limit
         self._include_usage = include_usage
         self._chunks = ChunkFormatter(opened.start, include_usage=include_usage)
         self.result = StreamResult(provider_id=opened.provider_id, start=opened.start, started_at=started_at)
@@ -367,6 +370,12 @@ class ChatCompletionStream:
         task = asyncio.get_running_loop().create_task(self._finish())
         _finishing.add(task)
         task.add_done_callback(_finishing.discard)
+        if self._place is not None:
+            # The provider still writes for this tenant: its place is free when that ends, not at the
+            # hang-up. By callback, so that it is given back however the task ends.
+            place = self._place
+            place.hold()
+            task.add_done_callback(lambda _: place.release())
 
     async def _stop_reading(self) -> None:
         if self._reader is not None and not self._reader.done():
@@ -440,6 +449,7 @@ async def stop_finishing_streams() -> None:
     the stream then settles with what it knows, as one cut off part-way.
     """
     tasks = _finishing_here()
+    await asyncio.sleep(0)  # a task cancelled before its first step never runs: its books would not be written
     for task in tasks:
         task.cancel()
     if tasks:

@@ -18,6 +18,7 @@ reads it:
   the route to write as a `gateway_internal` usage row attributed to the
   request's tenant (MON-08).
 """
+import asyncio
 import logging
 import math
 import uuid
@@ -29,6 +30,7 @@ from datetime import datetime, timezone
 from typing import Any, Iterator
 
 from app.gateway.attempt_journal import AttemptJournal
+from app.gateway.group_commit import on_disk
 from app.gateway.models import InferRouteUsage
 from app.observability.metrics import gateway_cost_unknown_total, gateway_cost_usd_total
 from app.routing.pricing import CallCost, PricedPart, embedding_cost, embedding_unit_prices, priced_parts, total_cost
@@ -45,6 +47,7 @@ class Attempt:
     row_id: str
     provider_id: str
     model: str | None
+    bound_usd: float | None = None  # the most it can cost (None: unpriced)
     answered: bool = False
     error: BaseException | None = None  # a billable failure: its row comes from the request's accounting
     billed: bool = False  # a row id was handed out for it
@@ -75,21 +78,33 @@ class BillingContext:
     bound_for: Callable[[Any, Any, str | None], float | None] | None = None
     # Writes a GatewayCall's usage row (and charges it, when the gateway's own calls count against caps).
     record_internal: Callable[[GatewayCall], Awaitable[None]] | None = None
+    # What the hold for the request's model calls has reserved by now (None: no cap applies).
+    held_usd: Callable[[], float | None] = lambda: None
     attempts: list[Attempt] = field(default_factory=list)
 
-    def begin(self, provider_id: str, model: str | None, bound_usd: float | None) -> Attempt:
-        """A provider call about to start: its attempt line is on disk when this returns, if the disk allows."""
-        attempt = Attempt(str(uuid.uuid4()), provider_id, model)
+    async def begin(self, provider_id: str, model: str | None, bound_usd: float | None,
+                    held_usd: float | None = None) -> Attempt:
+        """A provider call about to start: its attempt line is on disk when this returns, if the disk allows.
+
+        held_usd: what the budget hold that pays for it has reserved (None:
+        no cap applies). A crash during the call charges the ledger all of
+        it, when the hold expires, so the row for it says so.
+        """
+        attempt = Attempt(str(uuid.uuid4()), provider_id, model, bound_usd)
         self.attempts.append(attempt)
         if self.journal is not None:
             try:
-                self.journal.begin({
+                await on_disk(self.journal.begin_soon({
                     "row_id": attempt.row_id, "tenant_id": self.tenant_id, "key_id": self.key_id,
                     "request_id": self.request_id, "trace_id": self.trace_id,
                     "requested_model": self.requested_model, "metadata": self.metadata,
                     "provider": provider_id, "model": model, "bound_usd": bound_usd,
+                    "held_usd": held_usd,
                     "created_at": datetime.now(timezone.utc).isoformat(),
-                })
+                }))
+            except asyncio.CancelledError:
+                self.end(attempt)  # cancelled while it waited for the disk: the call is never made
+                raise
             except OSError as e:
                 # The call still goes ahead: a full disk must not stop traffic.
                 # Only a crash during this call would now leave no row.
@@ -111,11 +126,15 @@ class BillingContext:
                 return attempt.row_id
         return None
 
-    def row_id_for_failure(self, error: BaseException, provider_id: str) -> str | None:
-        """The row id for a billable attempt the caller got an error from (unusable, unanswered, cancelled)."""
+    def failed_attempt(self, error: BaseException, provider_id: str) -> Attempt | None:
+        """The billable attempt the caller got `error` from (unusable, unanswered, cancelled), not booked yet."""
         candidates = [a for a in self.attempts if not a.billed and not a.answered]
-        match = next((a for a in candidates if a.error is error), None) or next(
+        return next((a for a in candidates if a.error is error), None) or next(
             (a for a in reversed(candidates) if a.provider_id == provider_id), None)
+
+    def row_id_for_failure(self, error: BaseException, provider_id: str) -> str | None:
+        """The row id for failed_attempt(), which is booked now."""
+        match = self.failed_attempt(error, provider_id)
         if match is None:
             return None
         match.billed = True
@@ -164,7 +183,7 @@ def journaled(action: Callable[[Any], Awaitable[Any]], *, model_for: Callable[[A
             return await action(provider)
         model = model_for(provider)
         bound = _bound(context, request, provider, model)
-        started = context.begin(provider.provider_id, model, bound)
+        started = await context.begin(provider.provider_id, model, bound, context.held_usd())
         try:
             result = await action(provider)
         except Exception as error:

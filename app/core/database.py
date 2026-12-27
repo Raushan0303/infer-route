@@ -429,6 +429,15 @@ ALTER TABLE api_keys ADD COLUMN IF NOT EXISTS mcp_tools TEXT[];
 """)
 
 
+# Migration 7: what each call was charged to the budget ledger (MONEY-N4).
+CHARGED_USD_SQL = _when_missing("""
+-- Not the cost where a capped tenant's cost was unknown or estimated: the
+-- ledger was charged the attempt's bound or the whole hold, and a ledger
+-- Redis lost is rebuilt from this. NULL (every row from before): the cost.
+ALTER TABLE usage_log ADD COLUMN IF NOT EXISTS charged_usd NUMERIC(20, 10);
+""")
+
+
 @dataclass(frozen=True)
 class Migration:
     version: int
@@ -448,6 +457,7 @@ MIGRATIONS: tuple[Migration, ...] = (
     Migration(4, "RAG documents", RAG_SCHEMA_SQL, needs_pgvector=True),
     Migration(5, "RAG embedding model", rag_embedding_model_sql, needs_pgvector=True),
     Migration(6, "MCP grants", MCP_GRANTS_SQL),
+    Migration(7, "charged amount", CHARGED_USD_SQL),
 )
 
 # Each migration's transaction takes this lock first: instances starting

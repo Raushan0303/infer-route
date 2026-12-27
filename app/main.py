@@ -19,6 +19,7 @@ from app.budget.startup import check_ledger_redis
 from app.core.redis_store import RedisBreakers
 from app.core.redis_store import redis_client as _breaker_redis_client
 from app.gateway.admin import admin_router
+from app.gateway.embeddings import ObservedEmbeddings
 from app.gateway.catalog import catalog_router
 from app.gateway import routes as gateway_routes
 from app.gateway.readiness import Readiness, standard_checks
@@ -510,10 +511,10 @@ async def lifespan(app: FastAPI):
     except Exception as e:
         logger.warning("Postgres init failed (running with in-memory fallback): %s", e)
         app.state.db = None
-    else:
-        # Usage rows kept on disk while Postgres was away (by this process or
-        # an earlier one), written in the background: startup does not wait.
-        start_usage_replay()
+    # Usage rows kept on disk while Postgres was away, and the calls an
+    # earlier process died in, written in the background: startup does not
+    # wait, and with Postgres away now it tries again until it answers.
+    start_usage_replay()
     # usage_log rows past their retention go in the background, every hour
     # (Postgres may come up later, so this starts either way).
     usage_retention = app.state.usage_retention = UsageRetention(db, settings.usage_retention_days)
@@ -564,10 +565,10 @@ async def lifespan(app: FastAPI):
     rag_embedding = None
     rag_service = None
     if settings.rag_enabled:
-        rag_embedding = RAGEmbeddingService(
+        rag_embedding = ObservedEmbeddings(RAGEmbeddingService(  # /v1/embeddings', RAG's and a chat's retrieval's
             base_url="https://api.openai.com/v1",
             api_key=settings.openai_api_key,
-        )
+        ))
         vector_store = VectorStore(embedding_model=rag_embedding.model)
         if app.state.db is not None:
             await _refuse_other_embedding_models(vector_store)

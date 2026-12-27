@@ -133,7 +133,7 @@ class Settings(BaseSettings):
     key_store: Literal["json", "postgres"] = "json"  # postgres in production
     key_store_path: str = ".inferroute/keys.json"
     # Every usage row waits beside this path (fsynced) until it is in
-    # usage_log: this build writes `<path>.v2` and drains `<path>`, which
+    # usage_log: this build writes `<path>.v3` and drains `<path>` and `<path>.v2`, which
     # older builds write (app/gateway/routes.py _outbox); the attempt
     # journals sit beside them. Every worker of one gateway shares the
     # directory; it must be on a volume that outlives the container, or

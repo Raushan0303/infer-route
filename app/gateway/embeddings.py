@@ -16,15 +16,29 @@ everything else, with chat's rules:
 - The reply is OpenAI's list with `usage`, plus InferRoute's `cost_usd` and
   `x_routing`, as on chat. `encoding_format: "base64"` (which the OpenAI SDK
   asks for unless told otherwise) is little-endian float32, as OpenAI sends it.
+
+ObservedEmbeddings is the provider call itself, seen and accounted for as a
+chat attempt is. /v1/embeddings, RAG and a chat's retrieval all embed through it.
 """
+import asyncio
 import base64
 import struct
+from collections.abc import Iterator
+from contextlib import contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass
-from typing import Literal
+from typing import Literal, Protocol
 
 from app.auth.authenticator import Principal
 from app.gateway.errors import GatewayError
+from app.gateway.models import InferRouteUsage
+from app.observability.attempts import observed
+from app.rag.embeddings import EmbeddingCall
+from app.resilience.billable_attempts import report_cancelled_attempt
 from app.routing.pricing import CallCost
+
+# The provider behind every embedding: its usage rows, metrics and errors name it.
+EMBEDDING_PROVIDER = "openai"
 
 EncodingFormat = Literal["float", "base64"]
 _ENCODING_FORMATS: tuple[EncodingFormat, ...] = ("float", "base64")
@@ -164,3 +178,95 @@ def embeddings_reply(vectors: list[list[float]], request: EmbeddingRequest, *, p
         "cost_usd": cost.usd,
         "x_routing": {"provider": "openai", "model": request.model, "cost_status": cost.status},
     }
+
+
+class EmbeddingsClient(Protocol):
+    """What makes the call: app/rag/embeddings.py RAGEmbeddingService."""
+
+    @property
+    def model(self) -> str: ...
+
+    async def embed_with_usage(self, texts: list[str], *, model: str | None = None, dimensions: int | None = None,
+                               user: str | None = None) -> tuple[list[list[float]], int | None]: ...
+
+    async def close(self) -> None: ...
+
+
+@dataclass(frozen=True)
+class _Provider:
+    """The provider as the attempt observer names it."""
+
+    provider_id: str
+
+
+@dataclass(frozen=True)
+class _Embedded:
+    """One answered call: what the observer puts on its span (model, usage), and the vectors."""
+
+    vectors: list[list[float]]
+    tokens: int | None
+    model: str
+
+    @property
+    def usage(self) -> InferRouteUsage | None:
+        return None if self.tokens is None else InferRouteUsage(input_tokens=self.tokens, output_tokens=0)
+
+
+_answered: ContextVar[list[EmbeddingCall] | None] = ContextVar("inferroute_answered_embeddings", default=None)
+
+
+@contextmanager
+def answered_embeddings() -> Iterator[list[EmbeddingCall]]:
+    """The embedding calls made inside this block that were answered, so billed, whatever became of the work after."""
+    calls: list[EmbeddingCall] = []
+    token = _answered.set(calls)
+    try:
+        yield calls
+    finally:
+        _answered.reset(token)
+
+
+class ObservedEmbeddings:
+    """The embeddings client, each of its calls observed as a provider attempt (app/observability/attempts.py).
+
+    Without it an embeddings endpoint that failed every call moved no metric:
+    the provider error alert could not see it, no line said why, and the
+    access line named no provider. A call the provider answers from here on
+    counts in inferroute_provider_attempts_total, gets its span, and a
+    failure its WARNING line.
+
+    A call cancelled while it waits (a RAG upsert's write deadline, a
+    shutdown) is reported as one that got no answer, as an adapter reports a
+    chat call: the provider may run it, and bill it. The client does not say
+    whether the request had gone out, so one still connecting counts too:
+    a rare one, charged at its small bound, never a paid call given away.
+    """
+
+    def __init__(self, client: EmbeddingsClient):
+        self._client = client
+
+    @property
+    def model(self) -> str:
+        return self._client.model
+
+    async def embed_with_usage(self, texts: list[str], *, model: str | None = None, dimensions: int | None = None,
+                               user: str | None = None) -> tuple[list[list[float]], int | None]:
+        asked = model or self._client.model
+
+        async def call(_provider: _Provider) -> _Embedded:
+            try:
+                vectors, tokens = await self._client.embed_with_usage(texts, model=asked, dimensions=dimensions,
+                                                                       user=user)
+            except asyncio.CancelledError:
+                report_cancelled_attempt(EMBEDDING_PROVIDER, asked)
+                raise
+            return _Embedded(vectors, tokens, asked)
+
+        answered = await observed(call, model_for=lambda _provider: asked)(_Provider(EMBEDDING_PROVIDER))
+        collected = _answered.get()
+        if collected is not None:
+            collected.append(EmbeddingCall(answered.tokens))
+        return answered.vectors, answered.tokens
+
+    async def close(self) -> None:
+        await self._client.close()

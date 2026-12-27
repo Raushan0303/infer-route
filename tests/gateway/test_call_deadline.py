@@ -248,8 +248,10 @@ async def test_a_call_finished_after_its_client_left_is_still_bounded_by_its_dea
     adapter = SlowAdapter(went_out=True)  # never answers
     harness.providers(anthropic=(*SONNET, adapter))
     leave = asyncio.Event()
-    leave.set()  # the client is gone as soon as the body is read
-    sent = await _call_and_leave(key, CHAT, leave)
+    call = asyncio.ensure_future(_call_and_leave(key, CHAT, leave))
+    await asyncio.wait_for(adapter.started.wait(), 5)  # one that left before this would cancel the call for free
+    leave.set()
+    sent = await call
     assert adapter.cancelled and sent[0]["status"] == 504
     assert [row["routing_decision"] for row in harness.usage_rows] == ["attempt:unanswered"]
 
