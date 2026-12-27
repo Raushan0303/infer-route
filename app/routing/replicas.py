@@ -37,6 +37,27 @@ Failover: a connection error (the request never reached the server) marks
 the replica down for `cooldown_s` and the request is retried on another
 replica. Errors after the server accepted the request are not retried here,
 because the request may already have been processed.
+
+A replica that takes requests and fails them (a 500, a timeout) has breakers
+of its own, one shared and one per tenant (app/resilience/breakers.py), and
+is skipped while they refuse. Its failures count against the provider only
+when no other replica would take the call. Before, prefix-aware routing kept
+sending the same prompts to the broken replica, and five failures there took
+the healthy ones away too (WIRE-R5).
+
+A replica that answers "wait" (a 429 or a 503 with a Retry-After) is skipped
+until the wait has passed, by the rules of app/resilience/retry_after.py. The
+others go on serving; only when none is left does the provider ask its
+callers to wait, for as long as its first replica to be back needs. Whatever
+time it names, or none, a busy replica also comes last for `cooldown_s`: its
+caller is told to come back in a second, and the prompt's prefix sent it to
+the same busy replica each time, with the others idle.
+
+Health: each replica's probe has its own limit, inside the checker's, and
+the provider is healthy while any replica passes; one hung replica used to
+fail the whole probe (WIRE-R2). A replica that failed its probe gets no call
+until it passes one, so that a host that vanished does not cost a call its
+connect timeout each time a cooldown ends.
 """
 
 import asyncio
@@ -48,10 +69,16 @@ import time
 from collections.abc import AsyncIterator, Callable, Sequence
 from dataclasses import dataclass, field
 
+import anyio
 import httpx
 
-from app.adapters.errors import ProviderUnreachable
+from app.adapters.errors import FailureKind, ProviderError, ProviderUnreachable
 from app.adapters.stream_events import StreamEnd, StreamEvent
+from app.core.config import settings
+from app.core.constants import DEFAULT_HEALTH_CHECK_TIMEOUT
+from app.resilience.breakers import TENANT_HEADER, BreakerBoard, Gate, note_others_left
+from app.resilience.circuit_breaker import CircuitBreaker
+from app.resilience.retry_after import RetryAfterBook, asks_to_wait
 
 from app.gateway.models import InferRouteMessage, InferRouteRequest, InferRouteResponse, message_text
 
@@ -65,8 +92,8 @@ POLICIES = ("round_robin", "least_outstanding", "prefix_aware")
 RETRYABLE_CONNECT_ERRORS = (httpx.ConnectError, httpx.ConnectTimeout, ProviderUnreachable)
 
 
-class NoReplicaAvailable(RuntimeError):
-    pass
+# How much of the checker's time each replica's probe may take: the rest is for reporting on the others.
+PROBE_SHARE = 0.8
 
 
 @dataclass
@@ -77,9 +104,15 @@ class Replica:
     down_until: float = 0.0
     served: int = 0
     connect_errors: int = 0
+    failed_probe: bool = False  # its last health probe failed: down until one passes
+    busy_until: float = 0.0  # it comes last until then: a guess, which puts the others first and refuses no call
 
     def is_up(self, now: float) -> bool:
-        return now >= self.down_until
+        return self.seconds_down(now) <= 0
+
+    def seconds_down(self, now: float) -> float:
+        """How long until it is up again: infinity when only a passing probe can tell."""
+        return math.inf if self.failed_probe else max(0.0, self.down_until - now)
 
 
 def prefix_key(messages: Sequence[InferRouteMessage], prefix_chars: int) -> str:
@@ -145,6 +178,8 @@ class ReplicaPool:
     _rr_next: int = field(default=0, init=False)
     _ring: HashRing = field(init=False)
     _by_id: dict = field(init=False)
+    _breakers: BreakerBoard = field(init=False)
+    _waits: RetryAfterBook = field(init=False)  # by replica: a server is busy as a whole, whatever the model
 
     def __post_init__(self):
         if self.policy not in POLICIES:
@@ -153,6 +188,9 @@ class ReplicaPool:
             raise ValueError("ReplicaPool needs at least one replica")
         self._by_id = {r.replica_id: r for r in self.replicas}
         self._ring = HashRing([r.replica_id for r in self.replicas], self.vnodes)
+        self._breakers = BreakerBoard({r.replica_id: CircuitBreaker(f"replica {r.replica_id}", report_state=False)
+                                       for r in self.replicas})
+        self._waits = RetryAfterBook(settings.upstream_retry_after_max_s, clock=lambda: self.clock())
 
     # --- health ---------------------------------------------------------
 
@@ -163,20 +201,54 @@ class ReplicaPool:
 
     def mark_up(self, replica: Replica) -> None:
         replica.down_until = 0.0
+        replica.failed_probe = False
 
-    def _candidates(self, exclude: set[str]) -> list[Replica]:
+    def gate(self, replica: Replica, tenant: str | None) -> Gate:
+        """The breakers of one replica that a call of `tenant` answers to."""
+        return self._breakers.gate(replica.replica_id, tenant=tenant)
+
+    def note_wait(self, replica: Replica, tenant: str | None, error: ProviderError) -> None:
+        """Keep the wait the replica's answer asks for, when it asks for one, and put the others first for a while."""
+        if asks_to_wait(error):
+            replica.busy_until = self.clock() + self.cooldown_s
+        self._waits.note(replica.replica_id, None, error, tenant)
+
+    def waiting(self, provider_id: str, tenant: str | None) -> ProviderError | None:
+        """What a call of `tenant` gets when the replicas left have asked it to wait: the shortest wait, or None."""
+        refusals = [self._waits.refusal(provider_id, r.replica_id, None, tenant) for r in self.replicas
+                    if self.gate(r, tenant).seconds_until_admitted() <= 0]
+        return min((r for r in refusals if r is not None), key=lambda r: r.retry_after_s or 0, default=None)
+
+    def _seconds_until_admitted(self, replica: Replica, tenant: str | None) -> float:
+        """How long until the replica's breakers and its Retry-After let a call of `tenant` through."""
+        return max(self.gate(replica, tenant).seconds_until_admitted(),
+                   self._waits.seconds_left(replica.replica_id, None, tenant))
+
+    def _admitted(self, tenant: str | None) -> list[Replica]:
+        """The replicas whose breakers and waits would let a call of `tenant` through now."""
+        return [r for r in self.replicas if self._seconds_until_admitted(r, tenant) <= 0]
+
+    def seconds_until_another(self, tenant: str | None, than: Replica) -> float:
+        """How long until a replica other than `than` would take a call of `tenant`: 0 when one would now."""
         now = self.clock()
-        up = [r for r in self.replicas if r.replica_id not in exclude and r.is_up(now)]
-        if up:
-            return up
-        # Everything is cooling down: probe the rest rather than fail outright.
-        return [r for r in self.replicas if r.replica_id not in exclude]
+        return min((max(r.seconds_down(now), self._seconds_until_admitted(r, tenant))
+                    for r in self.replicas if r is not than), default=math.inf)
+
+    def _candidates(self, exclude: set[str], tenant: str | None) -> list[Replica]:
+        now = self.clock()
+        admitted = [r for r in self._admitted(tenant) if r.replica_id not in exclude]
+        # With every one of them down, try them rather than fail outright: a
+        # connection may be possible again. A replica whose breaker is open
+        # is not tried (it fails the calls it is given), nor is one that has
+        # asked for no more calls yet.
+        reachable = [r for r in admitted if r.is_up(now)] or admitted
+        return [r for r in reachable if r.busy_until <= now] or reachable
 
     # --- policies -------------------------------------------------------
 
     def pick(self, request: InferRouteRequest | None = None,
-             exclude: set[str] | None = None) -> Replica | None:
-        candidates = self._candidates(exclude or set())
+             exclude: set[str] | None = None, tenant: str | None = None) -> Replica | None:
+        candidates = self._candidates(exclude or set(), tenant)
         if not candidates:
             return None
         if self.policy == "round_robin":
@@ -218,6 +290,12 @@ class ReplicaPool:
         return self._ring.owner(prefix_key(request.messages, self.prefix_chars))
 
 
+def _probe_limit_s() -> float:
+    """Each replica's limit: a share of the time the health checker gives the whole probe."""
+    left_s = anyio.current_effective_deadline() - anyio.current_time()
+    return PROBE_SHARE * (left_s if math.isfinite(left_s) else DEFAULT_HEALTH_CHECK_TIMEOUT)
+
+
 class VLLMReplicaAdapter:
     """One provider ("vllm") backed by several replicas.
 
@@ -232,69 +310,124 @@ class VLLMReplicaAdapter:
         self._max_attempts = max_attempts or len(pool.replicas)
         self.retries = 0
 
+    async def _next(self, request: InferRouteRequest, tried: set[str], tenant: str | None) -> tuple[Replica, Gate]:
+        """A replica not tried yet that will take the call, let through its breakers.
+
+        When there is none, nothing was sent: a call held back while those
+        left have asked for a wait, else ProviderUnreachable, which does count
+        against the provider.
+        """
+        replica = self.pool.pick(request, exclude=tried, tenant=tenant) if len(tried) < self._max_attempts else None
+        if replica is None:
+            raise (self.pool.waiting(self._provider_id, tenant)
+                   or ProviderUnreachable(self._provider_id, "no replica is taking calls"))
+        tried.add(replica.replica_id)
+        gate = self.pool.gate(replica, tenant)
+        await gate.admit()  # pick() chose one that admits, and nothing ran in between
+        return replica, gate
+
+    async def _judge(self, replica: Replica, gate: Gate, error: BaseException, tenant: str | None) -> None:
+        """What a call's failure says about the replica, and whether the provider hears of it."""
+        if isinstance(error, RETRYABLE_CONNECT_ERRORS):
+            self.pool.mark_down(replica)
+            await gate.no_verdict()
+        elif not isinstance(error, ProviderError) or error.kind in (FailureKind.UNSUPPORTED, FailureKind.HELD_BACK):
+            await gate.no_verdict()  # cancelled, never sent, or a failure of the gateway's own
+        else:
+            if error.kind != FailureKind.PROVIDER or error.provider_answered:
+                await gate.succeeded()  # it answered
+            else:
+                await gate.failed()
+            self.pool.note_wait(replica, tenant, error)
+            self._tell_the_provider(replica, error, tenant)
+
+    def _tell_the_provider(self, replica: Replica, error: ProviderError, tenant: str | None) -> None:
+        """What the failure of one replica means for the provider: nothing while another would take the call.
+
+        The Retry-After it leaves with is the provider's: none while another
+        replica is ready, so the caller asks again at once, else the time
+        until the first of them is. One replica's own wait, taken for the
+        provider's, kept every tenant from the healthy ones for up to a minute.
+        """
+        another_in_s = self.pool.seconds_until_another(tenant, than=replica)
+        note_others_left(error, another_in_s <= 0)
+        if asks_to_wait(error) and error.retry_after_s is not None:
+            error.retry_after_s = min(error.retry_after_s, another_in_s) if another_in_s > 0 else None
+
     async def complete(self, request: InferRouteRequest, extra_headers: dict = None) -> InferRouteResponse:
+        tenant = (extra_headers or {}).get(TENANT_HEADER)
         tried: set[str] = set()
-        last_error: Exception | None = None
-        for _ in range(self._max_attempts):
-            replica = self.pool.pick(request, exclude=tried)
-            if replica is None:
-                break
-            tried.add(replica.replica_id)
+        while True:
+            replica, gate = await self._next(request, tried, tenant)
             replica.in_flight += 1
             try:
                 response = await replica.adapter.complete(request, extra_headers=extra_headers)
-            except RETRYABLE_CONNECT_ERRORS as e:
-                self.pool.mark_down(replica)
-                self.retries += 1
-                last_error = e
+            except BaseException as error:
+                await self._judge(replica, gate, error, tenant)
+                if not self._goes_elsewhere(error, tried):
+                    raise
                 continue
             finally:
                 replica.in_flight -= 1
+            await gate.succeeded()
             replica.served += 1
             response.provider = self._provider_id
             return response
-        raise last_error or NoReplicaAvailable("no vLLM replica available")
+
+    def _goes_elsewhere(self, error: BaseException, tried: set[str]) -> bool:
+        """Whether the call may be tried on another replica: it never reached this one, and there is another."""
+        if not isinstance(error, RETRYABLE_CONNECT_ERRORS):
+            return False
+        self.retries += 1
+        return len(tried) < self._max_attempts
 
     async def stream(self, request: InferRouteRequest, extra_headers: dict = None) -> AsyncIterator[StreamEvent]:
+        tenant = (extra_headers or {}).get(TENANT_HEADER)
         tried: set[str] = set()
-        last_error: Exception | None = None
-        for _ in range(self._max_attempts):
-            replica = self.pool.pick(request, exclude=tried)
-            if replica is None:
-                break
-            tried.add(replica.replica_id)
+        while True:
+            replica, gate = await self._next(request, tried, tenant)
             replica.in_flight += 1
             started = False
             try:
                 async for event in replica.adapter.stream(request, extra_headers=extra_headers):
-                    started = True
+                    if not started:
+                        started = True
+                        await gate.succeeded()
                     if isinstance(event, StreamEnd):
                         event.reply.provider = self._provider_id
                     yield event
                 replica.served += 1
                 return
-            except RETRYABLE_CONNECT_ERRORS as e:
-                if started:  # never replay a half-sent stream
+            except BaseException as error:
+                await self._judge(replica, gate, error, tenant)
+                if started or not self._goes_elsewhere(error, tried):  # never replay a half-sent stream
                     raise
-                self.pool.mark_down(replica)
-                self.retries += 1
-                last_error = e
             finally:
                 replica.in_flight -= 1
-        raise last_error or NoReplicaAvailable("no vLLM replica available")
 
-    async def health_check(self) -> bool:
-        results = await asyncio.gather(
-            *(r.adapter.health_check() for r in self.pool.replicas), return_exceptions=True
-        )
-        any_up = False
+    async def health_check(self) -> bool | None:
+        """True while any replica passes, None when none did and some gave no result, else False."""
+        results = await asyncio.gather(*(self._probe(r, _probe_limit_s()) for r in self.pool.replicas))
         for replica, ok in zip(self.pool.replicas, results):
-            if ok is True:
+            if ok:
                 self.pool.mark_up(replica)
-                any_up = True
-            else:
+            elif ok is False:
                 self.pool.mark_down(replica)
-        return any_up
+                replica.failed_probe = True
+        if True in results:
+            return True
+        return None if None in results else False
+
+    @staticmethod
+    async def _probe(replica: Replica, limit_s: float) -> bool | None:
+        """One replica's own probe, cut off at its own limit: a hung one costs the others nothing."""
+        try:
+            with anyio.fail_after(limit_s):
+                answer = await replica.adapter.health_check()
+        except Exception as e:  # a TimeoutError: it hangs, or its host is gone
+            logger.debug("Health check failed for replica %s: %s", replica.replica_id, type(e).__name__)
+            return False
+        return None if answer is None else answer is True
 
     async def close(self) -> None:
         for r in self.pool.replicas:

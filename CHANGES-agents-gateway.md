@@ -2123,6 +2123,43 @@ Packages 11, 13, 17 and 18 changed five of the mutated modules after package 21 
 
 One was a fault, not a gap: a key lookup that failed after its caller had left was logged as an unhandled error on Python 3.14, where `asyncio.shield` reports it. `Authenticator._lookup` waits for the shared lookup instead.
 
+## Lane ROUTE (one tenant's trouble stays its own): what changed and why
+
+Seven gaps of the 2026-12-26 re-score, in failover and the breakers. Each was reproduced on 35e04e5 with the re-score's own probes first, and each new test fails with its fix taken out.
+
+**WIRE-R1: one tenant could close a provider to everyone.** Five 500s in a row from one tenant's prompts opened the breaker all tenants share, and the next tenant got a 503. Now every failure counts on the calling tenant's own breaker for that deployment, and on the shared one under that tenant's name. The shared one opens only with failures of at least two tenants: in a row, no tenant counts for more than half the threshold (3 of 5); by rate, everyone but the worst tenant must have made at least half of the 10 calls needed, and fail at the rate too. When a half-open test call of one tenant fails, the others get the next test, for one cooldown. (`app/resilience/circuit_breaker.py`, `breakers.py`; `tests/resilience/test_shared_breakers.py`)
+
+**WIRE-R1, second part: a bug of the gateway's on a reply that had arrived.** It was taken for the provider's failure: charged to the breaker, and the request sent to the next provider, so five requests made ten paid calls. Such a call now ends as a 502 billed `maybe`, is charged once at its bound, goes to no other provider and counts against no breaker. An error before anything went out still moves on to the next provider. (`app/resilience/call_progress.py`, `app/routing/routing_service.py`)
+
+**WIRE-R3: a provider that took calls and never answered stayed open for everyone.** A timeout counted only on its own tenant's breaker, so 80 calls of many tenants each waited it out. Timeouts now count like any failure: a second tenant's open the shared breaker. In the probe 20 calls went out, then every tenant was refused at once.
+
+**WIRE-R2: one replica that hung made the whole vLLM provider unhealthy.** Its probe used up the health check's time. Each replica's probe now has 80% of the time the checker gives, and they run side by side; the provider is healthy while any replica passes. Tested with a replica that accepts and never answers, and one whose connect never completes. A probe that says "no result" (`None`) leaves the provider's state and failure count as they were. (`app/routing/replicas.py`, `health_checker.py`)
+
+**WIRE-R5: one failing replica opened the provider's breaker.** Each replica now has a breaker of its own (with the same rule about tenants), and a replica that failed its probe is skipped until it passes one. The provider's breaker is charged only when no other replica is left. A replica that answers 429 or 503 with a `Retry-After` is skipped for that long, by the rules of WIRE-R6 below, while the others serve; only with none left does the provider ask for a wait, until its first replica is back. After any "busy" answer, with a time or without, the other replicas come first for the pool's cooldown (10 s): a caller that waited the second it was told to was sent back to the busy replica by its prompt's prefix, and 12 of 12 calls got a 429 with two replicas idle; now one does. With no other replica to take the call, the busy one is asked. (`app/routing/replicas.py`)
+
+**WIRE-R6: a provider that said "wait" was asked again at once.** The gateway forgot a `Retry-After` when the request ended, and tried `anthropic-cheap` with the key that had just been refused. Now a model at a provider account is skipped until the wait has passed, for at most `INFERROUTE_UPSTREAM_RETRY_AFTER_MAX_S` (60 s). In the probe a throttled provider got 1 call where it got 11. The wait holds back the tenant that was given it, and everyone once a second tenant has been given one too: a 429 can be about one tenant's own oversized prompt. A 429 without a `Retry-After` skips the account's other entry for that request only. The memory is per process and holds 1,024 models. (`app/resilience/retry_after.py`)
+
+**WIRE-R7: the shared provider limit counted requests only.** A tenant with large prompts could use up the account's input tokens while inside its share of the requests. `INFERROUTE_UPSTREAM_INPUT_TOKENS_PER_MINUTE` (`anthropic=2000000`) shares those out by the same rules. A call counts at the size the budget hold uses until the provider has counted it, then at that count (without cache reads for Claude, whose limit leaves them out). A reply that reports no input tokens keeps its bound. Both limits stay off until set, and startup now logs a warning for each hosted account with neither. Both Claude entries count in one share. (`app/resilience/upstream_share.py`)
+
+**RUN-O7: the breaker gauge could show "open" for ever, and carry a caller's text.** It was set when a call changed the state, so a breaker nobody called stayed at 1, and a pinned model's name became a label. It is now worked out at each scrape, and labelled `provider` or `provider/model family` (`anthropic/claude-opus-5`; a name the catalog does not know is `other`). It shows what callers meet: also "open" when no tenant is answered and a tenant's own breaker is open. A scrape reads each breaker once: 4 ms in the probe with 256 pinned models and 4,096 tenant breakers.
+
+**What telling the tenants apart costs.** Each failed call summed every active tenant's calls: 1.4 ms of event-loop time with 1,000 tenants in the window. The breaker now keeps a running total and looks at the tenants one by one only once the calls together fail at the rate: 2 us in the same probe, however many tenants there are. (`app/resilience/circuit_breaker.py`)
+
+**WIRE-R8: no second home for Claude, now said plainly.** README has a section, "Which providers can stand in for Claude today?". No provider was added.
+
+**Known limits.** The breakers, the waits and the shares are per process. The thresholds are reasoned, not tuned on real traffic. A provider that is down for everyone costs each lone tenant its own first failures until a second tenant has failed too. A provider that throttles the whole account gets one refused call from a second tenant before everyone waits. A call cut off by its own deadline before the read timeout opens no breaker, so a provider that hangs is not closed by callers who all ask for deadlines shorter than its read timeout (120 s by default): each such call lasts until its deadline and may be billed. A plain reply that thinks for minutes looks the same until it ends, and counting the cut would let two tenants with short deadlines close a healthy provider to everyone. Startup warns when a read timeout is not below `INFERROUTE_REQUEST_DEADLINE_S`, where every hang ends so.
+
+**Defaults taken**
+
+- Default taken 2026-12-26, owner to confirm: the shared breaker never opens on one tenant's failures, even when it is the only one calling. That tenant's own breaker stops it.
+- Default taken 2026-12-26, owner to confirm: two tenants are enough to open it, for timeouts too, and one tenant counts for at most half the threshold, rounded up.
+- Default taken 2026-12-26, owner to confirm: a call a replica failed with an error or a timeout is not sent to another replica. The first may still be running it, and a prompt that crashes one server would crash the next.
+- Default taken 2026-12-26, owner to confirm: a replica that answered "busy" comes last for 10 s, for every tenant. Being wrong costs its callers a cold prompt cache, never a refusal.
+- Default taken 2026-12-26, owner to confirm: a `Retry-After` is believed for at most 60 s, and one tenant's holds back that tenant alone until a second tenant is given one.
+- Default taken 2026-12-26, owner to confirm: a call cut off by its deadline counts on no breaker, however long it waited.
+- Default taken 2026-12-26, owner to confirm: the two account limits stay off by default, with a warning at startup, since only the owner knows what the accounts allow.
+- Default taken 2026-12-26, owner to confirm: Claude keeps one home (Anthropic's API) for now.
+
 ## What an existing caller will notice (changed on purpose)
 
 1. A call without an `ir_` key gets a 401. For local use, `INFERROUTE_AUTH_MODE=open`.
@@ -2168,6 +2205,11 @@ One was a fault, not a gap: a key lookup that failed after its caller had left w
 41. A client that leaves before its call was sent cancels it; one that leaves after has it finished and billed from the provider's usage, a stream too, where a stream was cut and charged an estimate.
 42. A silent stream gets `: keep-alive` SSE comment lines every 15 s, and a stream ends after 1800 s with an error event.
 43. An `"auto"` call waits at most 2 s for the LLM classifier.
+44. One tenant's failing or timed-out calls no longer close a provider to the others. That tenant is refused there for a while (503 `no_provider_available`), and with two tenants failing everyone is.
+45. After a 429 or an "overloaded" with a `Retry-After`, that tenant's calls for that model are answered by the gateway with the same error and the time left, without asking the provider again, for up to 60 s; so are everyone's once a second tenant has been given one. From one vLLM replica of several, the caller's `Retry-After` is 1 while another replica is ready, and its next calls go to the others. `x_routing.attempts` shows them as `retry_after`.
+46. A gateway bug while it reads a provider's reply is a 502 billed `maybe` and is not retried elsewhere.
+47. The breaker gauge's `provider` label for a pinned model is its family, not the name the caller sent. A dashboard that matched full model names needs changing.
+48. Startup logs a warning for each hosted provider account with no limit set, and for each read timeout that is not below the request deadline.
 
 ## Found and left for later
 

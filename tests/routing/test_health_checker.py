@@ -138,11 +138,25 @@ async def test_failures_with_successes_between_them_never_add_up():
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("answer", [RuntimeError("connection reset"), None, "yes"])
+@pytest.mark.parametrize("answer", [RuntimeError("connection reset"), 0, "yes"])
 async def test_an_error_or_an_answer_other_than_true_is_a_failed_probe(answer):
     registry, checker = checked(("hc_bad", ScriptedProbe(answer)), threshold=1)
     await checker.check_once()
     assert status_of(registry, "hc_bad") == "UNHEALTHY"
+
+
+@pytest.mark.asyncio
+async def test_a_probe_with_no_result_leaves_the_provider_as_it_was():
+    """None: the probe never got to ask (no connection came free). It proves nothing, either way (WIRE-R4)."""
+    registry, checker = checked(("hc_none", ScriptedProbe(True, False, None, None, None, False, None, False, None)),
+                                threshold=3)
+    seen = []
+    for _ in range(9):
+        await checker.check_once()
+        seen.append((status_of(registry, "hc_none"), checker.consecutive_failures("hc_none")))
+    healthy, down = "HEALTHY", "UNHEALTHY"
+    assert seen == [(healthy, 0), (healthy, 1), (healthy, 1), (healthy, 1), (healthy, 1), (healthy, 2),
+                    (healthy, 2), (down, 3), (down, 3)]
 
 
 @pytest.mark.asyncio

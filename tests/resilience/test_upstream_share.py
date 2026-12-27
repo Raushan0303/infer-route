@@ -1,8 +1,25 @@
 """Each tenant's share of a provider account's rate limit, with borrowing (X-UPSTREAM-RATELIMIT)."""
 import pytest
 
+from app.adapters.errors import ProviderError
+from app.adapters.stream_events import StreamEnd, StreamStart
 from app.auth.keys import Limits
-from app.resilience.upstream_share import Place, UpstreamShare, parse_upstream_limits, plan_weight
+from app.core.config import settings
+from app.gateway.models import InferRouteRequest, InferRouteResponse, InferRouteUsage
+from app.resilience.failover import ProvidersExhausted
+from app.resilience.upstream_share import (
+    AccountPlace,
+    AccountShare,
+    Place,
+    ShareRefusal,
+    UpstreamShare,
+    account_shares,
+    parse_upstream_limits,
+    plan_weight,
+    warn_of_unshared_accounts,
+)
+from app.routing.provider_registry import ProviderRegistry
+from app.routing.routing_service import TENANT_HEADER, RoutingService
 
 
 class Clock:
@@ -85,3 +102,195 @@ def test_plan_weight_and_the_setting():
     for bad in ("anthropic", "anthropic=0", "=5", "anthropic=lots"):
         with pytest.raises(ValueError):
             parse_upstream_limits(bad)
+
+
+# -- input tokens (WIRE-R7) --------------------------------------------------------
+
+
+def _waits(share: UpstreamShare, tenant: str, amount: float) -> float:
+    refused = share.take(tenant, 1.0, amount)
+    assert isinstance(refused, float)
+    return refused
+
+
+def test_one_tenants_large_calls_stay_inside_its_share_of_the_tokens():
+    share = UpstreamShare(1_000, clock=Clock())
+    assert isinstance(share.take("b", 1.0, 10), Place)
+    assert isinstance(share.take("a", 1.0, 300), Place)
+    assert isinstance(share.take("a", 1.0, 100), Place)  # 400: its half of the pool of 800
+    assert _waits(share, "a", 50) == 60  # b's unused share is held for it
+    assert isinstance(share.take("b", 1.0, 390), Place)
+
+
+def test_a_call_larger_than_the_pool_waits_for_a_nearly_idle_account_and_not_for_ever():
+    clock = Clock()
+    share = UpstreamShare(1_000, clock=clock)
+    assert isinstance(share.take("b", 1.0, 250), Place)
+    clock.now += 10
+    assert _waits(share, "a", 5_000) == 50  # b's call leaves the window then
+    clock.now += 50
+    place = share.take("a", 1.0, 5_000)
+    assert isinstance(place, Place) and place.call.amount == 800
+
+
+def test_what_the_provider_counted_replaces_the_bound_the_call_was_let_through_at():
+    clock = Clock()
+    share = UpstreamShare(1_000, clock=clock)
+    place = share.take("a", 1.0, 800)  # a token per byte
+    assert _waits(share, "a", 100) == 60
+    share.settle(place, 200)
+    assert isinstance(share.take("a", 1.0, 600), Place)
+    clock.now += 61
+    share.settle(place, 900)  # long gone from the window
+    assert isinstance(share.take("a", 1.0, 800), Place)
+
+
+def test_a_refusal_waits_until_enough_has_left_the_window():
+    clock = Clock()
+    share = UpstreamShare(1_000, clock=clock)
+    for _ in range(4):
+        assert isinstance(share.take("a", 1.0, 200), Place)
+        clock.now += 10
+    assert _waits(share, "a", 100) == 20  # the oldest frees enough
+    assert _waits(share, "a", 500) == 40  # three must go
+
+
+def test_a_call_needs_a_place_in_both_limits_and_a_refusal_keeps_neither():
+    account = AccountShare(5, 1_000, clock=Clock())
+    first = account.take("a", 1.0, lambda: 700)
+    assert isinstance(first, AccountPlace)
+    for _ in range(6):  # each refused for the tokens: its place among the requests goes back
+        refused = account.take("a", 1.0, lambda: 700)
+        assert isinstance(refused, ShareRefusal) and refused.limit == "input tokens a minute"
+    account.settle(first, 10)
+    for _ in range(3):
+        assert isinstance(account.take("a", 1.0, lambda: 10), AccountPlace)
+    refused = account.take("a", 1.0, lambda: 10)
+    assert isinstance(refused, ShareRefusal) and refused.limit == "requests a minute"
+    account.give_back(first)
+    assert isinstance(account.take("a", 1.0, lambda: 10), AccountPlace)
+
+
+def test_the_prompt_is_measured_only_where_tokens_are_limited():
+    def never() -> int:
+        raise AssertionError("the prompt was measured")
+
+    assert isinstance(AccountShare(5).take("a", 1.0, never), AccountPlace)
+
+
+def test_the_accounts_come_from_both_settings():
+    shares = account_shares("anthropic=5", "anthropic=1000,openai=9")
+    assert set(shares) == {"anthropic", "openai"}
+    with pytest.raises(ValueError, match="INFERROUTE_UPSTREAM_INPUT_TOKENS_PER_MINUTE"):
+        account_shares("", "openai")
+
+
+def test_startup_names_the_hosted_accounts_without_a_limit_and_the_limits_without_a_provider(caplog):
+    with caplog.at_level("WARNING", logger="inferroute"):
+        warn_of_unshared_accounts(["anthropic", "antropic"], hosted={"anthropic", "openai"},
+                                  known={"anthropic", "anthropic-cheap", "openai", "vllm"})
+    lines = [record.getMessage() for record in caplog.records]
+    assert len(lines) == 2
+    assert "openai" in lines[0] and "INFERROUTE_UPSTREAM_INPUT_TOKENS_PER_MINUTE" in lines[0]
+    assert "'antropic'" in lines[1]
+
+
+class Counts:
+    """An adapter whose replies say what the provider counted."""
+
+    def __init__(self, usage: InferRouteUsage, error: Exception | None = None):
+        self.reply = InferRouteResponse(content="ok", model="m", provider="p", usage=usage)
+        self.error = error
+
+    async def complete(self, request, extra_headers=None):
+        if self.error is not None:
+            raise self.error
+        return self.reply
+
+    async def stream(self, request, extra_headers=None):
+        yield StreamStart("s", "m")
+        yield StreamEnd(self.reply)
+
+
+def _service(monkeypatch, adapter, limit: int = 10_000, **options) -> RoutingService:
+    monkeypatch.setattr(settings, "upstream_input_tokens_per_minute", f"p={limit}")
+    registry = ProviderRegistry(strategy_name="round_robin")
+    registry.register("p", adapter, "", default_model="m", **options)
+    registry.register("p-cheap", adapter, "", default_model="n", shares_account_of="p", **options)
+    return RoutingService(registry)
+
+
+def _asking(model: str, length: int) -> InferRouteRequest:
+    return InferRouteRequest(model=model, messages=[{"role": "user", "content": "x" * length}])
+
+
+def _tokens_used(service: RoutingService) -> float:
+    return service._upstream_shares["p"]._tokens._used()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("counts_cache_reads, counted", [(True, 900), (False, 100)])
+async def test_a_reply_counts_at_the_providers_own_count(monkeypatch, counts_cache_reads, counted):
+    usage = InferRouteUsage(input_tokens=900, output_tokens=5, cache_read_tokens=800)
+    # Room to spare: this is about what a call counts at, whatever allowance the budget hold adds to its prompt.
+    service = _service(monkeypatch, Counts(usage), limit=100_000, limit_counts_cache_reads=counts_cache_reads)
+    await service.route(_asking("m", 6_000), {TENANT_HEADER: "a"})
+    assert _tokens_used(service) == counted
+    await service.route(_asking("n", 6_000), {TENANT_HEADER: "a"})  # the account's other entry: the same limit
+    assert _tokens_used(service) == 2 * counted
+
+    opened = await service.open_stream(_asking("m", 6_000), {TENANT_HEADER: "a"})
+    assert _tokens_used(service) > 6_000  # while it runs, at the budget hold's size
+    async for _ in opened:
+        pass
+    await opened.aclose()
+    assert _tokens_used(service) == 3 * counted
+
+
+@pytest.mark.asyncio
+async def test_a_reply_that_reports_no_input_keeps_the_calls_bound(monkeypatch):
+    """Counted as zero, every call to a server that leaves usage out was free, and the limit limited nothing."""
+    service = _service(monkeypatch, Counts(InferRouteUsage(input_tokens=0, output_tokens=0)))
+    await service.route(_asking("m", 3_000), {TENANT_HEADER: "a"})
+    assert (bound := _tokens_used(service)) > 3_000
+    opened = await service.open_stream(_asking("m", 3_000), {TENANT_HEADER: "a"})
+    async for _ in opened:
+        pass
+    await opened.aclose()
+    assert _tokens_used(service) == 2 * bound
+
+
+@pytest.mark.asyncio
+async def test_a_stream_that_counts_its_input_as_it_starts_frees_the_rest_at_once(monkeypatch):
+    class CountsFirst(Counts):
+        async def stream(self, request, extra_headers=None):
+            yield StreamStart("s", "m", usage=self.reply.usage)
+            yield StreamEnd(self.reply.model_copy(update={"usage": InferRouteUsage(input_tokens=0, output_tokens=0)}))
+
+    service = _service(monkeypatch, CountsFirst(InferRouteUsage(input_tokens=900, output_tokens=0)))
+    opened = await service.open_stream(_asking("m", 6_000), {TENANT_HEADER: "a"})
+    assert _tokens_used(service) == 900  # and not one event read yet
+    async for _ in opened:
+        pass
+    await opened.aclose()
+    assert _tokens_used(service) == 900  # an end that reports nothing does not undo the count
+
+
+@pytest.mark.asyncio
+async def test_a_tenants_large_prompts_are_held_back_and_a_call_never_sent_uses_nothing(monkeypatch):
+    unanswered = ProviderError.no_answer("p", "timed out", model="m")
+    service = _service(monkeypatch, Counts(InferRouteUsage(input_tokens=1, output_tokens=1), unanswered))
+    with pytest.raises(ProviderError):
+        await service.route(_asking("m", 6_000), {TENANT_HEADER: "a"})
+    with pytest.raises(ProvidersExhausted) as refused:  # 6,000 of its pool of 8,000 may still be running
+        await service.route(_asking("m", 6_000), {TENANT_HEADER: "a"})
+    [held] = refused.value.held_back
+    assert (held.status, held.code) == (429, "upstream_share_exhausted") and "input tokens a minute" in held.message
+
+    service = _service(monkeypatch, Counts(InferRouteUsage(input_tokens=1, output_tokens=1),
+                                           ProviderError.pool_full("p")))
+    for _ in range(3):
+        with pytest.raises(ProvidersExhausted) as refused:
+            await service.route(_asking("m", 6_000), {TENANT_HEADER: "a"})
+        assert refused.value.held_back[0].code == "gateway_overloaded"
+    assert _tokens_used(service) == 0

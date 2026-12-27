@@ -14,10 +14,19 @@ covers its calls for a model name matching the glob, and the first matching
 one listed wins. Anything not listed has INFERROUTE_UPSTREAM_READ_TIMEOUT_S.
 The request deadline (app/gateway/call_deadline.py) bounds a whole call
 whatever its read timeout, so a long one here never holds a call past it.
+
+A plain call the deadline cuts off counts on no breaker: a model that thinks
+for minutes and a server that hangs are equally silent until then, and only
+the read timeout says how long a silence is a failure. So a read timeout at
+or over the deadline never tells of a hung provider, and startup says so
+(warn_of_read_timeouts_past).
 """
 import fnmatch
+import logging
 import math
 from dataclasses import dataclass
+
+logger = logging.getLogger("inferroute")
 
 
 @dataclass(frozen=True)
@@ -64,6 +73,21 @@ def read_timeouts_for(provider_id: str, setting: str, default_s: float) -> ReadT
     """The read timeouts of `provider_id`'s calls, from the setting, with `default_s` for anything not listed."""
     own, by_model = parse_read_timeouts(setting).get(provider_id, (None, ()))
     return ReadTimeouts(default_s=own if own is not None else default_s, by_model=by_model)
+
+
+def warn_of_read_timeouts_past(deadline_s: float, setting: str, default_s: float) -> None:
+    """At startup: each read timeout a call's own deadline always comes before, so that no breaker hears of a hang."""
+    listed = {"every provider not listed": default_s}
+    for provider, (own, by_model) in parse_read_timeouts(setting).items():
+        if own is not None:
+            listed[provider] = own
+        listed.update({f"{provider}/{pattern}": seconds for pattern, seconds in by_model})
+    for whose, seconds in listed.items():
+        if seconds >= deadline_s:
+            logger.warning("The read timeout of %s (%g s) is not below the request deadline (%g s): a provider that "
+                           "hangs there is cut off by the deadline, which opens no circuit breaker. Raise "
+                           "INFERROUTE_REQUEST_DEADLINE_S above it, or lower the read timeout",
+                           whose, seconds, deadline_s)
 
 
 def _seconds(value: str) -> float | None:

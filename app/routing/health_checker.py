@@ -16,10 +16,17 @@ requests for three rounds, 20 to 30 s.
 Probes run concurrently, each with its own timeout: a provider whose probe
 hangs fails its probe, and can no longer hold up every other provider's
 check (the probes used to run one after another, without a timeout).
+
+A probe answers True (it works), False (it does not) or None: no result,
+since the probe never got to ask (no connection of the gateway's own came
+free, say). No result proves nothing, so it leaves the provider, and its
+count of failed probes, as they were.
 """
 import asyncio
 import logging
 import time
+
+import anyio
 
 from app.core.constants import DEFAULT_HEALTH_CHECK_INTERVAL, DEFAULT_HEALTH_CHECK_TIMEOUT
 from app.observability.metrics import provider_healthy
@@ -94,18 +101,25 @@ class HealthChecker:
         except Exception:  # a bug in one round must not end health checking for good
             logger.exception("Health check round failed")
 
-    async def _probe(self, provider: ProviderHealth) -> bool:
+    async def _probe(self, provider: ProviderHealth) -> bool | None:
         try:
-            return await asyncio.wait_for(provider.adapter.health_check(), self._timeout_s) is True
+            # An anyio deadline, which a probe of several servers can read and
+            # stay inside (VLLMReplicaAdapter.health_check).
+            with anyio.fail_after(self._timeout_s):
+                answer = await provider.adapter.health_check()
+            return None if answer is None else answer is True
         except TimeoutError:
             logger.debug("Health check for %s timed out after %ss", provider.provider_id, self._timeout_s)
         except Exception as e:
             logger.debug("Health check failed for %s: %s", provider.provider_id, e)
         return False
 
-    def _record(self, provider: ProviderHealth, healthy: bool) -> None:
-        provider.last_check_time = time.time()
+    def _record(self, provider: ProviderHealth, healthy: bool | None) -> None:
         provider_id = provider.provider_id
+        if healthy is None:
+            logger.info("Health check for %s gave no result; it stays as it was", provider_id)
+            return
+        provider.last_check_time = time.time()
         if healthy:
             self._failures[provider_id] = 0
             self._seen_working.add(provider_id)

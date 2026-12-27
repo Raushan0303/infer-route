@@ -22,6 +22,10 @@ billed (SentRequest.not_billed); in_doubt counts those still open. A reply
 that came back (a 200) stays in doubt: the provider billed it, and it is
 the books, not this tracker, that show it was charged.
 
+One attempt at one provider is tracked too, inside its call (tracking_attempt):
+an attempt that ends in an error of the gateway's own, not the provider's,
+asks whether its request is in doubt, since the exception does not say.
+
 The tracker is a ContextVar, so a request reaches only the call whose task
 (or a task it started) made it.
 """
@@ -36,6 +40,18 @@ class CallProgress:
     sent: bool = False  # a request of this call has started going out to a provider
     in_doubt: int = 0  # requests that went out and that no answer has yet shown were not billed
     client_left: bool = False  # the client went away before the call ended
+    whole_call: "CallProgress | None" = None  # for one attempt's progress: its call's, told the same
+
+    def _went_out(self) -> None:
+        self.sent = True
+        self.in_doubt += 1
+        if self.whole_call is not None:
+            self.whole_call._went_out()
+
+    def _cost_nothing(self) -> None:
+        self.in_doubt -= 1
+        if self.whole_call is not None:
+            self.whole_call._cost_nothing()
 
 
 class SentRequest:
@@ -50,7 +66,7 @@ class SentRequest:
         Once per request: a second call changes nothing.
         """
         if self._progress is not None:
-            self._progress.in_doubt -= 1
+            self._progress._cost_nothing()
             self._progress = None
 
 
@@ -68,6 +84,17 @@ def tracking_progress() -> Iterator[CallProgress]:
         _current.reset(token)
 
 
+@contextmanager
+def tracking_attempt() -> Iterator[CallProgress]:
+    """The progress of one attempt made inside this block; its call, when it is tracked, hears of it too."""
+    attempt = CallProgress(whole_call=_current.get())
+    token = _current.set(attempt)
+    try:
+        yield attempt
+    finally:
+        _current.reset(token)
+
+
 def request_went_out() -> SentRequest | None:
     """A request of the call being made has started going out to a provider: in doubt from here on.
 
@@ -76,6 +103,5 @@ def request_went_out() -> SentRequest | None:
     progress = _current.get()
     if progress is None:
         return None
-    progress.sent = True
-    progress.in_doubt += 1
+    progress._went_out()
     return SentRequest(progress)

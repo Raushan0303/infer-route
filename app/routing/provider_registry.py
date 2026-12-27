@@ -36,6 +36,8 @@ class ProviderRegistry:
         model_patterns: tuple[str, ...] | list[str] = (),
         flat_price: bool = False,
         accepts_images: bool = True,
+        shares_account_of: str = "",
+        limit_counts_cache_reads: bool = True,
     ):
         """Register a provider.
 
@@ -60,6 +62,8 @@ class ProviderRegistry:
             model_patterns=tuple(model_patterns),
             flat_price=flat_price,
             accepts_images=accepts_images,
+            shares_account_of=shares_account_of,
+            limit_counts_cache_reads=limit_counts_cache_reads,
         )
         logger.info(
             "Registered provider: %s (weight=%.2f, tier=%s, cost=$%.4f/1M in, $%.4f/1M out)",

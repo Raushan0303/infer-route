@@ -392,6 +392,11 @@ class Settings(BaseSettings):
     upstream_connect_timeout_s: float = Field(default=10.0, gt=0)
     upstream_read_timeout_s: float = Field(default=120.0, gt=0)
     upstream_read_timeouts: str = ""
+    # A provider that answers 429 or "overloaded" with a Retry-After gets no
+    # more calls of that tenant for that model on that account until it has
+    # passed, for at most this long, and no tenant's once a second one has
+    # been told to wait (app/resilience/retry_after.py).
+    upstream_retry_after_max_s: float = Field(default=60.0, gt=0)
     # The LLM complexity classifier for "auto" requests: past this, the
     # heuristic's guess is used. It runs in front of the call (PERF-11).
     classifier_timeout_s: float = Field(default=2.0, gt=0)
@@ -419,6 +424,11 @@ class Settings(BaseSettings):
     # is not shared out. Several gateway processes on one account: divide
     # the account's limit among them.
     upstream_requests_per_minute: str = ""
+    # The same for the account's input tokens a minute, "anthropic=2000000".
+    # A call counts at the budget hold's size (a token per byte, so about
+    # four times too much for English text) until the provider has counted
+    # it, then at that count.
+    upstream_input_tokens_per_minute: str = ""
 
     # Off by default: an experiment silently moves traffic to another model.
     experiments_enabled: bool = False
