@@ -431,9 +431,8 @@ class RoutingService:
                                "name a model that does", param=needs[0].param)
 
     def _note_served(self, provider: ProviderHealth, plan: RoutePlan) -> None:
-        """A call succeeded. Only the default model's speaks for the provider: the probe asks after that one."""
-        if plan.model_at(provider) is None:
-            self._registry.note_served(provider.provider_id)
+        """A call succeeded: its calls work. Only the default model's outweighs the probe, which asks after that one."""
+        self._registry.note_served(provider.provider_id, default_model=plan.model_at(provider) is None)
 
     def _refuse_past_the_unproven(self, provider: ProviderHealth) -> None:
         """Hold the call back when an unhealthy provider has all it gets until one call succeeds."""

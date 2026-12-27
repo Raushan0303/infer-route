@@ -113,17 +113,21 @@ class ProviderRegistry:
             if old_status != STATUS_HEALTHY:
                 logger.info("Provider %s marked HEALTHY (recovered)", provider_id)
 
-    def note_served(self, provider_id: str) -> None:
-        """A call to the provider's default model succeeded: better evidence than a probe (HealthChecker)."""
+    def note_served(self, provider_id: str, *, default_model: bool) -> None:
+        """A call to one of its models succeeded, so its calls work (takes_no_more). One to its default model is
+        also better evidence than a probe, which asks after that model (HealthChecker)."""
         if provider_id in self._providers:
-            self._providers[provider_id].last_served_at = time.monotonic()
+            provider = self._providers[provider_id]
+            provider.proved_at = time.monotonic()
+            if default_model:
+                provider.last_served_at = provider.proved_at
 
     def takes_no_more(self, provider_id: str) -> bool:
         """Unhealthy, with UNPROVEN_CALLS in flight, and none has succeeded since it became so."""
         provider = self._providers.get(provider_id)
         if provider is None or provider.status == STATUS_HEALTHY or provider.in_flight < UNPROVEN_CALLS:
             return False
-        return provider.last_served_at is None or provider.last_served_at < provider.unhealthy_since
+        return provider.proved_at is None or provider.proved_at < provider.unhealthy_since
 
     def increment_in_flight(self, provider_id: str):
         if provider_id in self._providers:

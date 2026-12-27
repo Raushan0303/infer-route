@@ -251,7 +251,7 @@ async def test_a_provider_that_serves_calls_stays_in_routing_while_its_probe_fai
     registry, checker = checked(("hc_serves", ScriptedProbe(True, False)), threshold=3)
     await checker.check_once()
     for _ in range(5):
-        registry.note_served("hc_serves")
+        registry.note_served("hc_serves", default_model=True)
         await checker.check_once()
     assert status_of(registry, "hc_serves") == "HEALTHY"
     assert healthy_gauge("hc_serves") == 1
@@ -262,7 +262,7 @@ async def test_a_call_served_before_the_last_round_no_longer_speaks_for_the_prov
     """It did for a minute: a provider that hung after one good call kept its place 80 s, where it was 30."""
     registry, checker = checked(("hc_quiet", ScriptedProbe(True, False)), threshold=3)
     await checker.check_once()
-    registry.note_served("hc_quiet")
+    registry.note_served("hc_quiet", default_model=True)
     seen = []
     for _ in range(4):
         await checker.check_once()
@@ -284,6 +284,6 @@ async def test_a_call_served_brings_a_provider_back_though_its_probe_still_fails
     registry, checker = checked(("hc_proved", ScriptedProbe(False)))
     await checker.check_once()
     assert status_of(registry, "hc_proved") == "UNHEALTHY"
-    registry.note_served("hc_proved")
+    registry.note_served("hc_proved", default_model=True)
     await checker.check_once()
     assert status_of(registry, "hc_proved") == "HEALTHY"

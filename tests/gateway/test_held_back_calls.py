@@ -18,6 +18,7 @@ from app.cache.exact_cache import ExactMatchCache
 from app.cache.pipeline import CachePipeline
 from app.core.config import settings
 from app.observability.logs import configure_logging
+from app.routing.provider_registry import UNPROVEN_CALLS
 from tests.gateway.app_harness import SONNET, FakeAdapter, reply
 
 CHAT = "/v1/chat/completions"
@@ -162,6 +163,20 @@ async def test_a_full_connection_pool_is_the_gateways_own_and_no_attempt(harness
     moved = counted(held("gateway_busy"), attempts("provider_error"))
     assert (await harness.chat(key)).status_code == 503
     assert moved() == [1, 0]
+
+
+@pytest.mark.asyncio
+async def test_a_call_past_the_few_an_unhealthy_provider_gets_is_counted_as_held_back_for_its_health(harness):
+    adapter = FakeAdapter(reply())
+    registry = harness.providers(anthropic=(*SONNET, adapter))._registry
+    [key] = await _tenants(harness, "acme")
+    registry.mark_unhealthy("anthropic", may_serve=True)
+    for _ in range(UNPROVEN_CALLS):
+        registry.increment_in_flight("anthropic")
+    moved = counted(held("unhealthy"), held("gateway_busy"), attempts("provider_error"))
+    refused = await harness.chat(key)
+    assert (refused.status_code, refused.headers["retry-after"]) == (503, "1")
+    assert moved() == [1, 0, 0] and not adapter.requests
 
 
 @pytest.mark.asyncio

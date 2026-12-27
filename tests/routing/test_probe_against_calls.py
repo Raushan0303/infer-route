@@ -232,8 +232,10 @@ async def test_an_unhealthy_providers_failure_never_takes_the_place_of_a_healthy
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("stream", [False, True])
-async def test_an_unhealthy_provider_gets_a_few_calls_until_one_succeeds(stream):
-    """Its list answered 500 and its calls hung: they took every place the gateway has, as when it did not answer."""
+@pytest.mark.parametrize("model", ["claude-sonnet-5-5", "claude-opus-5"])
+async def test_an_unhealthy_provider_gets_a_few_calls_until_one_succeeds(model, stream):
+    """Its list answered 500 and its calls hung: they took every place the gateway has, as when it did not answer.
+    A success of any model it serves ends that: only the default model's did, so a tenant on another kept 4 places."""
     go_on, all_there = asyncio.Event(), asyncio.Barrier(UNPROVEN_CALLS + 1)
 
     class Slow(Probed):
@@ -249,12 +251,13 @@ async def test_an_unhealthy_provider_gets_a_few_calls_until_one_succeeds(stream)
                 yield event
 
     service = await _checked(slow=(Slow(verdict=UNSURE), "claude-sonnet-5-5", True))
+    service._registry.get_all()[0].model_patterns = ("claude-*",)
 
     async def ask() -> None:
         if not stream:
-            await service.route(_ask("claude-sonnet-5-5"))
+            await service.route(_ask(model))
             return
-        opened = await service.open_stream(_ask("claude-sonnet-5-5"))
+        opened = await service.open_stream(_ask(model))
         [_ async for _ in opened]
         await opened.aclose()
 
@@ -266,8 +269,26 @@ async def test_an_unhealthy_provider_gets_a_few_calls_until_one_succeeds(stream)
     assert (held.status, held.code, held.retry_after_s) == (503, "no_provider_available", 1)
     go_on.set()
     await asyncio.gather(*first)
+    if model != "claude-sonnet-5-5":  # its list fails again, and it is no newer outage: what it served still counts
+        await HealthChecker(service._registry).check_once()
+        assert _status(service) == "UNHEALTHY"
     all_there = asyncio.Barrier(3 * UNPROVEN_CALLS)  # one succeeded, so only the list fails: all are let in together
     await asyncio.wait_for(asyncio.gather(*(ask() for _ in range(3 * UNPROVEN_CALLS))), 30)
+
+
+def test_only_an_unhealthy_provider_is_held_to_a_few_calls_and_only_a_success_since_then_ends_it():
+    registry = ProviderRegistry(strategy_name="round_robin")
+    registry.register("p", FakeAdapter(), "", default_model="m")
+    for _ in range(3 * UNPROVEN_CALLS):
+        registry.increment_in_flight("p")
+    assert not registry.takes_no_more("p")  # healthy: its limits are elsewhere
+    registry.note_served("p", default_model=True)
+    provider = registry.get_all()[0]
+    provider.proved_at -= 1  # a second before it failed: it says nothing about now
+    registry.mark_unhealthy("p", may_serve=True)
+    assert registry.takes_no_more("p")
+    registry.note_served("p", default_model=False)
+    assert not registry.takes_no_more("p")
 
 
 @pytest.mark.asyncio

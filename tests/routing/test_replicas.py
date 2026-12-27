@@ -334,6 +334,19 @@ async def test_a_replica_that_does_not_answer_gets_no_call_beside_one_whose_list
 
 
 @pytest.mark.asyncio
+async def test_a_replica_that_only_refused_a_connection_is_tried_beside_one_whose_list_fails():
+    """Its cooldown is a guess and its last probe passed: it is no replica that does not answer."""
+    cooling, listless = Server(), Server(probe=UNSURE)
+    pool = ReplicaPool([Replica("cooling", cooling), Replica("listless", listless)], policy="round_robin")
+    adapter = VLLMReplicaAdapter(pool)
+    await adapter.health_check()
+    pool.mark_down(pool.replicas[0])
+    for call in range(4):
+        await adapter.complete(req(f"p{call}"))
+    assert cooling.calls > 0 and listless.calls > 0
+
+
+@pytest.mark.asyncio
 async def test_a_replica_that_failed_its_probe_is_out_until_it_passes_one():
     """Its 10 s cooldown ended before the next round's verdict, and a call then waited out a vanished host's connect."""
     now = [0.0]
