@@ -14,16 +14,23 @@ through the gateway. Two rules decide what happens to a field:
 - service_tier changes the price, so only a tier the price table prices is
   taken: "auto" and "default". Any other is a 400.
 - store is accepted so stock OpenAI clients work, and is never forwarded.
+- What a client copied from a reply into the assistant turn it replays
+  (parsed, reasoning_content, a tool call's index) is accepted and dropped.
 
 InferRoute's own fields (metadata, namespace) stay in the gateway; adapters
 build upstream payloads from an allow-list, never from a dump of the request.
 """
+import json
 import re
 import time
 import unicodedata
+from collections.abc import Iterator
 from typing import Annotated, Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
+
+from app.core.config import settings
+from app.gateway.schema_refs import remote_reference
 
 
 class UnsupportedValue(ValueError):
@@ -84,15 +91,32 @@ class ImagePart(_Strict):
 ContentPart = Annotated[TextPart | ImagePart, Field(discriminator="type")]
 
 
+def _without(value: Any, *echoed: str) -> Any:
+    """`value` less the fields a client copied from a reply: its library's or the server's own, never asked for."""
+    if not isinstance(value, dict):
+        return value
+    return {name: item for name, item in value.items() if name not in echoed}
+
+
 class FunctionCall(_Strict):
     name: str
     arguments: str  # a JSON string, exactly as OpenAI sends it
+
+    @model_validator(mode="before")
+    @classmethod
+    def _drop_echoed_fields(cls, value: Any) -> Any:
+        return _without(value, "parsed_arguments")  # the OpenAI SDK's parse() helper adds it
 
 
 class ToolCall(_Strict):
     id: str
     type: Literal["function"] = "function"
     function: FunctionCall
+
+    @model_validator(mode="before")
+    @classmethod
+    def _drop_echoed_fields(cls, value: Any) -> Any:
+        return _without(value, "index")  # a streamed piece's place, kept by a client that joined the pieces
 
 
 # The `format` of a reasoning detail that holds one of Claude's own content
@@ -153,6 +177,19 @@ class InferRouteMessage(_Strict):
     # The reasoning of the reply this message replays, exactly as the gateway returned it.
     reasoning_details: list[ReasoningDetail] | None = None
 
+    @model_validator(mode="before")
+    @classmethod
+    def _drop_echoed_fields(cls, value: Any) -> Any:
+        """An assistant turn less what a reply had and a request has no place for.
+
+        `parsed` is the OpenAI SDK's copy of the content; `reasoning_content`
+        and `reasoning` are the thinking self-hosted servers and Groq put in a
+        reply, which they ask not to be sent back. Nothing the model said is lost.
+        """
+        if isinstance(value, dict) and value.get("role") == "assistant":
+            return _without(value, "parsed", "reasoning_content", "reasoning")
+        return value
+
     @model_validator(mode="after")
     def _check_role_rules(self) -> "InferRouteMessage":
         if self.tool_calls and self.role != "assistant":
@@ -188,6 +225,22 @@ class InferRouteMessage(_Strict):
 # --------------------------------------------------------------------------
 # Tools and output formats
 # --------------------------------------------------------------------------
+
+
+def _schema_chars(schema: dict[str, Any], param: str) -> int:
+    """The length of `schema` as compact JSON."""
+    try:
+        return len(json.dumps(schema, separators=(",", ":"), ensure_ascii=False))
+    except RecursionError:
+        raise UnsupportedValue(param, "the schema nests too deep", code="invalid_value") from None
+
+
+def _refuse_remote_reference(schema: dict[str, Any], param: str) -> None:
+    """A schema that is enforced may refer only to itself: nobody fetches a URL a caller wrote (schema_refs.py)."""
+    ref = remote_reference(schema)
+    if ref is not None:
+        raise UnsupportedValue(param, f"the schema refers to {ref[:200]!r}; a $ref may only point inside the schema "
+                                      "(#/$defs/...), since nothing is fetched", code="invalid_value")
 
 
 class FunctionDefinition(_Strict):
@@ -265,6 +318,10 @@ MAX_METADATA_VALUE_CHARS = 512
 MAX_MODEL_CHARS = 256
 # `user` and `safety_identifier`: an end user's id, never megabytes (SEC-G15).
 MAX_END_USER_ID_CHARS = 256
+# The output cap: far past any model's, and a number the budget can still do sums with.
+MAX_OUTPUT_CAP = 2**31 - 1
+# Fields that hold JSON of the caller's own making, nested as deep as it likes.
+_FREE_FORM_FIELDS = ("tools", "response_format", "prediction", "web_search_options")
 # A RAG namespace: a short name, not free text. It keys the RAG store and its
 # cache, and an unchecked one let a caller send megabytes of it per request.
 NAMESPACE_SHAPE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:-]{0,63}")
@@ -330,8 +387,8 @@ class InferRouteRequest(_Strict):
     model: str
 
     # Output length: OpenAI has two names for one setting.
-    max_tokens: int | None = Field(default=None, ge=1)
-    max_completion_tokens: int | None = Field(default=None, ge=1)
+    max_tokens: int | None = Field(default=None, ge=1, le=MAX_OUTPUT_CAP)
+    max_completion_tokens: int | None = Field(default=None, ge=1, le=MAX_OUTPUT_CAP)
 
     # Sampling. None means "not set": providers use their own defaults.
     temperature: float | None = Field(default=None, ge=0, le=2)
@@ -394,6 +451,11 @@ class InferRouteRequest(_Strict):
             raise UnsupportedValue("", f"model is longer than {MAX_MODEL_CHARS} characters", code="invalid_value")
         return model
 
+    @field_validator("stream", mode="before")
+    @classmethod
+    def _null_is_not_streaming(cls, value: Any) -> Any:
+        return False if value is None else value  # OpenAI's API takes null for its default
+
     @field_validator("service_tier")
     @classmethod
     def _priced_service_tier(cls, value: str | None) -> str | None:
@@ -443,7 +505,78 @@ class InferRouteRequest(_Strict):
         if self.logprobs or self.top_logprobs is not None:
             raise UnsupportedValue("logprobs", "logprobs are not supported")
         self._check_tool_choice()
+        self._check_enforced_schemas()
+        self._refuse_deep_nesting()
+        self._refuse_non_finite_numbers()
         return self
+
+    def _refuse_deep_nesting(self) -> None:
+        """Refuse JSON the gateway could take and never write again: pydantic stops at about 255 levels.
+
+        The cache key, the budget bound and every payload are written from
+        this model, so such a request used to be a 500 on its first use.
+        """
+        places: dict[str, Any] = {field: True for field in _FREE_FORM_FIELDS if getattr(self, field) is not None}
+        if any(message.annotations for message in self.messages):
+            places["messages"] = {"__all__": {"annotations"}}
+        for field, place in places.items():
+            try:
+                self.model_dump(mode="json", include={field: place})
+            except ValueError:
+                raise UnsupportedValue(field, f"{field} nests too deep", code="invalid_value") from None
+
+    def _refuse_non_finite_numbers(self) -> None:
+        """Refuse NaN, Infinity and 1e999: Python reads all three from a body, and JSON has none of them.
+
+        No provider can be sent one. Claude's SDK raised on it, which counted
+        as a failure of Claude's, so a handful of such requests from one
+        tenant took Claude away from all of them; elsewhere it went out as
+        null, a schema the caller did not write.
+        """
+        for param, value in self._free_form_json():
+            try:
+                json.dumps(value, allow_nan=False)
+            except ValueError:
+                raise UnsupportedValue(param, f"{param} holds NaN, Infinity or a number too large for JSON",
+                                       code="invalid_value") from None
+
+    def _free_form_json(self) -> Iterator[tuple[str, Any]]:
+        """The JSON of the caller's own making that can go to a provider, after the field it came in."""
+        for index, tool in enumerate(self.tools or ()):
+            if tool.function.parameters:
+                yield f"tools[{index}].function.parameters", tool.function.parameters
+        if isinstance(self.response_format, JSONSchemaFormat) and self.response_format.json_schema.schema_:
+            yield "response_format.json_schema.schema", self.response_format.json_schema.schema_
+        for field in ("prediction", "web_search_options"):
+            if getattr(self, field):
+                yield field, getattr(self, field)
+
+    def _enforced_schemas(self) -> Iterator[tuple[str, dict[str, Any]]]:
+        """Each schema a provider or the gateway holds the reply to, after the field it came in.
+
+        Not a tool's without `strict`: the model only reads that one, and it goes out as written.
+        """
+        if isinstance(self.response_format, JSONSchemaFormat) and self.response_format.json_schema.schema_:
+            yield "response_format.json_schema.schema", self.response_format.json_schema.schema_
+        for index, tool in enumerate(self.tools or ()):
+            if tool.function.strict and tool.function.parameters:
+                yield f"tools[{index}].function.parameters", tool.function.parameters
+
+    def _check_enforced_schemas(self) -> None:
+        """Bound the schemas' size in all, then refuse a reference that leaves one.
+
+        The size first, for whatever walks a schema does so on the event
+        loop: this check for references, and the rewrite for Claude, which
+        takes over a second at 10 MB.
+        """
+        left = settings.json_schema_max_chars
+        for param, schema in self._enforced_schemas():
+            left -= _schema_chars(schema, param)
+            if left < 0:
+                raise UnsupportedValue(param, "the request's JSON schemas (response_format's, and those of strict "
+                                              f"tools) hold more than {settings.json_schema_max_chars} characters "
+                                              "in all", code="invalid_value")
+            _refuse_remote_reference(schema, param)
 
     def _check_tool_choice(self) -> None:
         choice = self.tool_choice
@@ -492,6 +625,9 @@ class InferRouteRequest(_Strict):
 
 FinishReason = Literal["stop", "length", "tool_calls", "content_filter"]
 
+# The service tier of a call whose usage nobody can read (InferRouteUsage.not_reported).
+USAGE_NOT_REPORTED = "not_reported"
+
 
 class InferRouteUsage(BaseModel):
     # input_tokens is INCLUSIVE: uncached input + cache reads + cache writes,
@@ -509,6 +645,19 @@ class InferRouteUsage(BaseModel):
     # The service tier that served the call, when the provider says (OpenAI's
     # "default", Claude's "standard"): the price table prices only standard ones.
     service_tier: str | None = None
+
+    @classmethod
+    def not_reported(cls) -> "InferRouteUsage":
+        """The usage of a finished reply whose provider sent none that can be read.
+
+        Its zeros are not counts. A tier the price table has no rates for
+        makes the call's cost unknown, never $0.
+        """
+        return cls(input_tokens=0, output_tokens=0, service_tier=USAGE_NOT_REPORTED)
+
+    @property
+    def reported(self) -> bool:
+        return self.service_tier != USAGE_NOT_REPORTED
 
 
 class ModelUsage(InferRouteUsage):

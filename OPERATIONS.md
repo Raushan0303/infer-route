@@ -85,6 +85,15 @@ connection pools, so add instances when `inferroute_gateway_calls_in_flight` sta
 | The cache Redis | up to 100 (cache) + 100 (classifier) | `maxclients` above 200 x instances; an eviction policy is fine here |
 | Disk for the outbox | about 1 KB per usage row while Postgres is away | a few GB covers a long outage; `inferroute_usage_outbox_pending_bytes` shows it |
 
+Each provider may hold as many connections as `INFERROUTE_GATEWAY_MAX_IN_FLIGHT`, or its own number in
+`INFERROUTE_UPSTREAM_MAX_CONNECTIONS` (`anthropic=800,vllm=64`), so allow that many open files for each
+provider. Each vLLM replica has a pool of that size of its own: `vllm=64` with 4 replicas is up to 256.
+
+Strict JSON schemas are checked in up to 2 small child processes, started at first use and killed when a
+check passes `INFERROUTE_STRICT_SCHEMA_CHECK_LIMIT_S` (2 s): a log line says so. Each tenant has one check
+running at a time. When several tenants send slow schemas at once, everyone's strict calls on Claude wait
+their turn: a call that waited 5 s before it was sent gets a 503 `schema_check_unavailable`.
+
 ## Health: live and ready
 
 | Path | 200 means | 503 means | Use it for |
