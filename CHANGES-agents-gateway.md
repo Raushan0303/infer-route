@@ -2883,8 +2883,8 @@ What one tenant could do to the others on the same process, and two gaps in the 
 
 - `group_by=metadata.run_id` has a group per run. 30,000 runs were a 4.8 MiB answer that held the loop for 0.6 s, and 15 such reads took all ten connections, so a key the instance had not seen waited 36 s (on a loaded machine).
 - An answer now has at most 1,000 groups, with `has_more` and `after=<last key>` for the rest. `totals` still count everything: past 1,000 groups Postgres sums them in a second query.
-- Each caller has one read at a time, and all callers together a fifth of the pool (2 of 10). The others wait their turn for up to 5 s, so a dashboard that sends five reads at once gets all five. Past that, a caller held up by its own reads gets a 429, and one held up by others' the `"usage_store": "unavailable"` it gets when Postgres is down, with a line in the log. A read may take 10 s, both of its queries together (a query had 30).
-- A read not done in 1 s begins again among the slow ones, which never have every place. Without that, an independent check found, two tenants whose reads took 9 s left the others 41 of 79 reads. The cost: a slow read is up to 1 s slower. (`app/gateway/usage.py`; `tests/gateway/test_usage_reads_postgres.py`, on a real Postgres)
+- Each caller has one read at a time, and all callers together a fifth of the pool (2 of 10, and 2 of any pool of 4 or more). The others wait their turn for up to 5 s, so a dashboard that sends five reads at once gets all five. Past that, a caller held up by its own reads gets a 429, and one held up by others' the `"usage_store": "unavailable"` it gets when Postgres is down, with a line in the log. A read may take 10 s, both of its queries together (a query had 30).
+- A read not done in 1 s begins again among the slow ones, which never have every place. Without that, an independent check found, two tenants whose reads took 9 s left the others 41 of 79 reads. The cost: a slow read is up to 1 s slower. With a pool of 3 or fewer there is one place, and slow reads can keep it. Callers with slow reads wait for each other: with four of them at 9 s a read, most of their own reads are refused. (`app/gateway/usage.py`; `tests/gateway/test_usage_reads_postgres.py`, on a real Postgres)
 
 **A call over midnight was charged to two periods (MONEY-R1)**
 
@@ -2998,7 +2998,7 @@ What one tenant could do to the others on the same process, and two gaps in the 
 85. A Claude reply that stopped for a reason the gateway does not know has `finish_reason` `length`, where it was `stop`.
 86. An `"auto"` prompt over 65,536 characters is classified by its first and last 32,768. One whose keywords are only in the middle can go to another tier.
 87. `/v1/usage` lists at most 1,000 groups an answer: a caller with more must follow `has_more` with `after=<the last key>`. `has_more` is a new field. `totals` still count every group.
-88. A caller's `/v1/usage` reads run one at a time. One that waits longer than 5 s for the caller's others is a 429 `tenant_concurrency_limit`. A read that Postgres cannot answer in 10 s (it was 30), or that other callers' reads keep waiting for 5 s, has `"usage_store": "unavailable"`.
+88. A caller's `/v1/usage` reads run one at a time. One that waits longer than 5 s for the caller's others is a 429 `tenant_concurrency_limit`. A read that Postgres cannot answer in 10 s (it was 30), or that other callers' reads keep waiting for 5 s (10 s more when it takes over 1 s itself), has `"usage_store": "unavailable"`.
 89. A call that runs past midnight UTC counts against the USD caps of the day and month it ends in, not those it began in.
 90. A capped tenant that sends OpenAI a `prediction` has more held while the call runs, so it can get a 402 sooner, and with a token quota a 429 `quota_exceeded` sooner.
 

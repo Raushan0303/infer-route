@@ -202,12 +202,13 @@ class SlowUsageDB(FakeUsageDB):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("busy", [2, 4])
-async def test_callers_with_slow_reads_leave_the_others_theirs(harness, monkeypatch, busy):
+@pytest.mark.parametrize("busy,pool", [(2, 10), (4, 10), (1, 5)])
+async def test_callers_with_slow_reads_leave_the_others_theirs(harness, monkeypatch, busy, pool):
     """Two of them held both places in turn, for seconds each: every other tenant's history was "unavailable"."""
     noisy = [f"noisy{n}" for n in range(busy)]
     db = SlowUsageDB(*noisy, takes_s=30)
     monkeypatch.setattr(usage, "db", db)
+    monkeypatch.setattr(usage.settings, "postgres_pool_max_size", pool)
     monkeypatch.setattr(usage, "QUICK_S", 0.05)
     monkeypatch.setattr(usage, "POOL_ACQUIRE_TIMEOUT_S", 0.5)
     monkeypatch.setattr(usage, "READ_TIMEOUT_S", 3.0)
@@ -227,7 +228,7 @@ async def test_callers_with_slow_reads_leave_the_others_theirs(harness, monkeypa
         for task in loops:
             task.cancel()
         await asyncio.gather(*loops, return_exceptions=True)
-    assert db.most == 2 and db.now == 0  # a fifth of the pool of 10, and every place given back
+    assert db.most == 2 and db.now == 0  # and every place given back
 
 
 @pytest.mark.asyncio
@@ -243,6 +244,47 @@ async def test_a_caller_kept_waiting_by_others_is_not_told_that_its_own_reads_ar
     assert [(r.status_code, r.json()["usage_store"]) for r in answers] == [(200, "unavailable")] * 5
     assert "the reads of other callers take every place" in caplog.text
     assert [(await task).json()["usage_store"] for task in slow] == ["ok", "ok"]
+
+
+@pytest.mark.asyncio
+async def test_a_slow_connect_to_postgres_is_not_cut_off(harness, monkeypatch):
+    """Cut off after QUICK_S, it began the pool's 30 s of backoff: key lookups and usage writes were refused too."""
+    db = SlowUsageDB(takes_s=0)
+    steps, get_pool = [], db.get_pool
+
+    async def slow_connect():
+        steps.append("begun")
+        await asyncio.sleep(0.3)
+        steps.append("connected")
+        return await get_pool()
+
+    monkeypatch.setattr(db, "get_pool", slow_connect)
+    monkeypatch.setattr(usage, "db", db)
+    monkeypatch.setattr(usage, "QUICK_S", 0.05)
+    harness.keys_mode()
+    assert (await get(harness, await harness.issue("acme"))).json()["usage_store"] == "ok"
+    assert steps == ["begun", "connected"]
+
+
+@pytest.mark.asyncio
+async def test_a_caller_waiting_for_a_busy_pool_is_not_told_that_its_own_reads_are_in_the_way(harness, monkeypatch):
+    class BusyDB(FakeUsageDB):
+        async def get_pool(self):
+            class Pool:
+                @asynccontextmanager
+                async def acquire(self, **_):
+                    await asyncio.sleep(1)  # key lookups and usage writes have every connection
+                    raise TimeoutError
+                    yield
+            return Pool()
+
+    monkeypatch.setattr(usage, "db", BusyDB())
+    monkeypatch.setattr(usage, "POOL_ACQUIRE_TIMEOUT_S", 0.2)
+    monkeypatch.setattr(usage, "READ_TIMEOUT_S", 0.2)
+    harness.keys_mode()
+    key = await harness.issue("acme")
+    answers = await asyncio.gather(*(get(harness, key) for _ in range(3)))
+    assert [(r.status_code, r.json()["usage_store"]) for r in answers] == [(200, "unavailable")] * 3
 
 
 @pytest.mark.asyncio

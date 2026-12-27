@@ -54,7 +54,7 @@ class HybridRetriever:
 
         fused = self._reciprocal_rank_fusion(dense_results, bm25_results)
 
-        reranked = self._rerank(query, fused, settings.rag_rerank_top_k)
+        reranked = self._rerank(fused, settings.rag_rerank_top_k)
 
         return reranked
 
@@ -93,12 +93,9 @@ class HybridRetriever:
 
     def _rerank(
         self,
-        query: str,
         fused: list[tuple[str, float, str]],
         top_k: int,
     ) -> list[RetrievalResult]:
-        query_tokens = set(query.lower().split())
-
         reranked = []
         for doc_id, rrf_score, source in fused[:top_k]:
             reranked.append((doc_id, rrf_score, source))

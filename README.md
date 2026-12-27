@@ -1103,7 +1103,7 @@ GET /v1/usage?start=2026-12-01&end=2026-12-25&group_by=metadata.campaign
 - A tenant's key sees only that tenant. The admin token names one with `tenant=<name>`.
 - An answer lists at most 1,000 groups, in the order of their keys, the calls without the metadata key last. `has_more` is `true` when there are others: ask again with `after=<the last group's key>`. `totals` count every group, whichever page is asked for.
 - A caller's reads run one at a time. One that has waited 5 s for the caller's earlier ones is a 429 `tenant_concurrency_limit` with `Retry-After: 1`.
-- `usage_store` is `"unavailable"`, with `totals` and `groups` null, when Postgres is down, when it needs more than 10 s for the answer (ask for fewer days), or when other callers' reads left no place for 5 s.
+- `usage_store` is `"unavailable"`, with `totals` and `groups` null, when Postgres is down, when it needs more than 10 s for the answer (ask for fewer days), or when other callers' reads left no place in time (5 s, and 10 s more for a read that takes over 1 s itself).
 - A budget's period can end above its cap by what was in flight at its start: a call counts in the day and month it ends in, and one begun before midnight was held against the period before.
 
 ```json
