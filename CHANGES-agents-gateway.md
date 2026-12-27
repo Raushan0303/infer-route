@@ -2559,6 +2559,64 @@ What it costs: about 90 characters in front of every Claude prompt, and one cach
 
 The advised stop grace period should be 75 s, not 45: the drain (5 s), the requests in flight (30 s) and the streams finishing after their clients left (10 s) already add up to 45 (default taken 2026-12-26, owner to confirm). The text and the compose file are lane ops's.
 
+## Lane ops: alerts, the image, the build, sampling, the runbook, CI
+
+**The alerts slept through a total outage (RUN-O1, RUN-O2)**
+
+- The reviewer's six outages (every reply a 5xx, every provider rate-limited, no process left, a provider that refuses every caller, ...) raised nothing: each rule watched one part inside the gateway, and none watched what callers get. `CallerRequestsFailing` now pages on the share of a route's requests that fail through no fault of the caller: 99.5% are to succeed, and it fires when that allowance burns 14.4 times too fast (over 1 h and 5 min) or 6 times (6 h and 30 min), after at least 10 failures. `CallerRequestsFailingSlowly` is the ticket for a slow burn (3 times, over a day). A 429 counts as a failure when a provider caused it, not when the tenant's own limit did. A cause nobody has classed counts as a failure, so a new one is loud (`CALLER_CAUSES` in `app/observability/access_log.py`).
+- The ratio is per route. Over all of them together, chat could be down for almost three hours beside busy embeddings before it paged; now it takes 8 minutes, after six healthy hours.
+- An hour in which every call ends as the caller's doing fires too. `CallersGivingUp` pages when more than half of a route's calls end because the client left (a gateway or a provider that hangs), and `CallersMostlyRefused` is a ticket when more than half are refused for one cause (a 401 for every tenant, a release that rejects good bodies). The second is a ticket because one client in a loop looks the same: the metric names no tenant.
+- Half of a route could still hang for hours unseen, which is what one bad instance of two does. `CallersGivingUpOnInstance` now pages when more than half of one instance's calls on a route are given up on, and `SomeCallersGivingUp` is a ticket when more than 15% of a route's are, over half an hour. `CallersMostlyRefusedByInstance` is the same ticket as `CallersMostlyRefused` for one instance, which had the same hole. Alertmanager holds these back while the alert for the whole route fires.
+- A stream, or a finished reply, whose client left before its last byte is now `cause="client_closed"` in the access log and in `inferroute_http_responses_total`. It was `none`, a call served, so a provider that stalled every stream looked healthy. The status and the bill do not change.
+- `InferRouteAbsent` pages when no gateway is scraped at all. Tickets: `GatewayOverloaded`, `LatencyP95High` (over 120 s), `ProviderRateLimiting` (over 10% of a provider's calls) and `ProviderRefusesCallers` (a 4xx on over 20% of its calls from 3 tenants or more, or over 90% whoever calls), read from the new `inferroute_provider_caller_errors_total`, a tenant refused only once included. `Watchdog` always fires: point its receiver at a service that calls you when it stops.
+- Proof: `ops/prometheus/alerts.test.yml` has a case for each, the hour of total failure and a healthy hour with every caller mistake in it that raises nothing but the watchdog. The cases that last many hours are in `alerts.days.test.yml`, evaluated every 10 minutes: they took half of promtool's time. Each share, floor and wait has a case just over it and one just under in `alerts.limits.test.yml`: moved by a quarter, a number fails one of them. A case where every health check, scrape and unknown path goes wrong raises nothing. All three files name the order of the rule groups: promtool takes them in a random one otherwise, and a case could pass on one run and fail on the next.
+- What stays unseen is in OPERATIONS.md, under each alert: one tenant or one model failing alone, fewer than 10 failures of a route in 6 hours (or 20 leavers or refusals in 10 minutes), a hang spread over the instances that makes 15% of a route's callers leave or fewer, refusals for one cause that are half of the calls or fewer, and requests that never reach the gateway.
+
+**The image is built and run before it ships (RUN-P2)**
+
+- `ops/smoke_image.sh` (`make smoke-image`, CI's `image` job) builds the image, starts it from `ops/deploy/compose.yml` with Redis, Postgres and a fake provider, waits for ready, makes a call, and stops it with SIGTERM while a call is in flight. That call takes 15 s, well past the 5 s drain, so an image that cuts calls off right after the drain fails. **Not run yet**: this lane may not run Docker. Its steps are tested against real gateway processes behind a stand-in for `docker` (`tests/ops/test_smoke_image.py`).
+- `ops/deploy/compose.yml` is one host's deployment: the gateway, its ledger and cache Redis, Postgres, the nightly backup, Prometheus and Alertmanager. Only loopback ports are published, and it does not start without its passwords.
+
+**Which build is it (RUN-O4)**
+
+- `--build-arg BUILD_COMMIT=...` puts the commit in the image; `inferroute_build_info{version, commit}` and the traces' `service.version` say it. The operator's `/v1/health` shows it too once the lane's patch to `app/gateway/routes.py` is in.
+
+**Tracing (RUN-O5, RUN-O6, RUN-O8)**
+
+- LangSmith is gone from the settings and README: that backend recorded nothing. `INFERROUTE_TRACING_SERVICE=langsmith` now stops the start with a message that says so. Leftover `INFERROUTE_LANGSMITH_*` settings only log a warning.
+- A caller's `traceparent` that says "not sampled" is obeyed: nothing of that call goes to the OTLP exporter or to Langfuse. Before, the flag was overwritten with "sampled".
+- `INFERROUTE_TRACE_SAMPLE_RATIO` (1, all of them) is the share exported of the traces the gateway starts itself. A trace with a failure in it is always exported. Langfuse keeps every call, because its cost figures are sums.
+- `inferroute_trace_spans_exported_total{outcome}` counts the spans that reached the collector (`exported`), those it did not take (`failed`), and those the export queue had no room for while it hung (`dropped`), which are most of what an outage loses. When the queue is full the newest span is dropped, where the library dropped the oldest.
+- The duration histograms have buckets at 300, 600 and 1800 s, so a slow call is no longer "over 120 s" and nothing more.
+
+**The runbook (RUN-P4)**
+
+- It said a quota fails open while the ledger Redis is down (every tenant is refused, by default) and that SIGKILL loses the usage of calls in flight (the attempt journal bills them). The five places are corrected. `tests/ops/test_failure_table.py` now ties each row of "Failure modes" to the test or alert case that proves it, its error codes to what that test expects, and its defaults to the settings. It also holds the words an operator acts on (who is refused, what is billed, what is lost), in each row and in the four other places that repeat them, and refuses the wrong statements the runbook used to make: each of the five, put back, fails. It reads words, not meaning, so a wrong sentence of a new kind is still for a reviewer to see.
+
+**Backups (RUN-P5)**
+
+- `ops/backup/nightly.sh`, the `backup` service of the deployment, runs `pg_backup.sh` each day at `BACKUP_HOUR_UTC` (2), at once when it starts and the last such hour has no backup, and again every 15 minutes after a failure. `pg_backup.sh` writes `inferroute_backup_last_success_timestamp_seconds` when `BACKUP_METRICS_FILE` is set, and `BackupStale` fires when that is over 26 hours old, or missing. Once a dump is in place the run has succeeded: a metric that cannot be written, or an old dump that cannot be removed, is a warning, not a second full dump. The copies stay on the same host until the owner ships them elsewhere.
+
+**CI (SEC-N5)**
+
+- `actions/checkout` and `actions/setup-python` are pinned by commit, and move from v4 and v5 to v7. `actions/upload-artifact` is still by tag: its commit has to be looked up. `make audit` runs pip-audit on the three lock files, on each push and each night (**not run yet**: it needs the network). `make secret-scan` (`ci/secret_scan.py`) looks for credentials in the tracked files and in every line the history added, merges included, and never prints one. The gateway's own secrets are random text with no shape, so the scan finds those by the name they are given to (`..._TOKEN`, `_SECRET`, `_KEY`, `_PASSWORD`). It finds a password with symbols in it, and a JSON web token wherever it stands. A model's name beside a `..._TOKEN` or a `..._KEY` is not a finding: a test holds that for every model the gateway prices. Its header says what it cannot see. Run here on everything but the `.env` files, it found four made-up values in tests, now listed with two more that lanes edge and wire bring.
+- The nightly job runs all of `tests/smoke`, so lane cache's load tests run there once merged.
+
+**Defaults taken**
+
+- Default taken 2026-12-26, owner to confirm: the objective is 99.5% of requests, with the burn rates above and a floor of 10 failures.
+- Default taken 2026-12-26, owner to confirm: the ticket thresholds: p95 over 120 s, 10% of a provider's calls rate-limited, 20% refused from 3 tenants or 90% from any.
+- Default taken 2026-12-26, owner to confirm: half of a route's calls given up on is a page, half refused for one cause is a ticket, each over 10 minutes with at least 20 of them, for the route or for one instance. Over 15% of a route's calls given up on in 30 minutes is a ticket.
+- Default taken 2026-12-26, owner to confirm: `BackupStale` is a ticket, and also fires where no backup job reports.
+- Default taken 2026-12-26, owner to confirm: every trace is exported (`TRACE_SAMPLE_RATIO=1`); a caller's "not sampled" hides its failures too; Langfuse ignores the ratio.
+- Default taken 2026-12-26, owner to confirm: `langsmith` as the tracing service is refused at start, and its leftover settings are only warned about.
+- Default taken 2026-12-26, owner to confirm: the shipped deployment is one host with one gateway, and the backup runs at 02:00 UTC.
+- Default taken 2026-12-26, owner to confirm: the secret scan is a small script of our own, not gitleaks.
+
+**Left for later**
+
+- The receivers in `ops/alertmanager/alertmanager.yml`, the watchdog's included, are placeholders: no alert reaches a person until the owner fills them in.
+
 ## What an existing caller will notice (changed on purpose)
 
 1. A call without an `ir_` key gets a 401. For local use, `INFERROUTE_AUTH_MODE=open`.
@@ -2625,6 +2683,9 @@ The advised stop grace period should be 75 s, not 45: the drain (5 s), the reque
 62. While Postgres is away, a key used in the last 10 minutes goes on working for chat, embeddings and the model list, and `/v1/health/ready` stays 200 for about as long. A key revoked, or a tenant deleted, meanwhile can work for up to 10 minutes on an instance that cannot reach Postgres.
 63. In keys mode, tenants no longer share Claude's prompt cache: a prefix common to several is written once for each, so the first call of each costs more.
 64. A 429 `too_many_unknown_keys` says to try again in at most 5 s.
+65. A call whose `traceparent` says "not sampled" (flags `00`) leaves no trace in the collector or in Langfuse. Before, it was traced anyway.
+66. For the operator: the gateway does not start with `INFERROUTE_TRACING_SERVICE=langsmith`.
+67. For the operator: in the access log and `inferroute_http_responses_total`, a 200 whose client left before its last byte has `cause` `client_closed`, not `none`.
 
 ## Found and left for later
 

@@ -16,6 +16,7 @@ from prometheus_client import REGISTRY
 from prometheus_client.registry import CollectorRegistry
 
 import app.main  # noqa: F401 - registers the outbox gauge on the gateway's registry
+from app.adapters.errors import ProviderError
 from app.budget.ledger import BudgetLedger
 from app.gateway import routes
 from app.gateway.usage_outbox import UsageOutbox
@@ -232,3 +233,27 @@ def test_the_limit_counters_are_exported_at_zero_before_any_check():
                  for limit, outcome in (("rate", "counted_locally"), ("rate", "refused"), ("quota", "counted_locally"),
                                         ("quota", "refused"), ("budget", "refused"))}
     assert set(found) == expected and set(found.values()) == {0.0}
+
+
+@pytest.mark.asyncio
+async def test_a_call_a_provider_refuses_is_counted_for_its_tenant_and_a_provider_failure_is_not(harness):
+    """ProviderRefusesCallers reads it: one tenant's bug, or many tenants' at once (RUN-O2)."""
+    harness.keys_mode()
+    key = await harness.issue("acme")
+    harness.sonnet(ProviderError.from_status("anthropic", 400, "messages: at least one message is required"),
+                   ProviderError.unavailable("anthropic", "internal error", status=500))
+
+    def counted() -> dict[str, float]:
+        return {sample.labels["tenant_id"]: sample.value
+                for family in REGISTRY.collect() if family.name == "inferroute_provider_caller_errors"
+                for sample in family.samples
+                if sample.name.endswith("_total") and sample.labels["provider"] == "anthropic"}
+
+    before = counted()
+    assert (await harness.chat(key, max_tokens=50)).status_code == 400
+    after = counted()
+    [tenant] = [one for one in after if after[one] != before.get(one, 0)]
+    assert after[tenant] - before.get(tenant, 0) == 1
+    assert "acme" not in tenant, "the opaque id, never the tenant's name"
+    assert (await harness.chat(key, max_tokens=50)).status_code == 502
+    assert counted() == after

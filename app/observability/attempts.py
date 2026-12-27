@@ -24,12 +24,17 @@ from opentelemetry.trace import SpanKind, Status, StatusCode
 from app.adapters.errors import FailureKind, ProviderError
 from app.observability import genai
 from app.observability.access_log import note
-from app.observability.logs import EVENT_FIELDS
-from app.observability.metrics import provider_attempt_duration, provider_attempts_total
+from app.observability.logs import EVENT_FIELDS, request_fields
+from app.observability.metrics import (
+    provider_attempt_duration,
+    provider_attempts_total,
+    provider_caller_errors_total,
+)
 
 logger = logging.getLogger("inferroute")
 
 SUCCESS = "success"
+CALLER_ERROR = "caller_error"
 CANCELLED = "cancelled"
 # A provider's error text is safe to show the caller (ProviderError.message);
 # the start of it says what went wrong.
@@ -47,7 +52,7 @@ def attempt_outcome(error: BaseException | None) -> str:
     if error.kind == FailureKind.UNSUPPORTED:
         return "unsupported"
     if error.kind == FailureKind.CALLER:
-        return "caller_error"
+        return CALLER_ERROR
     if error.kind == FailureKind.RATE_LIMITED:
         return "rate_limited"
     if error.unanswered:
@@ -101,6 +106,9 @@ def _record(provider_id: str, model: str, error: BaseException | None, result: A
     outcome = attempt_outcome(error)
     provider_attempts_total.labels(provider=provider_id, model_family=model_family(model), outcome=outcome).inc()
     provider_attempt_duration.labels(provider=provider_id, outcome=outcome).observe(seconds)
+    if outcome == CALLER_ERROR:
+        provider_caller_errors_total.labels(provider=provider_id,
+                                            tenant_id=request_fields().get("tenant_id", "none")).inc()
     if span is not None:
         _end_span(span, outcome, error, result)
     if error is None or outcome == CANCELLED:

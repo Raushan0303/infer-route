@@ -1,7 +1,8 @@
 # The production image: one gateway process per container (python -m app.serve, app/serve.py).
-# Scale by running more containers. tests/test_dockerfile.py checks this file.
+# Scale by running more containers. tests/test_dockerfile.py checks this file; ops/smoke_image.sh
+# builds the image and runs it (ops/deploy/compose.yml is a whole deployment on one host).
 #
-#   docker build -t inferroute .
+#   docker build --build-arg BUILD_COMMIT="$(git rev-parse HEAD)" -t inferroute .
 #   docker run --stop-timeout 45 -p 8070:8070 --env-file <your settings> -v inferroute-data:/var/lib/inferroute inferroute
 #
 # Give the container a stop grace period (docker --stop-timeout, compose stop_grace_period,
@@ -42,6 +43,12 @@ RUN pip install --no-cache-dir --require-hashes --only-binary=:all: -r requireme
 COPY app/ ./app/
 # Bytecode compiled now, since the gateway's user cannot write next to the root-owned sources.
 RUN python -m compileall -q app
+
+# Which commit this is, for inferroute_build_info, the traces and the operator's health
+# (app/observability/build.py). Last, so that a new commit does not rebuild the layers above.
+ARG BUILD_COMMIT=
+ENV INFERROUTE_BUILD_COMMIT=${BUILD_COMMIT}
+LABEL org.opencontainers.image.revision=${BUILD_COMMIT}
 
 USER 10001:10001
 EXPOSE 8070

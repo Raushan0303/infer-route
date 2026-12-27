@@ -4,12 +4,12 @@
 # section of OPERATIONS.md that says what it means and what to do. Every
 # metric named here is one the gateway exports, which
 # tests/observability/test_alert_rules.py checks against the code, and
-# ops/prometheus/alerts.test.yml is promtool's unit test of each rule
-# (`promtool test rules ops/prometheus/alerts.test.yml`).
+# ops/prometheus/*.test.yml are promtool's unit tests of each rule and of each number in it
+# (`make check-alerts`).
 #
-# severity: "page" wakes someone (money or the bill is being lost, or no
-# request can be served); "ticket" is for working hours. Where pages go is
-# ops/alertmanager/alertmanager.yml.
+# severity: "page" wakes someone (money or the bill is being lost, or callers'
+# requests fail); "ticket" is for working hours; "none" is the watchdog's,
+# which fires always. Where each goes is ops/alertmanager/alertmanager.yml.
 #
 # Thresholds are defaults taken 2026-12-26 for the owner to confirm, to be
 # tuned on real traffic (package 22).
@@ -31,8 +31,216 @@
 # W before (it was down that long); its next rise is seen.
 
 groups:
+  # The share of callers' requests the gateway or a provider failed (RUN-O1): every other rule here
+  # watches one known cause, so an outage with a cause nobody listed (a bug that answers every chat
+  # with a 500) fired nothing. A failure is every cause that is not the caller's own: each 5xx, a
+  # stream that broke under its 200, and the 429 a caller got because the provider was rate-limited.
+  # The causes left out are CALLER_CAUSES in app/observability/access_log.py, so a cause added there
+  # later counts as a failure until someone says it is the caller's. The caller's own mistakes are
+  # out of the divisor too: a client looping on a bad key would otherwise hide an outage. Health
+  # checks, scrapes and unknown paths are nobody's request. Per route: over all of them together, every
+  # chat failing beside fifteen times as many good embeddings was 6%, and paged only after three hours.
+  - name: inferroute-failure-ratios
+    rules:
+      - record: inferroute:failed_requests:ratio_rate5m
+        expr: |
+          sum by (route) (rate(inferroute_http_responses_total{route!~"/v1/health|/v1/health/live|/v1/health/ready|/metrics|unmatched", cause!~"none|authentication|budget|client_closed|invalid_request|permission|quota|rate_limited"}[5m]))
+            /
+          sum by (route) (rate(inferroute_http_responses_total{route!~"/v1/health|/v1/health/live|/v1/health/ready|/metrics|unmatched", cause!~"authentication|budget|client_closed|invalid_request|permission|quota|rate_limited"}[5m]))
+      - record: inferroute:failed_requests:ratio_rate30m
+        expr: |
+          sum by (route) (rate(inferroute_http_responses_total{route!~"/v1/health|/v1/health/live|/v1/health/ready|/metrics|unmatched", cause!~"none|authentication|budget|client_closed|invalid_request|permission|quota|rate_limited"}[30m]))
+            /
+          sum by (route) (rate(inferroute_http_responses_total{route!~"/v1/health|/v1/health/live|/v1/health/ready|/metrics|unmatched", cause!~"authentication|budget|client_closed|invalid_request|permission|quota|rate_limited"}[30m]))
+      - record: inferroute:failed_requests:ratio_rate1h
+        expr: |
+          sum by (route) (rate(inferroute_http_responses_total{route!~"/v1/health|/v1/health/live|/v1/health/ready|/metrics|unmatched", cause!~"none|authentication|budget|client_closed|invalid_request|permission|quota|rate_limited"}[1h]))
+            /
+          sum by (route) (rate(inferroute_http_responses_total{route!~"/v1/health|/v1/health/live|/v1/health/ready|/metrics|unmatched", cause!~"authentication|budget|client_closed|invalid_request|permission|quota|rate_limited"}[1h]))
+      - record: inferroute:failed_requests:ratio_rate2h
+        expr: |
+          sum by (route) (rate(inferroute_http_responses_total{route!~"/v1/health|/v1/health/live|/v1/health/ready|/metrics|unmatched", cause!~"none|authentication|budget|client_closed|invalid_request|permission|quota|rate_limited"}[2h]))
+            /
+          sum by (route) (rate(inferroute_http_responses_total{route!~"/v1/health|/v1/health/live|/v1/health/ready|/metrics|unmatched", cause!~"authentication|budget|client_closed|invalid_request|permission|quota|rate_limited"}[2h]))
+      - record: inferroute:failed_requests:ratio_rate6h
+        expr: |
+          sum by (route) (rate(inferroute_http_responses_total{route!~"/v1/health|/v1/health/live|/v1/health/ready|/metrics|unmatched", cause!~"none|authentication|budget|client_closed|invalid_request|permission|quota|rate_limited"}[6h]))
+            /
+          sum by (route) (rate(inferroute_http_responses_total{route!~"/v1/health|/v1/health/live|/v1/health/ready|/metrics|unmatched", cause!~"authentication|budget|client_closed|invalid_request|permission|quota|rate_limited"}[6h]))
+      - record: inferroute:failed_requests:ratio_rate1d
+        expr: |
+          sum by (route) (rate(inferroute_http_responses_total{route!~"/v1/health|/v1/health/live|/v1/health/ready|/metrics|unmatched", cause!~"none|authentication|budget|client_closed|invalid_request|permission|quota|rate_limited"}[1d]))
+            /
+          sum by (route) (rate(inferroute_http_responses_total{route!~"/v1/health|/v1/health/live|/v1/health/ready|/metrics|unmatched", cause!~"authentication|budget|client_closed|invalid_request|permission|quota|rate_limited"}[1d]))
+      - record: inferroute:failed_requests:increase1h
+        expr: 'sum by (route) (increase(inferroute_http_responses_total{route!~"/v1/health|/v1/health/live|/v1/health/ready|/metrics|unmatched", cause!~"none|authentication|budget|client_closed|invalid_request|permission|quota|rate_limited"}[1h]))'
+      - record: inferroute:failed_requests:increase6h
+        expr: 'sum by (route) (increase(inferroute_http_responses_total{route!~"/v1/health|/v1/health/live|/v1/health/ready|/metrics|unmatched", cause!~"none|authentication|budget|client_closed|invalid_request|permission|quota|rate_limited"}[6h]))'
+
   - name: inferroute-availability
     rules:
+      - alert: Watchdog
+        # Always firing, on purpose: it proves that Prometheus evaluates, Alertmanager routes and the
+        # receiver delivers. The receiver (a dead man's switch) alarms when it stops arriving.
+        expr: vector(1)
+        labels:
+          severity: none
+        annotations:
+          summary: "The alerting pipeline works (this alert always fires)"
+          description: "When it stops arriving, no other alert would arrive either."
+          runbook: "OPERATIONS.md#watchdog"
+
+      - alert: CallerRequestsFailing
+        # Burn rates of a 99.5% objective: 14.4 times the budget over an hour (2% of a month's budget
+        # gone in it), or 6 times over six hours. The short window beside each ends the alert soon
+        # after the failures do. At least 10 failures of the route, so one bad request at night pages nobody.
+        expr: |
+          (
+            inferroute:failed_requests:ratio_rate1h > 14.4 * 0.005
+              and
+            inferroute:failed_requests:ratio_rate5m > 14.4 * 0.005
+              and
+            inferroute:failed_requests:increase1h >= 10
+          )
+          or
+          (
+            inferroute:failed_requests:ratio_rate6h > 6 * 0.005
+              and
+            inferroute:failed_requests:ratio_rate30m > 6 * 0.005
+              and
+            inferroute:failed_requests:increase6h >= 10
+          )
+        for: 2m
+        labels:
+          severity: page
+        annotations:
+          summary: "{{ $value | humanizePercentage }} of calls to {{ $labels.route }} fail"
+          description: "The gateway or a provider failed them, not the callers: 5xx, broken streams, and 429s a provider caused."
+          runbook: "OPERATIONS.md#callerrequestsfailing"
+
+      - alert: CallerRequestsFailingSlowly
+        expr: |
+          inferroute:failed_requests:ratio_rate1d > 3 * 0.005
+            and
+          inferroute:failed_requests:ratio_rate2h > 3 * 0.005
+            and
+          inferroute:failed_requests:increase6h >= 10
+        for: 15m
+        labels:
+          severity: ticket
+        annotations:
+          summary: "{{ $value | humanizePercentage }} of calls to {{ $labels.route }} failed over the last day"
+          description: "Too slow a leak to page, but it spends the month's error budget in ten days or less."
+          runbook: "OPERATIONS.md#callerrequestsfailing"
+
+      - alert: CallersGivingUp
+        # A gateway that hangs answers nothing, so it fails nothing: each client leaves when its own
+        # timeout ends, and that is the caller's cause. When most of them leave, the fault is ours. Over
+        # the calls the gateway took: those it refused are out, so a client looping on a bad key hides nothing.
+        expr: |
+          (
+            sum by (route) (rate(inferroute_http_responses_total{route!~"/v1/health|/v1/health/live|/v1/health/ready|/metrics|unmatched", cause="client_closed"}[10m]))
+              /
+            sum by (route) (rate(inferroute_http_responses_total{route!~"/v1/health|/v1/health/live|/v1/health/ready|/metrics|unmatched", cause!~"authentication|budget|invalid_request|permission|quota|rate_limited"}[10m]))
+          ) > 0.50
+          and
+          sum by (route) (increase(inferroute_http_responses_total{route!~"/v1/health|/v1/health/live|/v1/health/ready|/metrics|unmatched", cause="client_closed"}[10m])) >= 20
+        for: 5m
+        labels:
+          severity: page
+        annotations:
+          summary: "Clients gave up on {{ $value | humanizePercentage }} of their calls to {{ $labels.route }}"
+          description: "They left before the reply was whole: the gateway or a provider hangs, or got slower than the clients wait."
+          runbook: "OPERATIONS.md#callersgivingup"
+
+      - alert: CallersGivingUpOnInstance
+        # The same for each instance: one that hangs beside healthy ones is half of the route's calls when
+        # there are two, and a tenth when there are ten. Its route's page above silences this one (Alertmanager).
+        expr: |
+          (
+            sum by (instance, route) (rate(inferroute_http_responses_total{route!~"/v1/health|/v1/health/live|/v1/health/ready|/metrics|unmatched", cause="client_closed"}[10m]))
+              /
+            sum by (instance, route) (rate(inferroute_http_responses_total{route!~"/v1/health|/v1/health/live|/v1/health/ready|/metrics|unmatched", cause!~"authentication|budget|invalid_request|permission|quota|rate_limited"}[10m]))
+          ) > 0.50
+          and
+          sum by (instance, route) (increase(inferroute_http_responses_total{route!~"/v1/health|/v1/health/live|/v1/health/ready|/metrics|unmatched", cause="client_closed"}[10m])) >= 20
+        for: 5m
+        labels:
+          severity: page
+        annotations:
+          summary: "Clients gave up on {{ $value | humanizePercentage }} of their calls to {{ $labels.route }} at {{ $labels.instance }}"
+          description: "This instance hangs, or got slower than the clients wait. The others may be fine: replace it."
+          runbook: "OPERATIONS.md#callersgivingup"
+
+      - alert: SomeCallersGivingUp
+        # A hang that is neither most of a route nor most of an instance: one slow provider or model of
+        # several. A ticket, since some people do stop an answer they no longer want.
+        expr: |
+          (
+            sum by (route) (rate(inferroute_http_responses_total{route!~"/v1/health|/v1/health/live|/v1/health/ready|/metrics|unmatched", cause="client_closed"}[30m]))
+              /
+            sum by (route) (rate(inferroute_http_responses_total{route!~"/v1/health|/v1/health/live|/v1/health/ready|/metrics|unmatched", cause!~"authentication|budget|invalid_request|permission|quota|rate_limited"}[30m]))
+          ) > 0.15
+          and
+          sum by (route) (increase(inferroute_http_responses_total{route!~"/v1/health|/v1/health/live|/v1/health/ready|/metrics|unmatched", cause="client_closed"}[30m])) >= 20
+        for: 15m
+        labels:
+          severity: ticket
+        annotations:
+          summary: "Clients gave up on {{ $value | humanizePercentage }} of their calls to {{ $labels.route }} in half an hour"
+          description: "Too few to page, but more than change their mind: look for one slow provider, model or tenant."
+          runbook: "OPERATIONS.md#callersgivingup"
+
+      - alert: CallersMostlyRefused
+        # Each refusal is the caller's mistake, unless everybody makes it at once: keys that no longer
+        # resolve, a limit that counts wrong, a release that rejects good bodies. A ticket, not a page: one
+        # client looping on a bad key looks the same here, since the metric names no tenant.
+        expr: |
+          (
+            sum by (route, cause) (rate(inferroute_http_responses_total{route!~"/v1/health|/v1/health/live|/v1/health/ready|/metrics|unmatched", cause=~"authentication|budget|invalid_request|permission|quota|rate_limited"}[10m]))
+              / on (route) group_left
+            sum by (route) (rate(inferroute_http_responses_total{route!~"/v1/health|/v1/health/live|/v1/health/ready|/metrics|unmatched"}[10m]))
+          ) > 0.50
+          and
+          sum by (route, cause) (increase(inferroute_http_responses_total{route!~"/v1/health|/v1/health/live|/v1/health/ready|/metrics|unmatched", cause=~"authentication|budget|invalid_request|permission|quota|rate_limited"}[10m])) >= 20
+        for: 5m
+        labels:
+          severity: ticket
+        annotations:
+          summary: "The gateway refuses {{ $value | humanizePercentage }} of calls to {{ $labels.route }} ({{ $labels.cause }})"
+          description: "One client in a loop, or every tenant at once: then the fault is ours."
+          runbook: "OPERATIONS.md#callersmostlyrefused"
+
+      - alert: CallersMostlyRefusedByInstance
+        # One instance with the wrong keys, or an old release, beside healthy ones.
+        expr: |
+          (
+            sum by (instance, route, cause) (rate(inferroute_http_responses_total{route!~"/v1/health|/v1/health/live|/v1/health/ready|/metrics|unmatched", cause=~"authentication|budget|invalid_request|permission|quota|rate_limited"}[10m]))
+              / on (instance, route) group_left
+            sum by (instance, route) (rate(inferroute_http_responses_total{route!~"/v1/health|/v1/health/live|/v1/health/ready|/metrics|unmatched"}[10m]))
+          ) > 0.50
+          and
+          sum by (instance, route, cause) (increase(inferroute_http_responses_total{route!~"/v1/health|/v1/health/live|/v1/health/ready|/metrics|unmatched", cause=~"authentication|budget|invalid_request|permission|quota|rate_limited"}[10m])) >= 20
+        for: 5m
+        labels:
+          severity: ticket
+        annotations:
+          summary: "{{ $labels.instance }} refuses {{ $value | humanizePercentage }} of calls to {{ $labels.route }} ({{ $labels.cause }})"
+          description: "One client in a loop on this instance, or the instance itself: compare it with the others."
+          runbook: "OPERATIONS.md#callersmostlyrefused"
+
+      - alert: InferRouteAbsent
+        # InferRouteDown needs a target to be down: one that left discovery (a renamed service, an
+        # empty target list, a deploy scaled to nothing) has no `up` series at all.
+        expr: absent(up{job="inferroute"})
+        for: 5m
+        labels:
+          severity: page
+        annotations:
+          summary: "Prometheus has no InferRoute target at all"
+          description: "No instance is in Prometheus's target list, so no other InferRoute alert can fire."
+          runbook: "OPERATIONS.md#inferrouteabsent"
+
       - alert: InferRouteDown
         expr: up{job="inferroute"} == 0
         for: 2m
@@ -50,7 +258,7 @@ groups:
           severity: page
         annotations:
           summary: "{{ $labels.dependency }} is down for InferRoute at {{ $labels.instance }}"
-          description: "Readiness has failed for 2 minutes: the load balancer sends this instance no traffic."
+          description: "Its check has failed for 2 minutes. While /v1/health/ready answers 503, the load balancer sends this instance no traffic."
           runbook: "OPERATIONS.md#inferroutenotready"
 
       - alert: KeyStoreUnavailable
@@ -69,6 +277,41 @@ groups:
           summary: "Requests are refused because the key store cannot be read"
           description: "{{ $value | humanize }} requests got 503 key_registry_unavailable in 5 minutes."
           runbook: "OPERATIONS.md#keystoreunavailable"
+
+      - alert: GatewayOverloaded
+        expr: |
+          sum by (cause) (
+            (
+              inferroute_gateway_overloaded_total
+                unless inferroute_gateway_overloaded_total offset 10m
+            ) + 0
+              and on (instance, job) (python_info{job="inferroute"} offset 10m)
+            or increase(inferroute_gateway_overloaded_total[10m])
+          ) > 0
+        labels:
+          severity: ticket
+        annotations:
+          summary: "The gateway refused calls because it was full ({{ $labels.cause }})"
+          description: "{{ $value | humanize }} calls got 503 gateway_overloaded in 10 minutes."
+          runbook: "OPERATIONS.md#gatewayoverloaded"
+
+      - alert: LatencyP95High
+        # Calls that did not fail, to their last byte, per model route, once there are 20 in 15 minutes. Most
+        # of it is the provider writing. With those the client gave up on: they are the slowest ones.
+        # histogram_quantile guesses inside a bucket: 120 is a bucket's edge.
+        expr: |
+          histogram_quantile(0.95,
+            sum by (route, le) (rate(inferroute_http_request_duration_seconds_bucket{cause=~"none|client_closed", route=~"/v1/chat/completions|/v1/embeddings"}[15m]))
+          ) > 120
+          and
+          sum by (route) (increase(inferroute_http_request_duration_seconds_count{cause=~"none|client_closed", route=~"/v1/chat/completions|/v1/embeddings"}[15m])) >= 20
+        for: 15m
+        labels:
+          severity: ticket
+        annotations:
+          summary: "One {{ $labels.route }} call in 20 takes {{ $value | humanizeDuration }} or longer"
+          description: "The 95th percentile of calls that did not fail has been above 2 minutes for 15 minutes."
+          runbook: "OPERATIONS.md#latencyp95high"
 
   - name: inferroute-providers
     rules:
@@ -91,6 +334,65 @@ groups:
           summary: "{{ $labels.provider }} fails {{ $value | humanizePercentage }} of its attempts"
           description: "Failover hides most of this from callers, at the price of latency and a second attempt."
           runbook: "OPERATIONS.md#providererrorratiohigh"
+
+      - alert: ProviderRateLimiting
+        # Its own rule: a 429 is not a failure of the provider's (the breaker does not count it), so
+        # ProviderErrorRatioHigh leaves it out, and a provider that refused every call raised nothing.
+        expr: |
+          (
+            sum by (provider) (rate(inferroute_provider_attempts_total{outcome="rate_limited"}[5m]))
+              /
+            sum by (provider) (rate(inferroute_provider_attempts_total[5m]))
+          ) > 0.10
+          and
+          sum by (provider) (increase(inferroute_provider_attempts_total[5m])) >= 20
+        for: 10m
+        labels:
+          severity: ticket
+        annotations:
+          summary: "{{ $labels.provider }} rate-limits {{ $value | humanizePercentage }} of its calls"
+          description: "The provider account's limit is reached: calls fail over, or their callers get a 429."
+          runbook: "OPERATIONS.md#providerratelimiting"
+
+      - alert: ProviderRefusesCallers
+        # A 400, 404, 413 or 422 from a provider is the caller's mistake, unless many callers make it at
+        # once: then it is ours (an account out of credit answered as a 400, a model the provider
+        # retired, a request the gateway builds wrong). Three tenants (one refused once counts too: "any
+        # rise", above), or nearly every call, for a deployment with fewer.
+        expr: |
+          (
+            sum by (provider) (rate(inferroute_provider_attempts_total{outcome="caller_error"}[15m]))
+              /
+            sum by (provider) (rate(inferroute_provider_attempts_total[15m]))
+          ) > 0.20
+          and
+          sum by (provider) (increase(inferroute_provider_attempts_total[15m])) >= 20
+          and
+          (
+            count by (provider) (
+              sum by (provider, tenant_id) (
+                (
+                  inferroute_provider_caller_errors_total
+                    unless inferroute_provider_caller_errors_total offset 15m
+                ) + 0
+                  and on (instance, job) (python_info{job="inferroute"} offset 15m)
+                or increase(inferroute_provider_caller_errors_total[15m])
+              ) > 0
+            ) >= 3
+            or
+            (
+              sum by (provider) (rate(inferroute_provider_attempts_total{outcome="caller_error"}[15m]))
+                /
+              sum by (provider) (rate(inferroute_provider_attempts_total[15m]))
+            ) > 0.90
+          )
+        for: 10m
+        labels:
+          severity: ticket
+        annotations:
+          summary: "{{ $labels.provider }} refuses {{ $value | humanizePercentage }} of its calls as invalid"
+          description: "Several tenants, or nearly every call: look for a cause on our side, such as the account's credit or a retired model."
+          runbook: "OPERATIONS.md#providerrefusescallers"
 
       - alert: CircuitBreakerOpen
         expr: inferroute_circuit_breaker_state == 1
@@ -236,3 +538,21 @@ groups:
           summary: "The nightly budget reconcile has not finished on any instance for over a day"
           description: "Ledger drift is not being caught."
           runbook: "OPERATIONS.md#budgetreconcilestale"
+
+  - name: inferroute-backups
+    rules:
+      - alert: BackupStale
+        # Written by ops/backup/pg_backup.sh, not by the gateway: node_exporter's textfile collector
+        # exports it (ops/deploy/). No series at all is as bad as an old one, since nothing else says that
+        # the job was never set up. Where the Postgres host makes the backups, silence it for good.
+        expr: |
+          time() - max(inferroute_backup_last_success_timestamp_seconds) > 26 * 3600
+          or
+          absent(inferroute_backup_last_success_timestamp_seconds)
+        for: 1h
+        labels:
+          severity: ticket
+        annotations:
+          summary: "Postgres has had no good backup for over 26 hours, or none is reported"
+          description: "The bill of record is in Postgres. The nightly backup failed, did not run, or its metric is not scraped."
+          runbook: "OPERATIONS.md#backupstale"

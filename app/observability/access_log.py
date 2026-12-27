@@ -64,6 +64,11 @@ _PROVIDER_FAILURE_CODES = frozenset({"upstream_error", "upstream_timeout_maybe_b
                                      "upstream_disconnected_maybe_billed", "stream_cut_off_maybe_billed"})
 # The causes that are a provider's failure, whatever status the caller got for it.
 PROVIDER_CAUSES = frozenset({"provider_error", "provider_timeout", "provider_rate_limited", "provider_overloaded"})
+# The causes that are the caller's own doing. Every other one, bar "none", is a request the gateway or a provider
+# failed, and counts in the failure ratio that pages (ops/prometheus/alerts.yml, CallerRequestsFailing).
+# A new cause counts as a failure there until it is named in both places: a needless page is seen, a silence is not.
+CALLER_CAUSES = frozenset({"authentication", "budget", "client_closed", "invalid_request", "permission", "quota",
+                           "rate_limited"})
 
 
 def error_cause(status: int, code: str | None, *, provider_tried: bool) -> str:
@@ -108,15 +113,24 @@ def noted() -> dict:
 
 @dataclass
 class _Response:
-    """What went out: the status, an error body's code, and its X-InferRoute-Billed."""
+    """What went out: the status, an error body's code, its X-InferRoute-Billed, and whether anyone was left to get it."""
 
     status: int | None = None
     error_code: str | None = None
     billed: str | None = None
+    client_left: bool = False  # before the last byte was handed to the server
+    _complete: bool = False
     _body: bytearray | None = None
     _content_type: str = ""
 
+    def observe_received(self, message: Message) -> None:
+        # The server says "disconnect" after a whole reply too: only one before its last byte is a client that left.
+        if message["type"] == "http.disconnect" and not self._complete:
+            self.client_left = True
+
     def observe(self, message: Message) -> None:
+        if message["type"] == "http.response.body" and not message.get("more_body", False):
+            self._complete = True
         if message["type"] == "http.response.start":
             self.status = message["status"]
             headers = Headers(raw=message.get("headers", []))
@@ -184,6 +198,11 @@ class _AccessLine:
         error_code = self.response.error_code or self.outcome.get("error_code")
         cause_status = (self.outcome.get("error_status") or status) if status < 400 else status  # None: it finished
         provider = self.outcome.get("provider") or NO_PROVIDER
+        cause = error_cause(cause_status, error_code, provider_tried=provider != NO_PROVIDER)
+        if cause == "none" and self.response.client_left:
+            # The call is finished and billed all the same, but nobody got the reply: not one served. A gateway
+            # that hangs looked healthy otherwise, since what clients do then is leave (CallersGivingUp).
+            cause = "client_closed"
         client = self.scope.get("client")
         return {
             "method": self.scope.get("method"),
@@ -192,7 +211,7 @@ class _AccessLine:
             "status": status,
             "duration_ms": round(self.seconds * 1000, 1),
             "error_code": error_code,
-            "cause": error_cause(cause_status, error_code, provider_tried=provider != NO_PROVIDER),
+            "cause": cause,
             "provider": provider,
             "model": self.outcome.get("model"),
             "cost_usd": self.outcome.get("cost_usd"),
@@ -225,12 +244,21 @@ class AccessLogMiddleware:
         response = _Response()
         started = time.monotonic()
 
+        async def watched_receive() -> Message:
+            message = await receive()
+            response.observe_received(message)
+            return message
+
         async def watched_send(message: Message) -> None:
             response.observe(message)
-            await send(message)
+            try:
+                await send(message)
+            except OSError:  # how a server of ASGI spec 2.4 says that the client has gone
+                response.client_left = True
+                raise
 
         try:
-            await self.app(scope, receive, watched_send)
+            await self.app(scope, watched_receive, watched_send)
         finally:
             try:
                 self._record(_AccessLine(scope, state, response, time.monotonic() - started,

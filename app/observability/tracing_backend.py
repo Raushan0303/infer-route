@@ -112,7 +112,7 @@ def _langfuse_level(span: LLMTraceSpan) -> str | None:
 
 
 class TracingBackend(ABC):
-    """Abstract tracing backend — pluggable for Langfuse, LangSmith, or others."""
+    """Abstract tracing backend — pluggable for Langfuse or others."""
 
     @abstractmethod
     def start_span(self, name: str, trace_id: str = None, parent_id: str = "",
@@ -246,61 +246,6 @@ class LangfuseBackend(TracingBackend):
         self._langfuse.flush()
 
 
-class LangSmithBackend(TracingBackend):
-    """LangSmith tracing backend — hosted by LangChain."""
-
-    def __init__(self, api_key: str, project: str, endpoint: str):
-        import os
-        os.environ["LANGCHAIN_TRACING_V2"] = "true"
-        os.environ["LANGCHAIN_API_KEY"] = api_key
-        os.environ["LANGCHAIN_PROJECT"] = project
-        os.environ["LANGCHAIN_ENDPOINT"] = endpoint
-        logger.info("LangSmith tracing backend initialized: project=%s", project)
-        self._spans: dict[str, LLMTraceSpan] = {}
-
-    def start_span(self, name: str, trace_id: str = None, parent_id: str = "",
-                   attributes: dict = None, observation_type: str = "span") -> LLMTraceSpan:
-        span_id = uuid.uuid4().hex[:16]
-        trace_id = trace_id or uuid.uuid4().hex
-
-        span = LLMTraceSpan(
-            trace_id=trace_id,
-            span_id=span_id,
-            parent_id=parent_id,
-            name=name,
-            start_time=time.time(),
-            attributes=attributes or {},
-        )
-        self._spans[span_id] = span
-        return span
-
-    def end_span(self, span: LLMTraceSpan):
-        span.end_time = time.time()
-        span.latency_ms = (span.end_time - span.start_time) * 1000
-        logger.debug(
-            "LangSmith span ended: trace=%s name=%s duration=%.1fms provider=%s",
-            span.trace_id, span.name, span.latency_ms, span.provider,
-        )
-        self._spans.pop(backend_key(span), None)
-
-    def add_event(self, span: LLMTraceSpan, name: str, attributes: dict = None):
-        span.events.append({
-            "name": name,
-            "attributes": attributes or {},
-            "timestamp": time.time(),
-        })
-
-    def set_llm_attributes(self, span: LLMTraceSpan, **kwargs):
-        for key, value in kwargs.items():
-            if hasattr(span, key):
-                setattr(span, key, value)
-            else:
-                span.attributes[key] = value
-
-    def flush(self):
-        pass
-
-
 class NoopBackend(TracingBackend):
     """No-op backend when tracing is disabled."""
 
@@ -349,16 +294,6 @@ def create_tracing_backend(service: str = None, **kwargs) -> TracingBackend:
             public_key=settings.langfuse_public_key,
             secret_key=settings.langfuse_secret_key,
             host=settings.langfuse_host,
-        )
-
-    elif service == "langsmith":
-        if not settings.langsmith_api_key:
-            logger.warning("LangSmith API key not configured, falling back to NoopBackend")
-            return NoopBackend()
-        return LangSmithBackend(
-            api_key=settings.langsmith_api_key,
-            project=settings.langsmith_project,
-            endpoint=settings.langsmith_endpoint,
         )
 
     else:
