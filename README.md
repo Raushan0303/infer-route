@@ -96,11 +96,11 @@ python server.py
 `server.py` is for development only: it reloads on every file change and, on shutdown, waits for open requests with no time limit. Production runs `python -m app.serve` (`make serve`), which is the `Dockerfile`'s command:
 
 - one uvicorn process with no reloader. Scale by running more containers: metrics, circuit breakers and caches live in one process, so `WEB_CONCURRENCY` other than 1 is refused at start;
-- on SIGTERM, `/v1/health/live`, `/v1/health/ready` and `/v1/health` answer 503 `{"status": "shutting_down"}` at once while requests are still served for `INFERROUTE_SHUTDOWN_DRAIN_S` (5 s), so a load balancer moves away; then the listener closes and requests in flight get `INFERROUTE_GRACEFUL_SHUTDOWN_TIMEOUT_S` (30 s) before they are cancelled. Give the container a stop grace period longer than both together (`docker run --stop-timeout 45`, compose `stop_grace_period: 45s`, Kubernetes `terminationGracePeriodSeconds: 45`): Docker's default of 10 s ends the drain with SIGKILL.
+- on SIGTERM, `/v1/health/live`, `/v1/health/ready` and `/v1/health` answer 503 `{"status": "shutting_down"}` at once while requests are still served for `INFERROUTE_SHUTDOWN_DRAIN_S` (5 s), so a load balancer moves away; then the listener closes and requests in flight get `INFERROUTE_GRACEFUL_SHUTDOWN_TIMEOUT_S` (30 s) before they are cancelled; then streams whose clients left get `INFERROUTE_FINISHING_STREAMS_GRACE_S` (10 s) to end. Give the container a stop grace period longer than the three together, with room for the last steps (`docker run --stop-timeout 75`, compose `stop_grace_period: 75s`, Kubernetes `terminationGracePeriodSeconds: 75`): Docker's default of 10 s ends the drain with SIGKILL.
 
 ```bash
 docker build -t inferroute .
-docker run --stop-timeout 45 -p 8070:8070 --env-file <your settings> -v inferroute-data:/var/lib/inferroute inferroute
+docker run --stop-timeout 75 -p 8070:8070 --env-file <your settings> -v inferroute-data:/var/lib/inferroute inferroute
 ```
 
 The image is `python:3.14.6-slim-trixie` (pass `--build-arg PYTHON_IMAGE=...@sha256:...` to pin its digest too). It installs `requirements.lock` alone with `--require-hashes` and wheels only (no test or lint tools), copies in `app/` and nothing else (`.dockerignore` keeps `.env`, key stores and virtualenvs out of the build), runs as user 10001, binds `0.0.0.0:8070` (so auth_mode `open` refuses to start in it), keeps its keys in Postgres (`INFERROUTE_KEY_STORE=postgres`: the JSON key store is refused off loopback), and keeps the usage outbox in `/var/lib/inferroute`, which that user owns: mount a volume there. Its `HEALTHCHECK` runs `python -m app.serve --health`, which asks `/v1/health/live`. `--build-arg BUILD_COMMIT=$(git rev-parse HEAD)` names the commit on `inferroute_build_info` and the traces. `make smoke-image` builds the image and proves it starts, answers a call and drains (CI's `image` job), and `ops/deploy/compose.yml` runs it on one host with its stores, a nightly backup and the alerts. Deploying, sizing, upgrades, backups, alerts and what to do when something breaks: [OPERATIONS.md](OPERATIONS.md). The settings it needs are those of keys mode (`INFERROUTE_TENANT_ID_SECRET`, `INFERROUTE_ADMIN_TOKEN`, the stores and provider keys), passed in the environment.
@@ -786,7 +786,6 @@ Out of scope for now, each refused with a 400 and never ignored:
 
 - File, PDF and audio parts in a message, and images inside a tool result.
 - Custom (free-form) tools, and `tool_choice` with `allowed_tools`.
-- Token arrays as `/v1/embeddings` input: send text.
 
 Also not here: OpenAI's Responses API (`/v1/responses` is a 404), and the `reasoning_content` a self-hosted server or Groq puts in a reply, which is not returned to the caller.
 

@@ -48,8 +48,9 @@ services:
       postgres: {condition: service_healthy}
       ledger: {condition: service_healthy}
       cache: {condition: service_healthy}
-    # Longer than the drain (5 s) and the requests in flight (30 s) together: OPERATIONS.md.
-    stop_grace_period: 45s
+    # Longer than the drain (5 s), the requests in flight (30 s) and the streams finishing after
+    # their clients left (10 s) together, with room for the last steps: OPERATIONS.md.
+    stop_grace_period: 75s
     restart: unless-stopped
     read_only: true
     tmpfs: [/tmp]

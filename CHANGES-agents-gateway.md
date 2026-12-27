@@ -2327,6 +2327,8 @@ From the rescore of 2026-12-26 (WIRE-P1, P2, P4 to P8, WIRE-R4, PERF-02b, RUN-O2
 
 - `stream: null` is `false`. Fields copied from a reply (`parsed`, `reasoning_content`, `reasoning`, a tool call's `index`, `parsed_arguments`) are accepted and dropped. `developer` goes out as `system` to every provider but OpenAI. README lists what stays out of scope.
 
+- `/v1/embeddings` takes token arrays (one list of ids, or a list of lists), which were a 400. When the provider reports no usage, an array is charged its own length. RAG endpoints still take text only.
+
 **What an existing caller will notice**
 
 1. A schema with a remote `$ref`, in `response_format` or a strict tool, is a 400 for every provider.
@@ -2361,7 +2363,7 @@ From the rescore of 2026-12-26 (WIRE-P1, P2, P4 to P8, WIRE-R4, PERF-02b, RUN-O2
 - The 2 schema processes are fixed, not a setting.
 - A plain answer without readable `usage` gives its token quota back, until the change to `QuotaHolds.settle` in `app/gateway/routes.py` is merged (money is charged already).
 - `usage` that cannot be read beside no usable choice still counts as no usage: billed `no`, and the next provider is tried.
-- Token arrays for `/v1/embeddings`, and `reasoning_content` in replies.
+- `reasoning_content` in replies.
 - `param` for a Claude refusal: its message names the field, in Claude's own path.
 
 ## Lane ROUTE (one tenant's trouble stays its own): what changed and why

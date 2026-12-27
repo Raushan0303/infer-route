@@ -258,7 +258,7 @@ groups:
           severity: page
         annotations:
           summary: "{{ $labels.dependency }} is down for InferRoute at {{ $labels.instance }}"
-          description: "Its check has failed for 2 minutes. While /v1/health/ready answers 503, the load balancer sends this instance no traffic."
+          description: "Its check has failed for 2 minutes. While /v1/health/ready answers 503, the load balancer sends this instance no traffic. Without Postgres that is after about 10 minutes."
           runbook: "OPERATIONS.md#inferroutenotready"
 
       - alert: KeyStoreUnavailable

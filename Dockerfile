@@ -3,11 +3,12 @@
 # builds the image and runs it (ops/deploy/compose.yml is a whole deployment on one host).
 #
 #   docker build --build-arg BUILD_COMMIT="$(git rev-parse HEAD)" -t inferroute .
-#   docker run --stop-timeout 45 -p 8070:8070 --env-file <your settings> -v inferroute-data:/var/lib/inferroute inferroute
+#   docker run --stop-timeout 75 -p 8070:8070 --env-file <your settings> -v inferroute-data:/var/lib/inferroute inferroute
 #
 # Give the container a stop grace period (docker --stop-timeout, compose stop_grace_period,
-# Kubernetes terminationGracePeriodSeconds) longer than INFERROUTE_SHUTDOWN_DRAIN_S plus
-# INFERROUTE_GRACEFUL_SHUTDOWN_TIMEOUT_S (5 + 30 s by default). Docker's own default is 10 s,
+# Kubernetes terminationGracePeriodSeconds) longer than INFERROUTE_SHUTDOWN_DRAIN_S,
+# INFERROUTE_GRACEFUL_SHUTDOWN_TIMEOUT_S and INFERROUTE_FINISHING_STREAMS_GRACE_S together
+# (5 + 30 + 10 s by default), with room for the last steps. Docker's own default is 10 s,
 # which cuts a draining gateway off with SIGKILL.
 
 # A pinned CPython and Debian release, so two builds a month apart get the same interpreter.

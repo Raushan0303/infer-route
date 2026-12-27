@@ -20,7 +20,7 @@ size, a retention), it says so: those are to be confirmed by the owner and tuned
 |---|---|---|
 | The gateway (`python -m app.serve`, the image's command) | Nothing that must survive, except the usage outbox file | Start another; the outbox volume must survive (below) |
 | Postgres | `usage_log` (the bill of record), keys and plans (`api_keys`, `tenant_limits`, `provisioning_tokens`, `audit_log`, `deleted_tenants`), routing configs, RAG documents, feedback | Restore from backup. This is the one store that must be backed up |
-| The ledger Redis (`INFERROUTE_LEDGER_REDIS_URL`) | USD budgets, token quotas, rate buckets | Budgets are rebuilt from `usage_log` on first use (package 7); quotas and buckets start again from zero |
+| The ledger Redis (`INFERROUTE_LEDGER_REDIS_URL`) | USD budgets, token quotas, rate buckets | Budgets and token quotas are rebuilt from `usage_log` on first use; rate buckets start again full |
 | The cache Redis (`INFERROUTE_REDIS_URL`) | Exact, semantic and RAG cache, document versions, classifier cache, routing-config cache | Nothing: caches refill |
 | The outbox volume (`/var/lib/inferroute` in the image) | Usage rows Postgres could not take yet | The rows on it are lost: billed calls with no usage row |
 | Prometheus, Alertmanager, Grafana | Metrics history, alert state | History only; the gateway does not depend on them |
@@ -71,9 +71,11 @@ managed Redis that hides CONFIG and is set so); `INFERROUTE_USAGE_RETENTION_DAYS
 61. The log line names the setting.
 
 **Stop grace period.** On SIGTERM the gateway drains for `INFERROUTE_SHUTDOWN_DRAIN_S` (5 s), then
-gives requests in flight `INFERROUTE_GRACEFUL_SHUTDOWN_TIMEOUT_S` (30 s), then runs its shutdown.
-Give the container more than the sum: `terminationGracePeriodSeconds: 45` (Kubernetes),
-`stop_grace_period: 45s` (compose), `docker run --stop-timeout 45`. Docker's default of 10 s
+gives requests in flight `INFERROUTE_GRACEFUL_SHUTDOWN_TIMEOUT_S` (30 s), then streams whose clients
+left `INFERROUTE_FINISHING_STREAMS_GRACE_S` (10 s), then closes its stores. That is 45 s before the
+last step, so give the container more: `terminationGracePeriodSeconds: 75` (Kubernetes),
+`stop_grace_period: 75s` (compose), `docker run --stop-timeout 75` (default taken 2026-12-26, owner
+to confirm). Raise it with any of the three. Docker's default of 10 s
 ends the drain with SIGKILL: the callers of the requests in flight get no answer, and each call a
 provider already had is billed at its bound instead of its true cost (Failure modes, SIGKILL).
 
@@ -312,7 +314,7 @@ are floors, not a restore time objective: time the drill on a copy of production
 | What fails | What callers see | What shows it | What to do |
 |---|---|---|---|
 | Postgres down or unreachable | For the first 9.5 minutes or so, chat and embeddings go on for the keys each instance has served in the last 10 minutes (their usage rows wait in the outbox); a key it has not gets 503 `key_registry_unavailable`, and `/v1/usage`, the admin API and RAG documents fail or degrade. A key revoked just before the outage can work until those 10 minutes are up. After that every instance is unready, and callers get the load balancer's own refusal (often a 502 or 503, which meshloop retries twice) for every route | [InferRouteNotReady](#inferroutenotready) (postgres), [UsageOutboxNotDraining](#usageoutboxnotdraining), [KeyStoreUnavailable](#keystoreunavailable) | Bring Postgres back; the outbox replays by itself. If it cannot come back, [restore](#backups-and-restore) |
-| The ledger Redis down, or hung (the same answers, up to about 3 s later until its breaker opens) | Every tenant's model calls: 503 `limits_unavailable` with Retry-After, because the token quota refuses when it cannot be checked (`INFERROUTE_QUOTA_ON_STORE_OUTAGE=closed`, the default; a plan may set `quota_on_outage` to `local`). A tenant with a USD cap is refused whatever its plan says. Rate limits go on, counted in each process | [LedgerRedisBreakerOpen](#ledgerredisbreakeropen), [CallerRequestsFailing](#callerrequestsfailing), [BudgetStoreErrors](#budgetstoreerrors) (capped tenants), InferRouteNotReady (redis) | Bring Redis back. Budgets are rebuilt from `usage_log` when Redis lost them. A restart in keys mode while it is down fails (the startup check) |
+| The ledger Redis down, or hung (the same answers, up to about 3 s later until its breaker opens) | Every tenant's model calls: 503 `limits_unavailable` with Retry-After, because the token quota refuses when it cannot be checked (`INFERROUTE_QUOTA_ON_STORE_OUTAGE=closed`, the default; a plan may set `quota_on_outage` to `local`). A tenant with a USD cap is refused whatever its plan says. Rate limits go on, counted in each process | [LedgerRedisBreakerOpen](#ledgerredisbreakeropen), [CallerRequestsFailing](#callerrequestsfailing), [BudgetStoreErrors](#budgetstoreerrors) (capped tenants), InferRouteNotReady (redis) | Bring Redis back. Budgets and token quotas are rebuilt from `usage_log` when Redis lost them. A restart in keys mode while it is down fails (the startup check) |
 | The cache Redis down | Nothing but latency: every lookup misses | `inferroute_redis_breaker_open{client="cache"}` | Bring it back; caches refill |
 | The key store down (keys mode) | As the row on Postgres: known keys keep working for 10 minutes, every other keyed call is a 503 `key_registry_unavailable` | [KeyStoreUnavailable](#keystoreunavailable), InferRouteNotReady (key_store) | With the Postgres store, this is Postgres: as above |
 | One provider down | Failover to the next provider; a little latency | [ProviderErrorRatioHigh](#providererrorratiohigh), [ProviderRateLimiting](#providerratelimiting), [ProviderRefusesCallers](#providerrefusescallers), [CircuitBreakerOpen](#circuitbreakeropen) | Check the provider's status page. Nothing to do on the gateway unless it is a key problem (401s): rotate the key |
@@ -491,9 +493,13 @@ back every other alert from that instance while this one fires.
 ### InferRouteNotReady
 
 A dependency has failed its check for 2 minutes. `/v1/health/ready` says whether the instance still
-takes traffic without it; when it answers 503, the load balancer sends the instance nothing. The
-`dependency` label says which: `postgres`, `redis` (the ledger Redis) or `key_store`. Ask
-`/v1/health/ready` with the admin token for the error type; the log has a "Not ready: ... is down"
+takes traffic without it; when it answers 503, the load balancer sends the instance nothing. Without
+Postgres (`postgres`, `key_store` with the Postgres store, `schema`) a running instance goes on
+serving the keys it knows, for `INFERROUTE_KEY_CACHE_STALE_S` (10 minutes) less the 30 s key cache at
+most: bring Postgres back before then.
+
+The `dependency` label says which: `postgres`, `redis` (the ledger Redis) or `key_store`. Ask
+`/v1/health/ready` with the admin token for the error type; the log has a "Dependency down: ..."
 line with the full error. Usually the dependency is down for every instance (then fix the
 dependency); when only one instance is unready, look at that instance's network path to it, then
 replace the instance. The gauge is set by each readiness probe, so it is only current where
@@ -595,9 +601,23 @@ LedgerRedisBreakerOpen), then find the caller in the "fail-open" log line.
 
 The budget ledger could not be reached: a capped tenant's call was refused (503
 `limits_unavailable`, which meshloop retries after Retry-After), or a call's cost could not be
-settled (`inferroute_budget_settle_failures_total`). A capped tenant's unsettled hold is charged
-in full when it expires, so the cap holds; an uncapped tenant's spend is missing from the ledger
+settled (`inferroute_budget_settle_failures_total`). The instance keeps each such hold and settles
+it at its true cost once Redis answers; a refused call's hold is given back the same way. Only an
+instance that stops first leaves holds behind: each is charged in full when it expires, so the cap
+holds, and the tenant may be refused early. An uncapped tenant's spend is missing from the ledger
 until the nightly reconcile raises it to `usage_log`. Fix the ledger Redis.
+
+A counter that stays too high (the 402 or 429 names more than `usage_log` has) is lowered by hand:
+
+```bash
+python -m app.admin ledger reset acme --dry-run   # what Redis has, and what usage_log has
+python -m app.admin ledger reset acme             # set them to usage_log plus the calls still running
+```
+
+It covers the tenant's and its active keys' dollars and tokens, for the day and the month, needs the
+admin token, and leaves a `ledger.reset` entry in the audit log. Run it while Postgres takes usage
+rows (no UsageOutboxNotDraining): a row still in an outbox is not counted. `usage_log` has no tokens
+for a call no provider answered, so a reset or a rebuild leaves those out.
 
 ### LedgerRedisBreakerOpen
 
@@ -606,8 +626,9 @@ seconds at a time. With the default settings every tenant's model calls now get 
 `limits_unavailable`: the token quota cannot be checked, and refuses. Tenants whose plan says
 `quota_on_outage: "local"` and that have no USD cap are still served; rate limits count in each
 process. Check the Redis server: memory, `maxclients`, the network. If it lost its data on a
-restart, budgets are rebuilt from `usage_log` on first use; quotas and rate buckets start from
-zero.
+restart, budgets and token quotas are rebuilt from `usage_log` on first use; rate buckets start
+full. If Postgres is away at the same time, a budget refuses and a quota counts from what Redis has,
+until `usage_log` can be read and the rows in the outbox can be written.
 
 ### BudgetLedgerDrift
 

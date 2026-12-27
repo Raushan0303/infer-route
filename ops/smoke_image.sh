@@ -139,7 +139,7 @@ chat slow > "$work/slow" &
 slow=$!
 until_true 20 "the slow chat to be in flight" has_a_call_in_flight
 began=$SECONDS
-compose stop gateway  # SIGTERM, then SIGKILL only once stop_grace_period (45 s) has passed
+compose stop gateway  # SIGTERM, then SIGKILL only once stop_grace_period (75 s) has passed
 wait "$slow" || fail "the chat in flight at SIGTERM was cut off"
 [ "$(field choices.0.message.content < "$work/slow")" = ok ] || fail "the chat in flight got a wrong answer"
 code="$(docker inspect --format '{{.State.ExitCode}}' "$container")"

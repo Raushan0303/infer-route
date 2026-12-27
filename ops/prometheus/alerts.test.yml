@@ -51,7 +51,7 @@ tests:
           - exp_labels: {severity: page, dependency: postgres, instance: "gw-1:8070", job: inferroute}
             exp_annotations:
               summary: "postgres is down for InferRoute at gw-1:8070"
-              description: "Its check has failed for 2 minutes. While /v1/health/ready answers 503, the load balancer sends this instance no traffic."
+              description: "Its check has failed for 2 minutes. While /v1/health/ready answers 503, the load balancer sends this instance no traffic. Without Postgres that is after about 10 minutes."
               runbook: "OPERATIONS.md#inferroutenotready"
 
   - name: the key store refuses requests

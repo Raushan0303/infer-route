@@ -67,7 +67,8 @@ def test_the_gateway_has_time_to_drain_and_its_outbox_outlives_it():
     gateway = SERVICES["gateway"]
     defaults = {name: field.default for name, field in Settings.model_fields.items()}
     grace = int(gateway["stop_grace_period"].removesuffix("s"))
-    assert grace > defaults["shutdown_drain_s"] + defaults["graceful_shutdown_timeout_s"]
+    assert grace > (defaults["shutdown_drain_s"] + defaults["graceful_shutdown_timeout_s"]
+                    + defaults["finishing_streams_grace_s"])
     dockerfile = (REPO / "Dockerfile").read_text()
     [outbox] = re.findall(r"INFERROUTE_USAGE_OUTBOX_PATH=(\S+)", dockerfile)
     assert gateway["volumes"] == [f"outbox:{Path(outbox).parent}"]
