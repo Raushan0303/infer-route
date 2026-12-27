@@ -40,7 +40,7 @@ CANCELLED = "cancelled"
 HELD_BACK = "held_back"
 # Why the gateway kept a call back, by the code its caller gets. Any other code is the gateway's own load.
 _HELD_BACK_CAUSES = {"rate_limit_exceeded": "rate_limited", "provider_overloaded": "overloaded",
-                     "upstream_share_exhausted": "share_used_up"}
+                     "upstream_share_exhausted": "share_used_up", "no_provider_available": "unhealthy"}
 # A provider's error text is safe to show the caller (ProviderError.message);
 # the start of it says what went wrong.
 _MAX_DETAIL = 300

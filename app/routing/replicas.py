@@ -109,6 +109,7 @@ class Replica:
     served: int = 0
     connect_errors: int = 0
     failed_probe: bool = False  # its last health probe failed: down until one passes
+    may_serve: bool = False  # and was answered, with an error, so that its calls may work (UNSURE)
     busy_until: float = 0.0  # it comes last until then, while the others have room: a guess, so it refuses no call
 
     def is_up(self, now: float) -> bool:
@@ -255,8 +256,12 @@ class ReplicaPool:
         # With every one of them down, try them rather than fail outright: a
         # connection may be possible again. A replica whose breaker is open
         # is not tried (it fails the calls it is given), nor is one that has
-        # asked for no more calls yet.
-        reachable = [r for r in admitted if r.is_up(now)] or admitted
+        # asked for no more calls yet. Nor, while the probe of any was answered
+        # with an error, is one whose probe was not: it would keep the call.
+        reachable = [r for r in admitted if r.is_up(now)]
+        if not reachable:
+            some_answer = any(r.failed_probe and r.may_serve for r in self.replicas)
+            reachable = [r for r in admitted if r.may_serve or not r.failed_probe] if some_answer else admitted
         return self._not_busy_with_room(reachable, now) or reachable
 
     def _not_busy_with_room(self, reachable: list[Replica], now: float) -> list[Replica]:
@@ -444,7 +449,7 @@ class VLLMReplicaAdapter:
                 self.pool.mark_up(replica)
             elif ok is not None:
                 self.pool.mark_down(replica)
-                replica.failed_probe = True
+                replica.failed_probe, replica.may_serve = True, ok is UNSURE
         if True in results:
             return True
         if None in results:

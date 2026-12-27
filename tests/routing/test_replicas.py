@@ -317,6 +317,23 @@ async def test_the_provider_is_healthy_while_any_replica_passes(answers, expecte
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("policy", ["round_robin", "least_outstanding", "prefix_aware"])
+async def test_a_replica_that_does_not_answer_gets_no_call_beside_one_whose_list_only_fails(policy):
+    """Both had failed the probe alike, so the pool tried either: the hung one kept its calls until the timeout."""
+    hung, listless = Server(probe=False), Server(probe=UNSURE)
+    adapter = VLLMReplicaAdapter(ReplicaPool([Replica("hung", hung), Replica("listless", listless)], policy=policy))
+    await adapter.health_check()
+    for call in range(12):
+        await adapter.complete(req(f"p{call}"))
+    assert (hung.calls, listless.calls) == (0, 12)
+    listless.probe = False
+    await adapter.health_check()  # nobody answers: a connection may be possible again, so either is tried
+    for call in range(12):
+        await adapter.complete(req(f"p{call}"))
+    assert hung.calls > 0
+
+
+@pytest.mark.asyncio
 async def test_a_replica_that_failed_its_probe_is_out_until_it_passes_one():
     """Its 10 s cooldown ended before the next round's verdict, and a call then waited out a vanished host's connect."""
     now = [0.0]

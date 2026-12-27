@@ -21,6 +21,7 @@ class ProviderHealth:
     base_url: str
     status: str = "HEALTHY"
     may_serve: bool = True  # while UNHEALTHY: its probe was answered, with an error, so calls may work (UNSURE)
+    unhealthy_since: float = 0.0  # when it last became UNHEALTHY (time.monotonic)
     in_flight: int = 0
     ewma_latency: float = 0.0
     weight: float = 1.0

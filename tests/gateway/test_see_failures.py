@@ -20,7 +20,7 @@ from app.auth.keys import Limits
 from app.gateway.middleware import METRICS_PATH, PUBLIC_PATHS
 from app.gateway.models import InferRouteUsage
 from app.gateway.readiness import Readiness, ReadyCheck
-from app.observability.access_log import PROBES_AND_SCRAPES
+from app.observability.access_log import PROBES_AND_SCRAPES, _AccessLine, _Response
 from app.observability.logs import configure_logging
 from app.observability.tracing import TracingContext
 from app.observability.tracing_backend import NoopBackend, _langfuse_level
@@ -636,6 +636,27 @@ async def test_every_provider_rate_limited_is_a_429_whose_span_names_the_provide
     assert attempt.status.status_code == StatusCode.ERROR
     [ended] = backend.ended
     assert ended.error_cause == "provider_rate_limited" and _langfuse_level(ended) == "ERROR"
+
+
+def test_a_noted_cause_never_makes_a_failure_of_an_answer():
+    def cause(status: int) -> str:
+        return _AccessLine({"path": "/", "type": "http"}, {}, _Response(status=status), 0.1,
+                           {"cause": "told_to_wait"}).fields()["cause"]
+
+    assert (cause(200), cause(429)) == ("none", "told_to_wait")
+
+
+@pytest.mark.asyncio
+async def test_a_call_into_the_wait_only_its_tenant_was_told_says_so_on_its_span(harness, exported):
+    harness.open_mode()
+    harness.sonnet(ProviderError.from_status("anthropic", status=429, message="rate limited", retry_after_s=30))
+    causes = []
+    for _ in range(2):
+        assert (await harness.chat(max_tokens=50)).status_code == 429
+        request_span, _ = _spans(exported)
+        causes.append(request_span.attributes["inferroute.error.cause"])
+        exported.clear()
+    assert causes == ["provider_rate_limited", "told_to_wait"]
 
 
 @pytest.mark.asyncio

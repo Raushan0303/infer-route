@@ -167,7 +167,7 @@ tests:
           - exp_labels: {severity: ticket, provider: anthropic, instance: "gw-1:8070", job: inferroute}
             exp_annotations:
               summary: "anthropic has been out of routing for 10 minutes at gw-1:8070"
-              description: "Its models list fails, and no call to its default model has succeeded lately. Calls go to the other providers. When its list answers with an error it is tried after them; when it does not answer, it gets none."
+              description: "Its models list fails, and no call to its default model has succeeded lately. Calls go to the other providers. When its list answers with an error, it gets those no healthy one can take; when it does not answer, none."
               runbook: "OPERATIONS.md#provideroutofrouting"
 
   - name: a process died during two calls, and the next one bills them

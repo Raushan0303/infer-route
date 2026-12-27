@@ -44,7 +44,6 @@ from app.routing.model_pinning import (
 )
 from app.routing.strategies import IntelligenceAware, ProviderHealth
 from app.core.config import settings
-from app.core.constants import STATUS_HEALTHY
 
 logger = logging.getLogger("inferroute")
 
@@ -293,7 +292,7 @@ class RoutingService:
         candidates = self._able_to_read(candidates, request)
         candidates = _asked_or_refused(candidates, repr(target.model))
         if config is not None:
-            ordered = routable(self._config_order(candidates, config))  # a healthy fallback before an unhealthy target
+            ordered = self._config_order(candidates, config)
         else:  # no tenant config: spread load over the best-matching providers
             ordered = await self._balance(candidates, target, request)
         if request.model != target.model:
@@ -321,7 +320,7 @@ class RoutingService:
 
         # A/B experiments pin the request to the variant's provider when it
         # is healthy; otherwise the strategy decides. Failover still applies.
-        selected = next((p for p in capable if p.provider_id == preferred_provider and p.status == STATUS_HEALTHY), None)
+        selected = next((p for p in capable if p.provider_id == preferred_provider), None)
         if selected is None:
             # The strategy chooses among the capable providers only: its pick
             # among all of them (a cheap model that cannot take the tools,
@@ -335,7 +334,7 @@ class RoutingService:
 
         rest = [p for p in capable if p.provider_id != selected.provider_id]
         if tiered is not None and complexity is not None:
-            rest = routable(tiered.failover_order(rest, complexity))  # by tier, and the unhealthy after the healthy
+            rest = tiered.failover_order(rest, complexity)
         return RoutePlan(providers=[selected] + rest, request=request)
 
     def _config_plan(self, config: RoutingConfig, request: InferRouteRequest) -> RoutePlan:
@@ -406,8 +405,8 @@ class RoutingService:
 
         The gateway chooses the model here, so it must not choose one that
         would ignore the tools or the schema. A model the catalog does not
-        describe (a self-hosted one) is tried only when no healthy provider's
-        model is known to do it; a model known not to do it never is.
+        describe (a self-hosted one) is tried only when no provider that may
+        be called has a model known to do it; a model known not to never is.
 
         What a model can do comes before health: an unhealthy provider that
         alone can take the request is asked, rather than the request refused
@@ -426,9 +425,8 @@ class RoutingService:
             elif False not in can:
                 maybe.append(provider)
         if known or maybe:
-            if any(p.status == STATUS_HEALTHY for p in maybe) and all(p.status != STATUS_HEALTHY for p in known):
-                return [p for p in maybe if p.status == STATUS_HEALTHY] + routable(known)
-            return _asked_or_refused(routable(known) or maybe, "this request")
+            asked = _asked_or_refused(known + maybe, "this request")
+            return [p for p in asked if p in known] or asked
         raise UnsupportedInput(f"no model the gateway can choose for this request supports {needs[0].what}; "
                                "name a model that does", param=needs[0].param)
 
@@ -436,6 +434,13 @@ class RoutingService:
         """A call succeeded. Only the default model's speaks for the provider: the probe asks after that one."""
         if plan.model_at(provider) is None:
             self._registry.note_served(provider.provider_id)
+
+    def _refuse_past_the_unproven(self, provider: ProviderHealth) -> None:
+        """Hold the call back when an unhealthy provider has all it gets until one call succeeds."""
+        if self._registry.takes_no_more(provider.provider_id):
+            raise ProviderError.held_back(
+                provider.provider_id, 503, "the provider's health check fails, and it gets no more calls until one of "
+                "those it has succeeds", code="no_provider_available", retry_after_s=1)
 
     def _enter(self, provider_id: str) -> None:
         self._registry.increment_in_flight(provider_id)
@@ -518,6 +523,7 @@ class RoutingService:
     async def _execute_with_failover(self, plan: RoutePlan, extra_headers):
         """Execute request with failover chain across ordered providers."""
         async def action(provider):
+            self._refuse_past_the_unproven(provider)
             place = self._take_upstream_share(provider, plan, extra_headers)
             self._enter(provider.provider_id)
             try:
@@ -557,6 +563,7 @@ class RoutingService:
                             extra_headers: dict | None) -> OpenedStream:
         provider_id = provider.provider_id
         request = plan.request_for(provider)
+        self._refuse_past_the_unproven(provider)
         place = self._take_upstream_share(provider, plan, extra_headers)
         self._enter(provider_id)
         events = provider.adapter.stream(request, extra_headers=extra_headers)

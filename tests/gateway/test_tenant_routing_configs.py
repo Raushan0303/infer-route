@@ -155,7 +155,7 @@ async def test_fallback_targets_are_health_checked_and_come_after_the_targets(ha
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("model", ["auto", "claude-haiku-5-5"])
-async def test_a_target_whose_models_list_fails_comes_after_the_healthy_fallback(harness, acme, model):
+async def test_a_target_whose_models_list_fails_leaves_the_call_to_the_healthy_fallback(harness, acme, model):
     _providers(harness, _config(("anthropic", "claude-haiku-5-5"), fallbacks=[("anthropic-cheap", "claude-haiku-5-5")]))
     service = app.state.routing_service
     inputs = RouteInputs(config=await service.resolve_config(ACME, "cfg"))
@@ -165,7 +165,9 @@ async def test_a_target_whose_models_list_fails_comes_after_the_healthy_fallback
         return [p.provider_id for p in (await service.plan(request, inputs=inputs)).providers]
 
     app.state.registry.mark_unhealthy("anthropic", may_serve=True)
-    assert await order() == ["anthropic-cheap", "anthropic"]
+    assert await order() == ["anthropic-cheap"]
+    app.state.registry.mark_unhealthy("anthropic-cheap", may_serve=True)
+    assert await order() == ["anthropic", "anthropic-cheap"]
     app.state.registry.mark_unhealthy("anthropic")  # its probe is not even answered
     assert await order() == ["anthropic-cheap"]
 

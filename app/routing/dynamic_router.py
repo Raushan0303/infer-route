@@ -138,7 +138,7 @@ class DynamicRouter:
         Only what the config lists, ever: a call used to go to any healthy
         provider when none of these was, so a tenant that listed one provider
         for data reasons could be sent to another. Which of them may be called
-        is routable()'s to say, for fallback targets too, once the ones that
+        is routable()'s to say, fallback targets too, once the ones that
         cannot take the request are out (RoutingService). Breakers are left to
         the failover chain, which skips an open one and says so in the trail.
         """

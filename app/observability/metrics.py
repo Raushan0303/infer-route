@@ -96,7 +96,8 @@ provider_attempts_total = Counter(
 provider_held_back_total = Counter(
     "inferroute_provider_held_back_total",
     "Calls meant for a provider and never sent, by why: rate_limited or overloaded (it asked for no more calls yet), "
-    "share_used_up (the tenant's share of the account's limit) or gateway_busy (no connection, or no check of its "
+    "share_used_up (the tenant's share of the account's limit), unhealthy (its health check fails and the few calls "
+    "it gets are under way) or gateway_busy (no connection, or no check of its "
     "JSON schema, came free)",
     ["provider", "cause"],
 )

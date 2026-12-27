@@ -28,7 +28,8 @@ before counts for more than the probe that failed: the provider stays, or
 comes back, and its breaker judges its calls. No older call does: a provider
 that hangs would keep its place, and each call it gets, for longer. And a
 probe that was answered with an error (UNSURE) is a failed one, which leaves
-the provider a last resort; one that was not answered leaves it none
+the provider a last resort, for when no healthy one can take the call; one
+that was not answered leaves it none
 (routable(), app/routing/provider_registry.py).
 """
 import asyncio

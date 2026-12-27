@@ -4,6 +4,8 @@ Three failed probes took a provider out of routing whatever its calls said,
 so a fault of GET /models alone, 20 to 30 s long, gave every tenant's call a
 503 no_provider_available. A named Claude model has no other provider.
 """
+import asyncio
+
 import httpx
 import pytest
 
@@ -16,10 +18,10 @@ from app.resilience.breakers import TENANT_HEADER
 from app.resilience.circuit_breaker import CircuitBreaker
 from app.resilience.failover import NoProviderAvailable, ProvidersExhausted
 from app.routing.health_checker import HealthChecker
-from app.routing.provider_registry import ProviderRegistry
+from app.routing.provider_registry import UNPROVEN_CALLS, ProviderRegistry
 from app.routing.routing_service import RoutingService
 from app.routing.strategies import IntelligenceAware
-from tests.gateway.app_harness import FakeAdapter, reply
+from tests.gateway.app_harness import FakeAdapter, reply, stream_events
 
 CHAT = {"id": "c", "model": "gpt-4o-mini", "usage": {"prompt_tokens": 3, "completion_tokens": 2},
         "choices": [{"index": 0, "message": {"role": "assistant", "content": "ok"}, "finish_reason": "stop"}]}
@@ -199,24 +201,73 @@ async def test_auto_asks_the_one_provider_that_reads_images_though_its_probe_fai
 
 
 @pytest.mark.asyncio
-async def test_a_healthy_model_that_may_take_the_tools_comes_before_an_unhealthy_one_known_to():
+async def test_a_healthy_model_that_may_take_the_tools_is_asked_before_an_unhealthy_one_known_to():
     service = await _checked(known=(Probed(verdict=UNSURE), "claude-sonnet-5-5", True), maybe=(Probed(), "my-local", True))
     request = InferRouteRequest(model="auto", messages=[{"role": "user", "content": "hi"}], tools=TOOLS)
-    assert [p.provider_id for p in (await service.plan(request)).providers] == ["maybe", "known"]
-    service._registry.mark_healthy("known")
-    assert [p.provider_id for p in (await service.plan(request)).providers] == ["known"]
+
+    async def asked() -> list[str]:
+        return [p.provider_id for p in (await service.plan(request)).providers]
+
+    assert await asked() == ["maybe"]
+    service._registry.mark_unhealthy("maybe", may_serve=True)
+    assert await asked() == ["known"]
+    service._registry.mark_unhealthy("known")
+    assert await asked() == ["maybe"]
 
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("model", ["auto", "claude-sonnet-5-5"])
-async def test_when_the_healthy_provider_fails_its_calls_the_one_whose_probe_fails_is_tried_last(model):
-    """Five errors, then "no provider available", with a provider that answers never asked."""
-    last = Probed(reply(provider="last"), verdict=UNSURE)
-    down = Probed(ProviderError.unavailable("down", "refused"))
-    service = await _checked(last=(last, "claude-sonnet-5-5", True), down=(down, "claude-sonnet-5-5", True))
+@pytest.mark.parametrize("status", [401, 404, 500])
+async def test_an_unhealthy_providers_failure_never_takes_the_place_of_a_healthy_ones_answer(model, status):
+    """Tried after it, its 404 did, on every call: the client was told the model does not exist, not when to come back."""
+    limited = Probed(ProviderError.from_status("limited", 429, "busy", retry_after_s=30))
+    broken = Probed(ProviderError.from_status("broken", status, "no"), verdict=UNSURE)
+    service = await _checked(broken=(broken, "claude-sonnet-5-5", True), limited=(limited, "claude-sonnet-5-5", True))
     for call in range(8):
-        assert (await service.route(_ask(model), {TENANT_HEADER: f"t{call}"})).provider == "last"
-    assert len(down.requests) == 5  # first each time, until its breaker opens
+        with pytest.raises(ProvidersExhausted) as refused:
+            await service.route(_ask(model), {TENANT_HEADER: f"t{call}"})
+        assert [e.status for e in refused.value.errors] == [429]
+    assert not broken.requests
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stream", [False, True])
+async def test_an_unhealthy_provider_gets_a_few_calls_until_one_succeeds(stream):
+    """Its list answered 500 and its calls hung: they took every place the gateway has, as when it did not answer."""
+    go_on, all_there = asyncio.Event(), asyncio.Barrier(UNPROVEN_CALLS + 1)
+
+    class Slow(Probed):
+        async def complete(self, request, extra_headers=None):
+            await all_there.wait()
+            await go_on.wait()
+            return reply(provider="slow")
+
+        async def stream(self, request, extra_headers=None):
+            await all_there.wait()
+            await go_on.wait()
+            for event in stream_events(reply(provider="slow")):
+                yield event
+
+    service = await _checked(slow=(Slow(verdict=UNSURE), "claude-sonnet-5-5", True))
+
+    async def ask() -> None:
+        if not stream:
+            await service.route(_ask("claude-sonnet-5-5"))
+            return
+        opened = await service.open_stream(_ask("claude-sonnet-5-5"))
+        [_ async for _ in opened]
+        await opened.aclose()
+
+    first = [asyncio.create_task(ask()) for _ in range(UNPROVEN_CALLS)]
+    await asyncio.wait_for(all_there.wait(), 30)
+    with pytest.raises(ProvidersExhausted) as refused:
+        await ask()
+    [held] = refused.value.held_back
+    assert (held.status, held.code, held.retry_after_s) == (503, "no_provider_available", 1)
+    go_on.set()
+    await asyncio.gather(*first)
+    all_there = asyncio.Barrier(3 * UNPROVEN_CALLS)  # one succeeded, so only the list fails: all are let in together
+    await asyncio.wait_for(asyncio.gather(*(ask() for _ in range(3 * UNPROVEN_CALLS))), 30)
 
 
 @pytest.mark.asyncio

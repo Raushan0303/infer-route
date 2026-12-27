@@ -183,10 +183,10 @@ unready: failover and the breakers handle them, and every instance shares the sa
 **The providers' own health check** asks each for its models list every
 `INFERROUTE_HEALTH_CHECK_INTERVAL_S`, since a real call would be paid for. The list can fail while
 calls work, so what a provider that fails it 3 times loses depends on how. One whose list answers with
-an error is tried last, after every healthy one that can take the call, and its breaker, which counts
-real calls, refuses it if they fail too. One that does not answer at all gets no call: each would wait
-out the read timeout and hold a place in the gateway. When no other can take a call, its caller gets a
-503 at once. Either stays in while calls to its default model succeed (one since the check before). A 429 there is a provider that is up; what its limit costs shows as
+an error is asked only when no healthy one can take the call, with 4 calls at a time until one
+succeeds; its breaker, which counts real calls, refuses it if they fail or time out too. One that does
+not answer at all gets no call: each would wait out the read timeout and hold a place in the gateway.
+When no other can take a call, its caller gets a 503 at once. Either stays in while calls to its default model succeed (one since the check before). A 429 there is a provider that is up; what its limit costs shows as
 [ProviderRateLimiting](#providerratelimiting).
 
 ## Upgrade and rollback
@@ -381,7 +381,7 @@ names. It counts every response that is not the caller's own doing: a 5xx, a str
 after its 200, and a 429 a provider's rate limit caused, whether the provider said it or the gateway
 held the call back (until the provider's Retry-After is over, or because the tenant's share of the
 account is used up). While only one tenant has been told to wait, what it sends before the wait is over
-is its own (`told_to_wait`), and is left out; ProviderRateLimiting still counts it. A caller's mistake (a bad key or body, a
+is its own (`told_to_wait`), and is left out of the ratio, on both sides; ProviderRateLimiting still counts it. A caller's mistake (a bad key or body, a
 spent quota or budget, its own rate limit, leaving early) is left out of both sides of the ratio,
 as are health checks and `/metrics`.
 
@@ -552,7 +552,7 @@ calls fail over; a named model's callers get the 429. Most of them never reach t
 429 with a `Retry-After` the gateway holds the next calls back until it is over. So
 `inferroute_provider_attempts_total{outcome="rate_limited"}` has a few, and
 `inferroute_provider_held_back_total` the rest, by `cause`: `rate_limited`, or `share_used_up` when a
-tenant's share of the account was used up. The account's own limit is reached: ask the provider for more,
+tenant's share of the account was used up. (`unhealthy` is its health check's, not its limit's.) The account's own limit is reached: ask the provider for more,
 or set `INFERROUTE_UPSTREAM_REQUESTS_PER_MINUTE` so each tenant gets its share of what there is.
 Which tenant sends the most: `inferroute_request_total` by `tenant_id`.
 

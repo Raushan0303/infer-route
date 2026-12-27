@@ -94,6 +94,23 @@ async def test_calls_before_the_end_of_a_wait_only_this_tenant_was_told_are_its_
 
 
 @pytest.mark.asyncio
+async def test_a_wait_everyone_is_under_is_the_providers_though_another_was_told_to_this_tenant_alone(harness):
+    limited = FakeAdapter(ProviderError.from_status("openai", 429, "busy", retry_after_s=30))
+    harness.providers(anthropic=(*SONNET, FakeAdapter(busy(429))), openai=("gpt-4o-mini", ("gpt-*",), limited))
+    acme, bravo = await _tenants(harness, "acme", "bravo")
+    for key, model in ((acme, "auto"), (bravo, "claude-sonnet-5-5")):  # anthropic told two, openai one
+        await harness.chat(key, model=model)
+    before = sum(_causes("told_to_wait"))
+    assert (await harness.chat(acme, model="auto")).status_code == 429
+    assert sum(_causes("told_to_wait")) == before
+
+
+def _causes(cause: str) -> list[float]:
+    return [sample.value for metric in REGISTRY.collect() for sample in metric.samples
+            if sample.name == "inferroute_http_responses_total" and sample.labels["cause"] == cause]
+
+
+@pytest.mark.asyncio
 async def test_a_call_that_shares_anothers_rate_limited_answer_names_the_provider_too(harness):
     """A coalesced call makes no attempt of its own, so nothing had named the provider: its 429 was "the caller's"."""
     started, go_on = asyncio.Event(), asyncio.Event()
