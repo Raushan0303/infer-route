@@ -40,6 +40,10 @@ class Switchable:
             raise ConnectionError("Redis is away")
         return self.redis.pipeline(*args, **kwargs)
 
+    async def ping(self):
+        if self.down:
+            raise ConnectionError("Redis is away")
+
     async def mget(self, keys):
         if self.down:
             raise ConnectionError("Redis is away")
@@ -95,24 +99,50 @@ async def test_a_quota_counted_locally_starts_from_what_redis_last_said_and_hand
     store.down = False
     _, hold = await quota.reserve("t-local", 10, **limits)
     await hold.settle(10)
-    # Redis gets the 150 the outage's call used: 700 + 150 + 10.
+    assert await quota.used("t-local") == (860, 860)  # 700 + 150 + 10, the 150 still this process's own count
+    refused, _ = await quota.reserve("t-local", 150, **limits)
+    assert not refused.allowed and refused.daily_remaining == 140
+    await quota._hand_in_outage_use()
+    assert await store.redis.mget(quota._period("t-local").counters) == ["860", "860"]  # now Redis has them
     assert await quota.used("t-local") == (860, 860)
 
 
 @pytest.mark.asyncio
-async def test_use_counted_locally_waits_out_a_failed_sync_for_the_next():
+async def test_use_counted_locally_is_handed_in_by_itself_once_redis_answers():
+    # No call of the tenant is needed: its next ones may all go to other instances.
     store = Switchable()
     quota = QuotaEnforcer(store)
-    limits = {"daily_limit": 1000, "monthly_limit": 10_000}
+    waits = []
+
+    async def sleep(seconds):
+        waits.append(seconds)
+        store.down = len(waits) < 3
+
+    quota.outage_use._sleep = sleep
     store.down = True
-    _, hold = await quota.reserve("t-retry", 200, **limits, on_outage="local")
-    await hold.settle(150)
-    _, hold = await quota.reserve("t-retry", 10, **limits, on_outage="local")  # its sync fails too
+    for used in (100, 50):
+        _, hold = await quota.reserve("t-retry", 200, daily_limit=1000, monthly_limit=10_000, on_outage="local")
+        await hold.settle(used)
+    assert len(quota.outage_use) == 1  # one hand-in, for every scope's use
+    await quota.outage_use._worker
+    assert waits == [1.0, 1, 1]
+    assert await store.redis.mget(quota._period("t-retry").counters) == ["150", "150"]
+
+    store.down = True  # and the next outage's use is handed in as well
+    _, hold = await quota.reserve("t-retry", 5, daily_limit=1000, monthly_limit=10_000, on_outage="local")
+    await hold.settle(5)
+    await quota.outage_use._worker
+    assert await store.redis.mget(quota._period("t-retry").counters) == ["155", "155"]
+
+
+@pytest.mark.asyncio
+async def test_a_call_that_used_nothing_during_an_outage_has_nothing_to_hand_in():
+    store = Switchable()
+    quota = QuotaEnforcer(store)
+    store.down = True
+    _, hold = await quota.reserve("t-none", 10, daily_limit=1000, monthly_limit=10_000, on_outage="local")
     await hold.release()
-    store.down = False
-    _, hold = await quota.reserve("t-retry", 10, **limits)
-    await hold.settle(10)
-    assert await quota.used("t-retry") == (160, 160)  # the 150 was kept for the sync that worked
+    assert len(quota.outage_use) == 0
 
 
 @pytest.mark.asyncio
@@ -127,7 +157,7 @@ async def test_an_outage_across_midnight_hands_the_past_days_use_back_too():
     hold.period = replace(hold.period, daily_key=yesterday)
     await hold.settle(100)
     store.down = False
-    _, hold = await quota.reserve("t-midnight", 10, daily_limit=1000, monthly_limit=10_000)
+    await quota._hand_in_outage_use()
     assert await store.redis.get(yesterday) == "100"
     assert 0 < await store.redis.ttl(yesterday) <= 2 * 86_400
 
@@ -136,9 +166,10 @@ def test_use_counted_locally_is_kept_for_the_most_recent_scopes_only(monkeypatch
     monkeypatch.setattr(outage, "_MAX_LOCAL_ENTRIES", 10)
     counters = LocalQuotaCounters()
     for i in range(50):
-        counters.settle(f"t{i}", (f"d{i}", f"m{i}"), 10, 7, taken_at=0.0)
-    assert counters.next_unsynced("t0") is None  # the least recent went first: memory stays bounded
-    assert counters.next_unsynced("t49").tokens == {"d49": 7, "m49": 7}
+        counters.settle(f"t{i}", (f"d{i}", f"m{i}"), 10, 7, builds=("b", "b"))
+    kept = dict(counters.unsynced())
+    assert set(kept) == {f"t{i}" for i in range(40, 50)}  # the least recent went first: memory stays bounded
+    assert {key: use.tokens for key, use in kept["t49"].items()} == {"d49": 7, "m49": 7}
 
 
 @pytest.mark.asyncio
@@ -162,10 +193,10 @@ def test_local_buckets_refill_as_the_script_does():
 
 def test_a_local_count_never_drops_below_zero():
     counters = LocalQuotaCounters()
-    counters.observe("d", 50)
+    counters.observe("d", 50, "b")
     assert counters.reserve(("d", "m"), 10, (100, 100)).allowed
-    counters.observe("d", 60)  # Redis answered again, its count includes nothing of the hold above
-    counters.settle("t", ("d", "m"), 10, 0, taken_at=0.0)
+    counters.observe("d", 60, "b")  # Redis answered again, its count includes nothing of the hold above
+    counters.settle("t", ("d", "m"), 10, 0, builds=("b", "b"))
     assert counters.reserve(("d", "m"), 40, (100, 100)).used == (60, 0)  # not 50: the -10 is not kept
 
 

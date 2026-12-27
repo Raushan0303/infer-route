@@ -3,14 +3,25 @@
 A Redis that restarted empty gave every tenant its whole day and month again,
 while the USD caps beside them were rebuilt.
 """
+import asyncio
 from datetime import datetime, timezone
 
 import pytest
 
-from app.ratelimit.quota import QuotaEnforcer, TokenSumTooSlow, _epoch_key
+from app.budget import shared_runs
+from app.core.config import settings
+from app.ratelimit import quota as quota_module
+from app.ratelimit.quota import QuotaEnforcer, TokenSumTooSlow, _epoch_key, quota_counters
 from tests.budget.test_lost_replies import LateRedis
+from tests.budget.test_shared_runs import once_so_many_wait
 
 pytestmark = pytest.mark.asyncio
+
+@pytest.fixture(autouse=True)
+def _no_run_is_slow(monkeypatch):
+    """However loaded the machine is: a slow run starts again (app/budget/shared_runs.py), and these tests count sums."""
+    monkeypatch.setattr(shared_runs, "QUICK_S", 3600)
+
 
 LIMIT = 1000
 
@@ -160,11 +171,13 @@ async def test_counters_lost_again_at_every_try_are_rebuilt_twice_then_counted_a
 
 async def test_only_a_counter_that_lacked_tokens_is_reported_as_lost(quota, redis, log, caplog):
     log.tokens["t1", None] = 0
-    await reserve(quota, 5)  # a new tenant: nothing was lost
-    assert "Redis lost it" not in caplog.text
+    _, hold = await reserve(quota, 5)  # a new tenant: nothing was lost
+    await hold.settle(5)
     log.tokens["t1", None] = 5
-    await quota._complete_from_log("t1", quota._period("t1"), 0, settled_before=0, since=1)  # rebuilt by another already
-    assert "Redis lost it" not in caplog.text
+    await quota._complete_from_log(quota_counters("t1", None)[:1])  # rebuilt by another already
+    await redis.delete(_epoch_key("t1"))  # the counters have it all, only the record of that is gone
+    await reserve(quota, 0)
+    assert len(log.asked) == 5 and "rebuilt from usage_log" not in caplog.text
 
     await lose_everything(quota, redis)
     await reserve(quota, 1)
@@ -206,9 +219,21 @@ async def test_a_counter_another_request_rebuilt_first_gets_the_logs_rows_and_no
     period = quota._period("t1")
     for in_log, counted in ((50, 60), (900, 900)):  # 900: rows that were in this instance's outbox until now
         log.tokens["t1", None] = in_log
-        await quota._complete_from_log("t1", period, 0, settled_before=0, since=1)
+        await quota._complete_from_log(quota_counters("t1", None)[:1])
         assert (await quota.used("t1"))[0] == counted
     assert about_two_and_thirty_five_days([await redis.ttl(key) for key in period.counters])
+
+
+async def test_a_counter_another_instance_rebuilt_from_a_shorter_log_meanwhile_gets_the_rest_of_the_rows(quota, redis,
+                                                                                                       log):
+    # The other read the log before this one's outbox was written to it.
+    other_log = Log()
+    other_log.tokens["t1", None] = 100
+    other = QuotaEnforcer(redis, token_log=other_log)
+    log.tokens["t1", None] = 900
+    log.meanwhile = lambda: other._complete_from_log(quota_counters("t1", None)[:1])
+    await quota._complete_from_log(quota_counters("t1", None)[:1])
+    assert (await quota.used("t1"))[0] == 900
 
 
 async def test_a_keys_quota_is_rebuilt_from_its_own_rows(quota, log):
@@ -270,11 +295,12 @@ async def test_what_was_counted_before_the_log_was_read_is_not_added_to_it(quota
     assert await quota.used("t1") == (551, 501)
 
 
-async def test_an_outages_use_does_not_make_a_lost_counter_pass_for_a_whole_one(redis, log):
+async def test_an_outages_use_does_not_make_a_lost_counter_pass_for_a_whole_one(redis, log, monkeypatch):
     # Only the counter was evicted while Redis was away: adding the outage's use made it again, and
     # the record still had it as seen, so a tenant at 905 of 1,000 was let in with 900 more.
     late = LateRedis(redis)
     quota = QuotaEnforcer(late, token_log=log)
+    monkeypatch.setattr(quota_module, "_ROW_FOLLOWS_S", 0)
     await redis.hset(_epoch_key("t1"), "since", 1)
     _, hold = await reserve(quota, 900)
     await hold.settle(900)
@@ -284,6 +310,7 @@ async def test_an_outages_use_does_not_make_a_lost_counter_pass_for_a_whole_one(
     late.refuse = None
     await redis.delete(quota._daily_key("t1"))
     log.tokens["t1", None] = 905
+    await quota._hand_in_outage_use()
     refused, _ = await reserve(quota, 96)
     assert not refused.allowed
     assert await redis.mget(quota._period("t1").counters) == ["905", "905"]
@@ -359,6 +386,140 @@ async def test_one_tenants_slow_sum_does_not_stop_the_others_rebuilds(quota, log
     log.tokens["big", None], clock.now = LIMIT, clock.now + 0.1
     refused, _ = await reserve(quota, 10, scope="big")
     assert not refused.allowed
+
+
+class HeldLog(Log):
+    """usage_log whose sums of one tenant end only when let go."""
+
+    def __init__(self, slow: str):
+        super().__init__()
+        self.slow = slow
+        self.go_on = asyncio.Event()
+        self.summing = asyncio.Event()
+
+    async def __call__(self, tenant_id, key_id, since):
+        tokens = await super().__call__(tenant_id, key_id, since)
+        if tenant_id == self.slow:
+            self.summing.set()
+            await self.go_on.wait()
+        return tokens
+
+
+async def test_calls_that_find_a_counter_missing_at_once_share_one_sum(redis):
+    # Each summed for itself: 30 calls of one tenant took every Postgres connection (SK-MONEY-15).
+    log = HeldLog("t1")
+    log.tokens["t1", None] = 900
+    log.go_on.set()
+    quota = QuotaEnforcer(redis, token_log=log)
+    await reserve(quota, 0)
+    log.go_on.clear()
+    log.asked.clear()
+    await redis.delete(quota._daily_key("t1"))  # one counter: every call finds the same one missing
+    all_wait = once_so_many_wait(quota._rebuilds, 30)
+    calls = [asyncio.create_task(reserve(quota, 10)) for _ in range(30)]
+    await all_wait.wait()
+    calls[0].cancel()  # the sum it began goes on for the others
+    await asyncio.gather(calls[0], return_exceptions=True)
+    log.go_on.set()
+    results = await asyncio.gather(*calls[1:])
+    assert len(log.asked) == 1
+    assert sum(result.allowed for result, _ in results) == 10
+    assert await quota.used("t1") == (1000, 1000)
+
+
+async def test_a_tenants_slow_sums_leave_room_for_the_others(redis, monkeypatch):
+    # One sum of the tenant at a time, its own counters' or any of its keys': the other slots stay free.
+    monkeypatch.setattr(settings, "postgres_pool_max_size", 6)
+    log = HeldLog("big")
+    log.tokens["small", None] = LIMIT
+    quota = QuotaEnforcer(redis, token_log=log)
+    calls = [asyncio.create_task(reserve(quota, 10, scope=scope))
+             for scope in ("big", *(f"big:key:key_{i}" for i in range(30)))]
+    await log.summing.wait()
+    refused, _ = await reserve(quota, 10, scope="small")
+    assert not refused.allowed
+    assert [tenant for tenant, _, _ in log.asked] == ["big", "small", "small"]
+    log.go_on.set()
+    await asyncio.gather(*calls)
+
+
+async def test_a_tenants_many_keys_are_rebuilt_together(redis):
+    # They stood in one line for a sum each: with 0.3 s a sum, 25 of 40 keys at their limit were let past
+    # (SK-MONEY-17).
+    log = HeldLog("t1")
+    keys = [f"key_{i}" for i in range(40)]
+    log.tokens = {("t1", key): LIMIT for key in keys}
+    quota = QuotaEnforcer(redis, token_log=log)
+    first = asyncio.create_task(reserve(quota, 10, scope=f"t1:key:{keys[0]}"))
+    await log.summing.wait()
+    all_wait = once_so_many_wait(quota._rebuilds, 39)
+    rest = [asyncio.create_task(reserve(quota, 10, scope=f"t1:key:{key}")) for key in keys[1:]]
+    await all_wait.wait()
+    runs, asked = quota._rebuilds._runs, len(log.asked)
+    assert asked == 1 and len({id(run) for run in runs.values()}) == 2  # the one under way, and one for all the others
+    log.go_on.set()
+    results = await asyncio.gather(first, *rest)
+    assert not any(result.allowed for result, _ in results)
+    assert len(log.asked) == len(set(log.asked)) == 2 * 40  # each key's day and month, once
+
+
+async def test_a_sum_too_slow_for_a_tenants_keys_is_asked_again_later_for_each(quota, log, clock):
+    log.error = TokenSumTooSlow("stopped")
+    counters = [quota_counters("t1", key)[0] for key in ("key_a", "key_b")]
+    assert await quota._complete_from_log(counters) == {counter.key for counter in counters}
+    log.asked.clear()
+    for key in ("key_a", "key_b"):
+        assert (await reserve(quota, 10, scope=f"t1:key:{key}"))[0].allowed
+    assert log.asked == []
+
+
+async def test_a_call_waits_so_long_and_the_rebuild_goes_on_without_it(redis, monkeypatch, clock):
+    monkeypatch.setattr(quota_module, "_REBUILD_WAIT_S", 0.01)
+    log = HeldLog("t1")
+    log.tokens["t1", None] = 900
+    quota = QuotaEnforcer(redis, token_log=log, clock=clock)
+    allowed, _ = await reserve(quota, 10)
+    assert allowed.allowed  # counted from what Redis has
+    with monkeypatch.context() as second_call:
+        second_call.setattr(quota._rebuilds, "run", lambda *_, **__: pytest.fail("the second call waited too"))
+        await reserve(quota, 10)
+    monkeypatch.setattr(quota_module, "_REBUILD_WAIT_S", 60)
+    log.go_on.set()
+    clock.now += 30
+    refused, _ = await reserve(quota, 100)
+    assert not refused.allowed
+    assert await quota.used("t1") == (920, 920)
+
+
+async def test_a_rebuild_that_waited_for_its_turn_asks_no_log_found_away_meanwhile(redis, clock):
+    log = HeldLog("t1")
+    quota = QuotaEnforcer(redis, token_log=log, clock=clock)
+    first = asyncio.create_task(reserve(quota, 10, scope="t1:key:key_a"))
+    await log.summing.wait()
+    second = asyncio.create_task(reserve(quota, 10, scope="t1:key:key_b"))
+    while len(quota._rebuilds._runs) < 2:  # noqa: ASYNC110 - a dict, with no event to wait on
+        await asyncio.sleep(0)
+    quota._ask_later("t2", ConnectionRefusedError("Postgres is away"))
+    log.go_on.set()
+    await asyncio.gather(first, second)
+    assert [key for _, key, _ in log.asked] == ["key_a"]
+
+
+async def test_what_settled_while_a_rebuild_waited_for_its_turn_is_not_added_to_the_log(redis):
+    # Its row is in the log by the time the sum begins: read earlier, `settled` would count it a second time.
+    log = HeldLog("t1")
+    quota = QuotaEnforcer(redis, token_log=log)
+    key_b = "t1:key:key_b"
+    first = asyncio.create_task(reserve(quota, 10, scope="t1:key:key_a"))
+    await log.summing.wait()
+    second = asyncio.create_task(reserve(quota, 0, scope=key_b))
+    while len(quota._rebuilds._runs) < 2:  # noqa: ASYNC110 - a dict, with no event to wait on
+        await asyncio.sleep(0)
+    await quota.consume(key_b, 70)
+    log.tokens["t1", "key_b"] = 70
+    log.go_on.set()
+    await asyncio.gather(first, second)
+    assert await quota.used(key_b) == (70, 70)
 
 
 async def test_a_log_that_is_away_is_asked_by_one_tenant_for_all(quota, log):

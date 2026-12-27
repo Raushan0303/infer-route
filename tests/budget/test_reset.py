@@ -5,7 +5,7 @@ from datetime import datetime, timezone
 import pytest
 
 from app.budget.ledger import BudgetLedger, to_nanos
-from app.budget.reset import SpendCounter, TokenCounter, plan_reset, spend_scopes
+from app.budget.reset import ResetOvertaken, SpendCounter, TokenCounter, plan_reset, spend_scopes
 from app.ratelimit.quota import QuotaEnforcer, quota_counters
 
 pytestmark = pytest.mark.asyncio
@@ -18,13 +18,14 @@ class Dollars:
 
     def __init__(self, redis):
         self.redis = redis
-        self.ledger = BudgetLedger(redis)
+        self.ledger = BudgetLedger(redis, spend_log=self.in_log)
         self.logged = 0.0
 
+    async def in_log(self, scope):
+        return to_nanos(self.logged)
+
     def counter(self):
-        async def spent_in_log(scope):
-            return to_nanos(self.logged)
-        return SpendCounter(self.redis, SCOPES[0], spent_in_log)
+        return SpendCounter(self.redis, SCOPES[0], self.in_log)
 
     async def hold(self, usd: float):
         return await self.ledger.reserve(SCOPES, usd)
@@ -46,13 +47,14 @@ class Tokens:
 
     def __init__(self, redis):
         self.redis = redis
-        self.quota = QuotaEnforcer(redis)
+        self.quota = QuotaEnforcer(redis, token_log=self.in_log)
         self.logged = 0
 
+    async def in_log(self, tenant_id, key_id, since):
+        return self.logged
+
     def counter(self):
-        async def tokens_in_log(tenant_id, key_id, since):
-            return self.logged
-        return TokenCounter(self.redis, quota_counters("t-reset", None)[1], tokens_in_log)
+        return TokenCounter(self.redis, quota_counters("t-reset", None)[1], self.in_log)
 
     async def hold(self, tokens: int):
         return (await self.quota.reserve("t-reset", tokens, daily_limit=10**6, on_outage="closed"))[1]
@@ -121,6 +123,33 @@ async def test_what_settles_while_the_log_is_read_is_added(book):
 
     await reset(book, meanwhile=a_call_settles)
     assert await book.state() == (13, 0)
+
+
+async def test_a_counter_a_call_rebuilds_while_the_log_is_read_is_left_alone(book):
+    # What the rebuild gave it passed for calls that settled meanwhile: 900 used read as 1,800.
+    book.logged = 900
+
+    async def a_call_comes(seconds):
+        await book.settle(await book.hold(1), 0)
+
+    with pytest.raises(ResetOvertaken, match="Run the reset again"):
+        await reset(book, meanwhile=a_call_comes)
+    assert await book.state() == (900, 0)
+    book.logged = 800
+    await reset(book)
+    assert await book.state() == (800, 0)
+
+
+async def test_a_reconciliation_that_raises_nothing_does_not_stop_a_reset(redis):
+    book = Dollars(redis)
+    await book.settle(await book.hold(45), 45)
+    book.logged = 10
+
+    async def the_nightly_check_finds_it_equal(seconds):
+        await book.ledger.raise_to_log([(SCOPES[0], to_nanos(45))])
+
+    await reset(book, meanwhile=the_nightly_check_finds_it_equal)
+    assert await book.state() == (10, 0)
 
 
 async def test_an_expired_hold_is_dropped_and_its_late_settle_counts_what_it_used(book):

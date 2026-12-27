@@ -16,8 +16,17 @@ from datetime import datetime, timedelta, timezone
 
 import pytest
 
+from app.budget import ledger as ledger_module
+from app.budget import shared_runs
 from app.budget.ledger import BudgetExceeded, BudgetLedger, BudgetStoreUnavailable, budget_scopes, to_nanos
+from tests.budget.test_shared_runs import once_so_many_wait
 from tests.redis_server import delete_money_keys
+
+
+@pytest.fixture(autouse=True)
+def _no_run_is_slow(monkeypatch):
+    """However loaded the machine is: a slow run starts again (app/budget/shared_runs.py), and these tests count sums."""
+    monkeypatch.setattr(shared_runs, "QUICK_S", 3600)
 
 
 class UsageLog:
@@ -127,6 +136,78 @@ async def test_many_requests_after_a_flush_rebuild_the_spend_once(redis, log):
     assert sum(not isinstance(r, Exception) for r in results) == 4  # $6 + 4 x $1 fills $10
     assert all(isinstance(r, BudgetExceeded) for r in results if isinstance(r, Exception))
     assert await spent_usd(ledger, scopes) == 6.0  # rebuilt to the log's $6, never added twice
+
+
+class HeldLog(UsageLog):
+    """usage_log whose sums end only when let go."""
+
+    def __init__(self):
+        super().__init__()
+        self.go_on = asyncio.Event()
+
+    async def spent(self, scope) -> int:
+        spent = await super().spent(scope)
+        await self.go_on.wait()
+        return spent
+
+
+@pytest.mark.asyncio
+async def test_calls_that_find_a_ledger_missing_at_once_share_one_sum(redis):
+    # Each summed for itself, and a burst of them took every Postgres connection (SK-MONEY-15).
+    log = HeldLog()
+    ledger, scopes = BudgetLedger(redis, spend_log=log.spent), tenant(monthly=10.0)
+    log.record(scopes, 9.0)
+    all_wait = once_so_many_wait(ledger._rebuilds, 30)
+    calls = [asyncio.create_task(ledger.reserve(scopes, 0.25)) for _ in range(30)]
+    await all_wait.wait()
+    log.go_on.set()
+    results = await asyncio.gather(*calls, return_exceptions=True)
+    assert len(log.reads) == 1
+    assert sum(isinstance(result, BudgetExceeded) for result in results) == 26  # $1 of room, for four
+    assert await spent_usd(ledger, scopes) == 9.0
+
+
+@pytest.mark.asyncio
+async def test_a_tenant_with_many_keys_has_each_ledger_summed_once(redis):
+    # The keys' rebuilds stood in one line, and each summed the tenant's month and day again: with 0.3 s a sum, 32 of
+    # 40 calls got a 503 after 10 s, and so did their retries (SK-MONEY-17).
+    log = HeldLog()
+    ledger = BudgetLedger(redis, spend_log=log.spent)
+    keys = [budget_scopes("t-keys", f"key_{i}", tenant_monthly_usd=100.0, tenant_daily_usd=50.0,
+                          key_monthly_usd=10.0, key_daily_usd=5.0) for i in range(40)]
+    calls = [asyncio.create_task(ledger.reserve(scopes, 1.0)) for scopes in keys]
+    all_wait = once_so_many_wait(ledger._rebuilds, 4 * len(keys))
+    await all_wait.wait()
+    log.go_on.set()
+    await asyncio.gather(*calls)
+    assert sorted(log.reads) == sorted({scope.ledger_key for scopes in keys for scope in scopes})
+    [month, _, _, _] = await ledger.balances(keys[0])
+    assert month.reserved_usd == 40.0
+
+
+@pytest.mark.asyncio
+async def test_a_ledger_rebuilt_while_it_waited_for_its_turn_is_not_summed_again(redis, log):
+    ledger = BudgetLedger(redis, spend_log=log.spent)
+    month, day = budget_scopes("t-first", None, tenant_monthly_usd=10.0, tenant_daily_usd=5.0)
+    await BudgetLedger(redis, spend_log=log.spent).reserve([month], 1.0)  # another instance was first
+    log.reads.clear()
+    await ledger._rebuild_once([month, day])
+    assert log.reads == [day.ledger_key]
+
+
+@pytest.mark.asyncio
+async def test_a_reservation_waits_so_long_for_a_rebuild_then_refuses(redis, monkeypatch):
+    monkeypatch.setattr(ledger_module, "_REBUILD_WAIT_S", 0.01)
+    log = HeldLog()
+    ledger, scopes = BudgetLedger(redis, spend_log=log.spent), tenant()
+    log.record(scopes, 10.0)
+    with pytest.raises(BudgetStoreUnavailable, match="still being rebuilt"):
+        await ledger.reserve(scopes, 1.0)
+    monkeypatch.setattr(ledger_module, "_REBUILD_WAIT_S", 60)
+    log.go_on.set()  # the rebuild went on without it
+    with pytest.raises(BudgetExceeded):
+        await ledger.reserve(scopes, 1.0)
+    assert len(log.reads) == 1
 
 
 @pytest.mark.asyncio

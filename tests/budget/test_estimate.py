@@ -87,7 +87,8 @@ def test_cache_writes_are_priced_pessimistically():
 
 
 def test_a_provider_that_does_not_bill_by_region_is_bounded_at_its_list_price():
-    assert attempt_usd(price_for("gpt-4o-mini"), 1_000_000, 1_000_000) == pytest.approx(0.15 + 0.60)
+    # Closer than approx's millionth: a price is per 1,000,000 tokens, not 1,000,001.
+    assert attempt_usd(price_for("gpt-4o-mini"), 1_000_000, 1_000_000) == pytest.approx(0.15 + 0.60, rel=1e-9)
 
 
 def test_the_bound_is_priced_at_the_dearest_candidate():

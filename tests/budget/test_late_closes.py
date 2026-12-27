@@ -92,7 +92,7 @@ async def test_the_queue_is_bounded_and_the_oldest_goes_first(monkeypatch, caplo
     closes = queue(pauses)
     for name in ("a", "b", "c"):
         closes.add(close_that(0, ran, name))
-    assert len(closes) == 2 and "left to expire" in caplog.text
+    assert len(closes) == 2 and "the oldest is let go, charged in full when it expires" in caplog.text
     await finished(closes)
     assert ran == ["b", "c"]
 
@@ -114,7 +114,14 @@ async def test_stopping_while_redis_is_still_away_does_not_wait_for_each_one(cap
     closes.add(close_that(9, ran, "b"))
     await closes.stop()
     assert ran == ["a"] and len(closes) == 0
-    assert "Stopping with 2 budget holds not closed" in caplog.text
+    assert "Stopping with 2 budget holds not closed: each is charged in full when it expires" in caplog.text
+
+
+async def test_what_is_let_go_is_said_in_the_words_of_what_waits(caplog):
+    closes = LateCloses("outage hand-in", keep_s=100, let_go="missing from the token quotas")
+    closes.add(close_that(9, []))
+    await closes.stop()
+    assert "1 outage hand-ins not closed: each is missing from the token quotas" in caplog.text
 
 
 async def test_a_close_cut_off_by_the_stop_is_tried_once_more():

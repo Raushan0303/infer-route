@@ -6,9 +6,11 @@ the window ended, and its hold told every refused call after it "retry in 15 s".
 import asyncio
 
 import pytest
+import pytest_asyncio
 
 from app.core.config import settings
 from app.core.redis_store import RedisUnavailable
+from app.ratelimit import quota as quota_module
 from app.ratelimit.outage import LimitsUnavailable
 from app.ratelimit.quota import QuotaEnforcer
 from tests.budget.test_lost_replies import LateRedis
@@ -240,60 +242,80 @@ async def test_every_key_a_hold_writes_expires(quota, late, redis):
 
 
 async def used_in_an_outage(quota, late, tokens: int) -> None:
-    """A call served from this process's own counters while Redis is away."""
+    """A call served from this process's own counters while Redis is away; usage_log has its row."""
     late.refuse = RedisUnavailable("ledger", 1.0)
     _, hold = await quota.reserve("t1", tokens, daily_limit=LIMIT, on_outage="local")
     await hold.settle(tokens)
+    quota.logged += tokens
     late.refuse = None
 
 
-async def test_an_outages_use_is_added_once_however_many_replies_are_lost(quota, late, redis):
+@pytest_asyncio.fixture
+async def logged(late, monkeypatch) -> QuotaEnforcer:
+    """One whose counters Redis has whole, and with a usage_log to rebuild them from. hand_in() is called by the test."""
+    async def log(tenant_id, key_id, since) -> int:
+        return quota.logged
+
+    monkeypatch.setattr(quota_module, "_ROW_FOLLOWS_S", 0)
+    quota = QuotaEnforcer(late, token_log=log)
+    quota.logged = 0
+    quota.outage_use._sleep = lambda seconds: asyncio.Event().wait()
+    await (await reserve(quota, 0))[1].settle(0)
+    return quota
+
+
+async def test_an_outages_use_is_added_once_however_many_replies_are_lost(logged, late, redis):
     # Each lost reply added the same tokens again: 500 used read as 1,500, for the day and the month.
-    await used_in_an_outage(quota, late, 500)
+    await used_in_an_outage(logged, late, 500)
     late.lose_replies = True
     for _ in range(2):
-        with pytest.raises(LimitsUnavailable):
-            await reserve(quota, 0)
+        with pytest.raises(TimeoutError):
+            await logged._hand_in_outage_use()
     late.lose_replies = False
-    await used_in_an_outage(quota, late, 30)  # more use before Redis's answers come through
-    _, hold = await reserve(quota, 0)
-    await hold.settle(0)
-    assert await counted(quota, redis) == [530, 530]
+    await used_in_an_outage(logged, late, 30)  # more use before Redis's answers come through
+    await logged._hand_in_outage_use()
+    await reserve(logged, 0)
+    assert await counted(logged, redis) == [530, 530]
 
 
-async def test_an_outages_use_that_arrives_after_its_retry_adds_nothing(quota, late, redis):
-    await used_in_an_outage(quota, late, 500)
+async def test_an_outages_use_that_arrives_after_its_retry_adds_nothing(logged, late, redis):
+    await used_in_an_outage(logged, late, 500)
     late.hold_back = True
-    with pytest.raises(LimitsUnavailable):
-        await reserve(quota, 0)
+    with pytest.raises(TimeoutError):
+        await logged._hand_in_outage_use()
     late.hold_back = False
-    await reserve(quota, 0)
-    assert await late.run_late() == [0]
-    assert await counted(quota, redis) == [500, 500]
+    await logged._hand_in_outage_use()
+    await reserve(logged, 0)
+    assert await counted(logged, redis) == [500, 500]
+    await late.run_late()
+    await reserve(logged, 0)
+    assert await counted(logged, redis) == [500, 500]
 
 
-async def test_an_outages_use_survives_a_call_cancelled_while_it_adds_it(quota, late, redis):
-    await used_in_an_outage(quota, late, 500)
+async def test_an_outages_use_survives_a_hand_in_that_is_cut_off(logged, late, redis):
+    await used_in_an_outage(logged, late, 500)
     sending = asyncio.Event()
-    run = quota._add_outage_use
+    run = logged._hand_in
 
     async def never_sent(keys, args):
         sending.set()
         await asyncio.Event().wait()
 
-    quota._add_outage_use = never_sent
-    call = asyncio.create_task(reserve(quota, 0))
+    logged._hand_in = never_sent
+    hand_in = asyncio.create_task(logged._hand_in_outage_use())
     await sending.wait()
-    call.cancel()
+    hand_in.cancel()
     with pytest.raises(asyncio.CancelledError):
-        await call
-    quota._add_outage_use = run
-    await reserve(quota, 0)
-    assert await counted(quota, redis) == [500, 500]
+        await hand_in
+    logged._hand_in = run
+    await logged._hand_in_outage_use()
+    await reserve(logged, 0)
+    assert await counted(logged, redis) == [500, 500]
 
 
-async def test_two_calls_at_once_add_an_outages_use_once_and_both_see_it(quota, late, redis):
-    await used_in_an_outage(quota, late, 900)
-    first, second = await asyncio.gather(reserve(quota, 200), reserve(quota, 200))
-    assert not first[0].allowed and not second[0].allowed
-    assert await counted(quota, redis) == [900, 900]
+async def test_calls_at_once_all_see_an_outages_use_before_and_after_it_is_handed_in(logged, late, redis):
+    await used_in_an_outage(logged, late, 900)
+    refused = await asyncio.gather(reserve(logged, 200), logged._hand_in_outage_use(), reserve(logged, 200))
+    assert not refused[0][0].allowed and not refused[2][0].allowed
+    assert not (await reserve(logged, 200))[0].allowed
+    assert await counted(logged, redis) == [900, 900]

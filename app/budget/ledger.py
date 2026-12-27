@@ -63,6 +63,7 @@ from datetime import datetime, timedelta, timezone
 from typing import Sequence
 
 from app.budget.late_closes import LateCloses
+from app.budget.shared_runs import SharedRuns, StillRunning, rebuilds_at_once
 from app.core.redis_store import RedisUnavailable, retry_after_s
 from app.observability.metrics import budget_ledger_rebuilds_total
 
@@ -72,7 +73,7 @@ NANOS_PER_USD = 1_000_000_000
 _LEDGER_GRACE_S = 7 * 86_400  # ledgers outlive their period by this much (late settles still land)
 # A tenant's epoch outlives its last reservation or settle by this much: an idle tenant
 # whose epoch expired is rebuilt once from usage_log, and costs nothing meanwhile.
-_EPOCH_TTL_S = 62 * 86_400
+EPOCH_TTL_S = 62 * 86_400
 # How long an expired hold stays known after its expiry: a settle later than
 # this no longer takes back the presumed charge (the tenant keeps paying the bound).
 EXPIRED_MEMORY_MS = 86_400_000
@@ -147,7 +148,7 @@ local function epoch_since(epoch_key)
     since = now_ms
     redis.call('HSET', epoch_key, 'since', now_ms)
   end
-  redis.call('EXPIRE', epoch_key, """ + str(_EPOCH_TTL_S) + """)
+  redis.call('EXPIRE', epoch_key, """ + str(EPOCH_TTL_S) + """)
   return since
 end
 
@@ -338,6 +339,8 @@ return out
 # (NEW-R2-01): an eviction can take the hash and leave that set, and its
 # live holds must still take room. Their settles give each back once; left
 # at 0, the first settle drove 'reserved' negative for the rest of the period.
+# 'raised' counts how often that was done: a `ledger reset` that is reading usage_log meanwhile (app/budget/reset.py)
+# must not take what the log gave for calls that settled.
 # KEYS: ledger_1, pending_1, ..., ledger_n, pending_n
 # ARGV: mark ('1': a rebuild, which marks the scope rebuilt and skips one
 #       another request rebuilt first), then per scope: spent in the log (nanos), ledger_ttl_s
@@ -360,6 +363,7 @@ for i = 1, #KEYS / 2 do
     local spent = tonumber(redis.call('HGET', ledger, 'spent') or '0')
     if tonumber(logged) > spent then
       redis.call('HSET', ledger, 'spent', logged)
+      redis.call('HINCRBY', ledger, 'raised', 1)
     end
     if ARGV[1] == '1' then
       redis.call('HSET', ledger, 'reserved', held_in(pending))
@@ -370,6 +374,17 @@ for i = 1, #KEYS / 2 do
   end
 end
 return out
+"""
+
+# KEYS: ledgers. Returns the ones (1, 2, ...) that are still to be rebuilt.
+MISSING_SCRIPT = """
+local missing = {}
+for i, ledger in ipairs(KEYS) do
+  if redis.call('HEXISTS', ledger, 'rebuilt') == 0 then
+    missing[#missing + 1] = i
+  end
+end
+return missing
 """
 
 
@@ -416,6 +431,16 @@ class BudgetScope:
     def closed_key(self) -> str:
         """The tenant's reservations whose books a retry closed (CLOSED_LUA)."""
         return f"budget:{{{self.tenant_id}}}:closed"
+
+    @property
+    def summed_with(self) -> tuple:
+        """What it has in common with the scopes of its tenant that one query sums with it (rebuild.spent_in_log).
+
+        The tenant's month and day: whoever has a cap on both needs both. A
+        tenant's keys only over the same period: one with a cap on its day
+        alone must not wait for the month of the others.
+        """
+        return (self.level, self.starts_at, self.resets_at) if self.key_id else (self.level,)
 
     @property
     def period_word(self) -> str:
@@ -473,6 +498,9 @@ SpendLog = Callable[[BudgetScope], Awaitable[int]]
 # A reservation rebuilds what it finds missing, then tries again; a third
 # miss means Redis loses keys as fast as they are rebuilt.
 _RESERVE_ATTEMPTS = 3
+# How long a reservation waits for its scopes' rebuild, their turn among the tenant's others included. Longer than one
+# sum may take (app/budget/rebuild.py), since they are up to four sums.
+_REBUILD_WAIT_S = 10.0
 
 
 class BudgetLedger:
@@ -490,6 +518,8 @@ class BudgetLedger:
         self._settle = redis.register_script(SETTLE_SCRIPT)
         self._raise_to_log = redis.register_script(RAISE_TO_LOG_SCRIPT)
         self._charge_expired = redis.register_script(CHARGE_EXPIRED_SCRIPT)
+        self._missing = redis.register_script(MISSING_SCRIPT)
+        self._rebuilds = SharedRuns(rebuilds_at_once(), self._rebuild)
 
     async def reserve(self, scopes: Sequence[BudgetScope], amount_usd: float) -> Reservation:
         """Hold `amount_usd` in every scope, or raise BudgetExceeded naming the first one without room."""
@@ -512,7 +542,7 @@ class BudgetLedger:
                 raise
             if int(result[0]) != 2:
                 break
-            await self._rebuild([capped[int(i) - 1] for i in result[1:]])
+            await self._rebuild_once([capped[int(i) - 1] for i in result[1:]])
         else:
             raise BudgetStoreUnavailable("the budget ledger lost its keys again while they were rebuilt")
         if int(result[0]) == 0:
@@ -521,10 +551,22 @@ class BudgetLedger:
                                  requested_usd=to_usd(amount))
         return reservation
 
-    async def _rebuild(self, scopes: list[BudgetScope]) -> None:
-        """Give each scope Redis may not have whole the larger of its spend and usage_log's, and mark it rebuilt."""
+    async def _rebuild_once(self, scopes: list[BudgetScope]) -> None:
+        """Have each scope rebuilt, once for every reservation that waits for it."""
         try:
-            logged = [await self._spend_log(scope) if self._spend_log else 0 for scope in scopes]
+            await asyncio.gather(*(self._rebuilds.run(scope.ledger_key, scope, tenant_id=scope.tenant_id,
+                                                      sum_of=scope.summed_with, within_s=_REBUILD_WAIT_S)
+                                   for scope in scopes))
+        except StillRunning as e:
+            raise BudgetStoreUnavailable(f"the budget ledger is still being rebuilt ({e})") from None
+
+    async def _rebuild(self, waiting: list[BudgetScope]) -> None:
+        """Give each scope Redis may not have whole the larger of its spend and usage_log's, and mark it rebuilt."""
+        # Another instance, or the run before this one, may have rebuilt some while they waited for their turn.
+        missing = await self._run(self._missing, [scope.ledger_key for scope in waiting], [])
+        scopes = [waiting[int(i) - 1] for i in missing]
+        try:
+            logged = await asyncio.gather(*(self._logged(scope) for scope in scopes))
         except Exception as e:  # usage_log is the record of truth: without it, the cap cannot be known
             raise BudgetStoreUnavailable(f"usage_log could not be read to rebuild the budget ledger "
                                          f"({type(e).__name__}: {e})", retry_after_s=retry_after_s(e)) from None
@@ -534,6 +576,9 @@ class BudgetLedger:
                 budget_ledger_rebuilds_total.labels(reason="missing").inc()
                 logger.warning("Budget ledger %s had $%.6f of the $%.6f usage_log has for its period: rebuilt "
                                "from usage_log (Redis lost it)", scope.ledger_key, to_usd(spent), to_usd(in_log))
+
+    async def _logged(self, scope: BudgetScope) -> int:
+        return await self._spend_log(scope) if self._spend_log else 0
 
     async def raise_to_log(self, logged: list[tuple[BudgetScope, int]], *, rebuild: bool = False) -> list[int | None]:
         """Raise each scope's spend to `logged` nanos where it is below, never lower; return the spend before.
