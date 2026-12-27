@@ -5,11 +5,13 @@ scope one token short of its limit let in a call holding 16,000 tokens, which
 could then spend them all past the limit.
 """
 import time
+from datetime import datetime, timedelta, timezone
 
 import fakeredis
 import pytest
 
-from app.ratelimit.quota import HELD_RETRY_AFTER_S, UNLIMITED, QuotaEnforcer
+from app.ratelimit import quota as quota_module
+from app.ratelimit.quota import HELD_RETRY_AFTER_S, UNLIMITED, QuotaEnforcer, _closed_key, _epoch_key
 
 
 @pytest.fixture
@@ -102,27 +104,27 @@ async def test_a_hold_settled_after_midnight_gives_back_the_day_it_was_taken_in(
     redis = quota._redis
     _, hold = await quota.reserve("t1", 500, daily_limit=1000)
     yesterday = quota._daily_key("t1")
-    monkeypatch.setattr(quota, "_daily_key", lambda tenant_id: f"quota:daily:{tenant_id}:tomorrow")
+    tomorrow = quota_module._period_of("t1", datetime.now(timezone.utc) + timedelta(days=1))
+    monkeypatch.setattr(quota_module, "_period_of", lambda scope, now: tomorrow)
     await hold.settle(100)
-    assert int(await redis.get(f"{yesterday}:held")) == 0
-    assert await redis.get("quota:daily:t1:tomorrow:held") is None  # never driven below zero
+    assert (int(await redis.get(yesterday)), await redis.zcard(f"{yesterday}:holds")) == (100, 0)
+    assert await redis.exists(tomorrow.daily_key, tomorrow.holds[0]) == 0  # the new day is left alone
 
 
 @pytest.mark.asyncio
-async def test_a_held_key_lost_before_its_hold_settles_is_not_driven_below_zero(quota):
-    # A negative count would read as tokens used, and a refusal the calls in
-    # flight cause would wait for the reset again.
+async def test_holds_lost_before_they_settle_take_nothing_else_out_of_the_count(quota):
+    # Redis lost the hold and, with it, its tokens or not: only what is there is given back.
     _, hold = await quota.reserve("t1", 500, daily_limit=1000)
-    held_key = f"{quota._daily_key('t1')}:held"
-    await quota._redis.delete(held_key)  # expired, or evicted
+    counter = quota._daily_key("t1")
+    await quota._redis.delete(counter, f"{counter}:holds")  # expired, or evicted
     await hold.settle(100)
-    assert int(await quota._redis.get(held_key) or 0) == 0
+    assert int(await quota._redis.get(counter)) == 100
 
 
 @pytest.mark.asyncio
 async def test_the_quota_scripts_run_on_a_real_redis():
-    # fakeredis runs its own Lua; this runs the same reserve and unhold on the
-    # server (SET ... KEEPTTL needs Redis 6). Its keys are its own, and deleted.
+    # fakeredis runs its own Lua; this runs the same reserve and settle on the
+    # server. Its keys are its own, and deleted.
     import os
     import uuid
 
@@ -139,13 +141,13 @@ async def test_the_quota_scripts_run_on_a_real_redis():
         pytest.skip("Redis not reachable at INFERROUTE_TEST_REDIS_URL")
     quota, scope = QuotaEnforcer(client), f"quota-fit-{uuid.uuid4().hex}"
     keys = [quota._daily_key(scope), quota._monthly_key(scope)]
-    keys += [f"{key}:held" for key in keys]
+    keys += [f"{key}:holds" for key in keys] + [_epoch_key(scope), _closed_key(scope)]
     try:
         _, first = await quota.reserve(scope, 600, daily_limit=1000)
         refused, _ = await quota.reserve(scope, 600, daily_limit=1000)
         assert refused.held_by_calls_in_flight and refused.retry_after_s <= HELD_RETRY_AFTER_S
         await first.settle(100)
-        assert await client.get(keys[2]) == "0" and await client.ttl(keys[2]) > 0
+        assert await client.exists(keys[2]) == 0 and await client.get(keys[0]) == "100"
         allowed, second = await quota.reserve(scope, 600, daily_limit=1000)
         assert allowed.allowed and second is not None
     finally:

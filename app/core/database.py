@@ -26,6 +26,8 @@ POOL_ACQUIRE_TIMEOUT_S = 5.0
 # stores that only catch these need not import asyncpg, which ships no types.
 UndefinedTableError = asyncpg.UndefinedTableError
 UndefinedColumnError = asyncpg.UndefinedColumnError
+# What a statement that outlasted its statement_timeout raises (app/budget/rebuild.py).
+QueryCanceledError = asyncpg.QueryCanceledError
 
 
 # The schema is a list of numbered migrations (MIGRATIONS), each applied

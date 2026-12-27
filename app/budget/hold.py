@@ -146,20 +146,26 @@ class BudgetHold:
         if self._ledger is None or (self.reservation is None and not actual_usd):
             return  # nothing held and nothing spent: no need to touch Redis
         with anyio.CancelScope(shield=True):
+            to_give_back = list(self._top_ups)  # the cost is charged once, on the reservation
             try:
                 await self._ledger.settle(self._scopes, self.reservation, actual_usd)
-                for top_up in self._top_ups:  # the cost is charged once, above; these are given back
-                    await self._ledger.settle([], top_up, 0.0)
+                while to_give_back:
+                    await self._ledger.settle([], to_give_back.pop(0), 0.0)
             except BudgetStoreUnavailable as e:
                 budget_settle_failures_total.inc()
                 self._log_settle_failure(actual_usd, e)
+            finally:
+                # What was not reached, given back later: Redis just failed to answer, so it is not asked for each
+                # of them now, or this task was cancelled (the shield stops anyio's cancels, not a task's own).
+                for top_up in to_give_back:
+                    self._ledger.settle_late([], top_up, 0.0)
 
     def _log_settle_failure(self, actual_usd: float, error: Exception) -> None:
         if self.reservation is not None:
             logger.error(
                 "Budget store unavailable while settling for capped tenant %s ($%.6f spent): its "
-                "reservation of $%.6f is charged in full when it expires, so the cap holds; "
-                "usage_log still has the call. (%s)",
+                "reservation of $%.6f is held until Redis answers and the settle runs then (or is charged "
+                "in full when it expires), so the cap holds; usage_log still has the call. (%s)",
                 self._tenant_id, actual_usd, self.reserved_usd, error)
         elif actual_usd:
             logger.warning(

@@ -8,6 +8,7 @@
     python -m app.admin keys import-json /var/lib/inferroute/keys.json
     python -m app.admin tenants set acme --monthly-usd 500 --rpm 600
     python -m app.admin tenants list
+    python -m app.admin ledger reset acme --dry-run
 
 Every command needs the admin token (INFERROUTE_ADMIN_TOKEN). It is read
 from stdin with --admin-token-stdin (for scripts) or asked for at a prompt,
@@ -89,6 +90,16 @@ def build_parser() -> argparse.ArgumentParser:
     plan.add_argument("tenant")
     _add_limit_flags(plan)
     tenant_commands.add_parser("list", help="list tenant plans")
+
+    ledgers = groups.add_parser("ledger", help="the spend and token counters the limits are checked against")
+    ledger_commands = ledgers.add_subparsers(dest="command", required=True)
+    reset = ledger_commands.add_parser("reset", help="set a tenant's counters, and its active keys', to what usage_log "
+                                                     "has plus the holds of calls still running")
+    reset.add_argument("tenant")
+    reset.add_argument("--key", metavar="KEY_ID", help="only this key's counters")
+    reset.add_argument("--dry-run", action="store_true", help="print what would change, and change nothing")
+    reset.add_argument("--wait-s", type=float, default=5.0,
+                       help="seconds a settled call's usage row may take to be written (default: 5)")
     return parser
 
 
@@ -182,14 +193,42 @@ def _read_token(args: argparse.Namespace, stdin: TextIO, prompt: Callable[[str],
     return stdin.readline().strip() if args.admin_token_stdin else prompt("Admin token: ").strip()
 
 
-async def _run_with_store(args, settings, registry, out, err) -> None:
-    owns_database = registry is None and settings.key_store == "postgres"
+async def _reset_ledger(args: argparse.Namespace, registry: KeyRegistry, settings, redis, out: TextIO,
+                        err: TextIO) -> None:
+    """Reset a tenant's counters in the Redis the gateway checks limits against (`redis`, or the settings')."""
+    from app.admin.ledger import reset
+    from app.core.redis_store import redis_client
+    if not 0 <= args.wait_s <= 600:
+        raise CommandFailed("--wait-s is from 0 to 600 seconds")
+    client = redis or redis_client(settings.ledger_redis_url or settings.redis_url, name="ledger")
+    try:
+        done = await reset(registry, client, args.tenant, args.key, actor=CLI, wait_s=args.wait_s,
+                           dry_run=args.dry_run)
+    except (CommandFailed, ValueError, KeyStoreError):
+        raise
+    except Exception as e:  # the type alone: a connection error may quote an address with its password
+        raise CommandFailed(f"Redis or usage_log could not be used ({type(e).__name__}): run it again, "
+                            "a reset that stopped midway changed only some counters") from None
+    finally:
+        if redis is None:
+            await client.aclose()
+    _print(out, done)
+    if args.dry_run:
+        err.write("Nothing was changed (--dry-run).\n")
+
+
+async def _run_with_store(args, settings, registry, out, err, redis=None) -> None:
+    # A reset reads usage_log whichever store keeps the keys.
+    owns_database = registry is None and (settings.key_store == "postgres" or args.group == "ledger")
     if registry is None:
         from app.auth.setup import build_key_registry
         from app.core.database import db
         registry = build_key_registry(settings, db)
     try:
-        await run(args, registry, out, err, settings.key_cache_ttl_s, settings.key_rotation_grace_s)
+        if args.group == "ledger":
+            await _reset_ledger(args, registry, settings, redis, out, err)
+        else:
+            await run(args, registry, out, err, settings.key_cache_ttl_s, settings.key_rotation_grace_s)
     finally:
         if owns_database:
             from app.core.database import db
@@ -197,7 +236,7 @@ async def _run_with_store(args, settings, registry, out, err) -> None:
 
 
 def main(argv: list[str] | None = None, *, stdin: TextIO | None = None, stdout: TextIO | None = None,
-         stderr: TextIO | None = None, settings=None, registry: KeyRegistry | None = None,
+         stderr: TextIO | None = None, settings=None, registry: KeyRegistry | None = None, redis=None,
          prompt: Callable[[str], str] = getpass.getpass) -> int:
     """Exit status: 0 done, 1 refused or failed, 2 bad usage."""
     stdin, stdout, stderr = stdin or sys.stdin, stdout or sys.stdout, stderr or sys.stderr
@@ -209,7 +248,7 @@ def main(argv: list[str] | None = None, *, stdin: TextIO | None = None, stdout: 
         return int(e.code or 0)
     try:
         check_admin_token(settings.admin_token, _read_token(args, stdin, prompt))
-        asyncio.run(_run_with_store(args, settings, registry, stdout, stderr))
+        asyncio.run(_run_with_store(args, settings, registry, stdout, stderr, redis))
     except (CommandFailed, ValueError) as e:
         stderr.write(f"error: {e}\n")
         return 1

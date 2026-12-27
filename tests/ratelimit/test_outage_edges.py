@@ -43,9 +43,9 @@ def test_once_redis_answers_its_count_replaces_what_this_process_counted():
 def test_a_local_settle_counts_what_the_call_used_in_place_of_what_it_held():
     counters = LocalQuotaCounters()
     counters.reserve(KEYS, 100, LIMITS)
-    counters.settle("t1", KEYS, held=100, used=150)
+    counters.settle("t1", KEYS, held=100, used=150, taken_at=0.0)
     assert counters.reserve(KEYS, 0, LIMITS).used == (150, 150)
-    assert counters.take_unsynced("t1") == dict.fromkeys(KEYS, 150)  # for Redis, once it answers
+    assert counters.next_unsynced("t1").tokens == dict.fromkeys(KEYS, 150)  # for Redis, once it answers
 
 
 def test_a_call_held_before_redis_answered_again_adds_only_its_use_beyond_the_hold():
@@ -53,16 +53,42 @@ def test_a_call_held_before_redis_answered_again_adds_only_its_use_beyond_the_ho
     counters.reserve(KEYS, 100, LIMITS)  # held during the outage
     counters.observe(KEYS[0], 500)  # Redis answered: this process starts again from Redis's count
     counters.observe(KEYS[1], 500)
-    counters.settle("t1", KEYS, held=100, used=100)  # the call used what it held: nothing to add
+    counters.settle("t1", KEYS, held=100, used=100, taken_at=0.0)  # the call used what it held: nothing to add
     assert counters.reserve(KEYS, 0, LIMITS).used == (500, 500)
 
 
-@pytest.mark.parametrize("used, unsynced", [(0, {}), (1, dict.fromkeys(KEYS, 1))])
+@pytest.mark.parametrize("used, unsynced", [(0, None), (1, dict.fromkeys(KEYS, 1))])
 def test_only_use_is_kept_for_redis(used, unsynced):
     counters = LocalQuotaCounters()
     counters.reserve(KEYS, 10, LIMITS)
-    counters.settle("t1", KEYS, held=10, used=used)
-    assert counters.take_unsynced("t1") == unsynced
+    counters.settle("t1", KEYS, held=10, used=used, taken_at=0.0)
+    use = counters.next_unsynced("t1")
+    assert (use and use.tokens) == unsynced
+
+
+def test_use_on_its_way_to_redis_stays_the_same_until_redis_has_it():
+    # Under one ID, so that Redis adds it once: use that comes in meanwhile goes after it, under its own.
+    counters = LocalQuotaCounters()
+    counters.settle("t1", KEYS, held=10, used=10, taken_at=0.0)
+    first = counters.next_unsynced("t1")
+    counters.settle("t1", KEYS, held=5, used=5, taken_at=0.0)
+    assert counters.next_unsynced("t1") == first and first.tokens == dict.fromkeys(KEYS, 10)
+    counters.synced("t1", first)
+    second = counters.next_unsynced("t1")
+    assert second.tokens == dict.fromkeys(KEYS, 5) and second.id != first.id
+    counters.synced("t1", first)  # another call's answer for the first: the second is still on its way
+    assert counters.next_unsynced("t1") == second
+    counters.synced("t1", second)
+    assert counters.next_unsynced("t1") is None
+
+
+def test_an_outages_use_began_with_the_first_hold_it_counts():
+    # Whichever call ended first: a counter rebuilt from usage_log since then may have any of their rows.
+    counters = LocalQuotaCounters()
+    for taken_at in (20.0, 10.0, 30.0):
+        counters.settle("t1", KEYS, held=5, used=5, taken_at=taken_at)
+    use = counters.next_unsynced("t1")
+    assert use.began_at == 10.0 and use.tokens == dict.fromkeys(KEYS, 15)
 
 
 def test_the_entries_kept_are_the_most_recently_used(monkeypatch):
