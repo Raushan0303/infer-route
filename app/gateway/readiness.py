@@ -23,6 +23,11 @@ that arrive while one is being worked out wait for it: a flood of anonymous
 ready checks costs Postgres and Redis at most one probe each per second, and
 cannot take the pool the usage rows are written through.
 
+The gateway also asks itself, every WATCH_EVERY_S (Readiness.watch). The gauge
+the alerts read was set only when somebody asked, and the shipped deployment
+has no load balancer: its image's probe asks liveness, Prometheus /metrics
+(RUN-N6).
+
 To add a check, add one line to standard_checks().
 """
 from __future__ import annotations
@@ -47,6 +52,7 @@ OK = "ok"
 # How long one verdict is reused. Short next to any probe interval (Kubernetes's
 # shortest is 1 s), long enough that a flood of checks reaches no dependency.
 REUSE_S = 1.0
+WATCH_EVERY_S = 15.0  # Prometheus's scrape interval (prometheus.yml): each scrape finds a verdict no older
 # A key hash no key can have (hash_api_key gives 64 hex digits): the key store's
 # probe looks it up as a request's key lookup does.
 _NO_SUCH_KEY_HASH = "readiness-probe-" + "0" * 48
@@ -129,6 +135,15 @@ class Readiness:
                 self._verdict = await self._run_checks()
                 self._worked_out_at = self._clock()
             return self._verdict
+
+    async def watch(self, every_s: float = WATCH_EVERY_S) -> None:
+        """Run the checks for as long as the process does, so that inferroute_dependency_up never waits for a prober."""
+        while True:
+            try:
+                await self.verdict()
+            except Exception:  # a bug in one round must not leave the gauge at its last value for good
+                logger.exception("Readiness checks failed")
+            await asyncio.sleep(every_s)
 
     async def _run_checks(self) -> Verdict:
         outcomes = await asyncio.gather(*(self._outcome(check) for check in self.checks))

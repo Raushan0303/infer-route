@@ -134,11 +134,15 @@ async def test_images_only_go_to_providers_that_read_them():
 
 
 @pytest.mark.asyncio
-async def test_no_healthy_serving_provider_is_no_provider_available():
-    service, _ = _service(**CATALOG)
-    service._registry.mark_unhealthy("anthropic")
+async def test_a_serving_provider_that_is_unhealthy_is_asked_and_refused_only_by_its_breaker():
+    service, adapters = _service(**CATALOG)
+    service._registry.mark_unhealthy("anthropic", may_serve=True)
+    assert (await service.route(_req("claude-sonnet-5-5"))).provider == "anthropic"  # nobody else serves it
+    for _ in range(3):
+        await service._circuit_breakers["anthropic"].record_failure()
     with pytest.raises(NoProviderAvailable):
         await service.route(_req("claude-sonnet-5-5"))
+    assert not adapters["openai"].requests and not adapters["groq"].requests
 
 
 @pytest.mark.asyncio

@@ -13,9 +13,24 @@ group_eval_order:
   - inferroute-providers
   - inferroute-billing
   - inferroute-limits
+  - inferroute-tracing
   - inferroute-backups
 
 tests:
+  # It looked back one day, so the ticket of a provider still out closed itself on the second.
+  - name: a provider out of routing for days
+    interval: 10m
+    input_series:
+      - series: 'inferroute_provider_healthy{provider="anthropic", job="inferroute", instance="gw-1:8070"}'
+        values: '1x12 0x1500'
+    promql_expr_test:
+      - expr: 'count by (alertname) (ALERTS{alertstate="firing", alertname="ProviderOutOfRouting"})'
+        eval_time: 100h
+        exp_samples: [{labels: '{alertname="ProviderOutOfRouting"}', value: 1}]
+      - expr: 'count by (alertname) (ALERTS{alertstate="firing", alertname="ProviderOutOfRouting"})'
+        eval_time: 200h
+        exp_samples: []
+
   # The reconcile alert is the cluster's: one instance a night takes the lock, and every instance
   # exports the last success recorded in the ledger Redis, which a new process reads at start.
   - name: a healthy cluster of two, where gw-2 never took the lock and has not read Redis

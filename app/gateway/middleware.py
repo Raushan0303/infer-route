@@ -21,7 +21,7 @@ from app.gateway.body import (
 from app.gateway.errors import GatewayError, limits_unavailable
 from app.gateway.in_flight import RETRY_AFTER_S
 from app.observability import genai
-from app.observability.access_log import error_cause, noted, route_template
+from app.observability.access_log import PROBES_AND_SCRAPES, error_cause, noted, route_template
 from app.gateway.write_deadline import mark_admitted
 from app.observability.metrics import rate_limit_rejected_total
 from app.observability.trace_context import TraceContext
@@ -564,10 +564,12 @@ async def tracing_middleware(request: Request, call_next):
     A streamed reply is still running when call_next returns, and its cost is
     known only at its end, so a stream ends its span itself (after it has
     recorded its usage) through request.state.end_trace_span.
+
+    A probe or a scrape gets none: nobody looks one up, and its failure is on its access line.
     """
     tracing_ctx = getattr(request.app.state, "tracing_ctx", None)
     trace: TraceContext | None = getattr(request.state, "trace", None)
-    if tracing_ctx is None or trace is None:
+    if tracing_ctx is None or trace is None or route_path(request) in PROBES_AND_SCRAPES:
         return await call_next(request)
 
     span = tracing_ctx.start_span(
@@ -626,7 +628,8 @@ def _record_response(tracing_ctx, span, request: Request, status: int) -> None:
     if status >= 400:
         code = getattr(request.state, "error_code", None)
         fields["error_type"] = code or str(status)
-        fields["error_cause"] = error_cause(status, code, provider_tried=bool(tried.get("provider")))
+        fields["error_cause"] = tried.get("cause") or error_cause(status, code,
+                                                                  provider_tried=bool(tried.get("provider")))
     if not span.provider and tried.get("provider"):
         fields["provider"] = tried["provider"]
     if not span.request_model and tried.get("model"):

@@ -12,16 +12,17 @@ from app.resilience.billable_attempts import report_billable_attempt
 from app.resilience.attempts_trail import BREAKER_OPEN, RETRY_AFTER, outcome_of, record_attempt
 from app.resilience.retry_after import RetryAfterBook, asks_to_wait
 from app.core.config import settings
+from app.observability.attempts import count_held_back
 from app.observability.metrics import failover_total, gateway_overloaded_total
 
 logger = logging.getLogger("inferroute")
 
 
 class NoProviderAvailable(RuntimeError):
-    """No provider was tried: none healthy, or every breaker open.
+    """No provider was tried: every breaker is open.
 
-    retry_after_s: when one may be tried again (the soonest breaker test, or
-    the next health check), for the 503's Retry-After; None when not known.
+    retry_after_s: when one may be tried again (the soonest breaker test),
+    for the 503's Retry-After; None when not known.
     """
 
     def __init__(self, message: str, *, retry_after_s: float | None = None):
@@ -141,6 +142,7 @@ class FailoverChain:
             waiting = self._retry_after.refusal(provider_id, account, asked_for, tenant)
             if waiting is not None:
                 errors.append(waiting)
+                count_held_back(waiting)
                 record_attempt(provider_id, asked_for, RETRY_AFTER)
                 continue
             gate = self._breakers.gate(provider_id, deployment_model, tenant)

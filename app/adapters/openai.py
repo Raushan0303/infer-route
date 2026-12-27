@@ -22,7 +22,7 @@ from typing import Any
 
 import httpx
 
-from app.adapters.base import upstream_headers
+from app.adapters.base import Verdict, shows_up, upstream_headers
 from app.adapters.errors import (
     UNWRITABLE_JSON,
     ProviderError,
@@ -516,8 +516,8 @@ class OpenAIAdapter:
             return ProviderError.unavailable(self._provider_id, "timed out waiting for the provider", status=504)
         return ProviderError.unavailable(self._provider_id, "the provider's stream broke off")
 
-    async def health_check(self) -> bool | None:
-        """Whether the provider is up; None when the probe never went out, which says nothing about it."""
+    async def health_check(self) -> Verdict:
+        """Whether the provider is up: what its models list answered (shows_up), or None when the probe never went out."""
         try:
             return self._shows_up(await self._probe_client.get("/models"))
         except httpx.PoolTimeout:
@@ -525,8 +525,8 @@ class OpenAIAdapter:
         except Exception:
             return False
 
-    def _shows_up(self, response: httpx.Response) -> bool:
-        return response.status_code == 200
+    def _shows_up(self, response: httpx.Response) -> Verdict:
+        return shows_up(response.status_code)
 
     async def close(self) -> None:
         await self._client.aclose()

@@ -92,6 +92,16 @@ provider_attempts_total = Counter(
     ["provider", "model_family", "outcome"],
 )
 
+# Apart from the attempts: a call held back is none, and most of what a provider's limit costs is these (RUN-N1).
+provider_held_back_total = Counter(
+    "inferroute_provider_held_back_total",
+    "Calls meant for a provider and never sent, by why: rate_limited or overloaded (it asked for no more calls yet), "
+    "share_used_up (the tenant's share of the account's limit), unhealthy (its health check fails and the few calls "
+    "it gets are under way) or gateway_busy (no connection, or no check of its "
+    "JSON schema, came free)",
+    ["provider", "cause"],
+)
+
 # Whose calls a provider refused as the caller's mistake: one tenant's is its own bug, many tenants' at
 # once is ours (the account's credit, a retired model). ProviderRefusesCallers (ops/prometheus/alerts.yml).
 provider_caller_errors_total = Counter(
@@ -226,8 +236,8 @@ redis_breaker_open = Gauge(
     ["client"],  # ledger, cache or classifier
 )
 
-# Set by each readiness check (GET /v1/health/ready or /v1/health, app/gateway/readiness.py):
-# current while a load balancer or the image's probe asks. Dependencies: postgres, redis, key_store.
+# Set by each readiness check: every 15 s by the gateway itself, and whenever a load balancer asks
+# (app/gateway/readiness.py). Dependencies: postgres, schema, redis, key_store.
 dependency_up = Gauge(
     "inferroute_dependency_up",
     "1 when the dependency answered the last readiness check, 0 when it failed or timed out",

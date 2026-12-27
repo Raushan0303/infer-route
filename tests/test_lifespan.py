@@ -18,6 +18,7 @@ from app.gateway import usage_writer
 from app.gateway.embeddings import ObservedEmbeddings
 from app.gateway.models import InferRouteRequest
 from app.main import _shutdown, app
+from app.observability.metrics import dependency_up
 from tests.gateway.test_attempt_journal import PostgresAwayAtFirst, _attempt, _dead_journal
 
 
@@ -268,3 +269,19 @@ def test_a_start_with_postgres_away_still_bills_what_an_earlier_process_left(pro
                 break
             time.sleep(0.01)
     assert [row[8] for row in db.rows] == ["attempt:interrupted"]
+
+
+def test_the_dependencies_are_checked_though_nobody_asks_for_readiness(production_keys):
+    """The shipped deployment asks only liveness and /metrics, so InferRouteNotReady had no series to read (RUN-N6)."""
+    dependency_up.clear()
+    with TestClient(app, base_url="http://127.0.0.1") as client:
+        checks = {check.name for check in app.state.readiness.checks}
+        assert {"postgres", "schema"} <= checks
+        deadline = time.monotonic() + 30
+        while (seen := {name for name in checks
+                        if f'inferroute_dependency_up{{dependency="{name}"}}' in client.get("/metrics").text}) != checks:
+            assert time.monotonic() < deadline, f"no series for {checks - seen}"
+            time.sleep(0.05)
+        watch = app.state.readiness_watch
+        assert not watch.done()
+    assert watch.cancelled()

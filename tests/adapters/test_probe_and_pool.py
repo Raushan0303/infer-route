@@ -11,6 +11,7 @@ import httpx2
 import pytest
 from fastapi.testclient import TestClient
 
+from app.adapters.base import UNSURE
 from app.adapters.anthropic import AnthropicAdapter
 from app.adapters.openai import OpenAIAdapter
 from app.adapters.pool import max_connections_for, parse_max_connections
@@ -59,6 +60,26 @@ async def test_a_probe_that_never_went_out_has_no_result(failure, verdict):
     claude = AnthropicAdapter("http://t/v1", "k", http_client=httpx2.AsyncClient(
         transport=httpx2.MockTransport(fail(httpx2))))
     assert (await openai.health_check(), await claude.health_check()) == (verdict, verdict)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("status,hosted,self_hosted", [
+    (200, True, True),
+    (429, True, True),  # it answered, about its rate: it is up, as its breaker takes a 429 to a call
+    (529, None, False), (503, None, False),  # overloaded: its calls say, not the probe. vLLM's: a proxy with no server
+    # Only the list may be wrong: the provider is a last resort, not gone (routable()).
+    (500, UNSURE, UNSURE), (404, UNSURE, UNSURE), (401, UNSURE, UNSURE),
+])
+async def test_what_the_models_lists_status_says_of_the_provider(status, hosted, self_hosted):
+    """A 429 or a 529 on the models list took Claude away from every tenant (ROUTE-N1)."""
+    def models(library):
+        return library.MockTransport(lambda request: library.Response(status, json={"data": [], "has_more": False}))
+
+    openai = OpenAIAdapter("http://t/v1", "", transport=models(httpx))
+    vllm = VLLMAdapter("http://t/v1", transport=models(httpx))
+    claude = AnthropicAdapter("http://t/v1", "k", http_client=httpx2.AsyncClient(transport=models(httpx2)))
+    assert (await openai.health_check(), await claude.health_check()) == (hosted, hosted)
+    assert await vllm.health_check() is self_hosted
 
 
 @pytest.mark.asyncio

@@ -341,7 +341,8 @@ async def test_tool_use_reply_becomes_tool_calls():
 
 @pytest.mark.parametrize("stop_reason,finish", [
     ("end_turn", "stop"), ("stop_sequence", "stop"), ("max_tokens", "length"),
-    ("model_context_window_exceeded", "length"), ("pause_turn", "stop"),
+    ("model_context_window_exceeded", "length"), ("pause_turn", "length"), ("server_timeout", "length"),
+    ("one_added_next_year", "length"),
 ])
 @pytest.mark.asyncio
 async def test_stop_reasons_map_to_finish_reasons(stop_reason, finish):
@@ -349,6 +350,9 @@ async def test_stop_reasons_map_to_finish_reasons(stop_reason, finish):
     resp = await _adapter(fake).complete(_req())
     assert resp.finish_reason == finish
     assert resp.stop_reason == stop_reason  # the raw value is kept for x_routing
+    # Cut off at the cap is what the caller asked for; a reason not known here may be a half answer (WIRE-N3).
+    assert resp.unfinished == (stop_reason in ("pause_turn", "server_timeout", "one_added_next_year"))
+    assert "unfinished" not in resp.model_dump()
 
 
 @pytest.mark.asyncio
@@ -521,8 +525,8 @@ async def test_a_discarded_reply_still_carries_what_the_provider_billed_for_it()
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("stop_reason", ["max_tokens", "model_context_window_exceeded"])
-async def test_a_tool_call_cut_off_by_the_token_limit_is_dropped(stop_reason):
+@pytest.mark.parametrize("stop_reason", ["max_tokens", "model_context_window_exceeded", "server_timeout"])
+async def test_a_tool_call_the_reply_was_cut_off_in_is_dropped(stop_reason):
     # The SDK's tolerant parse turns the cut-off input into valid JSON, so the
     # arguments cannot show the cut; the last block is the one the limit hit.
     fake = FakeAnthropic(message(tool_use("toolu_1", "read", {"path": "/a"}),

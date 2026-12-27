@@ -692,6 +692,9 @@ class InferRouteResponse(BaseModel):
     tool_calls: list[ToolCall] | None = None
     finish_reason: FinishReason = "stop"
     stop_reason: str | None = None  # the provider's own value, kept when it maps loosely
+    # It stopped for a reason of the provider's that says neither "done" nor "the cap was reached": never cached,
+    # since the next call may get the whole answer. For the gateway alone, so it is written nowhere.
+    unfinished: bool = Field(default=False, exclude=True)
     refusal: str | None = None
     refusal_category: str | None = None
     # Set when several models billed for one reply (a server-side fallback):

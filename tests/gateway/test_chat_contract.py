@@ -273,9 +273,11 @@ async def test_all_providers_down_is_502_with_the_last_reason_and_no_key():
 
 
 @pytest.mark.asyncio
-async def test_no_healthy_provider_is_503():
+async def test_no_provider_whose_breaker_lets_a_call_through_is_503():
     service = install({"anthropic": (*CLAUDE, FakeAdapter())})
-    service._registry.mark_unhealthy("anthropic")
+    breaker = CircuitBreaker("anthropic", failure_threshold=1)
+    service.register_circuit_breaker("anthropic", breaker)
+    await breaker.record_failure()
     r = await post(chat())
     assert r.status_code == 503 and r.json()["error"]["code"] == "no_provider_available"
 

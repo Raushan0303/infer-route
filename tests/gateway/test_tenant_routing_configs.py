@@ -126,9 +126,14 @@ async def test_a_target_off_the_providers_default_has_its_own_breaker(harness, a
 
 
 @pytest.mark.asyncio
-async def test_when_no_listed_target_is_healthy_the_call_is_refused_not_sent_elsewhere(harness, acme):
-    adapters = _providers(harness, _config(("anthropic", "claude-haiku-5-5")))
-    app.state.registry.mark_unhealthy("anthropic")
+async def test_when_no_listed_target_is_healthy_the_call_stays_with_them_and_is_never_sent_elsewhere(harness, acme):
+    adapters = _providers(harness, _config(("anthropic", "claude-sonnet-5-5")))
+    app.state.registry.mark_unhealthy("anthropic", may_serve=True)
+    assert (await harness.chat(acme, model="auto", headers=CFG)).status_code == 200
+    assert len(adapters["anthropic"].requests) == 1
+    breaker = CircuitBreaker("anthropic", failure_threshold=1, cooldown_seconds=30)
+    app.state.routing_service.register_circuit_breaker("anthropic", breaker)
+    await breaker.record_failure()
     r = await harness.chat(acme, model="auto", headers=CFG)
     assert r.status_code == 503, r.text
     assert r.json()["error"]["code"] == "no_provider_available" and "Retry-After" in r.headers
@@ -146,6 +151,25 @@ async def test_fallback_targets_are_health_checked_and_come_after_the_targets(ha
     assert [p.provider_id for p in plan.providers] == ["anthropic", "openai"]  # it was all three
     assert [p.default_model for p in plan.providers] == ["claude-sonnet-5-5", "gpt-4o-mini"]
     assert not adapters["anthropic-cheap"].requests
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("model", ["auto", "claude-haiku-5-5"])
+async def test_a_target_whose_models_list_fails_leaves_the_call_to_the_healthy_fallback(harness, acme, model):
+    _providers(harness, _config(("anthropic", "claude-haiku-5-5"), fallbacks=[("anthropic-cheap", "claude-haiku-5-5")]))
+    service = app.state.routing_service
+    inputs = RouteInputs(config=await service.resolve_config(ACME, "cfg"))
+    request = _request().model_copy(update={"model": model})
+
+    async def order() -> list[str]:
+        return [p.provider_id for p in (await service.plan(request, inputs=inputs)).providers]
+
+    app.state.registry.mark_unhealthy("anthropic", may_serve=True)
+    assert await order() == ["anthropic-cheap"]
+    app.state.registry.mark_unhealthy("anthropic-cheap", may_serve=True)
+    assert await order() == ["anthropic", "anthropic-cheap"]
+    app.state.registry.mark_unhealthy("anthropic")  # its probe is not even answered
+    assert await order() == ["anthropic-cheap"]
 
 
 @pytest.mark.asyncio
@@ -180,10 +204,10 @@ async def test_a_config_that_cannot_be_read_is_a_503_and_nothing_is_sent(harness
 @pytest.mark.asyncio
 async def test_a_pinned_model_goes_only_to_the_listed_providers(harness, acme):
     adapters = _providers(harness, _config(("anthropic-cheap", "claude-haiku-5-5")))
-    app.state.registry.mark_unhealthy("anthropic-cheap")
+    app.state.registry.mark_unhealthy("anthropic-cheap", may_serve=True)
     r = await harness.chat(acme, model="claude-sonnet-5-5", headers=CFG)
-    assert r.status_code == 503  # "anthropic" serves claude-* too, but the config does not list it
-    assert not adapters["anthropic"].requests
+    assert r.status_code == 200 and len(adapters["anthropic-cheap"].requests) == 1
+    assert not adapters["anthropic"].requests  # it serves claude-* too, and is healthy, but the config does not list it
 
 
 @pytest.mark.asyncio

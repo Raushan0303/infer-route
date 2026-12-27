@@ -20,10 +20,14 @@ class ProviderHealth:
     adapter: object
     base_url: str
     status: str = "HEALTHY"
+    may_serve: bool = True  # while UNHEALTHY: its probe was answered, with an error, so calls may work (UNSURE)
+    unhealthy_since: float = 0.0  # when it last became UNHEALTHY (time.monotonic)
     in_flight: int = 0
     ewma_latency: float = 0.0
     weight: float = 1.0
     last_check_time: float = field(default_factory=time.time)
+    last_served_at: float | None = None  # when a call to its default model last succeeded (time.monotonic)
+    proved_at: float | None = None  # when a call to any of its models last succeeded (time.monotonic)
     last_latency_ms: float = 0.0
     cost_per_1m_input: float = 0.0
     cost_per_1m_output: float = 0.0

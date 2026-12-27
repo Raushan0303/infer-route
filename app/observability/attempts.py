@@ -29,6 +29,7 @@ from app.observability.metrics import (
     provider_attempt_duration,
     provider_attempts_total,
     provider_caller_errors_total,
+    provider_held_back_total,
 )
 
 logger = logging.getLogger("inferroute")
@@ -36,6 +37,10 @@ logger = logging.getLogger("inferroute")
 SUCCESS = "success"
 CALLER_ERROR = "caller_error"
 CANCELLED = "cancelled"
+HELD_BACK = "held_back"
+# Why the gateway kept a call back, by the code its caller gets. Any other code is the gateway's own load.
+_HELD_BACK_CAUSES = {"rate_limit_exceeded": "rate_limited", "provider_overloaded": "overloaded",
+                     "upstream_share_exhausted": "share_used_up", "no_provider_available": "unhealthy"}
 # A provider's error text is safe to show the caller (ProviderError.message);
 # the start of it says what went wrong.
 _MAX_DETAIL = 300
@@ -49,6 +54,8 @@ def attempt_outcome(error: BaseException | None) -> str:
         return CANCELLED
     if not isinstance(error, ProviderError):
         return "gateway_error"  # an adapter bug: counts against the provider, as FailoverChain counts it
+    if error.kind == FailureKind.HELD_BACK:
+        return HELD_BACK
     if error.kind == FailureKind.UNSUPPORTED:
         return "unsupported"
     if error.kind == FailureKind.CALLER:
@@ -60,6 +67,12 @@ def attempt_outcome(error: BaseException | None) -> str:
     if error.billed is not None:
         return "unusable_reply"
     return "provider_error"
+
+
+def count_held_back(error: ProviderError) -> None:
+    """A call the gateway kept from the provider: nothing was sent, so it is no attempt of the provider's."""
+    provider_held_back_total.labels(provider=error.provider_id,
+                                    cause=_HELD_BACK_CAUSES.get(error.code or "", "gateway_busy")).inc()
 
 
 def model_family(model: str | None) -> str:
@@ -108,8 +121,11 @@ def _start_span(provider_id: str, model: str, operation: str):
 
 def _record(provider_id: str, model: str, error: BaseException | None, result: Any, seconds: float, span) -> None:
     outcome = attempt_outcome(error)
-    provider_attempts_total.labels(provider=provider_id, model_family=model_family(model), outcome=outcome).inc()
-    provider_attempt_duration.labels(provider=provider_id, outcome=outcome).observe(seconds)
+    if outcome == HELD_BACK and isinstance(error, ProviderError):
+        count_held_back(error)
+    else:
+        provider_attempts_total.labels(provider=provider_id, model_family=model_family(model), outcome=outcome).inc()
+        provider_attempt_duration.labels(provider=provider_id, outcome=outcome).observe(seconds)
     if outcome == CALLER_ERROR:
         provider_caller_errors_total.labels(provider=provider_id,
                                             tenant_id=request_fields().get("tenant_id", "none")).inc()

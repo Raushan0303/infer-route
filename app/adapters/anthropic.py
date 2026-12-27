@@ -34,7 +34,7 @@ import httpx2
 from anthropic._constants import ANTHROPIC_API_VERSION as SDK_API_VERSION
 from anthropic.lib.streaming import BetaAsyncMessageStream
 
-from app.adapters.base import upstream_headers
+from app.adapters.base import Verdict, shows_up, upstream_headers
 from app.adapters.errors import (
     OVERLOADED_STATUSES,
     UNWRITABLE_JSON,
@@ -170,10 +170,11 @@ _SYSTEM_REMINDER = "<system-reminder>\n{}\n</system-reminder>"
 
 
 # Claude stop_reason -> OpenAI finish_reason. model_context_window_exceeded is
-# "the output was cut off", which is what "length" tells the caller. Anything
-# not listed (pause_turn, server_timeout, ...) becomes "stop", with the raw
-# value kept in x_routing.stop_reason. schema_enforcement_failed never gets
-# here: translate_reply() refuses that reply.
+# "the output was cut off", which is what "length" tells the caller. So is
+# anything not listed (pause_turn, server_timeout, one added next year): told
+# as "stop" it read as a finished answer, and was cached as one (WIRE-N3). The
+# raw value is x_routing.stop_reason. schema_enforcement_failed never gets here:
+# translate_reply() refuses that reply.
 _FINISH_REASONS = {
     "end_turn": "stop",
     "stop_sequence": "stop",
@@ -182,9 +183,6 @@ _FINISH_REASONS = {
     "tool_use": "tool_calls",
     "refusal": "content_filter",
 }
-
-# Stop reasons that cut the reply off at a token limit, possibly inside its last block.
-_CUT_OFF = frozenset({"max_tokens", "model_context_window_exceeded"})
 
 # reasoning_effort "none" and "minimal" ask for no thinking; low to max go to
 # output_config.effort as they are. How each model is asked not to think
@@ -1183,12 +1181,14 @@ class AnthropicAdapter:
             return ProviderError.unavailable(self._provider_id, "could not reach Anthropic")
         return ProviderError.unavailable(self._provider_id, "unreadable reply from Anthropic")
 
-    async def health_check(self) -> bool | None:
-        """Whether Claude's API is up; None when the probe never went out, which says nothing about it."""
+    async def health_check(self) -> Verdict:
+        """Whether Claude's API is up: what its models list answered (shows_up), or None when the probe never went out."""
         # The Models API is free; a health check must never send a billed message.
         try:
             await self._probe_client.models.list(limit=1)
             return True
+        except anthropic.APIStatusError as exc:
+            return shows_up(exc.status_code)
         except Exception as exc:
             return None if _caused_by(exc, (httpx2.PoolTimeout,)) else False
 
@@ -1402,8 +1402,8 @@ def _reported_usage(message, requested_model: str) -> tuple[InferRouteUsage, lis
         return InferRouteUsage.not_reported(), None
 
 
-def _without_cut_off_tool_call(blocks: list, stop_reason: str | None) -> list:
-    """`blocks` less a tool_use block that the token limit cut off.
+def _without_cut_off_tool_call(blocks: list, finish_reason: str) -> list:
+    """`blocks` less a tool_use block that the reply was cut off in (finish_reason "length").
 
     Its input is what a tolerant partial-JSON parse recovered: it parses, but
     it is not the call the model meant, so it must not run (shared/
@@ -1413,7 +1413,7 @@ def _without_cut_off_tool_call(blocks: list, stop_reason: str | None) -> list:
     .incomplete) the SDK has already left out of content; this also covers
     one it does not flag.
     """
-    if stop_reason in _CUT_OFF and blocks and blocks[-1].type == "tool_use":
+    if finish_reason == "length" and blocks and blocks[-1].type == "tool_use":
         return blocks[:-1]
     return blocks
 
@@ -1434,7 +1434,8 @@ def translate_reply(message, provider_id: str, latency_ms: float, *, requested_m
             code="schema_enforcement_failed",
             billed=InferRouteResponse(id=message.id, model=message.model, usage=usage, provider=provider_id,
                                       latency_ms=latency_ms, stop_reason=stop_reason, billed_usage=billed))
-    blocks = _without_cut_off_tool_call(list(message.content or []), stop_reason)
+    finish_reason = _FINISH_REASONS.get(stop_reason or "end_turn", "length")
+    blocks = _without_cut_off_tool_call(list(message.content or []), finish_reason)
     # Blocks before the last fallback block belong to a model that declined.
     # Its text stays (the fallback model continues from it), but its tool
     # calls were never completed and must not run.
@@ -1446,7 +1447,6 @@ def translate_reply(message, provider_id: str, latency_ms: float, *, requested_m
     ]
     reasoning = _reasoning_details(blocks, last_fallback, question)
 
-    finish_reason = _FINISH_REASONS.get(stop_reason or "end_turn", "stop")
     refusal = refusal_category = None
     if finish_reason == "content_filter":
         # A declined reply's partial output is discarded, never acted on.
@@ -1469,6 +1469,7 @@ def translate_reply(message, provider_id: str, latency_ms: float, *, requested_m
         tool_calls=tool_calls or None,
         finish_reason=finish_reason,
         stop_reason=stop_reason,
+        unfinished=stop_reason is not None and stop_reason not in _FINISH_REASONS,
         refusal=refusal,
         refusal_category=refusal_category,
         billed_usage=billed,

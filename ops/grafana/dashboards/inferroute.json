@@ -125,6 +125,105 @@
       "options": {}
     },
     {
+      "type": "timeseries",
+      "title": "Failed requests by route (share, 5 min)",
+      "id": 21,
+      "datasource": {
+        "type": "prometheus",
+        "uid": "prometheus"
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 8,
+        "x": 0,
+        "y": 9
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          },
+          "expr": "inferroute:failed_requests:ratio_rate5m",
+          "legendFormat": "{{route}}"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "percentunit"
+        },
+        "overrides": []
+      },
+      "options": {}
+    },
+    {
+      "type": "timeseries",
+      "title": "Failed and refused requests per second by cause",
+      "id": 22,
+      "datasource": {
+        "type": "prometheus",
+        "uid": "prometheus"
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 8,
+        "x": 8,
+        "y": 9
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          },
+          "expr": "sum by (cause, provider) (rate(inferroute_http_responses_total{cause!=\"none\"}[5m]))",
+          "legendFormat": "{{cause}} ({{provider}})"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "reqps"
+        },
+        "overrides": []
+      },
+      "options": {}
+    },
+    {
+      "type": "timeseries",
+      "title": "Requests per second by build",
+      "id": 23,
+      "datasource": {
+        "type": "prometheus",
+        "uid": "prometheus"
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 8,
+        "x": 16,
+        "y": 9
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          },
+          "expr": "sum by (commit) (rate(inferroute_http_responses_total[5m]) * on (instance) group_left (commit) inferroute_build_info)",
+          "legendFormat": "{{commit}}"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "reqps"
+        },
+        "overrides": []
+      },
+      "options": {}
+    },
+    {
       "type": "row",
       "title": "Providers",
       "id": 5,
@@ -133,7 +232,7 @@
         "h": 1,
         "w": 24,
         "x": 0,
-        "y": 9
+        "y": 17
       }
     },
     {
@@ -148,7 +247,7 @@
         "h": 8,
         "w": 8,
         "x": 0,
-        "y": 10
+        "y": 18
       },
       "targets": [
         {
@@ -157,7 +256,7 @@
             "type": "prometheus",
             "uid": "prometheus"
           },
-          "expr": "sum by (provider) (rate(inferroute_provider_attempts_total{outcome=~\"provider_error|unanswered|unusable_reply\"}[5m])) / sum by (provider) (rate(inferroute_provider_attempts_total[5m]))",
+          "expr": "sum by (provider) (rate(inferroute_provider_attempts_total{outcome=~\"provider_error|unanswered|unusable_reply\"}[5m]) or rate(inferroute_provider_held_back_total{cause=\"overloaded\"}[5m])) / sum by (provider) (rate(inferroute_provider_attempts_total[5m]) or rate(inferroute_provider_held_back_total{cause=\"overloaded\"}[5m]))",
           "legendFormat": "{{provider}}"
         }
       ],
@@ -181,7 +280,7 @@
         "h": 8,
         "w": 8,
         "x": 8,
-        "y": 10
+        "y": 18
       },
       "targets": [
         {
@@ -212,7 +311,7 @@
         "h": 8,
         "w": 8,
         "x": 16,
-        "y": 10
+        "y": 18
       },
       "targets": [
         {
@@ -232,6 +331,105 @@
       "options": {}
     },
     {
+      "type": "timeseries",
+      "title": "Calls lost to a provider's rate limit (share)",
+      "id": 24,
+      "datasource": {
+        "type": "prometheus",
+        "uid": "prometheus"
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 8,
+        "x": 0,
+        "y": 26
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          },
+          "expr": "sum by (provider) (rate(inferroute_provider_attempts_total{outcome=~\"rate_limited\"}[5m]) or rate(inferroute_provider_held_back_total{cause=~\"rate_limited|share_used_up\"}[5m])) / sum by (provider) (rate(inferroute_provider_attempts_total[5m]) or rate(inferroute_provider_held_back_total{cause=~\"rate_limited|share_used_up\"}[5m]))",
+          "legendFormat": "{{provider}}"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "percentunit"
+        },
+        "overrides": []
+      },
+      "options": {}
+    },
+    {
+      "type": "timeseries",
+      "title": "Calls in flight by instance",
+      "id": 25,
+      "datasource": {
+        "type": "prometheus",
+        "uid": "prometheus"
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 8,
+        "x": 8,
+        "y": 26
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          },
+          "expr": "sum by (instance) (inferroute_gateway_calls_in_flight)",
+          "legendFormat": "{{instance}}"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short"
+        },
+        "overrides": []
+      },
+      "options": {}
+    },
+    {
+      "type": "timeseries",
+      "title": "Calls refused because the gateway was full (5 min)",
+      "id": 26,
+      "datasource": {
+        "type": "prometheus",
+        "uid": "prometheus"
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 8,
+        "x": 16,
+        "y": 26
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          },
+          "expr": "sum by (cause) (increase(inferroute_gateway_overloaded_total[5m]))",
+          "legendFormat": "{{cause}}"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short"
+        },
+        "overrides": []
+      },
+      "options": {}
+    },
+    {
       "type": "row",
       "title": "The bill",
       "id": 9,
@@ -240,7 +438,7 @@
         "h": 1,
         "w": 24,
         "x": 0,
-        "y": 18
+        "y": 34
       }
     },
     {
@@ -255,7 +453,7 @@
         "h": 8,
         "w": 8,
         "x": 0,
-        "y": 19
+        "y": 35
       },
       "targets": [
         {
@@ -286,7 +484,7 @@
         "h": 8,
         "w": 8,
         "x": 8,
-        "y": 19
+        "y": 35
       },
       "targets": [
         {
@@ -319,7 +517,7 @@
         "h": 8,
         "w": 8,
         "x": 16,
-        "y": 19
+        "y": 35
       },
       "targets": [
         {
@@ -359,7 +557,7 @@
         "h": 8,
         "w": 8,
         "x": 0,
-        "y": 27
+        "y": 43
       },
       "targets": [
         {
@@ -392,7 +590,7 @@
         "h": 8,
         "w": 8,
         "x": 8,
-        "y": 27
+        "y": 43
       },
       "targets": [
         {
@@ -425,7 +623,7 @@
         "h": 8,
         "w": 8,
         "x": 16,
-        "y": 27
+        "y": 43
       },
       "targets": [
         {
@@ -453,7 +651,7 @@
         "h": 1,
         "w": 24,
         "x": 0,
-        "y": 35
+        "y": 51
       }
     },
     {
@@ -468,7 +666,7 @@
         "h": 8,
         "w": 8,
         "x": 0,
-        "y": 36
+        "y": 52
       },
       "targets": [
         {
@@ -499,7 +697,7 @@
         "h": 8,
         "w": 8,
         "x": 8,
-        "y": 36
+        "y": 52
       },
       "targets": [
         {
@@ -539,7 +737,7 @@
         "h": 8,
         "w": 8,
         "x": 16,
-        "y": 36
+        "y": 52
       },
       "targets": [
         {
@@ -570,7 +768,7 @@
         "h": 8,
         "w": 8,
         "x": 0,
-        "y": 44
+        "y": 60
       },
       "targets": [
         {

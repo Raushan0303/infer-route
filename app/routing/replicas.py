@@ -75,6 +75,7 @@ from dataclasses import dataclass, field
 import anyio
 import httpx
 
+from app.adapters.base import UNSURE, Verdict
 from app.adapters.errors import FailureKind, ProviderError, ProviderUnreachable
 from app.adapters.stream_events import StreamEnd, StreamEvent
 from app.core.config import settings
@@ -108,6 +109,7 @@ class Replica:
     served: int = 0
     connect_errors: int = 0
     failed_probe: bool = False  # its last health probe failed: down until one passes
+    may_serve: bool = False  # and was answered, with an error, so that its calls may work (UNSURE)
     busy_until: float = 0.0  # it comes last until then, while the others have room: a guess, so it refuses no call
 
     def is_up(self, now: float) -> bool:
@@ -254,8 +256,12 @@ class ReplicaPool:
         # With every one of them down, try them rather than fail outright: a
         # connection may be possible again. A replica whose breaker is open
         # is not tried (it fails the calls it is given), nor is one that has
-        # asked for no more calls yet.
-        reachable = [r for r in admitted if r.is_up(now)] or admitted
+        # asked for no more calls yet. Nor, while the probe of any was answered
+        # with an error, is one whose probe was not: it would keep the call.
+        reachable = [r for r in admitted if r.is_up(now)]
+        if not reachable:
+            some_answer = any(r.failed_probe and r.may_serve for r in self.replicas)
+            reachable = [r for r in admitted if r.may_serve or not r.failed_probe] if some_answer else admitted
         return self._not_busy_with_room(reachable, now) or reachable
 
     def _not_busy_with_room(self, reachable: list[Replica], now: float) -> list[Replica]:
@@ -435,21 +441,23 @@ class VLLMReplicaAdapter:
             finally:
                 replica.in_flight -= 1
 
-    async def health_check(self) -> bool | None:
-        """True while any replica passes, None when none did and some gave no result, else False."""
+    async def health_check(self) -> Verdict:
+        """True while any replica passes, None when none did and some gave no result, then UNSURE if any was, else False."""
         results = await asyncio.gather(*(self._probe(r, _probe_limit_s()) for r in self.pool.replicas))
         for replica, ok in zip(self.pool.replicas, results):
-            if ok:
+            if ok is True:
                 self.pool.mark_up(replica)
-            elif ok is False:
+            elif ok is not None:
                 self.pool.mark_down(replica)
-                replica.failed_probe = True
+                replica.failed_probe, replica.may_serve = True, ok is UNSURE
         if True in results:
             return True
-        return None if None in results else False
+        if None in results:
+            return None
+        return UNSURE if UNSURE in results else False
 
     @staticmethod
-    async def _probe(replica: Replica, limit_s: float) -> bool | None:
+    async def _probe(replica: Replica, limit_s: float) -> Verdict:
         """One replica's own probe, cut off at its own limit: a hung one costs the others nothing."""
         try:
             with anyio.fail_after(limit_s):
@@ -457,7 +465,7 @@ class VLLMReplicaAdapter:
         except Exception as e:  # a TimeoutError: it hangs, or its host is gone
             logger.debug("Health check failed for replica %s: %s", replica.replica_id, type(e).__name__)
             return False
-        return None if answer is None else answer is True
+        return answer if answer is None or answer is UNSURE else answer is True
 
     async def close(self) -> None:
         for r in self.pool.replicas:

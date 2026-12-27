@@ -8,6 +8,7 @@ import httpx
 import pytest
 
 from app.core.config import settings
+from app.adapters.base import UNSURE
 from app.adapters.errors import FailureKind, ProviderError, ProviderUnreachable
 from app.adapters.stream_events import StreamStart
 
@@ -308,11 +309,41 @@ async def test_a_replicas_probe_gets_less_time_than_the_checker_gives_the_whole_
 @pytest.mark.asyncio
 @pytest.mark.parametrize("answers, expected", [
     ((True, False, None), True), ((False, None), None), ((None, None), None), ((False, False), False),
-    ((False, "yes"), False),
+    ((False, "yes"), False), ((UNSURE, False), UNSURE), ((UNSURE, None), None), ((UNSURE, True), True),
 ])
 async def test_the_provider_is_healthy_while_any_replica_passes(answers, expected):
     _, adapter = _provider(*[Server(probe=answer) for answer in answers])
     assert await adapter.health_check() is expected
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("policy", ["round_robin", "least_outstanding", "prefix_aware"])
+async def test_a_replica_that_does_not_answer_gets_no_call_beside_one_whose_list_only_fails(policy):
+    """Both had failed the probe alike, so the pool tried either: the hung one kept its calls until the timeout."""
+    hung, listless = Server(probe=False), Server(probe=UNSURE)
+    adapter = VLLMReplicaAdapter(ReplicaPool([Replica("hung", hung), Replica("listless", listless)], policy=policy))
+    await adapter.health_check()
+    for call in range(12):
+        await adapter.complete(req(f"p{call}"))
+    assert (hung.calls, listless.calls) == (0, 12)
+    listless.probe = False
+    await adapter.health_check()  # nobody answers: a connection may be possible again, so either is tried
+    for call in range(12):
+        await adapter.complete(req(f"p{call}"))
+    assert hung.calls > 0
+
+
+@pytest.mark.asyncio
+async def test_a_replica_that_only_refused_a_connection_is_tried_beside_one_whose_list_fails():
+    """Its cooldown is a guess and its last probe passed: it is no replica that does not answer."""
+    cooling, listless = Server(), Server(probe=UNSURE)
+    pool = ReplicaPool([Replica("cooling", cooling), Replica("listless", listless)], policy="round_robin")
+    adapter = VLLMReplicaAdapter(pool)
+    await adapter.health_check()
+    pool.mark_down(pool.replicas[0])
+    for call in range(4):
+        await adapter.complete(req(f"p{call}"))
+    assert cooling.calls > 0 and listless.calls > 0
 
 
 @pytest.mark.asyncio

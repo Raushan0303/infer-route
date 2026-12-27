@@ -49,13 +49,16 @@ async def test_every_breaker_open_is_a_503_that_says_when_the_soonest_test_is_du
 
 
 @pytest.mark.asyncio
-async def test_no_healthy_provider_is_a_503_that_waits_for_the_next_health_check(harness):
-    _two(harness, FakeAdapter(), FakeAdapter())
+async def test_with_no_provider_healthy_the_breakers_wait_is_the_one_given(harness):
+    """It was the next health check's: a 503 on the probe's word alone, which a models list can get wrong (ROUTE-N1)."""
+    service = _two(harness, FakeAdapter(), FakeAdapter())
     harness.open_mode()
     for provider_id in ("anthropic", "openai"):
-        app.state.registry.mark_unhealthy(provider_id)
+        app.state.registry.mark_unhealthy(provider_id, may_serve=True)
+    assert (await harness.chat(model="claude-sonnet-5-5")).status_code == 200
+    await _trip(service._circuit_breakers["anthropic"])
     r = await harness.chat(model="claude-sonnet-5-5")
-    assert r.status_code == 503 and r.headers["Retry-After"] == "10"  # INFERROUTE_HEALTH_CHECK_INTERVAL_S
+    assert r.status_code == 503 and 28 <= int(r.headers["Retry-After"]) <= 30
 
 
 @pytest.mark.asyncio

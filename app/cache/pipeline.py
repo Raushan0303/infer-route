@@ -125,8 +125,9 @@ class CachePipeline:
         charged its true cost with an attempt:unusable row.
         """
         # A declined reply is not an answer to reuse: the next attempt may
-        # be served (a server-side fallback, a different provider).
-        if not policy.write or response.finish_reason == "content_filter":
+        # be served (a server-side fallback, a different provider). Nor is
+        # half of one, which it would repeat until the entry expires.
+        if not policy.write or response.finish_reason == "content_filter" or response.unfinished:
             return
         try:
             await self._exact.set(tenant_id, request, response)
