@@ -112,8 +112,7 @@ def test_the_pool_sizes_reach_the_registered_adapters(monkeypatch):
     from app.main import app
     with TestClient(app, base_url="http://127.0.0.1"):
         adapters = {p.provider_id: p.adapter for p in app.state.registry.get_all()}
-    pools = {"openai": adapters["openai"]._client, "vllm": adapters["vllm"]._client,
-             "anthropic": adapters["anthropic"]._client._client}
-    assert {name: client._transport._pool._max_connections for name, client in pools.items()} == {
-        "openai": 600, "vllm": 600, "anthropic": 700}
+    assert {name: adapters[name]._client._transport.max_connections for name in ("openai", "vllm")} == {
+        "openai": 600, "vllm": 600}
+    assert adapters["anthropic"]._client._client._transport._pool._max_connections == 700
     assert adapters["anthropic"]._schemas._limit_s == 7.0

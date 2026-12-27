@@ -79,7 +79,10 @@ async def test_a_kept_connection_closed_before_a_byte_of_answer_is_still_sent_ag
 
 def _transport_for(adapter, url: str):
     """The transport `adapter`'s HTTP client sends a request for `url` through."""
-    client = adapter._client if isinstance(adapter, OpenAIAdapter) else adapter._client._client
+    if isinstance(adapter, OpenAIAdapter):  # its transport is several clients: the first one a call goes to
+        client = adapter._client._transport._shard_with_room().client
+    else:
+        client = adapter._client._client
     return client._transport_for_url(type(client._base_url)(url))
 
 

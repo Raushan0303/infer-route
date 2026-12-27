@@ -1,19 +1,26 @@
-"""app.serve, with two things a load test needs from inside the process: its CPU time, and a disk it can hold.
+"""app.serve, with what a load test needs from inside the process: its CPU time, a disk and a loop it can hold.
 
-Run in place of `-m app.serve` by tests/smoke/test_load.py, which shares a folder with it (LOAD_TEST_DIR):
+Run in place of `-m app.serve` by tests/smoke/test_load.py, tests/smoke/test_busy_gateway.py and
+benchmarks/gateway_figures.py, which share a folder with it (LOAD_TEST_DIR):
 
 - on SIGUSR1 the process writes the CPU seconds it has used to `cpu-<pid>`;
 - while the file `hold-disk` exists, every os.fsync waits: a disk that has stopped answering. Each
-  sync adds a line to `syncs-<pid>` when it starts.
+  sync adds a line to `syncs-<pid>` when it starts;
+- once the file `late-connects` exists, the event loop is held past INFERROUTE_REDIS_CONNECT_TIMEOUT_S while each
+  of the next LATE_CONNECTS connections to Redis is being made: a process with more work than its CPU can do.
 """
+import asyncio
 import os
 import signal
 import sys
 import time
 from pathlib import Path
 
+LATE_CONNECTS = 5
 SHARED = Path(os.environ["LOAD_TEST_DIR"])
 _real_fsync = os.fsync
+_real_open_connection = asyncio.open_connection
+_late_connects_left = LATE_CONNECTS
 
 
 def _report_cpu(signum, frame) -> None:
@@ -30,8 +37,18 @@ def _fsync(fd) -> None:
     _real_fsync(fd)
 
 
+async def _open_connection(*args, **kwargs):
+    """asyncio.open_connection, which only redis-py calls here."""
+    global _late_connects_left
+    if _late_connects_left and (SHARED / "late-connects").exists():
+        _late_connects_left -= 1
+        asyncio.get_running_loop().call_soon(time.sleep, 0.7)  # the default timeout is 0.5
+    return await _real_open_connection(*args, **kwargs)
+
+
 if __name__ == "__main__":
     signal.signal(signal.SIGUSR1, _report_cpu)
     os.fsync = _fsync
+    asyncio.open_connection = _open_connection
     from app.serve import main
     sys.exit(main([]))

@@ -32,8 +32,9 @@ from app.adapters.errors import (
     parse_retry_after,
     redact,
 )
-from app.adapters.exchange import Exchange, note_resent, note_unread, observe_answer_bytes
+from app.adapters.exchange import Exchange, note_resent, note_unread
 from app.adapters.pool import DEFAULT_MAX_CONNECTIONS, PROBE_CONNECTIONS, PROBE_POOL_WAIT_S
+from app.adapters.split_pool import SplitTransport
 from app.adapters.sse import sse_lines
 from app.adapters.token_counts import is_count, token_count, total_count
 from app.core.foreign_text import writable_text
@@ -293,13 +294,12 @@ class OpenAIAdapter:
         headers = {"content-type": "application/json"}
         if api_key:
             headers["Authorization"] = f"Bearer {api_key}"
-        self._client = observe_answer_bytes(httpx.AsyncClient(
+        self._client = httpx.AsyncClient(
             base_url=base_url,
             headers=headers,
             timeout=self._timeout(""),
-            limits=httpx.Limits(max_connections=max_connections),
-            transport=transport,
-        ))
+            transport=transport or SplitTransport(max_connections),
+        )
         # Health probes have a small client of their own. On the calls' pool a
         # probe waited behind them, so 100 long calls that were all going well
         # took a healthy provider out of routing (WIRE-R4).

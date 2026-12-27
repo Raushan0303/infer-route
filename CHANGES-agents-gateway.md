@@ -2914,6 +2914,63 @@ What one tenant could do to the others on the same process, and two gaps in the 
 - Default taken 2026-12-27, owner to confirm: a call over midnight counts where it ends.
 - Default taken 2026-12-27, owner to confirm: a prediction is held on top of the output cap.
 
+## Lane perf (2026-12-27): what changed and why
+
+What one process can take, and who is served when it is full. Each gap has tests that fail on the code before it.
+
+**At about 100 calls a second one process collapsed, and every tenant with it (PERF-N1)**
+
+- httpcore 1.0.9, under httpx, goes over its whole pool each time a request enters or leaves it, and once more for each idle connection it finds. With 400 calls in flight that was more than half of the process's CPU. The loop fell behind, and everyone waited.
+- The calls to OpenAI, Groq and vLLM now go over several small clients of 32 connections behind one transport (`app/adapters/split_pool.py`). The limit is kept in front of them: a call waits, first come first served, only when every place is taken, for the same 5 s, and gets the same 503. The rest is as before: timeouts, HTTP/1.1, proxies from the environment, what is known of a request that was or was not sent (each small client is observed as the one was), and the close at shutdown.
+- A call goes to the first client with room, so few calls share few connections and find them open. Clients that a burst leaves unused have their expired connections closed by a later call, as the one pool did.
+- httpcore also loses a place for ever when a call is cancelled while an expired connection closes. A probe that cancelled a call at each of its steps showed it on a pool of one: cancelled at either of two of them, the place never came back. The small clients have no limit of their own, so a lost place refuses nobody, and the same steps are now a test (`tests/adapters/test_split_pool.py`).
+- Claude's adapter is unchanged. Its SDK is on httpx2, whose pool goes over its connections once: 0.5 ms a call with 400 in flight, against 6.6 ms or more.
+- Why not httpx2 for every provider: it is already a dependency and would do, but it trusts the system's certificates where httpx trusts certifi's, and some 30 test files stand on httpx's types. Worth doing on its own, and it would make the split unnecessary.
+
+| Replies of 3 s, 110 calls a second, a plan of 510 in flight (two runs each, in turns, same machine) | Before | Now |
+|---|---|---|
+| CPU a call | 13.4 and 10.3 ms | 4.0 and 4.4 ms |
+| The quiet tenant's slowest call | 7.4 and 7.9 s | 0.04 and 0.05 s |
+| Times the Redis breaker opened | 6 and 2 | 0 and 0 |
+
+At 150 calls a second, in the same runs, the quiet tenant's slowest call went from 8.0 and 7.6 s to 0.6 s.
+
+**The Redis breaker opened on a Redis that was well (PERF-N1)**
+
+- What timed out were connects to Redis (0.5 s): each takes a few rounds of the event loop, and the loop was late. Three in a row opened the breaker that the limits share, and every capped tenant got 503 `limits_unavailable` for 5 s.
+- `app/core/loop_lateness.py` notes when the loop could not run a timer on time. A timeout counts against Redis only when the loop was on time for at least half of it. A Redis that is slow or hung does not make the loop late, so it still opens the breaker, on a loop that is a third busy too.
+- The call whose check timed out is treated as before: a USD cap and a token quota refuse it (503, `Retry-After: 1`), a rate limit counts in the process, and what Redis may have counted meanwhile is given back as for any lost reply (MONEY-N2). No capped tenant passes a limit because of this. The next call asks Redis again, where it used to be refused for a cooldown.
+- `inferroute_redis_late_loop_timeouts_total` counts them, and a warning says the instance has more work than one CPU can do. No alert of its own: LatencyP95High and the CPU show it first.
+
+**One plan could hold every place in the process (PERF-N2)**
+
+- A limit scaled from the rate stops at half of `GATEWAY_MAX_IN_FLIGHT` (`INFERROUTE_TENANT_IN_FLIGHT_SHARE`). From 10,240 requests a minute it was all 512.
+- The last sixteenth of the places, 32 of 512, are for tenants with at most one call in flight. So several large plans together, or one that asks for everything, leave a quiet tenant its place. At most one and not none: a place comes back a moment after the answer, so a tenant that calls again at once still holds the last one, and the first version refused it.
+- A plan that sets a higher `max_in_flight` gets it. The admin API's reply (`PUT` and `GET`) and `python -m app.admin tenants set` carry `warnings` with what is left for the others, and the log has it.
+
+**Nothing raised the load until the gateway broke (QUAL-N2)**
+
+- Two nightly tests (`tests/smoke/test_busy_gateway.py`, `make test-load`), one gateway process each. One holds 400 calls with others arriving, and wants the quiet tenant served, the breaker shut, and a held call to cost at most 1.5 times one that is answered at once. Then it makes the loop late on purpose. The other fills the process with one large plan, then with two, then has every caller hang up.
+- The load follows the machine: calls arrive at 40% of what it can answer, measured first, and are held longer on a slow one. The cost is in units of a reference task beside it. Other work can only make an attempt worse, so one good attempt of three passes. The breaker must stay shut in all of them.
+
+**No current figures (PERF-15)**
+
+- `make figures` measures added latency at 1, 8 and 32 at a time, an exact hit, a curve of calls in flight and the calls a second one process keeps up with, with the limits, a USD cap and the exact cache on. The result has the machine, the load, the date and the commit.
+- README and OPERATIONS.md have the text, with `TO-FILL(<field of the JSON>)` where a number goes: to be run on a quiet machine. "Sizing" no longer says that 512 in flight is what bounds an instance. With replies of a few seconds it is CPU.
+
+**Left**
+
+- A burst of several hundred calls that arrive in the same instant is worked off one after the other: 450 at once took about 1.6 s, the quiet tenant's among them. The loop serves in order of arrival.
+- Two clients that are not split: the semantic cache's and RAG's embeddings, on httpx's default of 100 connections.
+- On a machine with many times more work than processors, checks of the limits can time out and refuse calls (503, `Retry-After: 1`), as before.
+
+**Defaults taken**
+
+- Default taken 2026-12-27, owner to confirm: 32 connections to a small client.
+- Default taken 2026-12-27, owner to confirm: a Redis timeout counts when the loop was on time for half of it.
+- Default taken 2026-12-27, owner to confirm: half of the places at most from a rate limit alone, and a sixteenth kept for tenants with at most one call in flight.
+- Default taken 2026-12-27, owner to confirm: "keeps up" means every call answered and p95 of the added wait under 100 ms. The first rate that fails twice in a row ends the curve.
+
 ## What an existing caller will notice (changed on purpose)
 
 1. A call without an `ir_` key gets a 401. For local use, `INFERROUTE_AUTH_MODE=open`.
@@ -3006,6 +3063,9 @@ What one tenant could do to the others on the same process, and two gaps in the 
 88. A caller's `/v1/usage` reads run one at a time. One that waits longer than 5 s for the caller's others is a 429 `tenant_concurrency_limit`. A read that Postgres cannot answer in 10 s (it was 30) has `"usage_store": "unavailable"`.
 89. A call that runs past midnight UTC counts against the USD caps of the day and month it ends in, not those it began in.
 90. A capped tenant that sends OpenAI a `prediction` has more held while the call runs, so it can get a 402 sooner, and with a token quota a 429 `quota_exceeded` sooner.
+91. A plan of more than 5,120 requests a minute with no `max_in_flight` of its own has at most 256 calls in flight in a process, half of `GATEWAY_MAX_IN_FLIGHT`. Past them it gets a 429 `tenant_concurrency_limit`.
+92. A tenant with two or more calls in flight can get a 503 `gateway_overloaded` from 480 calls in the process on, where it was 512.
+93. For the operator: `/v1/admin/tenants` replies can carry a `warnings` list.
 
 ## Found and left for later
 

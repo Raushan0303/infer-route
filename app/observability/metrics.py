@@ -236,6 +236,12 @@ redis_breaker_open = Gauge(
     ["client"],  # ledger, cache or classifier
 )
 
+redis_late_loop_timeouts_total = Counter(
+    "inferroute_redis_late_loop_timeouts_total",
+    "Redis commands that timed out while this process's event loop was late, so not counted against Redis: the "
+    "instance has more work than one CPU can do",
+)
+
 # Set by each readiness check: every 15 s by the gateway itself, and whenever a load balancer asks
 # (app/gateway/readiness.py). Dependencies: postgres, schema, redis, key_store.
 dependency_up = Gauge(

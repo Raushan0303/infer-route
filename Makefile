@@ -1,5 +1,5 @@
 .PHONY: help venv meshloop lock check-lock lint check-alerts test test-services test-ci ci dev infra gateway serve stop clean \
-	test-routing test-cache test-resilience test-ratelimit test-rag test-mcp test-chaos test-nightly test-load mutate golden smoke-image \
+	test-routing test-cache test-resilience test-ratelimit test-rag test-mcp test-chaos test-nightly test-load figures mutate golden smoke-image \
 	audit secret-scan
 
 # bash, not /bin/sh (dash on Ubuntu has no `source`), and a recipe stops at its first failing command.
@@ -105,9 +105,12 @@ test-nightly: ## The nightly tests: two gateway processes on shared stores, load
 	@$(load_test_env); export INFERROUTE_TEST_NIGHTLY=1 INFERROUTE_TEST_REQUIRE_SERVICES=1; \
 	$(PYTHON) -m pytest tests/smoke -q -rs
 
-test-load: ## The load tests alone (a full pool, a stopped disk, CPU per call); LOAD_TEST_RECORD=1 records the CPU figure
+test-load: ## The load tests alone (full pools, a stopped disk, 400 in flight, CPU per call); LOAD_TEST_RECORD=1 records the CPU figure
 	@$(load_test_env); export INFERROUTE_TEST_NIGHTLY=1 INFERROUTE_TEST_REQUIRE_SERVICES=1; \
-	$(PYTHON) -m pytest tests/smoke/test_load.py -q -rs
+	$(PYTHON) -m pytest tests/smoke/test_load.py tests/smoke/test_busy_gateway.py -q -rs
+
+figures: ## The latency and capacity figures README and OPERATIONS.md publish, on a quiet machine (benchmarks/gateway_figures.py)
+	@$(load_test_env); $(PYTHON) -m benchmarks.gateway_figures
 
 smoke-image: ## Build the production image and prove it runs, with a fake provider (needs docker; ops/smoke_image.sh)
 	ops/smoke_image.sh

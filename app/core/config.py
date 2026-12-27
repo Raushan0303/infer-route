@@ -517,6 +517,10 @@ class Settings(BaseSettings):
     # own in-flight limit, from its plan (Limits.max_in_flight), past which
     # it gets a 429 tenant_concurrency_limit.
     gateway_max_in_flight: int = Field(default=512, gt=0)
+    # The most of them a tenant gets from its rate limit alone: one plan of
+    # 10,240 requests a minute used to be worth all 512. A plan that asks for
+    # more by name (max_in_flight) gets it, with a warning in the admin API's reply.
+    tenant_in_flight_share: float = Field(default=0.5, gt=0, le=1)
     # The most messages, tools, and content parts, tool calls and reasoning
     # details in all messages, one chat request may hold, checked before the
     # body is validated: validation time grows with the count, and a 32 MiB
