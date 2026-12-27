@@ -18,12 +18,22 @@ import asyncio
 import json
 import time
 from collections.abc import AsyncIterator
+from typing import Any
 
 import httpx
 
 from app.adapters.base import upstream_headers
-from app.adapters.errors import ProviderError, ProviderUnreachable, parse_retry_after, redact
+from app.adapters.errors import (
+    UNWRITABLE_JSON,
+    ProviderError,
+    ProviderUnreachable,
+    is_hosted_api,
+    parse_retry_after,
+    redact,
+)
 from app.adapters.exchange import Exchange, note_resent, note_unread, observe_answer_bytes
+from app.adapters.pool import DEFAULT_MAX_CONNECTIONS, PROBE_CONNECTIONS, PROBE_POOL_WAIT_S
+from app.adapters.sse import sse_lines
 from app.resilience.billable_attempts import report_cancelled_attempt
 from app.resilience.timeouts import ReadTimeouts
 from app.adapters.stream_events import (
@@ -35,6 +45,7 @@ from app.adapters.stream_events import (
     ToolCallDelta,
 )
 from app.gateway.models import (
+    FinishReason,
     FunctionCall,
     InferRouteRequest,
     InferRouteResponse,
@@ -50,7 +61,9 @@ FORWARDED_FIELDS = (
     "frequency_penalty", "presence_penalty", "tools", "tool_choice", "parallel_tool_calls",
     "response_format", "reasoning_effort", "user", "n",
 )
-_FINISH_REASONS = frozenset({"stop", "length", "tool_calls", "content_filter"})
+# A finish reason of the provider's own ("eos", ...) is told as "stop"; stop_reason keeps it as it came.
+_FINISH_REASONS: dict[str | None, FinishReason] = {
+    "stop": "stop", "length": "length", "tool_calls": "tool_calls", "content_filter": "content_filter"}
 
 # OpenAI's own request fields: forwarded unchanged when OpenAI serves the call
 # (openai_fields=True). Other servers that speak the API (Groq, vLLM) may
@@ -86,7 +99,9 @@ def build_payload(request: InferRouteRequest, model: str, output_cap_field: str 
                   default_output_cap: int | None = None, *, openai_fields: bool = False) -> dict:
     """The provider's request body. `default_output_cap` goes out when the caller sets no cap of its own.
 
-    `openai_fields`: the provider is OpenAI, so its own fields go too.
+    `openai_fields`: the provider is OpenAI, so its own fields go too, and
+    its developer role. Elsewhere that role goes as system, the name it had
+    before OpenAI renamed it: a self-hosted model's chat template may know no other.
     """
     payload: dict = {
         "model": model,
@@ -97,6 +112,10 @@ def build_payload(request: InferRouteRequest, model: str, output_cap_field: str 
             for m in request.messages
         ],
     }
+    if not openai_fields:
+        for message in payload["messages"]:
+            if message["role"] == "developer":
+                message["role"] = "system"
     for field in FORWARDED_FIELDS + (OPENAI_FIELDS if openai_fields else ()):
         value = getattr(request, field)
         if value is None:
@@ -123,24 +142,76 @@ def _tool_call(call: dict) -> ToolCall:
     return ToolCall(id=call["id"], function=FunctionCall(name=function["name"], arguments=arguments))
 
 
-def _usage(data: dict, service_tier: str | None = None) -> InferRouteUsage:
-    """The reply's usage; `service_tier` is the tier OpenAI says served it (None from other servers)."""
-    usage = data.get("usage") or {}
+# More tokens than any call uses: past it a count is a fault, and may not fit the usage row's column.
+_MAX_COUNT = 1_000_000_000
+
+
+def _count(value: object) -> int:
+    """A token count, 0 when left out. Raises ValueError for anything that is not one."""
+    if value is None:
+        return 0
+    if isinstance(value, bool) or not isinstance(value, (int, float)) or value != value // 1 \
+            or not 0 <= value <= _MAX_COUNT:
+        raise ValueError("not a token count")
+    return int(value)
+
+
+def _reported_usage(usage: Any, service_tier: str | None = None, *, wrote: bool = False) -> InferRouteUsage | None:
+    """The usage a provider reported, or None when it reported none that can be read.
+
+    Never an exception: the answer beside a broken usage field is good, and
+    paid for. Not to know what it cost must not lose it (SK2-2). A usage
+    without a single token is none: a server that does not count sends that.
+    So is one without output tokens for a reply that has text (`wrote`).
+    `service_tier` is the tier OpenAI says served it (None from other servers).
+    """
+    try:
+        counted = _read_usage(usage, service_tier)
+    except _MALFORMED:
+        return None
+    if not counted.output_tokens and (wrote or not counted.input_tokens):
+        return None
+    return counted
+
+
+def _read_usage(usage: Any, service_tier: str | None) -> InferRouteUsage:
     details = usage.get("prompt_tokens_details") or {}
-    prompt = usage.get("prompt_tokens") or 0
-    cache_read = details.get("cached_tokens") or 0
-    cache_write = details.get("cache_write_tokens") or 0
+    prompt = _count(usage.get("prompt_tokens"))
+    cache_read = _count(details.get("cached_tokens"))
+    cache_write = _count(details.get("cache_write_tokens"))
     if cache_read + cache_write > prompt:
         # This provider reports prompt_tokens without its cached tokens;
         # callers expect the inclusive count.
         prompt += cache_read + cache_write
     return InferRouteUsage(
         input_tokens=prompt,
-        output_tokens=usage.get("completion_tokens") or 0,
+        output_tokens=_count(usage.get("completion_tokens")),
         cache_read_tokens=cache_read,
         cache_write_tokens=cache_write,
         service_tier=service_tier,
     )
+
+
+# What reading a reply that is not shaped as OpenAI's raises (a pydantic ValidationError is a ValueError).
+_MALFORMED = (AttributeError, IndexError, KeyError, TypeError, ValueError)
+
+
+def _without_usable_choice(provider_id: str, data: dict, model: str, latency_ms: float,
+                           service_tier: str | None = None) -> ProviderError:
+    """The failure for a 200 that holds no choice anyone could use: none at all, or a malformed one.
+
+    With usage in it, the provider ran the call and says what it billed. That
+    is a reply to pay for once: it used to be told as "not billed" and sent
+    to the next provider, which billed again. Without usage nothing says it
+    ran, and it is a failure like any other unreadable reply.
+    """
+    usage = _reported_usage(data.get("usage"), service_tier)
+    if usage is None:
+        return ProviderError.unavailable(provider_id, "the reply has no usable choice")
+    return ProviderError.unusable_reply(
+        provider_id, "its reply had no usable choice and was discarded", code="unusable_reply",
+        billed=InferRouteResponse(model=_string(data.get("model")) or model, usage=usage, provider=provider_id,
+                                  latency_ms=latency_ms))
 
 
 def _completion_details(usage: object) -> dict | None:
@@ -150,6 +221,11 @@ def _completion_details(usage: object) -> dict | None:
 
 def _string(value: object) -> str | None:
     return value if isinstance(value, str) else None
+
+
+def _finish_reason(value: object) -> str | None:
+    """The provider's own finish reason. One that is not text still says that the reply finished."""
+    return value if value is None or isinstance(value, str) else str(value)
 
 
 def status_error(provider_id: str, resp: httpx.Response, api_key: str, *,
@@ -167,6 +243,7 @@ def status_error(provider_id: str, resp: httpx.Response, api_key: str, *,
     if not isinstance(error, dict):
         error = {"message": str(error)}
     message = redact(str(error.get("message") or f"HTTP {resp.status_code}"), api_key)
+    hosted = bool(error.get("message")) and is_hosted_api(resp.request.url)
     code = error.get("code")
     return ProviderError.from_status(
         provider_id, resp.status_code, message,
@@ -175,6 +252,7 @@ def status_error(provider_id: str, resp: httpx.Response, api_key: str, *,
         param=error.get("param"),
         retry_after_s=parse_retry_after(resp.headers.get("retry-after")),
         overflow_param=overflow_param,
+        hosted=hosted,
     )
 
 
@@ -184,7 +262,7 @@ class OpenAIAdapter:
         self,
         base_url: str,
         api_key: str,
-        max_connections: int = 100,
+        max_connections: int = DEFAULT_MAX_CONNECTIONS,
         connect_timeout: float = 10,
         read_timeout: float = 120,
         provider_id: str = "openai",
@@ -229,15 +307,25 @@ class OpenAIAdapter:
             limits=httpx.Limits(max_connections=max_connections),
             transport=transport,
         ))
+        # Health probes have a small client of their own. On the calls' pool a
+        # probe waited behind them, so 100 long calls that were all going well
+        # took a healthy provider out of routing (WIRE-R4).
+        self._probe_client = httpx.AsyncClient(
+            base_url=base_url,
+            headers=headers,
+            timeout=self._timeout("", pool_wait_s=PROBE_POOL_WAIT_S),
+            limits=httpx.Limits(max_connections=PROBE_CONNECTIONS),
+            transport=transport,
+        )
 
     @property
     def default_model(self) -> str:
         return self._model_mapping.get("default") or self._model_mapping.get("auto", "")
 
-    def _timeout(self, model: str) -> httpx.Timeout:
+    def _timeout(self, model: str, pool_wait_s: float = 5) -> httpx.Timeout:
         """A call's timeouts: its model's read timeout, and the provider's others."""
         return httpx.Timeout(connect=self._connect_timeout, read=self._read_timeouts.for_model(model), write=30,
-                             pool=5)
+                             pool=pool_wait_s)
 
     @property
     def default_max_tokens(self) -> int | None:
@@ -275,8 +363,7 @@ class OpenAIAdapter:
         resp = await self._send(payload, extra_headers, model, stream=False)
         if resp.status_code >= 400:
             raise self._status_error(resp)
-        data = self._read_json(resp)
-        reply = self._translate_reply(data, model, (time.monotonic() - start) * 1000)
+        reply = self._translate_reply(self._read_json(resp), model, (time.monotonic() - start) * 1000)
         reply.dropped_params = self._dropped_params(request)
         return reply
 
@@ -321,6 +408,10 @@ class OpenAIAdapter:
                                                 status=504) from None
             except httpx.TransportError:
                 raise ProviderError.unavailable(self._provider_id, "could not reach the provider") from None
+            except UNWRITABLE_JSON:
+                if exchange.sent_at is not None:
+                    raise
+                raise ProviderError.unwritable(self._provider_id) from None  # httpx could not write the request
             except asyncio.CancelledError:
                 if exchange.sent_at is not None:  # it went out: the provider may run it, and bill it
                     report_cancelled_attempt(self._provider_id, model)
@@ -342,33 +433,43 @@ class OpenAIAdapter:
     def _read_json(self, resp) -> dict:
         try:
             data = resp.json()
-        except (json.JSONDecodeError, ValueError):
-            raise ProviderError.unavailable(self._provider_id, "unreadable reply from the provider") from None
-        if not isinstance(data, dict) or not data.get("choices"):
-            raise ProviderError.unavailable(self._provider_id, "reply has no choices")
+        except (ValueError, RecursionError):
+            data = None
+        if not isinstance(data, dict):
+            raise ProviderError.unavailable(self._provider_id, "unreadable reply from the provider")
         return data
 
     def _status_error(self, resp) -> ProviderError:
         return status_error(self._provider_id, resp, self._api_key)
 
     def _translate_reply(self, data: dict, model: str, latency_ms: float) -> InferRouteResponse:
-        choice = data["choices"][0]
-        message = choice.get("message") or {}
-        raw_finish = choice.get("finish_reason")
+        """The provider's 200 as a reply, or the ProviderError for one with no choice anyone could use."""
         try:
-            tool_calls = [_tool_call(call) for call in message.get("tool_calls") or []]
-        except (KeyError, TypeError, ValueError):
-            raise ProviderError.unavailable(self._provider_id, "reply has malformed tool_calls") from None
+            return self._read_choice(data, model, latency_ms)
+        except _MALFORMED:
+            service_tier = _string(data.get("service_tier")) if self._openai_fields else None
+            raise _without_usable_choice(self._provider_id, data, model, latency_ms, service_tier) from None
+
+    def _read_choice(self, data: dict, model: str, latency_ms: float) -> InferRouteResponse:
+        choice = data["choices"][0]
+        message, raw_finish = choice["message"], _finish_reason(choice.get("finish_reason"))
+        if raw_finish is None and not any(message.get(part) for part in ("content", "refusal", "tool_calls")):
+            # Nothing said, and no word that it finished. With an answer in it a missing finish reason is taken
+            # as "stop": the body arrived whole, and some servers never send one. (A stream is not: it can end early.)
+            raise ValueError("the choice holds no answer")
+        tool_calls = [_tool_call(call) for call in message.get("tool_calls") or []]
         service_tier = _string(data.get("service_tier")) if self._openai_fields else None
+        usage = _reported_usage(data.get("usage"), service_tier,
+                                wrote=bool(message.get("content") or message.get("refusal") or tool_calls))
         return InferRouteResponse(
-            id=data.get("id", ""),
+            id=str(data.get("id") or ""),
             content=message.get("content"),
-            model=data.get("model") or model,
-            usage=_usage(data, service_tier),
+            model=_string(data.get("model")) or model,
+            usage=usage or InferRouteUsage.not_reported(),
             provider=self._provider_id,
             latency_ms=latency_ms,
             tool_calls=tool_calls or None,
-            finish_reason=raw_finish if raw_finish in _FINISH_REASONS else "stop",
+            finish_reason=_FINISH_REASONS.get(raw_finish, "stop"),
             stop_reason=raw_finish,
             refusal=message.get("refusal"),
             system_fingerprint=_string(data.get("system_fingerprint")) if self._openai_fields else None,
@@ -396,7 +497,7 @@ class OpenAIAdapter:
             if resp.status_code >= 400:
                 await resp.aread()
                 raise self._status_error(resp)
-            async for line in resp.aiter_lines():
+            async for line in sse_lines(resp.aiter_bytes()):
                 for event in reader.feed(line):
                     yield event
                 if reader.done:
@@ -422,15 +523,21 @@ class OpenAIAdapter:
             return ProviderError.unavailable(self._provider_id, "timed out waiting for the provider", status=504)
         return ProviderError.unavailable(self._provider_id, "the provider's stream broke off")
 
-    async def health_check(self) -> bool:
+    async def health_check(self) -> bool | None:
+        """Whether the provider is up; None when the probe never went out, which says nothing about it."""
         try:
-            resp = await self._client.get("/models")
-            return resp.status_code == 200
+            return self._shows_up(await self._probe_client.get("/models"))
+        except httpx.PoolTimeout:
+            return None
         except Exception:
             return False
 
+    def _shows_up(self, response: httpx.Response) -> bool:
+        return response.status_code == 200
+
     async def close(self) -> None:
         await self._client.aclose()
+        await self._probe_client.aclose()
 
 
 # ----------------------------------------------------------------------
@@ -469,7 +576,8 @@ class ChunkReader:
         self._started = False
         self._text: list[str] = []
         self._refusal: list[str] = []
-        self._calls: dict[object, _CallParts] = {}  # the provider's index -> the call, in order of arrival
+        self._calls: list[_CallParts] = []  # in order of arrival
+        self._call_at: dict[object, _CallParts] = {}  # the provider's index -> the call it means now
         self._finish_reason: str | None = None
         self._usage: dict | None = None
         self.done = False  # [DONE] arrived
@@ -490,6 +598,12 @@ class ChunkReader:
         if not data:
             return []
         chunk = self._parse(data)
+        try:
+            return self._read_chunk(chunk)
+        except _MALFORMED:
+            raise ProviderError.unavailable(self._provider_id, "unreadable chunk in the provider's stream") from None
+
+    def _read_chunk(self, chunk: dict) -> list[StreamEvent]:
         events = self._start(chunk)
         if self._openai_fields:  # every chunk repeats them; keep the first
             self._system_fingerprint = self._system_fingerprint or _string(chunk.get("system_fingerprint"))
@@ -505,32 +619,40 @@ class ChunkReader:
     def end(self, latency_ms: float) -> StreamEnd:
         """The whole reply, once the stream is over. Raises if it never finished."""
         if not self._started:
-            raise ProviderError.unavailable(self._provider_id, "the stream ended before the reply started")
+            # A 200, then nothing: the provider took the request, as when the connection drops here.
+            raise ProviderError.no_answer(self._provider_id, "the stream ended before the reply started",
+                                          model=self._model, status=502)
         if self._finish_reason is None:
+            if self.done and self._usage is not None:
+                # It said it was done, and what it bills. (Usage alone may be a count still running.)
+                raise _without_usable_choice(self._provider_id, {"usage": self._usage}, self._model, latency_ms,
+                                             self._service_tier)
             raise ProviderError.unavailable(self._provider_id, "the stream ended before the reply finished")
         raw_finish = self._finish_reason
+        usage = _reported_usage(self._usage, self._service_tier,
+                                wrote=bool(self._text or self._refusal or self._calls))
         reply = InferRouteResponse(
             id=self._id,
             content="".join(self._text) or None,
             model=self._model,
-            usage=_usage({"usage": self._usage}, self._service_tier),
+            usage=usage or InferRouteUsage(input_tokens=0, output_tokens=0),  # usage_reported says which
             provider=self._provider_id,
             latency_ms=latency_ms,
             tool_calls=[ToolCall(id=c.id, function=FunctionCall(name=c.name, arguments="".join(c.arguments)))
-                        for c in self._calls.values()] or None,
-            finish_reason=raw_finish if raw_finish in _FINISH_REASONS else "stop",
+                        for c in self._calls] or None,
+            finish_reason=_FINISH_REASONS.get(raw_finish, "stop"),
             stop_reason=raw_finish,
             refusal="".join(self._refusal) or None,
             system_fingerprint=self._system_fingerprint,
             service_tier=self._service_tier,
             completion_tokens_details=_completion_details(self._usage) if self._openai_fields else None,
         )
-        return StreamEnd(reply, usage_reported=self._usage is not None)
+        return StreamEnd(reply, usage_reported=usage is not None)
 
     def _parse(self, data: str) -> dict:
         try:
             chunk = json.loads(data)
-        except json.JSONDecodeError:
+        except (ValueError, RecursionError):
             raise ProviderError.unavailable(self._provider_id, "unreadable chunk in the provider's stream") from None
         if not isinstance(chunk, dict):
             raise ProviderError.unavailable(self._provider_id, "unreadable chunk in the provider's stream")
@@ -543,7 +665,7 @@ class ChunkReader:
             return []
         self._started = True
         self._id = str(chunk.get("id") or "")
-        self._model = chunk.get("model") or self._model
+        self._model = _string(chunk.get("model")) or self._model
         return [StreamStart(response_id=self._id, model=self._model)]
 
     def _choice(self, choice: dict) -> list[StreamEvent]:
@@ -560,23 +682,25 @@ class ChunkReader:
         for call in delta.get("tool_calls") or []:
             events.extend(self._tool_call(call))
         if choice.get("finish_reason"):
-            self._finish_reason = choice["finish_reason"]
+            self._finish_reason = _finish_reason(choice["finish_reason"])
         return events
 
     def _tool_call(self, call: object) -> list[StreamEvent]:
         if not isinstance(call, dict):
             raise ProviderError.unavailable(self._provider_id, "malformed tool call in the provider's stream")
         function = call.get("function") or {}
-        key = call.get("index", 0)
+        index, call_id, name = call.get("index"), _string(call.get("id")), _string(function.get("name"))
         events: list[StreamEvent] = []
-        parts = self._calls.get(key)
+        parts = self._continued(index, call_id, name)
         if parts is None:
-            if not call.get("id") or not function.get("name"):
+            if not call_id or not name:
                 # The client needs both to run the call and answer it.
                 raise ProviderError.unavailable(self._provider_id,
                                                 "the provider streamed a tool call without an id or name")
-            parts = self._calls[key] = _CallParts(len(self._calls), call["id"], function["name"])
+            parts = _CallParts(len(self._calls), call_id, name)
+            self._calls.append(parts)
             events.append(ToolCallDelta(index=parts.index, id=parts.id, name=parts.name))
+        self._call_at[index] = parts
         arguments = function.get("arguments")
         if arguments is not None and not isinstance(arguments, str):
             arguments = json.dumps(arguments)
@@ -584,6 +708,23 @@ class ChunkReader:
             parts.arguments.append(arguments)
             events.append(ToolCallDelta(index=parts.index, arguments=arguments))
         return events
+
+    def _continued(self, index: object, call_id: object, name: object) -> _CallParts | None:
+        """The call a piece goes on with, or None when the piece begins a new one (WIRE-P5).
+
+        By index, as OpenAI sends them. Some servers send every call at index
+        0, or none at all: there a new id with a function name begins a new
+        call, which used to be written onto the end of the one before it, and
+        a known id goes back to its call. A new id alone does neither: some
+        servers make one up for every piece.
+        """
+        parts = self._call_at.get(index)
+        if parts is None and index is None and self._calls:
+            parts = self._calls[-1]
+        if parts is None or not call_id or call_id == parts.id:
+            return parts
+        known = next((call for call in self._calls if call.id == call_id), None)
+        return known or (None if name else parts)
 
     def _stream_error(self, error: object) -> ProviderError:
         """An error chunk inside a 200 stream. It has no HTTP status, so its type stands in for one."""

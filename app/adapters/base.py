@@ -27,7 +27,8 @@ class LLMProviderAdapter(Protocol):
         """An async generator of stream events: StreamStart first, StreamEnd last (app/adapters/stream_events.py)."""
         ...
 
-    async def health_check(self) -> bool:
+    async def health_check(self) -> bool | None:
+        """True: up. False: down. None: no result, since the probe never went out (it leaves the last verdict)."""
         ...
 
     async def close(self) -> None:

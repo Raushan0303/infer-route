@@ -21,7 +21,6 @@ from tests.adapters.anthropic_fake import (
     error_response,
     fallback,
     message,
-    mid_stream_error,
     text,
     thinking,
     tool_use,
@@ -421,7 +420,6 @@ async def test_a_fallback_reply_reports_the_model_that_answered_and_bills_each_a
      FailureKind.PROVIDER, 429),
     (error_response(401, "authentication_error", "bad key"), FailureKind.PROVIDER, 401),
     (error_response(529, "overloaded_error", "Overloaded"), FailureKind.PROVIDER, 529),
-    (mid_stream_error("overloaded_error", "Overloaded"), FailureKind.PROVIDER, 529),
     (httpx2.ConnectError("refused"), FailureKind.PROVIDER, 502),
     (httpx2.ReadTimeout("slow"), FailureKind.PROVIDER, 504),
 ])

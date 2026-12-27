@@ -9,8 +9,9 @@ from `kind` alone:
 - RATE_LIMITED: the provider is up but throttling us (429). Try the next
   provider; if every one is throttled the caller gets a 429 with Retry-After.
 - PROVIDER: this provider failed (401/403, 5xx, timeouts, unreadable replies).
-  Charge its breaker and try the next one. Two failures end the chain
-  instead, because the provider has billed the attempt, or may have, and
+  Charge its breaker and try the next one. A 400 about the gateway's own
+  account (no credit left) is one of these, read as a 402. Two failures end
+  the chain instead, because the provider has billed the attempt, or may have, and
   the next provider would bill again (`billable`): a reply that arrived but
   must not be used (`billed`: it broke the requested schema), which leaves
   the breaker alone since the provider is up (`provider_answered`), and a
@@ -29,8 +30,10 @@ from `kind` alone:
 """
 import email.utils
 import math
+import re
 import time
 from enum import StrEnum
+from urllib.parse import urlsplit
 
 from app.gateway.models import InferRouteResponse
 
@@ -55,6 +58,40 @@ _CONTEXT_OVERFLOW_PHRASES = (
 )
 CONTEXT_LENGTH_EXCEEDED = "context_length_exceeded"
 
+# How a 400 begins when it is about our account with the provider, not the
+# request: no credit, a spend limit, an organization switched off. Clients
+# used to be told their request was invalid, nobody failed over, and nothing
+# alerted (RUN-O2). Only the beginning counts: a provider may quote the
+# caller's own text further on ("Invalid value: 'your credit balance...'"),
+# and a caller must not be able to have its mistakes charged to the provider.
+_ACCOUNT_REFUSALS = (
+    "your credit balance is too low",  # Claude, no credit left
+    "you have reached your specified api usage limits",  # Claude, the spend limit set in its console
+    "this organization has been disabled",  # Claude
+    "billing hard limit has been reached",  # OpenAI
+    "your account is not active",  # OpenAI: "..., please check your billing details"
+    "you exceeded your current quota",  # OpenAI: "..., please check your plan and billing details"
+)
+
+# The hosted APIs whose own words about a bad request a caller may read. Any
+# other address is somebody's server, or a proxy, whose errors can name what
+# is behind it.
+_HOSTED_APIS = frozenset({"api.anthropic.com", "api.openai.com", "api.groq.com"})
+_PASSED_ON_STATUSES = frozenset({400, 413, 422})
+MAX_PASSED_ON_CHARS = 500
+# What a hosted provider's text can say about the gateway's account, or a machine.
+_PRIVATE = re.compile(
+    r"\b(?:sk|gsk|pk|rk|sess)-[\w-]{8,}|\bgsk_\w{8,}|\bbearer\s+[^\s,;]+"  # keys
+    r"|\b(?:org|proj|acct|wrkspc|workspace)[-_](?=\w*\d)\w{6,}|\b(?:org|proj)-\w{8,}"  # account ids
+    r"|\b[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}\b"  # Claude's organization ids are UUIDs
+    r"|[\w.+-]+@[\w-]+(?:\.[\w-]+)+"  # email addresses
+    r"|\b\d{1,3}(?:\.\d{1,3}){3}\b",  # IP addresses
+    re.IGNORECASE)
+
+# What writing a request as JSON raises: a number JSON has no form for, an unpaired surrogate (a
+# UnicodeEncodeError is a ValueError), or nesting past what the stack holds.
+UNWRITABLE_JSON = (ValueError, RecursionError)
+
 # Anthropic's error types, for errors that arrive inside a 200 stream.
 _ANTHROPIC_TYPE_STATUS = {
     "invalid_request_error": 400,
@@ -76,6 +113,8 @@ _ANTHROPIC_TYPE_STATUS = {
 # (https://platform.openai.com/docs/guides/error-codes); either one is enough.
 _SPEND_CAP_CODES = frozenset({
     "enforced_spend_limit_reached",
+    "billing_hard_limit_reached",
+    "billing_not_active",
     "insufficient_quota",
     "credit_balance_exhausted",
     "organization_spend_limit_exceeded",
@@ -108,6 +147,32 @@ def is_context_overflow(status: int, message: str) -> bool:
     """True for a provider's 400 that says the prompt does not fit the model's context window."""
     lowered = message.lower()
     return status == 400 and any(phrase in lowered for phrase in _CONTEXT_OVERFLOW_PHRASES)
+
+
+def is_account_refusal(status: int, message: str, code: str | None, error_type: str | None) -> bool:
+    """True for a provider's 400 that is about the gateway's account with it (credit, a spend limit)."""
+    if status != 400:
+        return False
+    return (code in _SPEND_CAP_CODES or error_type in _SPEND_CAP_CODES or error_type == "billing_error"
+            or message.strip().lower().startswith(_ACCOUNT_REFUSALS))
+
+
+def is_hosted_api(url: object) -> bool:
+    """True for the public API of a provider named here, over TLS: never for a self-hosted server or a proxy."""
+    parts = urlsplit(str(url))
+    return parts.scheme == "https" and parts.hostname in _HOSTED_APIS
+
+
+def _for_the_caller(text: str) -> str:
+    """A hosted provider's words about a request, on one line and without ids of the gateway's account.
+
+    Cut before the patterns run: a provider can quote megabytes of the
+    caller's own text, and their time grows faster than its length.
+    """
+    text = text[:4 * MAX_PASSED_ON_CHARS]
+    line = " ".join(re.sub(r"[\x00-\x1f\x7f]", " ", text).split())
+    line = _PRIVATE.sub("[redacted]", line)
+    return line if len(line) <= MAX_PASSED_ON_CHARS else line[:MAX_PASSED_ON_CHARS] + "..."
 
 
 def status_for_error_type(error_type: str | None, default: int = 502) -> int:
@@ -150,6 +215,8 @@ class ProviderError(Exception):
     (`provider_text`, set by from_status), it goes to the gateway's log and
     the caller reads a fixed text instead (app/gateway/errors.py, SEC-G18):
     a provider's error can name internal hosts, org ids or other secrets.
+    `caller_text` is the exception: what a hosted provider said about the
+    request itself, redacted, which the caller needs to correct it (WIRE-P6).
     Every other message is the gateway's own words.
     """
 
@@ -188,6 +255,7 @@ class ProviderError(Exception):
         # its usage, without its content (unusable_reply).
         self.billed = billed
         self.provider_text = False  # `message` is the provider's own words (from_status)
+        self.caller_text: str | None = None  # those words as the caller may read them, when it may
 
     @property
     def billable(self) -> bool:
@@ -210,14 +278,20 @@ class ProviderError(Exception):
         param: str | None = None,
         retry_after_s: float | None = None,
         overflow_param: str = "messages",
+        hosted: bool = False,
     ) -> "ProviderError":
         # `overflow_param` is the request field that held the text too long for
-        # the model: messages on chat, input on embeddings.
+        # the model: messages on chat, input on embeddings. `hosted`: `message`
+        # is what a public API (is_hosted_api) wrote in its own error object.
+        if is_account_refusal(status, message, code, error_type):
+            status = 402  # the status other providers give it, and every reader of this error handles
         if code is None and is_context_overflow(status, message):
             code, param = CONTEXT_LENGTH_EXCEEDED, param or overflow_param
         error = cls(provider_id, classify_status(status, code, error_type), status, message,
                     error_type=error_type, code=code, param=param, retry_after_s=retry_after_s)
         error.provider_text = True
+        if hosted and error.kind == FailureKind.CALLER and status in _PASSED_ON_STATUSES:
+            error.caller_text = _for_the_caller(message)
         return error
 
     @property
@@ -231,6 +305,16 @@ class ProviderError(Exception):
         """The request cannot be translated for this provider: a 400 unless another provider can take it."""
         return cls(provider_id, FailureKind.UNSUPPORTED, 400, message,
                    error_type="invalid_request_error", code=code, param=param)
+
+    @classmethod
+    def unwritable(cls, provider_id: str) -> "ProviderError":
+        """The request could not be written as JSON (UNWRITABLE_JSON), so nothing was sent.
+
+        The net under the checks that name the field: it is the caller's
+        value all the same, so no breaker may be charged with it.
+        """
+        return cls.unsupported(provider_id, "the request holds a value that cannot be sent as JSON (NaN, Infinity, "
+                               "an unpaired surrogate, or nesting that is too deep)", code="invalid_value")
 
     @classmethod
     def held_back(cls, provider_id: str, status: int, message: str, *, code: str,

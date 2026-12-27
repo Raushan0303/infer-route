@@ -13,6 +13,7 @@ import pytest
 from app.adapters.anthropic import AnthropicAdapter
 from app.adapters.errors import FailureKind, ProviderError
 from app.adapters.stream_events import RefusalDelta, StreamEnd, StreamStart, TextDelta, ToolCallDelta
+from app.gateway.errors import from_stream_failure
 from app.gateway.models import InferRouteMessage, InferRouteRequest
 from tests.adapters.anthropic_fake import (
     FakeAnthropic,
@@ -322,6 +323,7 @@ async def test_a_stream_that_stops_before_the_reply_finished_is_an_error():
     with pytest.raises(ProviderError) as e:
         [event async for event in _adapter(FakeAnthropic(_sse(events))).stream(_req())]
     assert e.value.kind == FailureKind.PROVIDER
+    assert from_stream_failure(e.value).code == "stream_cut_off_maybe_billed"
 
 
 @pytest.mark.asyncio

@@ -22,13 +22,13 @@ import json
 import logging
 import re
 import time
+import traceback
 from collections.abc import AsyncIterator
 from contextvars import ContextVar
 
 import anthropic
 import anyio
 import httpx2
-import jsonschema
 # The API version this SDK release sends in `anthropic-version`. Private, but
 # it is the exact value on the wire, and it decides which fields exist.
 from anthropic._constants import ANTHROPIC_API_VERSION as SDK_API_VERSION
@@ -37,14 +37,18 @@ from anthropic.lib.streaming import BetaAsyncMessageStream
 from app.adapters.base import upstream_headers
 from app.adapters.errors import (
     OVERLOADED_STATUSES,
+    UNWRITABLE_JSON,
     ProviderError,
     ProviderUnreachable,
+    is_hosted_api,
     parse_retry_after,
     redact,
     status_for_error_type,
 )
 from app.adapters.exchange import Exchange, note_resent, note_unread, observe_answer_bytes
-from app.resilience.billable_attempts import report_cancelled_attempt
+from app.adapters.pool import DEFAULT_MAX_CONNECTIONS, PROBE_CONNECTIONS, PROBE_POOL_WAIT_S
+from app.adapters.schema_check import DEFAULT_LIMIT_S, SchemaChecker, SchemaCheckFailed, SchemaCheckUnavailable
+from app.resilience.billable_attempts import report_billable_attempt, report_cancelled_attempt
 from app.resilience.timeouts import ReadTimeouts
 from app.adapters.stream_events import (
     ReasoningDelta,
@@ -382,7 +386,7 @@ class AnthropicAdapter:
         self,
         base_url: str,
         api_key: str,
-        max_connections: int = 100,
+        max_connections: int = DEFAULT_MAX_CONNECTIONS,
         connect_timeout: float = 10,
         read_timeout: float = 120,
         provider_id: str = "anthropic",
@@ -390,11 +394,13 @@ class AnthropicAdapter:
         model_mapping: dict | None = None,
         *,
         http_client: httpx2.AsyncClient | None = None,
+        probe_http_client: httpx2.AsyncClient | None = None,
         prompt_caching: bool = True,
         refusal_fallbacks: bool = True,
         default_max_tokens: int = 16000,
         cache_per_tenant: bool = False,
         read_timeouts: ReadTimeouts | None = None,
+        schema_check_limit_s: float = DEFAULT_LIMIT_S,
     ):
         self._provider_id = provider_id
         self._model = model
@@ -408,15 +414,28 @@ class AnthropicAdapter:
         # one (app/resilience/timeouts.py); read_timeout for every other model.
         self._read_timeouts = read_timeouts or ReadTimeouts(default_s=read_timeout)
         self._connect_timeout = connect_timeout
+        self._schemas = SchemaChecker(schema_check_limit_s)
         timeout = self._timeout("")
-        self._client = anthropic.AsyncAnthropic(
-            api_key=api_key,
+
+        def pooled(connections: int) -> httpx2.AsyncClient:
+            return anthropic.DefaultAsyncHttpxClient(
+                timeout=timeout, limits=httpx2.Limits(max_connections=connections))
+
+        self._client = self._sdk_client(base_url, timeout, _traced(http_client or pooled(max_connections)))
+        # Health probes have a small client of their own (as in app/adapters/openai.py). A test that gives
+        # only http_client, a fake with no pool, has its probes there too.
+        self._probe_client = self._sdk_client(
+            base_url, self._timeout("", pool_wait_s=PROBE_POOL_WAIT_S),
+            probe_http_client or http_client or pooled(PROBE_CONNECTIONS))
+
+    def _sdk_client(self, base_url: str, timeout: anthropic.Timeout,
+                    http_client: httpx2.AsyncClient) -> anthropic.AsyncAnthropic:
+        return anthropic.AsyncAnthropic(
+            api_key=self._api_key,
             base_url=_sdk_base_url(base_url),
             max_retries=0,
             timeout=timeout,
-            http_client=_traced(http_client or anthropic.DefaultAsyncHttpxClient(
-                timeout=timeout, limits=httpx2.Limits(max_connections=max_connections),
-            )),
+            http_client=http_client,
             # The gateway propagates its own traceparent; the SDK's spans would
             # replace it with theirs and add a second, unexported trace.
             open_telemetry=False,
@@ -426,10 +445,10 @@ class AnthropicAdapter:
     def default_model(self) -> str:
         return self._model
 
-    def _timeout(self, model: str) -> anthropic.Timeout:
+    def _timeout(self, model: str, pool_wait_s: float = 5) -> anthropic.Timeout:
         """A call's timeouts: its model's read timeout, and the provider's others."""
         return anthropic.Timeout(self._read_timeouts.for_model(model), connect=self._connect_timeout, write=30,
-                                 pool=5)
+                                 pool=pool_wait_s)
 
     # Two hints for budget reservations (app/budget/estimate.py): the most
     # one call to this adapter can bill for.
@@ -755,9 +774,16 @@ class AnthropicAdapter:
             return {}
         try:
             value = json.loads(raw)
+            # Written once here, as the SDK writes it: Python reads what JSON cannot say (NaN, 1e999, "\ud800").
+            json.dumps(value, ensure_ascii=False, allow_nan=False).encode()
         except json.JSONDecodeError:
             raise ProviderError.unsupported(self._provider_id, "tool call arguments are not valid JSON",
                                        param=param, code="invalid_value") from None
+        except UNWRITABLE_JSON:
+            raise ProviderError.unsupported(
+                self._provider_id, "tool call arguments cannot be sent on as JSON: they hold NaN, Infinity, a number "
+                "with too many digits or an unpaired surrogate, or nest too deep", param=param,
+                code="invalid_value") from None
         if not isinstance(value, dict):
             raise ProviderError.unsupported(self._provider_id, "tool call arguments must be a JSON object",
                                        param=param, code="invalid_value")
@@ -849,34 +875,68 @@ class AnthropicAdapter:
         """
         try:
             return anthropic.transform_schema(copy.deepcopy(schema))
-        except (TypeError, ValueError) as exc:
+        except (AttributeError, RecursionError, TypeError, ValueError) as exc:
+            # ("$defs" given as a list, a schema nested too deep, a part that is no schema, no type)
             raise ProviderError.unsupported(self._provider_id, f"this JSON schema cannot be used with Claude "
                                             f"models: {exc}", param=param, code="invalid_value") from None
 
-    def check_strict_reply(self, reply: InferRouteResponse, request: InferRouteRequest) -> None:
-        """Raise when a finished reply breaks a strict schema the caller sent.
+    async def _check_strict_schemas(self, request: InferRouteRequest) -> None:
+        """Refuse a strict schema the gateway could not hold the reply to, before the call is paid for.
+
+        A bad pattern, a reference to nothing or an unknown type used to come
+        out only when the reply was checked: after it was billed.
+        """
+        strict = _strict_schemas(request)
+        if not strict:
+            return
+        params, schemas = list(strict), list(strict.values())
+        try:
+            problem = await self._schemas.schema_problem(schemas, caller=request.user or "")
+        except SchemaCheckFailed as exc:
+            raise self._bad_schema(params[0] if len(params) == 1 else None, str(exc)) from None
+        except SchemaCheckUnavailable as exc:
+            logger.error("Strict JSON schemas cannot be checked: %s", exc)
+            raise ProviderError.held_back(self._provider_id, 503, "the gateway could not check the request's strict "
+                                          "JSON schema", code="schema_check_unavailable", retry_after_s=1) from None
+        if problem is not None:
+            index, why = problem
+            raise self._bad_schema(params[index], why)
+
+    def _bad_schema(self, param: str | None, why: str) -> ProviderError:
+        return ProviderError.unsupported(self._provider_id, f"a reply cannot be held to this strict JSON schema: {why}",
+                                         param=param, code="invalid_value")
+
+    async def check_strict_reply(self, reply: InferRouteResponse, request: InferRouteRequest) -> None:
+        """Raise when a finished reply breaks a strict schema the caller sent, or cannot be held to it.
 
         The grammar enforces only the rewritten schema, so a keyword moved
         into a description (minLength, maximum, ...) is checked here. A strict
-        schema is a promise that the reply matches it; a reply that does not
-        is refused as an unusable answer, never handed on.
+        schema is a promise that the reply matches it; a reply that does not,
+        or that could not be checked in time, is refused as an unusable
+        answer, never handed on. The provider billed it all the same.
         """
         if reply.finish_reason not in ("stop", "tool_calls"):
             return  # a cut-off or declined reply already tells the caller not to trust it
-        violation = None
-        response_format = request.response_format
-        if reply.content is not None and response_format is not None and response_format.type == "json_schema" \
-                and response_format.json_schema.strict and response_format.json_schema.schema_:
-            violation = _schema_violation(response_format.json_schema.schema_, reply.content)
-        strict_tools = {tool.function.name: tool.function.parameters or {"type": "object"}
-                        for tool in request.tools or () if tool.function.strict}
-        calls = [call for call in reply.tool_calls or () if call.function.name in strict_tools]
-        for call in calls:
-            violation = violation or _schema_violation(strict_tools[call.function.name], call.function.arguments)
+        replies = _strict_parts(reply, request)
+        if not replies:
+            return
+        try:
+            violation = await self._schemas.violation(replies, caller=request.user or "")
+        except (SchemaCheckFailed, SchemaCheckUnavailable) as exc:
+            raise self._unchecked(reply, str(exc)) from None
+        except asyncio.CancelledError:
+            # The call's deadline, or a shutdown, with the reply in hand: it is billed, so it is booked.
+            report_billable_attempt(self._unchecked(reply, "the call was cut off first"))
+            raise
         if violation is not None:
             raise ProviderError.unusable_reply(
                 self._provider_id, f"the reply broke the strict JSON schema it was asked for ({violation}) "
                 "and was discarded", code="schema_validation_failed", billed=reply)
+
+    def _unchecked(self, reply: InferRouteResponse, why: str) -> ProviderError:
+        return ProviderError.unusable_reply(
+            self._provider_id, f"the reply could not be checked against the strict JSON schema it was asked for "
+            f"({why}) and was discarded", code="schema_check_failed", billed=reply)
 
     def _reject_unsupported(self, request: InferRouteRequest) -> None:
         for field in ("seed", "frequency_penalty", "presence_penalty", *_OPENAI_ANSWER_FIELDS):
@@ -900,19 +960,28 @@ class AnthropicAdapter:
     # Calls
     # ------------------------------------------------------------------
 
+    async def _prepared(self, request: InferRouteRequest) -> tuple[dict, list[str]]:
+        """build_params() for `request`, once its strict schemas are known to run. Nothing has been sent yet."""
+        try:
+            params, dropped = self.build_params(request)
+        except UNWRITABLE_JSON:
+            raise ProviderError.unwritable(self._provider_id) from None
+        await self._check_strict_schemas(request)
+        return params, dropped
+
     async def complete(self, request: InferRouteRequest, extra_headers: dict = None) -> InferRouteResponse:
         start = time.monotonic()
-        params, dropped = self.build_params(request)
-        try:
-            async with self._message_stream(params, extra_headers) as stream:
-                message = await stream.get_final_message()
-        except anthropic.AnthropicError as exc:
-            raise self._provider_error(exc, params["model"]) from None
-        latency_ms = (time.monotonic() - start) * 1000
-        reply = translate_reply(message, self._provider_id, latency_ms, requested_model=params["model"],
-                                dropped_params=dropped, adjusted_params=_adjusted_params(request, params),
-                                question=_last_question(request))
-        self.check_strict_reply(reply, request)
+        params, dropped = await self._prepared(request)
+        begun = False  # an event arrived: Claude is writing, and bills what it writes
+        async with self._message_stream(params, extra_headers) as stream:
+            try:
+                async for _ in stream:
+                    begun = True
+                reply = self._translated(await self._finished_message(stream, params["model"]),
+                                         request, params, dropped, start)
+            except Exception as exc:
+                raise self._reading_failed(exc, params["model"], begun=begun) from None
+        await self.check_strict_reply(reply, request)
         return reply
 
     async def stream(self, request: InferRouteRequest, extra_headers: dict = None) -> AsyncIterator[StreamEvent]:
@@ -926,30 +995,83 @@ class AnthropicAdapter:
         StreamTranslator).
         """
         start = time.monotonic()
-        params, dropped = self.build_params(request)
+        params, dropped = await self._prepared(request)
         translator = StreamTranslator(self._provider_id)
-        try:
-            async with self._message_stream(params, extra_headers) as stream:
+        begun = False
+        async with self._message_stream(params, extra_headers) as stream:
+            try:
                 async for event in stream:
+                    begun = True
                     for translated in translator.feed(event):
                         yield translated
-                message = await stream.get_final_message()
-        except anthropic.AnthropicError as exc:
-            raise self._provider_error(exc, params["model"]) from None
-        except ValueError:
-            # The SDK's accumulator raises ValueError on tool input it cannot parse.
-            raise ProviderError.unavailable(self._provider_id, "unreadable reply from Anthropic") from None
-        if message.stop_reason is None:
-            raise ProviderError.unavailable(self._provider_id, "the stream ended before the reply finished")
-        reply = translate_reply(message, self._provider_id, (time.monotonic() - start) * 1000,
-                                requested_model=params["model"], dropped_params=dropped,
-                                adjusted_params=_adjusted_params(request, params),
-                                question=_last_question(request))
+                reply = self._translated(await self._finished_message(stream, params["model"]),
+                                         request, params, dropped, start)
+            except Exception as exc:
+                # Once the gateway has the StreamStart, its stream accounting has the call as maybe billed, and
+                # Claude's own error keeps its kind.
+                raise self._reading_failed(exc, params["model"], begun=begun and not translator.started) from None
         # Before the held tool calls go out: a reply that breaks a strict
         # schema ends the stream with an error instead.
-        self.check_strict_reply(reply, request)
+        await self.check_strict_reply(reply, request)
         for translated in translator.finish(reply):
             yield translated
+
+    async def _finished_message(self, stream: BetaAsyncMessageStream, model: str):
+        """The final message of a stream read to its end, once Claude said why it stopped.
+
+        A stream can end cleanly in the middle of a reply (a proxy or load
+        balancer that closes it properly). The stop reason comes last, so a
+        message without one is not finished, whatever it holds: half a
+        sentence, or a tool call whose arguments a tolerant parser closed.
+        Claude billed what it wrote and never said how much, so it is an
+        attempt of unknown cost, never an answer (WIRE-P2).
+        """
+        try:
+            message = await stream.get_final_message()
+        except AssertionError:
+            message = None  # there was no message_start
+        if message is None or message.stop_reason is None:
+            raise ProviderError.no_answer(self._provider_id, "the reply ended before Claude had finished it",
+                                          model=model, status=502)
+        return message
+
+    def _translated(self, message, request: InferRouteRequest, params: dict, dropped: list[str],
+                    start: float) -> InferRouteResponse:
+        return translate_reply(message, self._provider_id, (time.monotonic() - start) * 1000,
+                               requested_model=params["model"], dropped_params=dropped,
+                               adjusted_params=_adjusted_params(request, params), question=_last_question(request))
+
+    def _reading_failed(self, exc: Exception, model: str, *, begun: bool) -> ProviderError:
+        """Whatever went wrong while a 200's reply was read, with the right billing on it (WIRE-P7).
+
+        Claude has the call from the first event on, and bills what it wrote.
+        So an error that breaks the reply off is an attempt that may be
+        billed. Which breaks Claude bills only a live check can show; saying
+        "no" would send the call to another provider, and may pay for it
+        twice. Only Claude's own error in place of a reply (`begun` is False)
+        keeps its kind.
+
+        The SDK's accumulator and translate_reply() trust the shape of the
+        events. One that is not as documented makes them raise nearly
+        anything (IndexError for a block that was never opened,
+        AttributeError for a missing usage), so every exception counts.
+        """
+        if isinstance(exc, ProviderError):
+            error = exc
+        elif isinstance(exc, anthropic.AnthropicError):
+            error = self._provider_error(exc, model)
+        else:
+            # The type and the place only: the text can quote the reply.
+            place = traceback.extract_tb(exc.__traceback__)[-1]
+            logger.warning("%s sent a reply that could not be read: %s at %s:%s", self._provider_id,
+                           type(exc).__name__, place.filename, place.lineno)
+            return ProviderError.no_answer(self._provider_id, "Claude's reply could not be read", model=model,
+                                           status=502)
+        if error.billable or not begun:
+            return error
+        logger.warning("%s broke off a reply it had begun: %s", self._provider_id, error)
+        return ProviderError.no_answer(self._provider_id, "Claude broke off its reply part-way", model=model,
+                                       status=504 if error.status == 504 else 502)
 
     @contextlib.asynccontextmanager
     async def _message_stream(self, params: dict,
@@ -963,7 +1085,7 @@ class AnthropicAdapter:
         blamed for an idle connection. A close that came later may have
         followed a run: it is not sent again. A failure to open the stream
         comes out as a ProviderError; a failure while the stream is read, as
-        the SDK raised it.
+        the SDK raised it (_reading_failed makes it one).
         """
         headers = upstream_headers(extra_headers)
         resent = False
@@ -984,6 +1106,14 @@ class AnthropicAdapter:
                                               "before reading the request") from None
                 resent = True
                 note_resent(self._provider_id)
+            except anthropic.AnthropicError as exc:  # Claude refused it: an error status, before any reply
+                raise self._provider_error(exc, params["model"]) from None
+            except UNWRITABLE_JSON as exc:
+                if exchange.sent_at is not None:
+                    raise
+                # The SDK could not write the request. As a failure of Claude's it would open the breaker for all.
+                logger.warning("%s: a request could not be written as JSON: %s", self._provider_id, type(exc).__name__)
+                raise ProviderError.unwritable(self._provider_id) from None
             except asyncio.CancelledError:
                 if exchange.sent_at is not None:  # it went out: Claude may run it, and bill it
                     report_cancelled_attempt(self._provider_id, params["model"])
@@ -1024,7 +1154,8 @@ class AnthropicAdapter:
             retry_after = parse_retry_after(exc.response.headers.get("retry-after")) \
                 if status in (429, *OVERLOADED_STATUSES) else None
             return ProviderError.from_status(self._provider_id, status, message, error_type=exc.type,
-                                             code=exc.error_code, retry_after_s=retry_after)
+                                             code=exc.error_code, retry_after_s=retry_after,
+                                             hosted=bool(exc.api_message) and is_hosted_api(exc.request.url))
         if isinstance(exc, anthropic.APIConnectionError) and _caused_by(exc, (httpx2.PoolTimeout,)):
             return ProviderError.pool_full(self._provider_id)  # no connection came free: nothing was sent
         if isinstance(exc, anthropic.APIConnectionError) and _caused_by(exc, _NOT_CONNECTED):
@@ -1048,16 +1179,21 @@ class AnthropicAdapter:
             return ProviderError.unavailable(self._provider_id, "could not reach Anthropic")
         return ProviderError.unavailable(self._provider_id, "unreadable reply from Anthropic")
 
-    async def health_check(self) -> bool:
+    async def health_check(self) -> bool | None:
+        """Whether Claude's API is up; None when the probe never went out, which says nothing about it."""
         # The Models API is free; a health check must never send a billed message.
         try:
-            await self._client.models.list(limit=1)
+            await self._probe_client.models.list(limit=1)
             return True
-        except Exception:
-            return False
+        except Exception as exc:
+            return None if _caused_by(exc, (httpx2.PoolTimeout,)) else False
 
     async def close(self) -> None:
-        await self._client.close()
+        try:
+            await self._schemas.close()
+        finally:
+            await self._client.close()
+            await self._probe_client.close()
 
 
 # ----------------------------------------------------------------------
@@ -1065,27 +1201,31 @@ class AnthropicAdapter:
 # ----------------------------------------------------------------------
 
 
-def _schema_violation(schema: dict, text: str) -> str | None:
-    """Which rule of `schema` the JSON document `text` breaks, or None when it matches.
+def _strict_schemas(request: InferRouteRequest) -> dict[str, dict]:
+    """The schemas the caller asked to have kept strictly, by the request field each came in."""
+    schemas: dict[str, dict] = {}
+    response_format = request.response_format
+    if response_format is not None and response_format.type == "json_schema" \
+            and response_format.json_schema.strict and response_format.json_schema.schema_:
+        schemas["response_format.json_schema.schema"] = response_format.json_schema.schema_
+    for index, tool in enumerate(request.tools or ()):
+        if tool.function.strict and tool.function.parameters:
+            schemas[f"tools[{index}].function.parameters"] = tool.function.parameters
+    return schemas
 
-    Named by its place in the schema ("properties/answer/maxLength"), which
-    the caller wrote. Never by the reply's own text: jsonschema's message
-    quotes the value, and a key can be the model's (additionalProperties), so
-    an error would hand out part of an answer that is discarded.
-    """
-    try:
-        value = json.loads(text)
-    except json.JSONDecodeError:
-        return "not valid JSON"
-    try:
-        validator = jsonschema.validators.validator_for(schema, default=jsonschema.Draft202012Validator)(schema)
-        error = jsonschema.exceptions.best_match(validator.iter_errors(value))
-    except jsonschema.exceptions.SchemaError:
-        return None  # a schema the validator cannot read: the grammar's check is all there is
-    if error is None:
-        return None
-    rule = "/".join(str(part) for part in error.absolute_schema_path) or error.validator
-    return f"it fails the schema's {rule}"
+
+def _strict_parts(reply: InferRouteResponse, request: InferRouteRequest) -> list[tuple[dict, str]]:
+    """The parts of `reply` a strict schema covers, each with its schema."""
+    parts: list[tuple[dict, str]] = []
+    response_format = request.response_format
+    if reply.content is not None and response_format is not None and response_format.type == "json_schema" \
+            and response_format.json_schema.strict and response_format.json_schema.schema_:
+        parts.append((response_format.json_schema.schema_, reply.content))
+    strict_tools = {tool.function.name: tool.function.parameters or {"type": "object"}
+                    for tool in request.tools or () if tool.function.strict}
+    parts += [(strict_tools[call.function.name], call.function.arguments)
+              for call in reply.tool_calls or () if call.function.name in strict_tools]
+    return parts
 
 
 def _adjusted_params(request: InferRouteRequest, params: dict) -> dict[str, str]:
@@ -1351,6 +1491,7 @@ class StreamTranslator:
 
     def __init__(self, provider_id: str) -> None:
         self._provider_id = provider_id
+        self.started = False  # message_start arrived, and with it the StreamStart
         self._tool_at: dict[int, str] = {}  # block index -> id of the tool_use block open there
         self._pieces: dict[str, list[str]] = {}  # tool_use id -> its input JSON, as the model wrote it
         self._open_text = ""  # the text of the block open now, as the reply has it
@@ -1365,9 +1506,12 @@ class StreamTranslator:
         Raises ProviderError when the reply leaves out text already sent and does not give it back.
         """
         if event.type == "message_start":
+            self.started = True
             message = event.message
             usage = InferRouteUsage(**_usage(message.model, message.usage).model_dump(exclude={"model"}))
             return [StreamStart(response_id=message.id, model=message.model, usage=usage)]
+        if not self.started:
+            return []  # the SDK leaves it out of the reply too, and a stream begins with its StreamStart
         if event.type == "content_block_start":
             return self._open_block(event.index, event.content_block)
         if event.type == "content_block_delta":

@@ -42,6 +42,7 @@ from app.gateway.middleware import (
 from app.core.config import settings
 from app.adapters.openai import OpenAIAdapter
 from app.adapters.anthropic import AnthropicAdapter
+from app.adapters.pool import max_connections_for
 from app.routing.pricing import prices_for
 from app.resilience.timeouts import read_timeouts_for
 from app.adapters.vllm import VLLMAdapter
@@ -85,8 +86,10 @@ def _globs(value: str) -> tuple[str, ...]:
 
 
 def _timeouts(provider_id: str) -> dict:
-    """An adapter's timeout options: connect, and its read timeouts per model (app/resilience/timeouts.py)."""
+    """An adapter's timeout options: connect, and its read timeouts per model (app/resilience/timeouts.py); its pool too."""
     return {
+        "max_connections": max_connections_for(provider_id, settings.upstream_max_connections,
+                                               settings.gateway_max_in_flight),
         "connect_timeout": settings.upstream_connect_timeout_s,
         "read_timeout": settings.upstream_read_timeout_s,
         "read_timeouts": read_timeouts_for(provider_id, settings.upstream_read_timeouts,
@@ -340,6 +343,7 @@ async def lifespan(app: FastAPI):
             cache_per_tenant=settings.anthropic_cache_per_tenant,
             refusal_fallbacks=settings.anthropic_refusal_fallbacks,
             default_max_tokens=settings.anthropic_default_max_tokens,
+            schema_check_limit_s=settings.strict_schema_check_limit_s,
         )
         in_price, out_price = _list_prices(settings.anthropic_model)
         registry.register(

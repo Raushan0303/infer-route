@@ -2123,6 +2123,110 @@ Packages 11, 13, 17 and 18 changed five of the mutated modules after package 21 
 
 One was a fault, not a gap: a key lookup that failed after its caller had left was logged as an unhandled error on Python 3.14, where `asyncio.shield` reports it. `Authenticator._lookup` waits for the shared lookup instead.
 
+## Lane wire (2026-12-26): what changed and why
+
+From the rescore of 2026-12-26 (WIRE-P1, P2, P4 to P8, WIRE-R4, PERF-02b, RUN-O2). Each fix has a test that fails without it.
+
+**A caller's JSON schema can no longer stop the gateway (WIRE-P1)**
+
+- Reproduced: a strict schema with a slow pattern held the event loop for 4 to 52 seconds, so every tenant waited. A `$ref` with a URL was fetched, from the gateway's own network.
+- The check runs in a child process (`app/adapters/schema_check.py`, `schema_worker.py`). Past 2 seconds the process is killed. A thread would not help: Python's pattern matching does not let other threads run.
+- Nothing is fetched. A `$ref` that points outside its schema is a 400 `invalid_value` before any paid call.
+- A schema that cannot be run is a 400 before the call: a bad pattern, a reference to nothing (`#/...`, an anchor, below an `$id`), a reference that loops, or one that takes too long on every value. A property named `id` used to switch the reference check off, and the call was paid for. A schema that is slow only on some values still shows after the call. A reply that cannot be checked in time is a 502 `schema_check_failed`, billed `yes`.
+- One tenant's slow checks wait for each other, so they cannot take both processes from the rest. Several such tenants can: a check that waits 5 s before the call is a 503 `schema_check_unavailable`, and nothing is sent. After the call it waits on, since the reply is paid for.
+- The schemas of one request may hold 262,144 characters in all (`INFERROUTE_JSON_SCHEMA_MAX_CHARS`), else a 400. Reproduced: the rewrite of a schema for Claude runs on the event loop, and took 0.8 to 2.3 s of CPU at 10 MB. At the bound it takes 20 to 40 ms.
+- JSON nested deeper than about 250 levels (`tools`, `response_format`, `prediction`, `web_search_options`, `annotations`) is a 400. It was a 500: the request could be read and not written again.
+- Measured here: a normal check adds 0.25 to 3 ms, and the first strict call after a start waits 0.14 to 0.5 s for the process.
+
+**An unfinished reply is not an answer (WIRE-P2)**
+
+- Reproduced: a Claude reply that ended without a stop reason came back as a finished answer, was cached and priced as exact, and could carry half a tool call.
+- It is now refused, on a plain call and on a stream: 502 `upstream_disconnected_maybe_billed`, billed `maybe`, never cached, cost unknown. A stream that already sent text ends with an error event, and its unfinished tool call is not sent.
+
+**A billed reply without an answer is billed `yes`**
+
+- Reproduced: a 200 from an OpenAI-compatible provider with `usage` but no usable choice was called free and sent to the next provider, so it was paid twice.
+- It is now a 502 `unusable_reply`, billed `yes`, charged from its usage, and not sent on. A choice without a `message`, or with no answer and no `finish_reason`, counts as none; it was an empty 200. Without `usage` it stays billed `no` and fails over, as before.
+
+**Reading streams (WIRE-P4, P5, P7)**
+
+- Lines end at `\n`, `\r\n` or `\r` only (`app/adapters/sse.py`). Before, a U+2028 or U+0085 inside a text broke the stream.
+- Two tool calls that a server sends under one index stay two calls, and a later piece finds its call by id. Before, they were joined into one broken call.
+- A Claude error after `message_start` is billed `maybe`, on a plain call and on a stream. Before, a plain call said `no` and tried the next provider.
+- So is a Claude reply the gateway cannot read (an event for a block never opened, no `usage`, no message, broken JSON). Reproduced: the SDK raised a plain Python error on these, the next provider was paid as well, and the first attempt had no usage row. Now it has one, of unknown cost.
+
+- A stream that a 400-type Claude error cuts off has the code `stream_cut_off_maybe_billed`, like every other break. It had no code.
+
+**One tenant's bad request can no longer switch Claude off for everyone**
+
+- Reproduced: Python reads `NaN`, `1e999`, half an emoji (`"\ud800"`), a 5,000-digit number and 150,000 nested levels from JSON, but cannot write them back. Sent in a tool's schema or in replayed tool call arguments, each was a 502 billed `maybe`, although nothing left the gateway. It counted as Claude's failure, so after 5 of them every tenant got a 503.
+- Each is now a 400 `invalid_value` that names the field, billed `no`, and no breaker is charged. The schemas, `prediction` and `web_search_options` are checked when the request is read, for every provider. Tool call arguments are checked when they are translated for Claude.
+- An OpenAI-compatible provider used to get `null` in place of a `NaN` in a tool's schema: a schema the caller did not write. `NaN` in `prediction` or `web_search_options` charged its breaker too.
+- A net under these checks: whatever else the SDK or httpx cannot write as JSON, before a byte is sent, is the caller's 400 as well.
+- An output cap of 400 digits was a 500 for a tenant with a USD cap. The most is now 2,147,483,647.
+
+**A good answer is kept when its `usage` is broken**
+
+- Reproduced: an answer from an OpenAI-compatible server whose `usage` was a list, or held text, fractions or negative counts, was thrown away. The next provider was paid as well, and the first call left no usage row. On a stream, negative counts were booked as a price of -1 tokens, and the others ended the stream with an error.
+- The answer is now served, and the next provider is not called. A plain call has `cost_status` `unknown`, `cost_usd` `null` and the header `X-InferRoute-Cost-Status: unknown`. A stream is `estimated`, as one without `usage` already was. A tenant with a USD cap is charged what the call held.
+- The same goes for a plain answer with no `usage`, with only zeros, or with text and no output tokens. It was booked as an exact $0, or as input only.
+- A `model`, `id` or `finish_reason` that is not text no longer loses the answer either.
+
+**The caller can read why a request was refused (WIRE-P6)**
+
+- A 400, 413 or 422 from `api.anthropic.com`, `api.openai.com` or `api.groq.com` now carries the provider's words, redacted and cut to 500 characters. Self-hosted servers, proxies, 401 and 403 keep the fixed text. README's Errors section lists it.
+
+**A full pool no longer makes a healthy provider look down (WIRE-R4, PERF-02b)**
+
+- Reproduced: with every connection busy, the health probe waited for one, timed out, and the provider was marked down.
+- A probe has a client of its own with 2 connections. A probe that gets no connection returns `None`, "no result".
+- A provider's pool has room for `INFERROUTE_GATEWAY_MAX_IN_FLIGHT` calls (512); it was 100. `INFERROUTE_UPSTREAM_MAX_CONNECTIONS` sets it per provider. This replaces PERF-01's "Not done" note on pool size above.
+
+**No credit left is not the caller's mistake (RUN-O2)**
+
+- A provider's 400 that begins with known billing words ("Your credit balance is too low", ...), or has a billing code, is read as a 402 of the gateway's own account: the next provider is tried and the breaker is charged. Only the start of the message counts, so a caller's quoted text cannot cause it.
+
+**Small differences from OpenAI's API (WIRE-P8)**
+
+- `stream: null` is `false`. Fields copied from a reply (`parsed`, `reasoning_content`, `reasoning`, a tool call's `index`, `parsed_arguments`) are accepted and dropped. `developer` goes out as `system` to every provider but OpenAI. README lists what stays out of scope.
+
+**What an existing caller will notice**
+
+1. A schema with a remote `$ref`, in `response_format` or a strict tool, is a 400 for every provider.
+2. An unfinished Claude reply is a 502 or an error event, where it was a 200. So is an empty choice without a `finish_reason` from an OpenAI-compatible server.
+3. New codes: `schema_check_failed` and `unusable_reply` (502, billed `yes`), `schema_check_unavailable` (503).
+4. A Claude error after the reply began is a `maybe`, so SDKs no longer retry it by themselves.
+5. The message of a 400, 413 or 422 from a hosted provider is that provider's own. Read `code` and `param` in a program, not the message.
+6. Requests with `stream: null` or echoed reply fields, which were a 400, now work.
+7. More than 262,144 characters of enforced JSON schema in one request is a 400, for every provider.
+8. `NaN`, `Infinity` and `1e999` in a schema, `prediction` or `web_search_options` are a 400, for every provider. OpenAI-compatible ones used to answer such a schema.
+9. A plain answer from a server that sends no `usage` has `cost_usd: null`, not `0.0`, and charges a USD cap what the call held. Its `usage` in the reply is still zeros.
+
+**Decisions**
+
+- Default taken 2026-12-26, owner to confirm: a schema check may run 2 seconds, in at most 2 processes for the Claude adapter. Why: a normal check takes milliseconds.
+- Default taken 2026-12-26, owner to confirm: 262,144 characters of schema for each request, for every provider. Why: at that size the loop is held for about 40 ms at most here, and one bound is easier to explain than one for each provider.
+- Default taken 2026-12-26, owner to confirm: a call waits 5 s for a schema process, as long as for a connection, and the wait after a paid reply has no limit but the call's deadline. Why: before the call nothing is lost, after it the answer is.
+- Default taken 2026-12-26, owner to confirm: a plain OpenAI-compatible reply with an answer and no `finish_reason` is served as `stop`. Why: the body arrived whole, and some servers never send one. A stream without one is refused, since it can end early.
+- Default taken 2026-12-26, owner to confirm: a remote `$ref` is refused for every provider, but not in a tool without `strict`. Why: a loose tool's schema is only read by the model, never run here.
+- Default taken 2026-12-26, owner to confirm: a reply that could not be checked is refused and billed `yes`. Why: the caller asked for a guarantee, and the provider was paid.
+- Default taken 2026-12-26, owner to confirm: an error after `message_start`, and a stream that ends cleanly but empty, are `maybe`. Why: whether the provider bills them was not checked against a live bill.
+- Default taken 2026-12-26, owner to confirm: provider text is passed on from three named hosts only. Why: any other address can be a private server.
+- Default taken 2026-12-26, owner to confirm: billing refusals are found by their first words, "This organization has been disabled" included. Why: Claude sends no code for them; wording that changes falls back to a plain 400, as before.
+- Default taken 2026-12-26, owner to confirm: a provider's pool is as large as the gateway's in-flight limit. Why: a smaller pool refuses calls the gateway has already let in.
+- Default taken 2026-12-26, owner to confirm: an answer without readable `usage` has an unknown cost, for self-hosted servers too. Why: zero is a claim nobody made. A server that never sends `usage` makes every plain call of a capped tenant cost its whole hold.
+- Default taken 2026-12-26, owner to confirm: the largest output cap is 2,147,483,647. Why: far past any model, and a number the budget can still multiply.
+- Default taken 2026-12-26, owner to confirm: echoed `reasoning_content` is dropped without a note in the reply. Why: the servers that send it ask not to get it back.
+
+**Left for later**
+
+- A server that sends a new id and the function name with every piece of one tool call has it split into several calls. It looks the same as several calls.
+- The 2 schema processes are fixed, not a setting.
+- A plain answer without readable `usage` gives its token quota back, until the change to `QuotaHolds.settle` in `app/gateway/routes.py` is merged (money is charged already).
+- `usage` that cannot be read beside no usable choice still counts as no usage: billed `no`, and the next provider is tried.
+- Token arrays for `/v1/embeddings`, and `reasoning_content` in replies.
+- `param` for a Claude refusal: its message names the field, in Claude's own path.
+
 ## What an existing caller will notice (changed on purpose)
 
 1. A call without an `ir_` key gets a 401. For local use, `INFERROUTE_AUTH_MODE=open`.

@@ -327,7 +327,10 @@ def _provider_words(e: ProviderError) -> str:
     A provider's error text can name internal hosts, org or project ids and
     keys the gateway does not know to redact (a vLLM server's, a proxy's).
     The fixed text keeps what a caller acts on: the status, and the code and
-    param, which the error carries in its own fields.
+    param, which the error carries in its own fields. A hosted provider's words
+    about the request itself (a 400, 413 or 422) do go to the caller, redacted:
+    nobody else can correct the request, and the log is not the caller's to
+    read (WIRE-P6).
     """
     if not e.provider_text:
         return _safe(e.message)
@@ -335,6 +338,8 @@ def _provider_words(e: ProviderError) -> str:
                    e.error_type, e.code, e.param, _safe(e.message))
     if e.code == CONTEXT_LENGTH_EXCEEDED:
         return "the prompt is longer than the model's context window"
+    if e.caller_text:
+        return f"{e.provider_id} refused the request: {_safe(e.caller_text)}"
     words = _PROVIDER_STATUS_WORDS.get(e.status) or (
         "is unavailable" if e.status in (502, 503, 504) else f"failed (HTTP {e.status})")
     return (f"the provider {words}. Its own message is kept in the gateway's log under this response's "
@@ -582,7 +587,10 @@ def from_stream_failure(exc: Exception) -> GatewayError:
         return exc
     if isinstance(exc, ProviderError):
         error = from_routing_failure(exc)
-        error.billed = most(error.billed, "maybe")  # the reply had started: the provider was writing it
+        # The reply had started, so the provider was writing it. The code says so too, in place of its own
+        # (context_length_exceeded, or none): a client that reads only codes must not take this for a free refusal.
+        error.billed = most(error.billed, "maybe")
+        error.code = STREAM_CUT_OFF_MAYBE_BILLED
         return error
     # Not a provider's failure: a gateway bug, which must not leak its details. The reply had started.
     return GatewayError(500, "The gateway failed while streaming the reply", error_type="server_error",

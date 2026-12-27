@@ -392,9 +392,19 @@ class Settings(BaseSettings):
     upstream_connect_timeout_s: float = Field(default=10.0, gt=0)
     upstream_read_timeout_s: float = Field(default=120.0, gt=0)
     upstream_read_timeouts: str = ""
+    # The connections each provider's calls may hold at once, comma-separated:
+    # "anthropic=800,vllm=64" (app/adapters/pool.py), for vLLM on each
+    # replica. A provider not listed has gateway_max_in_flight, so every call let in finds one.
+    upstream_max_connections: str = ""
     # The LLM complexity classifier for "auto" requests: past this, the
     # heuristic's guess is used. It runs in front of the call (PERF-11).
     classifier_timeout_s: float = Field(default=2.0, gt=0)
+    # The longest one check of a strict JSON schema may run, before a Claude
+    # call (can the schema be run?) and after it (does the reply keep it?).
+    # The caller wrote the schema, and a pattern in it can take for ever, so
+    # past this its process is killed (app/adapters/schema_check.py). A
+    # normal check takes about a millisecond.
+    strict_schema_check_limit_s: float = Field(default=2.0, gt=0)
 
     # --- Fair share (app/resilience/in_flight.py, app/resilience/upstream_share.py) ---
     # Calls to a model route (chat, embeddings, RAG) in flight in this
@@ -412,6 +422,11 @@ class Settings(BaseSettings):
     max_chat_tools: int = Field(default=1024, gt=0)
     max_chat_tool_calls: int = Field(default=4096, gt=0)
     max_chat_reasoning_details: int = Field(default=4096, gt=0)
+    # The most characters of JSON the schemas a reply is held to may have, all
+    # of one request's together (response_format's, and those of strict tools).
+    # They are walked, and rewritten for Claude, on the event loop: about 40 ms
+    # at this size, over a second at 10 MB (app/gateway/models.py).
+    json_schema_max_chars: int = Field(default=262_144, gt=0)
     # Each provider account's own request rate limit, as this process may
     # use it, comma-separated: "anthropic=4000,openai=5000" (requests a
     # minute). Each tenant gets a share weighted by its plan's rate limit,
