@@ -4,7 +4,8 @@ A reply said only who answered, and an error only the last failure, so a
 client could not tell a request that failed over twice from one that went
 straight through, nor which providers a 502 had tried. FailoverChain records
 each provider it considers here: an attempt it made, with how the attempt
-ended, or a provider it passed over because a breaker refused it.
+ended, or a provider it passed over because a breaker refused it or its
+Retry-After had not passed.
 
 Each entry is {"provider", "model", "outcome"}, with the outcome from a fixed
 list. A provider's error text never goes in: it is the provider's to word,
@@ -23,6 +24,7 @@ from app.adapters.errors import FailureKind, ProviderError
 
 SUCCESS = "success"
 BREAKER_OPEN = "breaker_open"  # passed over: a breaker refused it, so nothing was sent
+RETRY_AFTER = "retry_after"  # passed over: it had asked for no more calls yet, so nothing was sent
 
 _trail: ContextVar[list[dict] | None] = ContextVar("inferroute_attempts_trail", default=None)
 

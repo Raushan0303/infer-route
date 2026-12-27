@@ -38,6 +38,16 @@ class ProviderHealth:
     # tokens included (self-hosted vLLM); otherwise prices come per model.
     flat_price: bool = False
     accepts_images: bool = True
+    # The provider account its calls go out on, when another entry uses the
+    # same one (one key, two default models). Empty: an account of its own.
+    shares_account_of: str = ""
+    # Whether prompt-cache reads count toward the account's input-token limit.
+    limit_counts_cache_reads: bool = True
+
+    @property
+    def account(self) -> str:
+        """Whose rate limit and Retry-After its calls answer to."""
+        return self.shares_account_of or self.provider_id
 
     @property
     def has_catalog(self) -> bool:

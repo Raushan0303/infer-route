@@ -1,4 +1,4 @@
-"""A circuit breaker per deployment (one model at one provider), and a tenant's own for its timeouts (RR-2, SEC-G1).
+"""A circuit breaker per deployment (one model at one provider), and each tenant's own beside it (RR-2, SEC-G1).
 
 One breaker per provider used to be shared by every model and every tenant:
 Opus overloaded five times refused Sonnet and Haiku to everyone, and one
@@ -7,38 +7,51 @@ tenant whose prompts ran past the read timeout opened the provider for all.
 - The breaker registered for a provider stands for its default model, the
   one "auto" and routing configs send to. A call pinned to another model
   gets a breaker of its own, made on first use with the same settings.
-- A timeout (a 504: the provider was slow on this call) says more about
-  the call than about the provider, so it is counted only against the
-  tenant whose call it was, on a breaker of that tenant's own for the
-  deployment. A tenant whose calls keep timing out is refused there for a
-  while; the others are served. Every other failure (a 5xx, a connection
-  refused or not made in time) counts against the deployment's breaker, for
-  everyone.
+- Every failure, whatever its kind, counts in two places: on a breaker of
+  the calling tenant's own for the deployment, and on the deployment's,
+  which all tenants share. The tenant's own opens on its failures alone, so
+  a tenant whose calls keep failing is refused there for a while whatever
+  the cause. The shared one opens only once other tenants' calls fail too
+  (CircuitBreaker): one tenant's prompts that make a server answer 500 used
+  to refuse the provider to everyone (WIRE-R1), and a provider that took
+  calls and never answered stayed open for everyone, since a timeout
+  counted against its own tenant only (WIRE-R3).
+- A lone tenant's failures open its own breaker and not the shared one: it
+  is refused all the same, and the next tenant to arrive finds out for
+  itself. What operators see is the state callers meet (state_of): "open"
+  too when nobody's calls are answered and a tenant's own breaker is open.
 
 Both tables are bounded, since the model names come from callers: past the
-bound the breaker used longest ago goes, a closed one first.
+bound the breaker used longest ago goes, a closed one first. No label
+carries such a name: a pinned model's breakers are shown as its family from
+the catalog, or as "other" (RUN-O7).
 """
 from collections import OrderedDict
 from collections.abc import Mapping
 
-from app.adapters.errors import FailureKind, ProviderError
-from app.observability.metrics import circuit_breaker_state
-from app.resilience.circuit_breaker import Admission, CircuitBreaker, CircuitBreakerState
+from app.observability.attempts import model_family
+from app.resilience.circuit_breaker import (
+    Admission,
+    CircuitBreaker,
+    CircuitBreakerState,
+    report_state_as,
+)
 
 MAX_DEPLOYMENT_BREAKERS = 256
 MAX_TENANT_BREAKERS = 4096
 
+# Set by the route (app/gateway/routes.py _routing_headers): whose call it is.
+TENANT_HEADER = "x-tenant-id"
 
-def is_timeout(error: BaseException) -> bool:
-    """A provider failure that is a timeout: the provider was slow on this call.
 
-    A 504 the provider did not answer with a usable reply: a read or write
-    timeout, a stream timing out part-way, the provider's own 504. A call
-    that never got a connection is not one: the adapters report it as
-    ProviderUnreachable (a 502), which counts for everyone.
-    """
-    return (isinstance(error, ProviderError) and error.kind == FailureKind.PROVIDER and error.status == 504
-            and not error.provider_answered)
+def note_others_left(error: BaseException, others_left: bool) -> None:
+    """On a failure of one replica (app/routing/replicas.py): whether the provider still has others to serve with."""
+    error._others_left = others_left  # type: ignore[attr-defined]
+
+
+def is_one_replicas(error: BaseException) -> bool:
+    """Whether the failure shows nothing about the provider as a whole (note_others_left)."""
+    return getattr(error, "_others_left", False)
 
 
 class BreakerBoard:
@@ -48,6 +61,10 @@ class BreakerBoard:
         self._registered = registered
         self._deployments: OrderedDict[tuple[str, str], CircuitBreaker] = OrderedDict()
         self._tenants: OrderedDict[tuple[str, str, str], CircuitBreaker] = OrderedDict()
+        # The same tenant breakers by deployment, so that a scrape, which asks
+        # for every deployment's state, reads each breaker once and not the
+        # whole table for each deployment (2 s with both tables full).
+        self._tenants_of: dict[tuple[str, str], dict[str, CircuitBreaker]] = {}
 
     def deployment(self, provider_id: str, model: str | None = None) -> CircuitBreaker | None:
         """The breaker for `model` at the provider (None: its default model), or None when it has no breaker."""
@@ -57,14 +74,16 @@ class BreakerBoard:
         key = (provider_id, model)
         breaker = self._deployments.get(key)
         if breaker is None:
-            breaker = self._deployments[key] = base.spawn(f"{provider_id}/{model}")
-            _evict(self._deployments, MAX_DEPLOYMENT_BREAKERS, forget_gauge=True)
+            breaker = self._deployments[key] = base.spawn(f"{provider_id}/{model}", report_state=False)
+            _evict(self._deployments, MAX_DEPLOYMENT_BREAKERS)
+            family = model_family(model)
+            report_state_as(f"{provider_id}/{family}", lambda: self._state_of_family(provider_id, family))
         else:
             self._deployments.move_to_end(key)
         return breaker
 
     def tenant(self, provider_id: str, model: str | None, tenant: str, *, create: bool) -> CircuitBreaker | None:
-        """The tenant's own breaker for the deployment: made on its first timeout, never a metric label."""
+        """The tenant's own breaker for the deployment: made on its first failure, never a metric label."""
         key = (provider_id, model or "", tenant)
         breaker = self._tenants.get(key)
         if breaker is not None:
@@ -75,29 +94,61 @@ class BreakerBoard:
             return None
         breaker = self._tenants[key] = base.spawn(f"{provider_id}/{model or 'default'} for one tenant",
                                                   report_state=False)
-        _evict(self._tenants, MAX_TENANT_BREAKERS)
+        self._tenants_of.setdefault((provider_id, model or ""), {})[tenant] = breaker
+        for provider, of_model, whose in _evict(self._tenants, MAX_TENANT_BREAKERS):
+            siblings = self._tenants_of[provider, of_model]
+            del siblings[whose]
+            if not siblings:
+                del self._tenants_of[provider, of_model]
         return breaker
+
+    def report(self, provider_id: str) -> None:
+        """Show the provider's default deployment on the gauge as its callers meet it."""
+        report_state_as(provider_id, lambda: self.state_of(provider_id))
+
+    def state_of(self, provider_id: str, model: str | None = None) -> CircuitBreakerState:
+        """The state the deployment's callers meet: the shared breaker's, or a tenant's own when no call is answered.
+
+        Changes nothing, and iterates over copies: the metrics scrape asks from another thread.
+        """
+        shared = self._registered.get(provider_id) if model is None else self._deployments.get((provider_id, model))
+        if shared is None:
+            return CircuitBreakerState.CLOSED
+        if shared.state_now is not CircuitBreakerState.CLOSED or shared.answering:
+            return shared.state_now
+        own = self._tenants_of.get((provider_id, model or ""), {})
+        return _worst([breaker.state_now for breaker in list(own.values())])
+
+    def _state_of_family(self, provider_id: str, family: str) -> CircuitBreakerState:
+        return _worst([self.state_of(provider, model) for provider, model in list(self._deployments)
+                       if provider == provider_id and model_family(model) == family])
 
     def gate(self, provider_id: str, model: str | None = None, tenant: str | None = None) -> "Gate":
         return Gate(self, provider_id, model, tenant)
 
 
-def _evict(table: OrderedDict, bound: int, *, forget_gauge: bool = False) -> None:
+def _worst(states: list[CircuitBreakerState]) -> CircuitBreakerState:
+    """OPEN before HALF_OPEN before CLOSED."""
+    for state in (CircuitBreakerState.OPEN, CircuitBreakerState.HALF_OPEN):
+        if state in states:
+            return state
+    return CircuitBreakerState.CLOSED
+
+
+def _evict(table: OrderedDict, bound: int) -> list:
+    """Drop breakers until `table` is within `bound`; returns the keys dropped."""
+    dropped = []
     while len(table) > bound:
-        key = next((k for k, b in table.items() if b.state is CircuitBreakerState.CLOSED), next(iter(table)))
-        breaker = table.pop(key)
-        if forget_gauge:
-            try:
-                circuit_breaker_state.remove(breaker.provider_id)
-            except KeyError:
-                pass
+        dropped.append(next((k for k, b in table.items() if b.state is CircuitBreakerState.CLOSED), next(iter(table))))
+        del table[dropped[-1]]
+    return dropped
 
 
 class Gate:
     """The breakers one attempt answers to, and what each learns from how the attempt ended.
 
-    Without a tenant (a caller outside a request) a timeout counts against
-    the deployment, as every failure used to.
+    Without a tenant (a caller outside a request) a failure counts against
+    the deployment alone, and in full.
     """
 
     def __init__(self, board: BreakerBoard, provider_id: str, model: str | None, tenant: str | None):
@@ -109,7 +160,7 @@ class Gate:
         self._own = board.tenant(provider_id, model, tenant, create=False) if tenant else None
         self._shared_admission: Admission | None = None
         self._own_admission: Admission | None = None
-        self.refused_for_tenant = False  # the tenant's own breaker refused: its calls here kept timing out
+        self.refused_for_tenant = False  # the tenant's own breaker refused: its calls here kept failing
 
     async def admit(self) -> bool:
         """Whether both breakers let the attempt through; when one refuses, the other's place is given back."""
@@ -119,7 +170,7 @@ class Gate:
                 self.refused_for_tenant = True
                 return False
         if self._shared is not None:
-            self._shared_admission = await self._shared.admit()
+            self._shared_admission = await self._shared.admit(self._tenant)
             if self._shared_admission is None:
                 await self._give_back(self._own, self._own_admission)
                 return False
@@ -127,8 +178,8 @@ class Gate:
 
     def seconds_until_admitted(self) -> float:
         """How long until both breakers can let an attempt through: the longer of their waits."""
-        return max((breaker.seconds_until_test for breaker in (self._shared, self._own) if breaker is not None),
-                   default=0.0)
+        return max((breaker.seconds_until_admitted(self._tenant) for breaker in (self._shared, self._own)
+                    if breaker is not None), default=0.0)
 
     async def no_verdict(self) -> None:
         """The attempt showed nothing: it was never sent, or was cancelled."""
@@ -138,21 +189,23 @@ class Gate:
     async def succeeded(self) -> None:
         """The provider answered."""
         if self._shared is not None:
-            await self._shared.record_success(self._shared_admission)
+            await self._shared.record_success(self._shared_admission, self._tenant)
         if self._own is not None:
             await self._own.record_success(self._own_admission)
 
-    async def failed(self, error: BaseException) -> None:
-        """The provider failed: a timeout against the tenant's own breaker, anything else against the deployment's."""
-        if self._tenant is not None and is_timeout(error):
-            await self._give_back(self._shared, self._shared_admission)
-            own = self._own or self._board.tenant(self._provider_id, self._model, self._tenant, create=True)
-            if own is not None:
-                await own.record_failure()
-            return
+    async def failed(self) -> None:
+        """The provider failed: counted on the deployment's breaker as this tenant's, and on the tenant's own.
+
+        A failure of a call that holds no admission (a stream that broke off
+        after its start closed the attempt) is never a test call's.
+        """
         if self._shared is not None:
-            await self._shared.record_failure()
-        await self._give_back(self._own, self._own_admission)
+            await self._shared.record_failure(self._shared_admission or Admission(), self._tenant)
+        own = self._own
+        if own is None and self._tenant is not None:
+            own = self._board.tenant(self._provider_id, self._model, self._tenant, create=True)
+        if own is not None:
+            await own.record_failure(self._own_admission or Admission())
 
     @staticmethod
     async def _give_back(breaker: CircuitBreaker | None, admission: Admission | None) -> None:

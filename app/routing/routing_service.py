@@ -1,13 +1,15 @@
 import logging
-from collections.abc import AsyncGenerator, Awaitable, Callable
+from collections.abc import AsyncGenerator, Awaitable, Callable, Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 
 import anyio
 
 from app.adapters.errors import FailureKind, ProviderError, ProviderUnreachable
-from app.adapters.stream_events import StreamEvent, StreamStart
+from app.adapters.stream_events import StreamEnd, StreamEvent, StreamStart
+from app.budget.estimate import InputBound, measure_input
 from app.gateway.billing_context import journaled
-from app.gateway.models import InferRouteRequest, InferRouteResponse
+from app.gateway.models import InferRouteRequest, InferRouteResponse, InferRouteUsage
 from app.routing.provider_registry import ProviderRegistry
 from app.routing.config_registry import (
     ConfigLookupFailed,
@@ -20,11 +22,18 @@ from app.routing.dynamic_router import DynamicRouter
 from app.routing.model_catalog import capabilities_of
 from app.observability.attempts import observed
 from app.observability.metrics import provider_in_flight, upstream_share_refused_total
-from app.resilience.breakers import BreakerBoard
+from app.resilience.breakers import TENANT_HEADER, BreakerBoard, is_one_replicas
+from app.resilience.call_progress import tracking_attempt
 from app.resilience.circuit_breaker import CircuitBreaker
 from app.resilience.retry_budget import RetryBudget
 from app.resilience.failover import FailoverChain, NoProviderAvailable
-from app.resilience.upstream_share import WEIGHT_HEADER, Place, UpstreamShare, parse_upstream_limits
+from app.resilience.upstream_share import (
+    WEIGHT_HEADER,
+    AccountPlace,
+    AccountShare,
+    account_shares,
+    warn_of_unshared_accounts,
+)
 from app.routing.model_pinning import (
     ModelNotServed,
     ModelTarget,
@@ -54,6 +63,17 @@ class RoutePlan:
     # FailoverChain counts it: a provider passed over for an open breaker
     # sent nothing and does not use one up.
     max_attempts: int | None = None
+    _input: InputBound | None = field(default=None, init=False, repr=False)
+
+    def input_tokens_at(self, provider: ProviderHealth) -> int:
+        """The most input tokens the call can come to at `provider`, as the budget hold counts them; measured once.
+
+        Of the request as it goes out, retrieval context included.
+        """
+        if self._input is None:
+            self._input = measure_input(self.request, bytes_per_token=settings.budget_bytes_per_token,
+                                        tokens_per_image=settings.budget_tokens_per_image)
+        return self._input.for_model(self.model_for(provider))
 
     def model_for(self, provider: ProviderHealth) -> str:
         """The model a call to `provider` asks for: the pinned one, else the provider's (or config target's) default."""
@@ -91,10 +111,6 @@ def _health_wait() -> float:
     return float(settings.health_check_interval_s)
 
 
-# Set by the route (app/gateway/routes.py _routing_headers): whose call it is.
-TENANT_HEADER = "x-tenant-id"
-
-
 @dataclass(frozen=True)
 class _Need:
     capability: str  # a Capabilities field
@@ -120,13 +136,37 @@ def _charges_breaker(error: BaseException | None) -> bool:
     A client going away (cancellation, GeneratorExit) is nobody's failure,
     and neither is a reply that arrived but must not be used (it broke a
     strict schema, or withdrew text already sent): the provider is up, as
-    FailoverChain treats it for a plain call.
+    FailoverChain treats it for a plain call. Nor is an error that is not a
+    ProviderError: the reply was arriving, and the gateway failed on it. Nor
+    is the failure of one replica of several.
     """
-    if not isinstance(error, Exception):
-        return False
-    if not isinstance(error, ProviderError):
-        return True
-    return error.kind == FailureKind.PROVIDER and not error.provider_answered
+    return (isinstance(error, ProviderError) and error.kind == FailureKind.PROVIDER
+            and not error.provider_answered and not is_one_replicas(error))
+
+
+@contextmanager
+def _own_failures_told_apart(provider_id: str, model: str | None) -> Iterator[None]:
+    """An attempt whose request is in doubt, ended by an error of the gateway's own: charged, final, nobody's breaker.
+
+    Adapters report every failure of a provider as a ProviderError. Any
+    other error, once the request had gone out and no error status had come
+    back, is the gateway failing on a reply the provider has billed. It used
+    to count as the provider's failure and to fail over: five strict schemas
+    the validator raised on cost ten paid calls, booked none of them, and
+    opened the breaker for every tenant (WIRE-R1).
+    """
+    with tracking_attempt() as attempt:
+        try:
+            yield
+        except ProviderError:
+            raise
+        except Exception as error:
+            if attempt.in_doubt <= 0:
+                raise  # nothing went out, or it is known to have cost nothing: the next provider may be asked
+            logger.exception("The gateway failed on a reply of %s", provider_id)
+            raise ProviderError(
+                provider_id, FailureKind.PROVIDER, 502, "the gateway failed while reading its reply",
+                error_type="server_error", provider_answered=True, unanswered=True, model=model) from error
 
 
 def _never_sent(error: BaseException) -> bool:
@@ -144,19 +184,24 @@ class OpenedStream:
     """
 
     def __init__(self, provider_id: str, start: StreamStart, events: AsyncGenerator[StreamEvent, None],
-                 on_close: Callable[[BaseException | None], Awaitable[None]], *, tier: str | None = None):
+                 on_close: Callable[[BaseException | None], Awaitable[None]], *, tier: str | None = None,
+                 on_usage: Callable[[InferRouteUsage], None] = lambda usage: None):
         self.provider_id = provider_id
         self.tier = tier  # the tier of the provider and model streaming (x_routing.tier)
         self.start = start
         self._events = events
         self._on_close = on_close
+        self._on_usage = on_usage  # told what the provider counted, when the reply ends
         self._closed = False
 
     def __aiter__(self) -> "OpenedStream":
         return self
 
     async def __anext__(self) -> StreamEvent:
-        return await self._events.__anext__()
+        event = await self._events.__anext__()
+        if isinstance(event, StreamEnd):
+            self._on_usage(event.reply.usage)
+        return event
 
     async def aclose(self, error: BaseException | None = None) -> None:
         """Idempotent, and shielded: it runs to the end even while the request is being cancelled."""
@@ -181,11 +226,12 @@ class RoutingService:
         self._breakers = BreakerBoard(self._circuit_breakers)
         self._retry_budget = RetryBudget(max_concurrent=settings.retry_budget_max_concurrent)
         self._failover_chain = FailoverChain(self._breakers, self._retry_budget)
-        self._upstream_shares = {provider_id: UpstreamShare(limit) for provider_id, limit
-                                 in parse_upstream_limits(settings.upstream_requests_per_minute).items()}
+        self._upstream_shares = account_shares(settings.upstream_requests_per_minute,
+                                               settings.upstream_input_tokens_per_minute)
 
     def register_circuit_breaker(self, provider_id: str, breaker: CircuitBreaker):
         self._circuit_breakers[provider_id] = breaker
+        self._breakers.report(provider_id)
 
     async def route(self, request: InferRouteRequest, extra_headers: dict = None,
                     preferred_provider: str = None, inputs: RouteInputs | None = None) -> InferRouteResponse:
@@ -384,25 +430,51 @@ class RoutingService:
         self._registry.decrement_in_flight(provider_id)
         provider_in_flight.labels(provider=provider_id).dec()
 
-    def _take_upstream_share(self, provider_id: str, extra_headers: dict | None) -> Place | None:
-        """The attempt's place in the provider account's shared limit (None: the account is not shared out).
+    def warn_of_unshared_accounts(self) -> None:
+        """At startup, with every provider registered (app/resilience/upstream_share.py)."""
+        providers = self._registry.get_all()
+        warn_of_unshared_accounts(self._upstream_shares, hosted={p.account for p in providers if not p.flat_price},
+                                  known={p.provider_id for p in providers})
+
+    def _share_of(self, provider: ProviderHealth) -> AccountShare | None:
+        """The limits a call at `provider` answers to: its own when it has any set, else its account's."""
+        return self._upstream_shares.get(provider.provider_id) or self._upstream_shares.get(provider.account)
+
+    def _take_upstream_share(self, provider: ProviderHealth, plan: RoutePlan,
+                             extra_headers: dict | None) -> AccountPlace | None:
+        """The attempt's place in the provider account's shared limits (None: the account is not shared out).
 
         Raises a held-back 429 when the tenant has used its share and none is free.
         """
-        share = self._upstream_shares.get(provider_id)
+        share = self._share_of(provider)
         tenant = (extra_headers or {}).get(TENANT_HEADER)
         if share is None or tenant is None:
             return None
-        place = share.take(tenant, float((extra_headers or {}).get(WEIGHT_HEADER) or 1))
-        if not isinstance(place, Place):
+        place = share.take(tenant, float((extra_headers or {}).get(WEIGHT_HEADER) or 1),
+                           lambda: plan.input_tokens_at(provider))
+        if not isinstance(place, AccountPlace):
+            provider_id = provider.provider_id
             upstream_share_refused_total.labels(provider=provider_id).inc()
             raise ProviderError.held_back(
-                provider_id, 429, f"this tenant has used its share of the {provider_id} account's rate limit, "
-                "and no other tenant's share is free to borrow", code="upstream_share_exhausted",
-                retry_after_s=place)
+                provider_id, 429, f"this tenant has used its share of the {provider_id} account's rate limit "
+                f"({place.limit}), and no other tenant's share is free to borrow", code="upstream_share_exhausted",
+                retry_after_s=place.retry_after_s)
         return place
 
-    def _give_back_if_unsent(self, provider_id: str, place: Place | None, error: BaseException) -> None:
+    def _settle_share(self, provider: ProviderHealth, place: AccountPlace | None, usage: InferRouteUsage) -> None:
+        """The provider has counted the call's input: that is what it takes of the account's token limit.
+
+        A reply that counts no input (a server that leaves usage out) says
+        nothing, and the call keeps the bound it was let through at. Taken as
+        a count of zero, it made the limit hold nothing back.
+        """
+        share = self._share_of(provider)
+        if place is not None and share is not None and usage.input_tokens:
+            free = 0 if provider.limit_counts_cache_reads else usage.cache_read_tokens
+            share.settle(place, max(0, usage.input_tokens - free))
+
+    def _give_back_if_unsent(self, provider: ProviderHealth, place: AccountPlace | None,
+                             error: BaseException) -> None:
         """An attempt that failed before reaching the provider used none of its account: its place goes back.
 
         A full connection pool, a request this provider cannot take, a
@@ -411,8 +483,9 @@ class RoutingService:
         pressure (each 503 retried twice by the client) it was refused for
         up to a minute though the account had room.
         """
-        if place is not None and _never_sent(error):
-            self._upstream_shares[provider_id].give_back(place)
+        share = self._share_of(provider)
+        if place is not None and share is not None and _never_sent(error):
+            share.give_back(place)
 
     def _execute(self, plan: RoutePlan, action, extra_headers: dict | None):
         # observed() records each attempt (span, counters, the access line's
@@ -430,15 +503,18 @@ class RoutingService:
     async def _execute_with_failover(self, plan: RoutePlan, extra_headers):
         """Execute request with failover chain across ordered providers."""
         async def action(provider):
-            place = self._take_upstream_share(provider.provider_id, extra_headers)
+            place = self._take_upstream_share(provider, plan, extra_headers)
             self._enter(provider.provider_id)
             try:
-                response = await provider.adapter.complete(plan.request_for(provider), extra_headers=extra_headers)
+                with _own_failures_told_apart(provider.provider_id, plan.model_for(provider)):
+                    response = await provider.adapter.complete(plan.request_for(provider),
+                                                               extra_headers=extra_headers)
+                self._settle_share(provider, place, response.usage)
                 self._registry.update_latency(provider.provider_id, response.latency_ms)
                 response.routing_tier = provider.tier  # the plan entry's: a config target's is its model's
                 return response
             except Exception as error:
-                self._give_back_if_unsent(provider.provider_id, place, error)
+                self._give_back_if_unsent(provider, place, error)
                 raise
             finally:
                 self._leave(provider.provider_id)
@@ -465,18 +541,19 @@ class RoutingService:
                             extra_headers: dict | None) -> OpenedStream:
         provider_id = provider.provider_id
         request = plan.request_for(provider)
-        place = self._take_upstream_share(provider_id, extra_headers)
+        place = self._take_upstream_share(provider, plan, extra_headers)
         self._enter(provider_id)
         events = provider.adapter.stream(request, extra_headers=extra_headers)
         try:
-            first = await anext(events, None)
+            with _own_failures_told_apart(provider_id, plan.model_for(provider)):
+                first = await anext(events, None)
             if not isinstance(first, StreamStart):
                 raise ProviderError.unavailable(provider_id, "the stream ended before the reply started")
         except BaseException as error:
             with anyio.CancelScope(shield=True):
                 await events.aclose()
             self._leave(provider_id)
-            self._give_back_if_unsent(provider_id, place, error)
+            self._give_back_if_unsent(provider, place, error)
             raise
         model = plan.model_at(provider)
         tenant = (extra_headers or {}).get(TENANT_HEADER)
@@ -486,18 +563,17 @@ class RoutingService:
             # length, not the provider's speed, and would skew latency routing.
             self._leave(provider_id)
             if error is not None and _charges_breaker(error):
-                await self._breakers.gate(provider_id, model, tenant).failed(error)
+                await self._breakers.gate(provider_id, model, tenant).failed()
 
-        return OpenedStream(provider_id, first, events, on_close, tier=provider.tier)
+        if first.usage is not None:  # Claude counts the input before it replies
+            self._settle_share(provider, place, first.usage)
+        return OpenedStream(provider_id, first, events, on_close, tier=provider.tier,
+                            on_usage=lambda usage: self._settle_share(provider, place, usage))
 
     def get_provider_status(self) -> list[dict]:
         statuses = self._registry.get_provider_status()
         for s in statuses:
-            breaker = self._circuit_breakers.get(s["provider_id"])
-            if breaker:
-                s["circuit_breaker"] = breaker.state.name
-            else:
-                s["circuit_breaker"] = "CLOSED"
+            s["circuit_breaker"] = self._breakers.state_of(s["provider_id"]).name
         return statuses
 
     async def close(self):

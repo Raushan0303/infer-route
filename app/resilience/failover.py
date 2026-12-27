@@ -5,11 +5,13 @@ from typing import Any
 import anyio
 
 from app.adapters.errors import FailureKind, ProviderError
-from app.resilience.breakers import BreakerBoard
+from app.resilience.breakers import BreakerBoard, is_one_replicas
 from app.resilience.circuit_breaker import CircuitBreaker
 from app.resilience.retry_budget import RetryBudget
 from app.resilience.billable_attempts import report_billable_attempt
-from app.resilience.attempts_trail import BREAKER_OPEN, outcome_of, record_attempt
+from app.resilience.attempts_trail import BREAKER_OPEN, RETRY_AFTER, outcome_of, record_attempt
+from app.resilience.retry_after import RetryAfterBook, asks_to_wait
+from app.core.config import settings
 from app.observability.metrics import failover_total, gateway_overloaded_total
 
 logger = logging.getLogger("inferroute")
@@ -42,7 +44,7 @@ class ProvidersExhausted(RuntimeError):
 
     @property
     def held_back(self) -> list[ProviderError]:
-        """The calls the gateway kept back (a full pool, no attempt left, a used-up upstream share)."""
+        """The calls the gateway kept back (a full pool, no attempt left, a used-up share, a Retry-After not over)."""
         return [e for e in self.errors if isinstance(e, ProviderError) and e.kind == FailureKind.HELD_BACK]
 
     @property
@@ -82,10 +84,12 @@ def _kind(error: Exception) -> FailureKind:
 
 class FailoverChain:
 
-    def __init__(self, circuit_breakers: Mapping[str, CircuitBreaker] | BreakerBoard, retry_budget: RetryBudget):
+    def __init__(self, circuit_breakers: Mapping[str, CircuitBreaker] | BreakerBoard, retry_budget: RetryBudget,
+                 retry_after: RetryAfterBook | None = None):
         self._breakers = (circuit_breakers if isinstance(circuit_breakers, BreakerBoard)
                           else BreakerBoard(circuit_breakers))
         self._retry_budget = retry_budget
+        self._retry_after = retry_after or RetryAfterBook(settings.upstream_retry_after_max_s)
 
     async def execute(self, providers: list, action, *, caller_errors_fail_over: bool = False,
                       model_for: Callable[[Any], str | None] | None = None, tenant: str | None = None,
@@ -105,27 +109,40 @@ class FailoverChain:
 
         model_for: the model an attempt at a provider runs on, None for the
         provider's default; each model has its own breaker. tenant: whose
-        call it is; a timeout counts against that tenant's own breaker only
-        (app/resilience/breakers.py).
+        call it is: a failure counts on that tenant's own breaker, and opens
+        the shared one only with other tenants' (app/resilience/breakers.py).
 
         max_attempts: the most calls to send (a tenant routing config's
         retry_attempts), None for no limit. A provider passed over for an open
         breaker, or an attempt the gateway kept back, sent nothing and does
         not count: cutting the list instead left a config with its first
         target's breaker open refusing calls while a later target was
-        healthy, for the whole cooldown.
+        healthy, for the whole cooldown. Nor does one passed over because its
+        model has asked for no more calls yet (app/resilience/retry_after.py).
         """
         tried: list[str] = []
         errors: list[Exception] = []
         refused_for_tenant = False
         breaker_waits: list[float] = []  # each refusing breaker's time to its next test
         sent = 0  # attempts that reached, or may have reached, a provider
+        busy: set[tuple[str, str | None]] = set()  # the (account, model) pairs that asked this request to wait
 
         for index, provider in enumerate(providers):
             provider_id = provider.provider_id
             deployment_model = model_for(provider) if model_for else None
             # The model the attempt asks for, for the trail: None above means the provider's default.
             asked_for = deployment_model or getattr(provider, "default_model", None)
+            account = getattr(provider, "account", provider_id)
+            if (account, asked_for) in busy:
+                # Another entry of the account that has just said "wait": the
+                # same key asking the same service again gets the same answer.
+                record_attempt(provider_id, asked_for, RETRY_AFTER)
+                continue
+            waiting = self._retry_after.refusal(provider_id, account, asked_for, tenant)
+            if waiting is not None:
+                errors.append(waiting)
+                record_attempt(provider_id, asked_for, RETRY_AFTER)
+                continue
             gate = self._breakers.gate(provider_id, deployment_model, tenant)
 
             if not await gate.admit():
@@ -190,9 +207,18 @@ class FailoverChain:
                 await gate.succeeded()
                 if kind == FailureKind.CALLER and not caller_errors_fail_over:
                     raise failure  # every candidate serves this model: each would refuse it
+            elif is_one_replicas(failure):
+                # One replica of several failed, and answers to a breaker of its
+                # own: what it says about the provider is nothing (WIRE-R5).
+                await gate.no_verdict()
             else:
-                await gate.failed(failure)
+                await gate.failed()
             errors.append(failure)
+            if asks_to_wait(failure) and not is_one_replicas(failure):
+                # One replica's wait is kept by its pool, and holds nobody
+                # back from the others (app/routing/replicas.py).
+                busy.add((account, asked_for))
+                self._retry_after.note(account, asked_for, failure, tenant)
             if kind not in _NOT_SENT:
                 sent += 1
             if getattr(failure, "billable", False):
@@ -221,5 +247,5 @@ class FailoverChain:
         retry_after_s = min(breaker_waits, default=None)
         if refused_for_tenant:
             raise NoProviderAvailable("No providers available (all circuit breakers open; for this tenant's calls, "
-                                      "after its own calls timed out repeatedly)", retry_after_s=retry_after_s)
+                                      "after its own calls failed or timed out repeatedly)", retry_after_s=retry_after_s)
         raise NoProviderAvailable("No providers available (all circuit breakers open)", retry_after_s=retry_after_s)

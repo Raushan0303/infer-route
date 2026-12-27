@@ -3,7 +3,7 @@ import pytest
 from pydantic import ValidationError
 
 from app.core.config import Settings
-from app.resilience.timeouts import ReadTimeouts, parse_read_timeouts, read_timeouts_for
+from app.resilience.timeouts import ReadTimeouts, parse_read_timeouts, read_timeouts_for, warn_of_read_timeouts_past
 
 
 def test_an_empty_setting_leaves_every_call_on_the_default():
@@ -26,6 +26,20 @@ def test_a_provider_entry_and_model_globs_with_the_first_matching_glob_winning()
 def test_a_malformed_entry_is_refused_by_name(setting):
     with pytest.raises(ValueError, match="INFERROUTE_UPSTREAM_READ_TIMEOUTS"):
         parse_read_timeouts(setting)
+
+
+@pytest.mark.parametrize("deadline_s, default_s, named", [
+    (300, 120, ["openai", "openai/o3*"]),  # 300 s is no less than the deadline
+    (301, 120, ["openai/o3*"]),
+    (1000, 120, []),
+    (1000, 1000, ["every provider not listed"]),
+])
+def test_startup_names_each_read_timeout_that_the_deadline_always_beats(caplog, deadline_s, default_s, named):
+    with caplog.at_level("WARNING", logger="inferroute"):
+        warn_of_read_timeouts_past(deadline_s, "openai=300,openai/o3*=900,groq/x*=20", default_s)
+    messages = [record.getMessage() for record in caplog.records]
+    assert [m.split(" (")[0].removeprefix("The read timeout of ") for m in messages] == named
+    assert all("INFERROUTE_REQUEST_DEADLINE_S" in m for m in messages)
 
 
 def test_the_gateway_refuses_to_start_with_a_malformed_read_timeout():

@@ -619,6 +619,8 @@ async def test_an_upstream_400_reaches_meshloop_as_an_error_it_does_not_retry(ga
 async def test_a_rate_limited_provider_makes_meshloop_wait_the_seconds_inferroute_sends(gateway):
     gateway.claude.answer(error_response(429, "rate_limit_error", "Slow down", headers={"retry-after": "7"}),
                           message(text("Friday.")))
+    # The gateway keeps calls from the provider for those 7 s too: its clock moves as meshloop waits.
+    app.state.routing_service._failover_chain._retry_after._clock = lambda: sum(gateway.waits)
     result = await run(gateway.agent(SONNET), "When do we ship?")
 
     assert result.stop_reason is StopReason.ANSWER, result.error

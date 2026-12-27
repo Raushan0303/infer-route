@@ -46,7 +46,7 @@ from app.adapters.openai import OpenAIAdapter
 from app.adapters.anthropic import AnthropicAdapter
 from app.adapters.pool import max_connections_for
 from app.routing.pricing import prices_for
-from app.resilience.timeouts import read_timeouts_for
+from app.resilience.timeouts import read_timeouts_for, warn_of_read_timeouts_past
 from app.adapters.vllm import VLLMAdapter
 from app.routing.replicas import Replica, ReplicaPool, VLLMReplicaAdapter
 from app.routing.provider_registry import ProviderRegistry
@@ -378,6 +378,7 @@ async def lifespan(app: FastAPI):
             tier="premium",
             default_model=settings.anthropic_model,
             model_patterns=("claude-*",),
+            limit_counts_cache_reads=False,  # Anthropic's input-token limits leave cache reads out
         )
         # Optional second Anthropic model as the cheap tier, so the router can
         # choose between two Claude models with one key (e.g. Haiku vs Sonnet).
@@ -400,6 +401,8 @@ async def lifespan(app: FastAPI):
                 tier="cheap",
                 default_model=settings.anthropic_cheap_model,
                 model_patterns=("claude-*",),
+                shares_account_of="anthropic",  # the same key: its limits and Retry-After are one
+                limit_counts_cache_reads=False,
             )
 
     vllm_model_mapping = _aliases(settings.vllm_default_model)
@@ -456,6 +459,10 @@ async def lifespan(app: FastAPI):
     for provider in registry.get_all():
         breaker = CircuitBreaker(provider_id=provider.provider_id)
         routing_service.register_circuit_breaker(provider.provider_id, breaker)
+
+    routing_service.warn_of_unshared_accounts()
+    warn_of_read_timeouts_past(settings.request_deadline_s, settings.upstream_read_timeouts,
+                               settings.upstream_read_timeout_s)
 
     app.state.routing_service = routing_service
     app.state.health_checker = health_checker

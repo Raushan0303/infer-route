@@ -359,6 +359,11 @@ It closes by itself after a successful test call once the cooldown ends. If it s
 provider is down for this gateway (ProviderErrorRatioHigh says how), or the provider's key no
 longer works.
 
+The state is worked out at each scrape, so a breaker nobody calls stops showing "open" when its
+cooldown ends. The label is the provider, or `provider/model family` for a named model. One tenant's
+failures do not open the breaker the others use. They do show here when no tenant's calls are
+answered, so with a single tenant calling, check that tenant's requests as well as the provider.
+
 ### UsageRowsDropped
 
 Billing rows were lost: Postgres refused them as invalid even after their text was made storable,
