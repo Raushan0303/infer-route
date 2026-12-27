@@ -51,9 +51,9 @@ def broke_off(*events) -> list:
             *events, ProviderError("anthropic", FailureKind.PROVIDER, 529, "Overloaded", error_type="overloaded_error")]
 
 
-# A prompt an estimate can be checked against by hand: with its role, 4,004 bytes at four a token, 8 for the message
-# and 16 for the request.
-PROMPT, PROMPT_ESTIMATE = "word" * 1000, 1000 + 4 + 3  # its text, one message, the reply's opening
+# A prompt an estimate can be checked against by hand: 4,000 bytes of text at four a token, 4 tokens for the message,
+# 3 for the opening of the reply.
+PROMPT, PROMPT_ESTIMATE = "word" * 1000, 1000 + 4 + 3
 
 
 def input_booked(shape: str, counted: int) -> int:

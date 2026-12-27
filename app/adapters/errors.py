@@ -35,6 +35,7 @@ import time
 from enum import StrEnum
 from urllib.parse import urlsplit
 
+from app.core.foreign_text import repeatable
 from app.gateway.models import InferRouteResponse
 
 # Upstream statuses that describe the request, not the provider.
@@ -175,9 +176,9 @@ def _for_the_caller(text: str) -> str:
     return line if len(line) <= MAX_PASSED_ON_CHARS else line[:MAX_PASSED_ON_CHARS] + "..."
 
 
-def status_for_error_type(error_type: str | None, default: int = 502) -> int:
+def status_for_error_type(error_type: object, default: int = 502) -> int:
     """The HTTP status an Anthropic error type stands for (mid-stream errors arrive in a 200)."""
-    return _ANTHROPIC_TYPE_STATUS.get(error_type or "", default)
+    return _ANTHROPIC_TYPE_STATUS.get(error_field(error_type) or "", default)
 
 
 def parse_retry_after(value: str | None, now: float | None = None) -> float | None:
@@ -190,7 +191,7 @@ def parse_retry_after(value: str | None, now: float | None = None) -> float | No
     except ValueError:
         try:
             when = email.utils.parsedate_to_datetime(value)
-        except (TypeError, ValueError):
+        except (TypeError, ValueError, OverflowError):  # OverflowError: a time zone of absurd size
             return None
         if when is None:
             return None
@@ -206,6 +207,28 @@ def redact(text: str, *secrets: str) -> str:
         if secret:
             text = text.replace(secret, "[redacted]")
     return text
+
+
+def error_field(value: object) -> str | None:
+    """The type, code or param of a provider's error object, as short text, or None when it is no name at all.
+
+    Any server's JSON can stand here. A list as the type raised where it was
+    looked up in a set, so a caller's 400 counted as the provider's failure,
+    and five of them closed the provider for everybody (SK3-1).
+    """
+    if isinstance(value, int) and not isinstance(value, bool):
+        value = str(value)  # some servers send a number for a code
+    return repeatable(value) if isinstance(value, str) else None
+
+
+def error_words(value: object) -> str:
+    """A provider's error message as text, whatever JSON stands in its place; "" when there is none."""
+    if isinstance(value, str):
+        return value
+    try:
+        return str(value) if value else ""
+    except RecursionError:
+        return ""
 
 
 class ProviderError(Exception):
@@ -273,9 +296,9 @@ class ProviderError(Exception):
         status: int,
         message: str,
         *,
-        error_type: str | None = None,
-        code: str | None = None,
-        param: str | None = None,
+        error_type: object = None,
+        code: object = None,
+        param: object = None,
         retry_after_s: float | None = None,
         overflow_param: str = "messages",
         hosted: bool = False,
@@ -283,6 +306,8 @@ class ProviderError(Exception):
         # `overflow_param` is the request field that held the text too long for
         # the model: messages on chat, input on embeddings. `hosted`: `message`
         # is what a public API (is_hosted_api) wrote in its own error object.
+        # Its type, code and param are read here as they came: any JSON (error_field).
+        error_type, code, param = error_field(error_type), error_field(code), error_field(param)
         if is_account_refusal(status, message, code, error_type):
             status = 402  # the status other providers give it, and every reader of this error handles
         if code is None and is_context_overflow(status, message):

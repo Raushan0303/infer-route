@@ -27,9 +27,10 @@ import unicodedata
 from collections.abc import Iterator
 from typing import Annotated, Any, Literal
 
-from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
+from pydantic import BaseModel, BeforeValidator, ConfigDict, Field, field_validator, model_validator
 
 from app.core.config import settings
+from app.core.foreign_text import MAX_NAME_CHARS, shortened, writable_text
 from app.gateway.schema_refs import remote_reference
 
 
@@ -88,7 +89,20 @@ class ImagePart(_Strict):
     image_url: ImageURL
 
 
-ContentPart = Annotated[TextPart | ImagePart, Field(discriminator="type")]
+def _refuse_long_part_type(value: Any) -> Any:
+    """`value`, or the 400 for a part whose type is far too long to be one.
+
+    Pydantic refuses any unknown type, and copies it three times to say so:
+    a 27 MiB one, with an emoji, took 600 MiB (EDGE-U1).
+    """
+    kind = value.get("type") if isinstance(value, dict) else None
+    if isinstance(kind, str) and len(kind) > MAX_NAME_CHARS:
+        raise UnsupportedValue("type", f"a content part's type is 'text' or 'image_url', not {shortened(kind)!r}",
+                               code="invalid_value")
+    return value
+
+
+ContentPart = Annotated[TextPart | ImagePart, Field(discriminator="type"), BeforeValidator(_refuse_long_part_type)]
 
 
 def _without(value: Any, *echoed: str) -> Any:
@@ -446,9 +460,11 @@ class InferRouteRequest(_Strict):
         # keeps (in usage_log, the cache key, x_routing) does too: a name
         # padded past its column must not cost the call its usage row.
         model = value.strip()
-        _refuse_control_characters(model, "model", param="")
+        # Its length first: the other check goes letter by letter, and over 28 million of them held every other
+        # call for more than a second, for a 400 that costs its sender nothing (GATE-SK1).
         if len(model) > MAX_MODEL_CHARS:
             raise UnsupportedValue("", f"model is longer than {MAX_MODEL_CHARS} characters", code="invalid_value")
+        _refuse_control_characters(model, "model", param="")
         return model
 
     @field_validator("stream", mode="before")
@@ -586,7 +602,7 @@ class InferRouteRequest(_Strict):
                                    code="invalid_value")
         if isinstance(choice, NamedToolChoice) and choice.function.name not in tool_names:
             raise UnsupportedValue("tool_choice",
-                                   f"tool_choice names {choice.function.name!r}, which is not in tools",
+                                   f"tool_choice names {shortened(choice.function.name)!r}, which is not in tools",
                                    code="invalid_value")
 
     @property
@@ -697,6 +713,22 @@ class InferRouteResponse(BaseModel):
     # and model that answered, set by routing; not OpenAI's service_tier. It
     # is stored with a cached reply, so a hit reports the tier that answered.
     routing_tier: str | None = None
+
+    @model_validator(mode="after")
+    def _every_text_can_be_written(self) -> "InferRouteResponse":
+        """Half of a letter in a provider's reply was a 500 as the reply was written: the answer paid for, and lost."""
+        _make_writable(self)
+        return self
+
+
+def _make_writable(model: BaseModel) -> None:
+    """Every text in `model`, and in the models it holds, as UTF-8 can carry it (writable_text)."""
+    for name, value in model.__dict__.items():
+        if isinstance(value, str):
+            model.__dict__[name] = writable_text(value)
+        for held in value if isinstance(value, list) else (value,):
+            if isinstance(held, BaseModel):
+                _make_writable(held)
 
 
 class OpenAIChatCompletionResponse(BaseModel):

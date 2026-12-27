@@ -292,9 +292,10 @@ async def test_400_more_items_than_a_request_may_hold(harness, monkeypatch, sett
 @pytest.mark.parametrize("setting, limit, parameters, code", [
     ("max_json_values", 40, {f"k{i}": i for i in range(40)}, "too_much_json"),
     ("max_json_depth", 8, {"a": {"b": {"c": {"d": {"e": {}}}}}}, "json_too_deep"),
+    ("max_json_values", 100_000, {"k" * 5000: 1}, "json_key_too_long"),
     ("max_chat_schema_bytes", 500, {"description": "x" * 500}, "schemas_too_large"),
 ])
-@proves(400, ("too_much_json", "json_too_deep", "schemas_too_large"))
+@proves(400, ("too_much_json", "json_too_deep", "json_key_too_long", "schemas_too_large"))
 async def test_400_more_json_than_a_request_may_hold(harness, monkeypatch, setting, limit, parameters, code):
     adapter = harness.sonnet()
     key = await tenant(harness)

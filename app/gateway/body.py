@@ -40,13 +40,19 @@ from app.observability.metrics import gateway_overloaded_total, tenant_concurren
 
 # A body this large is parsed in steps. Below it a parse holds the loop for a few milliseconds.
 LARGE_BODY_BYTES = 1024 * 1024
+# The longest name a field of a body may have, in bytes as sent. A name is copied into the error that refuses it,
+# into every location below it, and into the walks over the body; no API names a field with a page of text.
+MAX_KEY_BYTES = 4096
 # How much is scanned, or decoded, at a time, with the loop let go in between.
 SCAN_STEP_BYTES = 256 * 1024
 # A text of at least this many bytes is decoded by itself.
 LONG_TEXT_BYTES = 64 * 1024
-# What one JSON key or value holds while its call is in flight, beside its text (measured: 45 bytes for a
-# short key or a number; about 70 for an empty list or object).
+# What JSON holds while its call is in flight, beside its text, measured where the call waits for its provider: the
+# validated request and the adapter's own copy together. A bare value in a list (a token id) takes little...
 HELD_BYTES_PER_VALUE = 64
+# ...and an object, a list or a named field much more: a short chat message (one object, two fields) is about
+# 1,000 bytes, a small tool or tool call about 3,000.
+HELD_BYTES_PER_OBJECT_OR_FIELD = 288
 # The gateway's own limit never refuses a body that takes no more than this: the calls in flight
 # (gateway_max_in_flight, 512) already hold all of those together to 128 MiB. Without it a few tenants with large
 # bodies had every other tenant's small chat refused for as long as their calls ran.
@@ -132,6 +138,7 @@ class JsonScan:
         self._max_values = max_values
         self._max_depth = max_depth
         self.values = 0
+        self._held_by_values = 0
         self._quotes = 0  # quotes that open or close a string
         self._bytes_outside_text = 0
         self._depth = 0
@@ -141,11 +148,13 @@ class JsonScan:
         self.long_texts: list[tuple[int, int]] = []  # start and end of each text of LONG_TEXT_BYTES and more
         self._text = _TextSize()  # the text the last chunk ended in
         self._closed_texts = 0
+        self._own_keys = True  # the body's own, not those of JSON inside one of its texts
+        self._after_long_text = False  # the last chunk ended on a text too long for a key: a colon would make it one
 
     @property
     def held_bytes(self) -> int:
         """What the values counted so far take in memory once they are parsed."""
-        return self.values * HELD_BYTES_PER_VALUE + self._closed_texts + (self._text.held if self._in_string else 0)
+        return self._held_by_values + self._closed_texts + (self._text.held if self._in_string else 0)
 
     def feed(self, chunk: bytes) -> None:
         """Count `chunk`, or raise the 400 for the limit it breaks."""
@@ -162,6 +171,8 @@ class JsonScan:
             self._closed_texts += self._text.held
         self._depth = 0
         self._in_string = self._after_backslash = False
+        # A model wrote these arguments, nobody echoes their keys, and a refusal would end the conversation they are in.
+        self._own_keys = self._after_long_text = False
 
     def feed_embedded(self, piece: str) -> None:
         """feed(), for JSON that came as a string inside the body and is parsed later."""
@@ -180,7 +191,23 @@ class JsonScan:
             raise self._too_many_values()
         pieces = chunk.split(b'"')
         self._count(b"".join(pieces[1 if self._in_string else 0::2]))
+        if self._own_keys:
+            self._refuse_long_key(pieces)
         self._note_texts(pieces, start)
+
+    def _refuse_long_key(self, pieces: list[bytes]) -> None:
+        """A 400 for a key of more than MAX_KEY_BYTES: a text that a colon follows. `pieces` as in _note_texts."""
+        first_text = 0 if self._in_string else 1
+        begun = self._text.length if self._in_string else 0
+        closed = range(first_text, len(pieces) - 1, 2)
+        long_texts = [at for at in closed if len(pieces[at]) + (begun if at == 0 else 0) > MAX_KEY_BYTES]
+        what_follows = [(at + 1, pieces[at + 1].lstrip(_WHITESPACE)) for at in long_texts]
+        if self._after_long_text:
+            what_follows.append((0, pieces[0].lstrip(_WHITESPACE)))
+        if any(outside.startswith(b":") for _, outside in what_follows):
+            raise GatewayError(400, f"A field name in the request body is longer than {MAX_KEY_BYTES} bytes",
+                               code="json_key_too_long")
+        self._after_long_text = any(not outside and at == len(pieces) - 1 for at, outside in what_follows)
 
     def _note_texts(self, pieces: list[bytes], start: int) -> None:
         """Size the texts of a chunk split at its quotes. The one it began in and the one it ends in are sized each
@@ -218,7 +245,11 @@ class JsonScan:
 
     def _count(self, outside: bytes) -> None:
         opened = outside.count(b"{") + outside.count(b"[")
-        self.values += opened + outside.count(b",") + outside.count(b":")
+        after_commas = outside.count(b",")
+        objects_and_fields = opened + outside.count(b":")
+        self.values += objects_and_fields + after_commas
+        self._held_by_values += (objects_and_fields * HELD_BYTES_PER_OBJECT_OR_FIELD
+                                 + after_commas * HELD_BYTES_PER_VALUE)
         if self.values > self._max_values:
             raise self._too_many_values()
         self._bytes_outside_text += len(outside.translate(None, _WHITESPACE))
@@ -297,7 +328,13 @@ class BodyHold:
         self._set(announced, arrived)
 
     def grow_by(self, more: int) -> None:
-        self.grow_to(announced=self._announced + more, arrived=self._arrived + more)
+        """Hold this much more, or raise as grow_to() does and hold nothing: bodies that arrived together and are
+        each too much by a little would otherwise all refuse each other, where most of them fit."""
+        try:
+            self.grow_to(announced=self._announced + more, arrived=self._arrived + more)
+        except GatewayError:
+            self.give_back()
+            raise
 
     def give_back(self) -> None:
         """Hold nothing from now on: the body was refused, and its bytes are not kept."""
@@ -327,8 +364,8 @@ def _tenant_full(principal: Principal | None) -> GatewayError:
     tenant_concurrency_rejected_total.labels(tenant_id=principal.tenant_id if principal else "").inc()
     limit = settings.max_body_bytes_in_flight_per_tenant
     return GatewayError(429, f"This tenant's calls in flight already hold as much of its {limit} bytes of request "
-                             "bodies as leaves no room for this one (plain text counts twice its size, and text with "
-                             "an emoji about six times); send it when one ends",
+                             "bodies as leaves no room for this one (plain text counts twice its size, an image three "
+                             "times, and text with an emoji about six times); send it when one ends",
                         error_type="rate_limit_error", code="tenant_concurrency_limit",
                         headers=_RETRY_AFTER, extra={"limit": limit})
 
@@ -442,9 +479,17 @@ async def read_chat_body(request: Request) -> dict:
     await _count_arguments(body, scan)
     hold: BodyHold | None = state.get(BODY_HOLD_STATE_KEY)
     if hold is not None:  # an adapter holds the parsed arguments, texts and all, for as long as its call lasts
-        hold.grow_by(scan.held_bytes - counted)
+        hold.grow_by(scan.held_bytes - counted + _images_cut_out(body))
     _check_schemas(body)
     return body
+
+
+async def let_others_run(request: Request) -> None:
+    """Between two passes over a large body, let the loop go: each writes out or measures the whole of it, and
+    together they held every other call for as long as all of them take."""
+    scan = request.scope.get("state", {}).get(JSON_SCAN_STATE_KEY)
+    if scan is not None and scan.length >= LARGE_BODY_BYTES:
+        await asyncio.sleep(0)
 
 
 async def _count_arguments(body: dict, scan: JsonScan) -> None:
@@ -482,6 +527,24 @@ def _tool_call_arguments(body: dict) -> Iterator[tuple[str, str]]:
             arguments = function.get("arguments") if isinstance(function, dict) else None
             if isinstance(arguments, str):
                 yield f"messages[{index}].tool_calls[{call_index}].function.arguments", arguments
+
+
+def _images_cut_out(body: dict) -> int:
+    """The bytes of the images sent as data URLs, which the Claude adapter holds once more: its API takes the
+    data without the URL's head, so each is copied. Which provider serves the call is not known yet."""
+    return sum(len(url) for url in _image_urls(body) if url.startswith("data:"))
+
+
+def _image_urls(body: dict) -> Iterator[str]:
+    """Each image's URL in `body`, of which nothing is validated yet."""
+    messages = body.get("messages")
+    for message in messages if isinstance(messages, list) else ():
+        content = message.get("content") if isinstance(message, dict) else None
+        for part in content if isinstance(content, list) else ():
+            image = part.get("image_url") if isinstance(part, dict) else None
+            url = image.get("url") if isinstance(image, dict) else None
+            if isinstance(url, str):
+                yield url
 
 
 def _check_schemas(body: dict) -> None:

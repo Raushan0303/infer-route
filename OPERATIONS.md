@@ -101,7 +101,7 @@ down. The gateway mostly waits on providers; what bounds an instance is
 connection pools, so add instances when `inferroute_gateway_calls_in_flight` stays near it or
 `inferroute_gateway_overloaded_total` rises. Large request bodies are the other bound: of the 1 GiB,
 the process takes about 200 MiB and the bodies in flight up to `INFERROUTE_MAX_BODY_BYTES_IN_FLIGHT`
-(320 MiB, about five prompts or images of 28 MiB at once); past it, large bodies get the same 503,
+(320 MiB in memory, which is about five prompts or three images of 28 MiB at once); past it, large bodies get the same 503,
 counted under `cause="body_bytes"`. The rest is for small bodies and for the call being written to its
 provider. With more memory, raise the setting by as much. Size the stores from the instance count:
 
@@ -469,7 +469,7 @@ Calls got a 503 `gateway_overloaded` with `Retry-After`: this process was full. 
 `calls_in_flight` (`INFERROUTE_GATEWAY_MAX_IN_FLIGHT`, 512), `attempts_in_flight`
 (`INFERROUTE_RETRY_BUDGET_MAX_CONCURRENT`, 512), `connection_pool` (a provider's connections:
 `INFERROUTE_UPSTREAM_MAX_CONNECTIONS`) or `body_bytes` (request bodies held at once:
-`INFERROUTE_MAX_BODY_BYTES_IN_FLIGHT`, 256 MiB).
+`INFERROUTE_MAX_BODY_BYTES_IN_FLIGHT`, 320 MiB).
 Look at `inferroute_gateway_calls_in_flight`, and at whether a provider got slow (LatencyP95High):
 slow calls fill the places. Add instances; raise a limit only with memory to spare.
 
@@ -572,7 +572,8 @@ those beside it, `.v2` and later: one per line format): they are the only copy o
 The same goes for the `.attempts.` files: a call that a process died in waits there, counts in
 this age and in the pending bytes, and is billed once Postgres answers. An attempt journal the disk
 cannot read, or the gateway's user may not open, is in neither: look for `cannot be read` in the
-log, and make the file readable and writable for that user. The next pass bills it.
+log, and make the file readable and writable for that user. The next pass bills it, and on an
+instance with nothing else to write no pass runs by itself: make one call through it, or restart it.
 Before replacing the instance, make sure the new one mounts the same volume.
 
 ### CostUnknown

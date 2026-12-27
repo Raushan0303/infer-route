@@ -45,7 +45,7 @@ import json
 import logging
 import time
 import uuid
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Literal, Protocol
 
 import anyio
@@ -63,6 +63,7 @@ from app.adapters.stream_events import (
     ToolCallDelta,
 )
 from app.core.config import settings
+from app.core.foreign_text import REPLACEMENT_CHARACTER, writable_text
 from app.gateway.errors import STREAM_CUT_OFF_MAYBE_BILLED, GatewayError, from_stream_failure
 from app.gateway.models import FinishReason, InferRouteResponse, InferRouteUsage
 from app.gateway.openai_format import usage_block
@@ -152,12 +153,12 @@ class ChunkFormatter:
 
     def __init__(self, start: StreamStart, *, include_usage: bool):
         self._base = {
-            "id": start.response_id or f"chatcmpl-{uuid.uuid4().hex}",
+            "id": writable_text(start.response_id) or f"chatcmpl-{uuid.uuid4().hex}",
             "object": "chat.completion.chunk",
             "created": int(time.time()),
             # The model the reply started with, until the reply is finished
             # (answered_by): a mid-reply fallback hands the rest to another model.
-            "model": start.model,
+            "model": writable_text(start.model),
         }
         # With include_usage, OpenAI puts "usage": null on every chunk but the last.
         self._include_usage = include_usage
@@ -210,6 +211,48 @@ class ChunkFormatter:
         return _sse(body)
 
 
+class _WholeLetters:
+    """A stream's texts with no letter cut in two (SK3-2).
+
+    JSON writes an emoji as two halves ("\\ud83d\\ude00"), and a provider may
+    end a chunk between them. Neither half can be written, so a good answer
+    ended in "The gateway failed while streaming the reply". A first half now
+    waits for the next piece of its text; a half that never gets its other
+    one goes out as U+FFFD, as in a plain reply.
+    """
+
+    def __init__(self) -> None:
+        self._waiting: dict[int | str, str] = {}  # a first half, by the text it ends: "text", "refusal", a call's index
+
+    def in_event(self, event: StreamEvent) -> StreamEvent | None:
+        """`event` with whole letters only; None when it held nothing else."""
+        if isinstance(event, TextDelta):
+            text = self._joined("text", event.text)
+            return TextDelta(text) if text else None
+        if isinstance(event, RefusalDelta):
+            text = self._joined("refusal", event.text)
+            return RefusalDelta(text) if text else None
+        if isinstance(event, ToolCallDelta):
+            arguments = self._joined(event.index, event.arguments)
+            begins = event.id is not None
+            return replace(event, arguments=arguments) if arguments or begins else None
+        return event
+
+    def left_over(self) -> list[StreamEvent]:
+        """What ends the texts whose last half never got its other one."""
+        waiting, self._waiting = self._waiting, {}
+        return [TextDelta(REPLACEMENT_CHARACTER) if place == "text"
+                else RefusalDelta(REPLACEMENT_CHARACTER) if place == "refusal"
+                else ToolCallDelta(index=int(place), arguments=REPLACEMENT_CHARACTER) for place in waiting]
+
+    def _joined(self, place: int | str, piece: str) -> str:
+        text = self._waiting.pop(place, "") + piece
+        if text and "\ud800" <= text[-1] <= "\udbff":
+            self._waiting[place] = text[-1]
+            text = text[:-1]
+        return writable_text(text)
+
+
 def _content_bytes(event: StreamEvent) -> int:
     if isinstance(event, TextDelta):
         return len(event.text.encode())
@@ -243,6 +286,7 @@ class ChatCompletionStream:
         self._place = place  # the call's place in its tenant's in-flight limit
         self._include_usage = include_usage
         self._chunks = ChunkFormatter(opened.start, include_usage=include_usage)
+        self._letters = _WholeLetters()
         self.result = StreamResult(provider_id=opened.provider_id, start=opened.start, started_at=started_at)
         self._closed = False
         self._keepalive_s = settings.stream_keepalive_s if keepalive_s is None else keepalive_s
@@ -275,13 +319,11 @@ class ChatCompletionStream:
                     if item.error is not None:
                         raise item.error
                     break
-                chunk = self._chunks.event(item)
+                chunk = self._content_chunk(self._letters.in_event(item))
                 if chunk is not None:
-                    self._content_arrived()
-                    self.result.relayed_bytes += _content_bytes(item)
                     yield chunk
                     last_write = time.monotonic()
-            yield self._closing_chunks()
+            yield "".join(self._content_chunk(event) or "" for event in self._letters.left_over()) + self._closing_chunks()
             self.result.outcome = "finished"  # the last chunk went out
         except Exception as exc:
             self._body_ended = True
@@ -290,8 +332,17 @@ class ChatCompletionStream:
                 logger.exception("Stream from %s failed in the gateway", self.result.provider_id)
             elif exc.billed is not None:
                 # Finished and billed, and not to be used: the provider said what it cost.
-                self.result.unusable, self.result.usage_reported = exc.billed, True
+                self.result.unusable, self.result.usage_reported = exc.billed, exc.billed.usage.reported
             yield self._chunks.error(from_stream_failure(exc))
+
+    def _content_chunk(self, event: StreamEvent | None) -> str | None:
+        """The chunk for one content event, counted as sent; None when there is nothing to send."""
+        chunk = self._chunks.event(event) if event is not None else None
+        if event is None or chunk is None:
+            return None
+        self._content_arrived()
+        self.result.relayed_bytes += _content_bytes(event)
+        return chunk
 
     async def _next(self, last_write: float) -> StreamEvent | _Ended | None:
         """The reader's next item; None when keepalive_s passed since the last write with nothing to send."""

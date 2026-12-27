@@ -20,6 +20,7 @@ from app.budget.ledger import to_nanos
 from app.core.config import settings
 from app.gateway import routes
 from app.gateway.embeddings import ObservedEmbeddings
+from app.gateway.models import InferRouteResponse, InferRouteUsage
 from app.gateway.tenancy import tenant_id_for_name
 from app.gateway.usage_outbox import UsageOutbox
 from app.rag.embeddings import RAGEmbeddingService
@@ -99,6 +100,60 @@ async def test_a_chats_retrieval_that_timed_out_is_booked_and_the_chat_stays_bil
     assert adapter.requests == []
     assert [row["routing_decision"] for row in harness.usage_rows] == ["attempt:unanswered"]
     assert await month_ledger(harness) == (to_nanos(BOUND_TOKENS * USD_PER_TOKEN, round_up=True), 0)
+
+
+# ----------------------------------------------------------------------
+# A call whose answer cannot be used is booked at what it cost
+# ----------------------------------------------------------------------
+
+class _AnswersUnusably:
+    """The embeddings client, when the provider ran the call and its answer is no use (app/rag/embeddings.py)."""
+
+    model = MODEL
+
+    def __init__(self, usage: InferRouteUsage):
+        self._usage = usage
+
+    async def embed_with_usage(self, texts, **options):
+        raise ProviderError.unusable_reply("openai", "its reply held no usable vector", code="unusable_reply",
+                                           billed=InferRouteResponse(model=MODEL, usage=self._usage, provider="openai"))
+
+
+def _unusable_embeddings(harness, usage: InferRouteUsage) -> None:
+    client, store = ObservedEmbeddings(_AnswersUnusably(usage)), VectorStore(database=_NoPostgres())
+    harness.set_state(rag_embedding=client, rag_service=RAGService(store, HybridRetriever(store, client), redis=None))
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("path", ROUTES)
+@pytest.mark.parametrize("usage, tokens, cost_status, counted, charged", [
+    (InferRouteUsage(input_tokens=3, output_tokens=0), 3, "priced", 3, to_nanos(3 * USD_PER_TOKEN)),
+    (InferRouteUsage.not_reported(), 0, "unknown", BOUND_TOKENS, to_nanos(BOUND_TOKENS * USD_PER_TOKEN, round_up=True)),
+], ids=["it said what it billed", "it did not"])
+async def test_an_embedding_answer_nobody_can_use_is_billed_yes_and_leaves_a_row(
+        harness, path, usage, tokens, cost_status, counted, charged):
+    _unusable_embeddings(harness, usage)
+    quota = harness.quotas()
+    r = await harness.request("POST", path, key=await _capped_key(harness), json=ROUTES[path])
+    assert (r.status_code, r.json()["error"]["code"]) == (502, "unusable_reply")
+    assert (r.headers["x-inferroute-billed"], r.headers["x-should-retry"]) == ("yes", "false")
+    [row] = harness.usage_rows
+    assert (row["routing_decision"], row["model"]) == ("attempt:unusable", MODEL)
+    assert (row["input_tokens"], row["cost_status"]) == (tokens, cost_status)
+    assert await month_ledger(harness) == (charged, 0)
+    assert (await quota.used(tenant_id_for_name("acme")))[0] == counted
+
+
+@pytest.mark.asyncio
+async def test_a_chats_retrieval_with_an_unusable_answer_is_booked_and_the_chat_stays_billed_no(harness):
+    adapter = harness.sonnet(reply())
+    _unusable_embeddings(harness, InferRouteUsage(input_tokens=3, output_tokens=0))
+    key = await _capped_key(harness)
+    r = await harness.chat(key, namespace="kb", max_tokens=5, messages=[{"role": "user", "content": TEXT}])
+    assert (r.status_code, r.headers["x-inferroute-billed"]) == (502, "no")  # no model call was made
+    assert adapter.requests == []
+    assert [row["routing_decision"] for row in harness.usage_rows] == ["attempt:unusable"]
+    assert await month_ledger(harness) == (to_nanos(3 * USD_PER_TOKEN), 0)
 
 
 class _StoreDown(VectorStore):

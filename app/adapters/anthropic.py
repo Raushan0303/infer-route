@@ -40,6 +40,7 @@ from app.adapters.errors import (
     UNWRITABLE_JSON,
     ProviderError,
     ProviderUnreachable,
+    error_words,
     is_hosted_api,
     parse_retry_after,
     redact,
@@ -48,6 +49,8 @@ from app.adapters.errors import (
 from app.adapters.exchange import Exchange, note_resent, note_unread, observe_answer_bytes
 from app.adapters.pool import DEFAULT_MAX_CONNECTIONS, PROBE_CONNECTIONS, PROBE_POOL_WAIT_S
 from app.adapters.schema_check import DEFAULT_LIMIT_S, SchemaChecker, SchemaCheckFailed, SchemaCheckUnavailable
+from app.adapters.token_counts import token_count, total_count
+from app.core.foreign_text import writable_text
 from app.resilience.billable_attempts import report_billable_attempt, report_cancelled_attempt
 from app.resilience.timeouts import ReadTimeouts
 from app.adapters.stream_events import (
@@ -1149,13 +1152,14 @@ class AnthropicAdapter:
             if status < 400:
                 # An error event inside a 200 stream: its type carries the status.
                 status = status_for_error_type(exc.type)
-            message = redact(exc.api_message or str(exc), self._api_key)
+            said = error_words(exc.api_message)
+            message = redact(said or str(exc), self._api_key)
             # Claude may say when to come back on a 429 and on an overload (529, 503).
             retry_after = parse_retry_after(exc.response.headers.get("retry-after")) \
                 if status in (429, *OVERLOADED_STATUSES) else None
             return ProviderError.from_status(self._provider_id, status, message, error_type=exc.type,
                                              code=exc.error_code, retry_after_s=retry_after,
-                                             hosted=bool(exc.api_message) and is_hosted_api(exc.request.url))
+                                             hosted=bool(said) and is_hosted_api(exc.request.url))
         if isinstance(exc, anthropic.APIConnectionError) and _caused_by(exc, (httpx2.PoolTimeout,)):
             return ProviderError.pool_full(self._provider_id)  # no connection came free: nothing was sent
         if isinstance(exc, anthropic.APIConnectionError) and _caused_by(exc, _NOT_CONNECTED):
@@ -1310,7 +1314,7 @@ def _reasoning_details(blocks: list, last_fallback: int, question: str | None) -
     text_offset = tool_call_offset = 0
     for i, block in enumerate(blocks):
         if block.type == "text":
-            text_offset += len(block.text)
+            text_offset += len(writable_text(block.text))  # as the client gets it
         elif block.type == "tool_use":
             if i > last_fallback:  # only those calls reach the client
                 tool_call_offset += 1
@@ -1323,18 +1327,23 @@ def _reasoning_details(blocks: list, last_fallback: int, question: str | None) -
     return details or None
 
 
+# What reading a usage that is not shaped as Claude's raises (a pydantic ValidationError is a ValueError).
+_UNREADABLE_USAGE = (AttributeError, TypeError, ValueError)
+
+
 def _usage(model: str, entry, inference_geo: str | None = None, service_tier: str | None = None) -> ModelUsage:
-    cache_read = getattr(entry, "cache_read_input_tokens", None) or 0
-    cache_write = getattr(entry, "cache_creation_input_tokens", None) or 0
+    """One model's usage. Raises ValueError for a count that is none, and AttributeError for a usage without them."""
+    cache_read = token_count(getattr(entry, "cache_read_input_tokens", None))
+    cache_write = token_count(getattr(entry, "cache_creation_input_tokens", None))
     # The writes by lifetime: 1-hour entries are billed at their own rate.
     by_ttl = getattr(entry, "cache_creation", None)
-    cache_write_1h = getattr(by_ttl, "ephemeral_1h_input_tokens", None) or 0
+    cache_write_1h = token_count(getattr(by_ttl, "ephemeral_1h_input_tokens", None))
     return ModelUsage(
         model=model,
         # Claude's input_tokens excludes cached tokens; OpenAI's prompt_tokens
         # includes them, and that is what callers budget on.
-        input_tokens=(entry.input_tokens or 0) + cache_read + cache_write,
-        output_tokens=entry.output_tokens or 0,
+        input_tokens=total_count(token_count(entry.input_tokens), cache_read, cache_write),
+        output_tokens=token_count(entry.output_tokens),
         cache_read_tokens=cache_read,
         cache_write_tokens=cache_write,
         cache_write_1h_tokens=cache_write_1h,
@@ -1367,14 +1376,30 @@ def _billed_usage(message, requested_model: str) -> list[ModelUsage] | None:
 
 def _sum_usage(parts: list[ModelUsage]) -> InferRouteUsage:
     return InferRouteUsage(
-        input_tokens=sum(p.input_tokens for p in parts),
-        output_tokens=sum(p.output_tokens for p in parts),
+        input_tokens=total_count(*(p.input_tokens for p in parts)),
+        output_tokens=total_count(*(p.output_tokens for p in parts)),
         cache_read_tokens=sum(p.cache_read_tokens for p in parts),
         cache_write_tokens=sum(p.cache_write_tokens for p in parts),
         cache_write_1h_tokens=sum(p.cache_write_1h_tokens for p in parts),
         inference_geo=parts[0].inference_geo if parts else None,
         service_tier=parts[0].service_tier if parts else None,
     )
+
+
+def _reported_usage(message, requested_model: str) -> tuple[InferRouteUsage, list[ModelUsage] | None]:
+    """What the reply used in all, and by model when several billed for it (_billed_usage).
+
+    A usage nobody can read is "not reported", as for OpenAI's replies: the
+    call's cost is unknown. It used to raise, and the answer beside it, good
+    and paid for, was lost.
+    """
+    try:
+        billed = _billed_usage(message, requested_model)
+        if billed:
+            return _sum_usage(billed), billed
+        return InferRouteUsage(**_usage(message.model, message.usage).model_dump(exclude={"model"})), None
+    except _UNREADABLE_USAGE:
+        return InferRouteUsage.not_reported(), None
 
 
 def _without_cut_off_tool_call(blocks: list, stop_reason: str | None) -> list:
@@ -1399,9 +1424,7 @@ def translate_reply(message, provider_id: str, latency_ms: float, *, requested_m
                     question: str | None = None) -> InferRouteResponse:
     """The InferRoute reply for Claude's final message; `question` is the digest of the question it answers."""
     stop_reason = message.stop_reason
-    billed = _billed_usage(message, requested_model)
-    usage = _sum_usage(billed) if billed else InferRouteUsage(**_usage(message.model, message.usage).model_dump(
-        exclude={"model"}))
+    usage, billed = _reported_usage(message, requested_model)
     if stop_reason == "schema_enforcement_failed":
         # The output broke the requested schema (response_format json_schema
         # or a strict tool). The API's instruction: discard the response and
@@ -1461,6 +1484,14 @@ def translate_reply(message, provider_id: str, latency_ms: float, *, requested_m
 # ----------------------------------------------------------------------
 
 
+def _usage_so_far(message) -> InferRouteUsage | None:
+    """What Claude had counted when the reply began (its input), or None when that cannot be read."""
+    try:
+        return InferRouteUsage(**_usage(message.model, message.usage).model_dump(exclude={"model"}))
+    except _UNREADABLE_USAGE:
+        return None
+
+
 class StreamTranslator:
     """Messages API stream events in, provider-neutral stream events out.
 
@@ -1508,8 +1539,7 @@ class StreamTranslator:
         if event.type == "message_start":
             self.started = True
             message = event.message
-            usage = InferRouteUsage(**_usage(message.model, message.usage).model_dump(exclude={"model"}))
-            return [StreamStart(response_id=message.id, model=message.model, usage=usage)]
+            return [StreamStart(response_id=message.id, model=message.model, usage=_usage_so_far(message))]
         if not self.started:
             return []  # the SDK leaves it out of the reply too, and a stream begins with its StreamStart
         if event.type == "content_block_start":
@@ -1571,7 +1601,7 @@ class StreamTranslator:
 
         Raises ProviderError instead when the text sent is not the reply's.
         """
-        if reply.finish_reason != "content_filter" and "".join(self._sent) != (reply.content or ""):
+        if reply.finish_reason != "content_filter" and writable_text("".join(self._sent)) != (reply.content or ""):
             raise self._withdrawn(billed=reply)
         events: list[StreamEvent] = []
         if reply.reasoning_details:
@@ -1583,7 +1613,7 @@ class StreamTranslator:
                           for piece in self._argument_pieces(call))
         if reply.refusal:
             events.append(RefusalDelta(reply.refusal))
-        events.append(StreamEnd(reply))
+        events.append(StreamEnd(reply, usage_reported=reply.usage.reported))
         return events
 
     def _argument_pieces(self, call: ToolCall) -> list[str]:

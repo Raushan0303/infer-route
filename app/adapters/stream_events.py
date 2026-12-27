@@ -56,8 +56,8 @@ class ReasoningDelta:
 @dataclass(frozen=True)
 class StreamEnd:
     reply: InferRouteResponse
-    # False when the provider sent no usage (an OpenAI-compatible server that
-    # ignores stream_options): the reply's token counts are then zeros, not facts.
+    # False when the provider sent no usage that can be read (an OpenAI-compatible
+    # server that ignores stream_options): the reply's token counts are then zeros, not facts.
     usage_reported: bool = True
 
 

@@ -73,7 +73,13 @@ async def test_a_stream_is_booked_with_its_input_however_it_ended(harness, sent,
     [row] = harness.usage_rows
     assert (row["routing_decision"], row["input_tokens"], row["output_tokens"], row["cost_status"]) == booked
     assert row["cost_usd"] == pytest.approx(input_tokens * INPUT_USD + output_tokens * OUTPUT_USD)
-    assert (await quota.used(row["tenant_id"]))[0] == input_tokens + output_tokens
+    counted = (await quota.used(row["tenant_id"]))[0]
+    if row["routing_decision"] == "stream" and row["cost_status"] == "estimated":
+        # Finished, and nobody said for how much: the row is an estimate, the quota keeps the whole hold (as a plain
+        # reply's does), the 500 output tokens it may have used among it.
+        assert counted >= input_tokens + BODY["max_tokens"]
+    else:
+        assert counted == input_tokens + output_tokens
 
 
 PIXEL = "data:image/png;base64,iVBORw0KGgo="

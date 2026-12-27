@@ -283,6 +283,18 @@ async def test_a_line_that_is_not_a_row_is_dropped_as_such_not_blamed_on_postgre
     assert not outbox.pending()
 
 
+def test_a_line_nested_too_deep_to_log_is_dropped_all_the_same(caplog):
+    """The parser has stack for a few thousand levels more than the writer: the log line failed, and the pass with it."""
+    nested: list = []
+    for _ in range(1_000_000):
+        nested = [nested]
+    counters = RowCounters()
+    routes._drop_unreadable(nested, TypeError("no row"))
+    assert counters.moved() == {"dropped": 1}
+    (error,) = [r.getMessage() for r in caplog.records if r.levelno == logging.ERROR]
+    assert "not a usage row" in error and "too deep" in error
+
+
 @pytest.mark.asyncio
 async def test_a_row_the_outbox_cannot_keep_while_postgres_is_away_counts_as_dropped(monkeypatch, caplog, outbox):
     def full_disk(kept):

@@ -51,6 +51,7 @@ from app.gateway.bodies import (
     tool_arguments,
 )
 from app.gateway.embeddings import (
+    EMBEDDING_MODELS,
     EmbeddingInput,
     EMBEDDING_PROVIDER,
     answered_embeddings,
@@ -81,10 +82,11 @@ from app.gateway.models import (
     message_text,
 )
 from app.gateway.openai_format import chat_completion, routing_block
-from app.gateway.body import read_chat_body, read_json_object
+from app.gateway.body import let_others_run, read_chat_body, read_json_object
 from app.gateway.request_caps import check_chat_counts
 from app.gateway.streaming import ChatCompletionStream, EventStreamResponse, StreamResult
 from app.gateway.tenancy import upstream_id_for
+from app.gateway.text_check import is_unicode, refuse_lone_surrogates
 from app.gateway.attempt_journal import OrphanJournal
 from app.gateway.billing_context import (
     GATEWAY_INTERNAL,
@@ -710,8 +712,11 @@ def _drop_unreadable(kept, error: Exception) -> None:
     Logged whole (cut to 2,000 characters), so its row can still be put in by hand.
     """
     usage_rows_dropped_total.inc()
-    logger.error("An outbox line is not a usage row and was dropped (%s: %s): %s",
-                 type(error).__name__, error, json.dumps(kept)[:2000])
+    try:
+        line = json.dumps(kept)[:2000]
+    except RecursionError:  # brackets the parser had stack for and the writer has not: no row was in there
+        line = "(nested too deep to write out)"
+    logger.error("An outbox line is not a usage row and was dropped (%s: %s): %s", type(error).__name__, error, line)
 
 
 class UsageWriter:
@@ -1250,6 +1255,10 @@ def _provider(request: Request, provider_id: str):
 
 def _priced_parts(request: Request, response: InferRouteResponse) -> list[PricedPart]:
     """Each model that billed for one upstream call, priced at its own rates."""
+    if response.model in EMBEDDING_MODELS and response.usage.reported:  # an unusable answer: priced as a good one is
+        return [PricedPart(response.model, response.usage,
+                           embedding_cost(response.model, response.usage.input_tokens).usd,
+                           embedding_unit_prices(response.model))]
     provider = _provider(request, response.provider)
     return priced_parts(response.model or "", response.usage, provider, billed_usage=response.billed_usage)
 
@@ -1263,7 +1272,8 @@ async def _parse_chat_request(request: Request) -> InferRouteRequest:
     body = await read_chat_body(request)  # within its JSON limits, and parsed off the loop when it is large
     check_chat_counts(body)  # before any walk over the body: what it costs grows with the counts
     # metadata has its own check, whose 400 says everything metadata may not hold.
-    _refuse_lone_surrogates(body, skip=("metadata",))
+    await refuse_lone_surrogates(body, skip=("metadata",))
+    await let_others_run(request)
     try:
         return InferRouteRequest.model_validate(body)
     except ValidationError as e:
@@ -1299,10 +1309,11 @@ def _routing_headers(request: Request, tenant_id: str) -> dict:
 # would otherwise hold the chunks back and deliver the reply all at once.
 _STREAM_HEADERS = {"Cache-Control": "no-cache", "X-Accel-Buffering": "no"}
 
-# On a reply whose cost the gateway cannot know (a model with no price): a
-# client that reads headers only, or a proxy, sees it without parsing the
-# body, whose cost_usd is null. Only an uncapped tenant gets such a reply: a
-# capped one is refused the model (400 model_price_unknown).
+# On a reply whose cost the gateway cannot know: a client that reads headers
+# only, or a proxy, sees it without parsing the body, whose cost_usd is null.
+# Either the model has no price, which only an uncapped tenant is served (a
+# capped one is refused it: 400 model_price_unknown), or the provider sent no
+# usage that can be read: there a capped tenant is charged its whole hold.
 COST_STATUS_HEADER = "X-InferRoute-Cost-Status"
 
 
@@ -1375,7 +1386,7 @@ class _StreamAccounting:
         charged_usd = _charge(self._hold, cost)
         await self._hold.settle(charged_usd)  # first: the money; never raises
         usage = self._usage(result)
-        await self._quota.settle(usage)
+        await self._settle_quota(result, usage)
         routing_decision = "stream" if result.outcome == "finished" else f"stream:{result.outcome}"
         for record in (self._record_metrics, self._record_trace):
             try:  # a metrics or tracing bug must not cost the usage row
@@ -1391,6 +1402,15 @@ class _StreamAccounting:
             request_id=getattr(self._request.state, "request_id", None), key_id=self._principal.key_id,
             requested_model=self._internal_request.model, metadata=self._metadata,
         )
+
+    async def _settle_quota(self, result: StreamResult, usage: InferRouteUsage) -> None:
+        """Count the stream's tokens. A finished reply whose usage nobody can read counts what it held, as a plain
+        one does and as money does (SK3-3): `usage` is then an estimate from the text sent, a few tokens of a reply
+        that may have used thousands. A stream that broke off counts its estimate."""
+        if result.billed is not None and not result.usage_reported:
+            await self._quota.settle_held()
+        else:
+            await self._quota.settle(usage)
 
     @staticmethod
     def _model(result: StreamResult) -> str:
@@ -1796,7 +1816,9 @@ async def _chat_completions(request: Request, response_headers: Response):
 
     deadline_s = requested_deadline_s(request)  # a bad X-Request-Timeout is a 400 before anything is held
     config = await _resolve_routing_config(request, principal, internal_request)  # before the bounds: they cover it
-    quota = await _reserve_quota(request, principal, _chat_token_bound(request, internal_request),
+    bound = _chat_token_bound(request, internal_request)
+    await let_others_run(request)
+    quota = await _reserve_quota(request, principal, bound,
                                  fallback_counted=_chat_bound_counts_a_fallback(request, internal_request),
                                  served=_chat_model_served(request, internal_request))
     if internal_request.stream:
@@ -1951,13 +1973,13 @@ def _check_feedback_text(trace_id, comment) -> None:
     echoing the trace id failed on it, a 500 after the feedback was recorded.
     """
     if (not isinstance(trace_id, str) or len(trace_id) > _MAX_FEEDBACK_TRACE_ID_CHARS
-            or not _is_unicode(trace_id) or _CONTROL_CHARACTER.search(trace_id)):
+            or not is_unicode(trace_id) or _CONTROL_CHARACTER.search(trace_id)):
         # A control character (a newline) would let the id forge a line of the text log.
         raise GatewayError(400, f"trace_id must be a string of at most {_MAX_FEEDBACK_TRACE_ID_CHARS} characters, "
                                 "with no lone surrogate and no control character", code="invalid_value",
                            param="trace_id")
     limit = settings.feedback_max_comment_chars
-    if comment is not None and (not isinstance(comment, str) or len(comment) > limit or not _is_unicode(comment)):
+    if comment is not None and (not isinstance(comment, str) or len(comment) > limit or not is_unicode(comment)):
         raise GatewayError(400, f"comment must be a string of at most {limit} characters, with no lone surrogate",
                            code="invalid_value", param="comment")
 
@@ -2043,49 +2065,6 @@ def _embedding_inputs(value, param: str) -> list[str]:
     return texts
 
 
-def _is_unicode(text: str) -> bool:
-    """False for a str holding a lone surrogate: valid JSON ("\\ud800"), but no UTF-8 text, nor any reply, carries it."""
-    try:
-        text.encode("utf-8")
-    except UnicodeEncodeError:
-        return False
-    return True
-
-
-def _refuse_lone_surrogates(body: dict, *, skip: tuple[str, ...] = ()) -> None:
-    """A 400 naming a string (or key) in `body` that holds a lone surrogate, outside its `skip` fields.
-
-    Valid JSON ("\\ud800", or its UTF-8 bytes, which json.loads reads with
-    surrogatepass) and no text: the budget's size check, a provider's body and
-    any reply that echoes it fail on it, each a 500 that meshloop retries. The
-    whole body is checked at C speed first; only a body that fails is walked
-    to name the field, without recursion, so no nesting json.loads took
-    overflows the stack.
-    """
-    try:
-        json.dumps(body, ensure_ascii=False).encode()
-        return
-    except (UnicodeEncodeError, RecursionError):
-        pass
-    if not all(_is_unicode(key) for key in body):
-        raise GatewayError(400, "A field name in the request body holds a lone surrogate (such as \\ud800), "
-                                "which is not text", code="invalid_value")
-    stack: list[tuple[str, object]] = [(key, item) for key, item in body.items() if key not in skip]
-    while stack:
-        where, value = stack.pop()
-        if isinstance(value, str):
-            if not _is_unicode(value):
-                raise GatewayError(400, f"{where} holds a lone surrogate (such as \\ud800), which is not text",
-                                   code="invalid_value", param=where)
-        elif isinstance(value, dict):
-            if not all(_is_unicode(key) for key in value):
-                raise GatewayError(400, f"A key in {where} holds a lone surrogate (such as \\ud800), which is "
-                                        "not text", code="invalid_value", param=where)
-            stack.extend((f"{where}.{key}", item) for key, item in value.items())
-        elif isinstance(value, list):
-            stack.extend((f"{where}[{index}]", item) for index, item in enumerate(value))
-
-
 # rag_documents.id is VARCHAR(128) (app/core/database.py): a longer id failed the whole batch's
 # write, leaving the documents in one instance's memory only.
 RAG_DOCUMENT_ID_MAX_CHARS = 128
@@ -2132,7 +2111,7 @@ def _compact_json_bytes(value: object, *, max_depth: int, max_bytes: int) -> int
                 pending.extend((member, depth + 1) for member in item)
             continue
         if isinstance(item, str):
-            if len(item) + 2 > max_bytes - total or not _is_unicode(item):  # each character is a byte or more
+            if len(item) + 2 > max_bytes - total or not is_unicode(item):  # each character is a byte or more
                 return None
             total += len(json.dumps(item, ensure_ascii=False).encode("utf-8"))
         elif isinstance(item, float) and not math.isfinite(item):
@@ -2158,7 +2137,7 @@ def _check_rag_documents(documents: list[dict]) -> None:
     for i, document in enumerate(documents):
         doc_id = document["id"]
         if (not isinstance(doc_id, str) or not doc_id or len(doc_id) > RAG_DOCUMENT_ID_MAX_CHARS
-                or not _is_unicode(doc_id)):
+                or not is_unicode(doc_id)):
             raise GatewayError(400, f"documents[{i}].id must be a non-empty string of at most "
                                     f"{RAG_DOCUMENT_ID_MAX_CHARS} characters, with no lone surrogate",
                                code="invalid_value", param=f"documents[{i}].id")
@@ -2209,6 +2188,7 @@ async def _charged_embedding(request: Request, principal: Principal, model: str,
     A call that got no answer (embed() reports it: report_billable_attempt)
     is booked as a chat attempt that got none: a capped tenant is charged
     the bound, the quota counts it, and it gets an attempt:unanswered row.
+    So is one whose answer cannot be used, at what it cost (attempt:unusable).
     `for_chat`: the call is a chat's retrieval, which X-InferRoute-Billed
     does not speak of.
     """
@@ -2265,7 +2245,7 @@ async def _embed_texts(embedding_service, texts: Sequence[EmbeddingInput], **opt
     try:
         embeddings, tokens = await embedding_service.embed_with_usage(texts, **options)
     except ProviderError as e:
-        if e.unanswered:
+        if e.billable:
             report_billable_attempt(e)
         raise
     return embeddings, EmbeddingCall(tokens)
@@ -2285,19 +2265,21 @@ class _MeteredRetrieval:
                                         [query], top_k=top_k, for_chat=True)
 
 
-def _retrieval_unanswered(error: ProviderError) -> ProviderError:
-    """A chat retrieval's query embedding that got no answer, as a failure X-InferRoute-Billed does not count.
+def _retrieval_failed(error: ProviderError) -> ProviderError:
+    """A chat retrieval's query embedding that got no answer, or none that can be used, as a failure
+    X-InferRoute-Billed does not count.
 
     The header speaks of the model call, and none was made: the embedding is
     the gateway's own small call, booked on its own (its attempt:unanswered
-    row, and a capped tenant's bound). Counted as a maybe, it sent
+    or attempt:unusable row, and what it cost). Counted as a maybe, it sent
     x-should-retry: false over a model call nobody made, and paused
     meshloop's runs (SK-P6-2). The reply is the 502 it was before package 6.
     On /v1/rag/query and /v1/embeddings the embedding is the call, and stays
-    a maybe.
+    a maybe, or a yes.
     """
-    return ProviderError.unavailable(error.provider_id, f"the retrieval's query embedding got no answer "
-                                     f"({error.message})", status=error.status)
+    what = "got no answer" if error.unanswered else "failed"
+    return ProviderError.unavailable(error.provider_id, f"the retrieval's query embedding {what} ({error.message})",
+                                     status=error.status)
 
 
 @dataclass(frozen=True)
@@ -2325,10 +2307,10 @@ async def _metered_rag_query(request: Request, principal: Principal, rag_service
             try:
                 retrieved = await rag_service.query_with_usage(principal.tenant_id, namespace, query, top_k=top_k)
             except ProviderError as e:
-                if e.unanswered:
+                if e.billable:
                     report_billable_attempt(e)
                     if for_chat:
-                        raise _retrieval_unanswered(e) from None
+                        raise _retrieval_failed(e) from None
                 raise
             except asyncio.CancelledError:
                 if answered:  # cut off in the store: booked as a call cut off while it embedded is
