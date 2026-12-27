@@ -4,6 +4,7 @@ The provider here bills what a real one would: a token for every 4.5 bytes
 of the body it was sent.
 """
 import asyncio
+import json
 
 import httpx
 import pytest
@@ -49,3 +50,29 @@ async def test_a_burst_with_text_in_any_field_cannot_overspend_a_cap(harness, fi
     [balance] = await ledger.balances(month)
     assert [reply.status_code for reply in replies] == [402] * 5
     assert balance.spent_usd == 0
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("openai_fields,passed", [(True, 1), (False, 5)], ids=["openai", "not sent elsewhere"])
+async def test_a_prediction_is_held_at_the_output_rate(harness, openai_fields, passed):
+    """OpenAI bills what the answer did not use of it as output, at worst on top of the output cap (MONEY-R2)."""
+    words = "a " * 5_000
+
+    async def slow_and_unused(request: httpx.Request) -> httpx.Response:
+        await asyncio.sleep(0.2)  # all five are in flight together
+        rejected = 5_000 if "prediction" in json.loads(request.content) else 0
+        return httpx.Response(200, json={
+            "id": "c", "model": "gpt-4.1", "usage": {"prompt_tokens": 10, "completion_tokens": 5 + rejected},
+            "choices": [{"index": 0, "finish_reason": "stop", "message": {"role": "assistant", "content": "ok"}}]})
+
+    adapter = OpenAIAdapter("http://openai.test/v1", "k", provider_id="openai", openai_fields=openai_fields,
+                            transport=httpx.MockTransport(slow_and_unused))
+    harness.providers(openai=("gpt-4.1", ("gpt-*",), adapter))
+    harness.keys_mode()
+    harness.budgets()
+    # 10,000 bytes: $0.08 at gpt-4.1's $8 for a million output tokens, and $0.02 as input.
+    await harness.keys.set_tenant_limits("acme", Limits(monthly_usd=0.15))
+    key = await harness.issue("acme")
+    replies = await asyncio.gather(*(harness.chat(key, model="gpt-4.1", max_tokens=20, seed=number, prediction={
+        "type": "content", "content": words}) for number in range(5)))
+    assert sorted(reply.status_code for reply in replies) == [200] * passed + [402] * (5 - passed)

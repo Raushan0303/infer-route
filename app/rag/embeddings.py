@@ -1,8 +1,13 @@
+import asyncio
+import json
 import logging
 import math
+import re
+import secrets
 from array import array
 from collections.abc import Sequence
 from dataclasses import dataclass
+from typing import Any
 
 import httpx
 
@@ -16,6 +21,13 @@ logger = logging.getLogger("inferroute")
 
 # The provider behind every embedding: its usage rows and errors name it.
 _PROVIDER = "openai"
+
+# 2,048 vectors of 3,072 numbers are a reply of 77 MiB: read, checked and written at once they held the event loop,
+# and every other tenant's calls, for 5 s (SEC-R1). So this many vectors at a time, with the loop let go in between.
+VECTORS_PER_STEP = 16
+# A reply this large is read in steps. Below it a parse holds the loop for a few milliseconds.
+_LARGE_REPLY_BYTES = 1024 * 1024
+_LONG_VECTOR = re.compile(rb"\[[-+.0-9eE,\s]{1024,}\]")
 
 
 @dataclass(frozen=True)
@@ -79,7 +91,7 @@ class RAGEmbeddingService:
             body["user"] = user
         data = await self._post_embeddings(body)
         tokens = _billed_tokens(data)
-        embeddings = _vectors(data, len(texts))
+        embeddings = await _vectors(data, len(texts))
         if embeddings is None:
             raise _unusable(data, tokens, body["model"])
         return embeddings, tokens
@@ -105,7 +117,7 @@ class RAGEmbeddingService:
         if resp.status_code >= 400:
             raise status_error(_PROVIDER, resp, self._api_key, overflow_param="input")
         try:
-            data = resp.json()
+            data = await _parsed(resp.content)
         except (ValueError, RecursionError):  # not JSON, or nested past what the stack holds
             raise ProviderError.unavailable(_PROVIDER, "unreadable reply from the embeddings API") from None
         if not isinstance(data, dict):
@@ -116,6 +128,38 @@ class RAGEmbeddingService:
         if self._client:
             await self._client.aclose()
             self._client = None
+
+
+async def _parsed(raw: bytes) -> Any:
+    """json.loads(raw), the vectors of a large reply read some at a time with the loop let go in between.
+
+    As a large request body is read (app/gateway/body.py _loads_in_steps):
+    each vector is lifted out and a number nobody can guess left in its place,
+    for parse_float to put the vector back.
+    """
+    if len(raw) < _LARGE_REPLY_BYTES:
+        return json.loads(raw)
+    mark = f"0.{secrets.randbits(128)}"
+    lifted: dict[str, list[float]] = {}
+    rest, end = [], 0
+
+    def vector_or_number(literal: str) -> list[float] | float:
+        vector = lifted.pop(literal, None)
+        return float(literal) if vector is None else vector
+
+    try:
+        for number, found in enumerate(_LONG_VECTOR.finditer(raw)):
+            name = f"{mark}e{number}"
+            lifted[name] = json.loads(found[0])
+            rest += [raw[end:found.start()], name.encode()]
+            end = found.end()
+            if number % VECTORS_PER_STEP == 0:
+                await asyncio.sleep(0)
+        rest.append(raw[end:])
+        data = json.loads(b"".join(rest), parse_float=vector_or_number)
+    except ValueError:
+        return json.loads(raw)  # not JSON: said of the reply as it came
+    return json.loads(raw) if lifted else data  # left over: it stood inside a text, which is no vector
 
 
 def _billed_tokens(data: dict) -> int | None:
@@ -131,15 +175,19 @@ def _billed_tokens(data: dict) -> int | None:
         return None
 
 
-def _vectors(data: dict, count: int) -> list[list[float]] | None:
+async def _vectors(data: dict, count: int) -> list[list[float]] | None:
     """The reply's `count` vectors in input order, or None when it does not hold one for each input."""
     try:
         entries = sorted(data["data"], key=lambda entry: entry["index"])
         vectors = [entry["embedding"] for entry in entries]
     except (KeyError, TypeError):
         return None
-    if [entry["index"] for entry in entries] != list(range(count)) or not all(map(_is_vector, vectors)):
+    if [entry["index"] for entry in entries] != list(range(count)):
         return None
+    for start in range(0, count, VECTORS_PER_STEP):
+        if not all(map(_is_vector, vectors[start:start + VECTORS_PER_STEP])):
+            return None
+        await asyncio.sleep(0)
     return vectors
 
 

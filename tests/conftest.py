@@ -93,7 +93,7 @@ from tests.nightly import pytest_addoption, pytest_collection_modifyitems  # noq
 # The service fixtures (redis; fresh_dsn and plain_dsn), for every test module, without an import
 # in each. An imported fixture reads to pyflakes as a name the test's parameter redefines, and
 # silencing that (F811) would also hide a duplicated test, whose first copy never runs.
-pytest_plugins = ["tests.redis_server", "tests.postgres_server"]
+pytest_plugins = ["tests.redis_server", "tests.postgres_server", "tests.loop_steps"]
 
 import pytest
 from unittest.mock import AsyncMock, MagicMock

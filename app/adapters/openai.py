@@ -325,6 +325,11 @@ class OpenAIAdapter:
         """The output cap sent when the caller sets none (None: none is sent)."""
         return self._default_max_tokens
 
+    @property
+    def sends_prediction(self) -> bool:
+        """Whether a request's `prediction` goes out, and can bill (app/budget/estimate.py)."""
+        return self._openai_fields
+
     def payload_for(self, request: InferRouteRequest) -> dict:
         """The body sent for `request`: its model resolved, its output cap under this provider's name.
 

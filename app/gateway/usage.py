@@ -5,6 +5,8 @@
 - start, end: UTC dates, both included. Default: this month so far.
 - group_by: day (default), model, provider, key, or metadata.<key> for any
   metadata key a call carried (campaign, run_id, ...).
+- One answer lists at most MAX_GROUPS groups; has_more says there are others,
+  and after=<the last key of this answer> gets the next. totals cover them all.
 - A tenant sees only its own usage. The admin token names one: tenant=<name>
   (or tenant_id=<id> for an open-mode tenant).
 
@@ -13,11 +15,15 @@ cost nothing. cost_usd sums the calls whose price was known, and
 unpriced_requests counts the others, so a non-zero count means the cost is
 a lower bound. budget shows the live ledger for this month and day.
 """
+import asyncio
 import logging
 import time
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal
+from weakref import WeakValueDictionary
 
 from fastapi import APIRouter, Request
 
@@ -26,7 +32,7 @@ from app.auth.keys import Limits
 from app.auth.store import KeyStoreError
 from app.budget.ledger import BudgetStoreUnavailable, budget_scopes
 from app.core.config import settings
-from app.core.database import db
+from app.core.database import POOL_ACQUIRE_TIMEOUT_S, db
 from app.gateway.access import current_principal, readable_tenant_id
 from app.gateway.errors import GatewayError
 
@@ -35,6 +41,14 @@ usage_router = APIRouter()
 
 MAX_RANGE_DAYS = 366
 METADATA_GROUP = "metadata."
+# The most groups in one answer. A tenant that puts a run id on its calls has one group per run: 30,000 of them were
+# 4.8 MiB, built on the event loop in 0.6 s (SEC-R2).
+MAX_GROUPS = 1000
+# One read may sum millions of rows. A caller has one at a time, and all of them together a fifth of the Postgres
+# pool, which key lookups and usage writes share: 15 reads of one tenant took every connection of it.
+READ_TIMEOUT_S = 10.0
+_EVERY_CALLER = "*"
+_places: WeakValueDictionary[str, asyncio.Semaphore] = WeakValueDictionary()  # caller -> gone once no read holds it
 # Fixed SQL for each grouping; a metadata key is a bind parameter, never SQL text.
 _GROUP_SQL = {
     "day": "to_char(created_at AT TIME ZONE 'UTC', 'YYYY-MM-DD')",
@@ -57,6 +71,7 @@ FROM usage_log
 WHERE tenant_id = $1 AND created_at >= $2 AND created_at < $3{counted}
 GROUP BY 1
 ORDER BY 1
+LIMIT {limit}
 """
 
 def counted_purposes_sql() -> str:
@@ -78,6 +93,7 @@ class UsageQuery:
     start: date
     end: date  # included
     group_by: str
+    after: str | None = None  # the last group the caller has: only those after it are wanted
 
     @property
     def start_at(self) -> datetime:
@@ -94,7 +110,16 @@ class UsageQuery:
             group = "metadata ->> $4"
         else:
             group = _GROUP_SQL[self.group_by]
-        return _USAGE_SQL.format(group=group, counted=counted_purposes_sql()), args
+        where = counted_purposes_sql()
+        if self.after is not None:
+            args.append(self.after)
+            where += f" AND ({group} > ${len(args)} OR {group} IS NULL)"  # the calls without the key come last
+        return _USAGE_SQL.format(group=group, counted=where, limit=MAX_GROUPS + 1), args  # one more: is there more?
+
+    def totals_sql(self) -> tuple[str, list]:
+        """Every group's calls in one row, for an answer that does not hold every group."""
+        return (_USAGE_SQL.format(group="NULL", counted=counted_purposes_sql(), limit=1),
+                [self.tenant_id, self.start_at, self.end_before])
 
 
 def _date(value: str | None, param: str, default: date) -> date:
@@ -125,7 +150,8 @@ def parse_usage_query(params, tenant_id: str, today: date) -> UsageQuery:
     if (end - start).days >= MAX_RANGE_DAYS:
         raise GatewayError(400, f"A range covers at most {MAX_RANGE_DAYS} days", code="invalid_value",
                            param="start")
-    return UsageQuery(tenant_id=tenant_id, start=start, end=end, group_by=_group_by(params.get("group_by")))
+    return UsageQuery(tenant_id=tenant_id, start=start, end=end, group_by=_group_by(params.get("group_by")),
+                      after=params.get("after"))
 
 
 def _number(value) -> float:
@@ -151,15 +177,49 @@ class UsageStoreUnavailable(RuntimeError):
     """Postgres could not answer the usage query."""
 
 
-async def fetch_usage(query: UsageQuery) -> list:
-    sql, args = query.sql()
+@asynccontextmanager
+async def _place_to_read(caller: str) -> AsyncIterator[None]:
+    """Wait for the caller's turn, then for a place among every caller's reads.
+
+    A dashboard that sends its four reads together gets all four, one after
+    the other. The 429 is for a caller whose own reads take longer than that.
+    """
+    own = _places.setdefault(caller, asyncio.Semaphore(1))
+    shared = _places.setdefault(_EVERY_CALLER, asyncio.Semaphore(max(1, settings.postgres_pool_max_size // 5)))
     try:
-        pool = await db.get_pool()
-        async with pool.acquire() as conn:
-            return await conn.fetch(sql, *args)
-    except Exception as e:
-        logger.warning("Usage query failed: %s", e)
-        raise UsageStoreUnavailable(str(e)) from None
+        await asyncio.wait_for(own.acquire(), POOL_ACQUIRE_TIMEOUT_S)
+    except TimeoutError:
+        raise GatewayError(429, "An earlier usage read of yours is still running; send the next when it ends",
+                           error_type="rate_limit_error", code="tenant_concurrency_limit",
+                           headers={"Retry-After": "1"}, extra={"limit": 1}) from None
+    try:
+        try:
+            await asyncio.wait_for(shared.acquire(), POOL_ACQUIRE_TIMEOUT_S)
+        except TimeoutError:
+            raise UsageStoreUnavailable("other callers' usage reads take every place") from None
+        try:
+            yield
+        finally:
+            shared.release()
+    finally:
+        own.release()
+
+
+async def fetch_usage(query: UsageQuery, caller: str) -> tuple[list, list]:
+    """(the rows of this answer's groups and of one more if there is one, the rows that make the totals)."""
+    sql, args = query.sql()
+    async with _place_to_read(caller):
+        try:
+            pool = await db.get_pool()
+            async with pool.acquire(timeout=POOL_ACQUIRE_TIMEOUT_S) as conn:
+                rows = await conn.fetch(sql, *args, timeout=READ_TIMEOUT_S)
+                if query.after is None and len(rows) <= MAX_GROUPS:
+                    return rows, rows
+                sql, args = query.totals_sql()
+                return rows, await conn.fetch(sql, *args, timeout=READ_TIMEOUT_S)
+        except Exception as e:
+            logger.warning("Usage query failed: %s: %s", type(e).__name__, e)
+            raise UsageStoreUnavailable(str(e)) from None
 
 
 async def _target(request: Request, principal: Principal) -> tuple[str, str | None, Limits]:
@@ -231,13 +291,15 @@ async def get_usage(request: Request):
     tenant_id, tenant, limits = await _target(request, principal)
     query = parse_usage_query(request.query_params, tenant_id, datetime.now(timezone.utc).date())
     try:
-        totals, groups = summarize(await fetch_usage(query))
-        usage_store = "ok"
+        rows, all_rows = await fetch_usage(query, principal.tenant_id)
+        _, groups = summarize(rows[:MAX_GROUPS])
+        totals, _ = summarize(all_rows)
+        usage_store, has_more = "ok", len(rows) > MAX_GROUPS
     except UsageStoreUnavailable:
         # The budget and quota live in Redis and still answer, so the caller
         # (a dashboard, an agent checking its headroom) keeps them, told the
         # history is missing, rather than losing the whole reply to a 503.
-        totals, groups, usage_store = None, None, "unavailable"
+        totals, groups, usage_store, has_more = None, None, "unavailable", None
     return {
         "tenant_id": tenant_id,
         "tenant": tenant,
@@ -247,6 +309,7 @@ async def get_usage(request: Request):
         "usage_store": usage_store,
         "totals": totals,
         "groups": groups,
+        "has_more": has_more,
         "budget": await _budget_view(request, tenant_id, limits),
         **await _quota_view(request, tenant_id, limits),
     }
