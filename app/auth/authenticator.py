@@ -19,6 +19,11 @@ that could be replayed.
 
 Failed authentications are counted per client address (FailedAuthThrottle),
 so the admin and metrics tokens cannot be guessed at the gateway's speed.
+
+While the key store cannot be asked, a key it vouched for in the last
+key_cache_stale_s goes on working for model calls (RUN-P1): Postgres is not
+on the path of a chat, so its failover must not stop one. What that costs is
+written at key_cache_stale_s (app/core/config.py).
 """
 import asyncio
 import hashlib
@@ -27,7 +32,7 @@ import ipaddress
 import logging
 import math
 import time
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import datetime
 from typing import Callable
 
@@ -116,6 +121,24 @@ class Principal:
 
 ADMIN = Principal(tenant_id=ADMIN_TENANT_ID, is_admin=True, role=ROLE_ADMIN)
 READONLY_ADMIN = Principal(tenant_id=READONLY_ADMIN_TENANT_ID, role=ROLE_READONLY_ADMIN)
+
+
+# How long a call whose key may be served stale waits for a store that is slow to answer.
+STORE_PATIENCE_S = 1.0
+# Then stale keys are served without asking for this long: an outage costs a caller one wait, not one per call.
+STORE_RETRY_S = 5.0
+# While an address is over its unknown-key limit, the keys that exist are read again at most this often.
+KNOWN_KEYS_REFRESH_S = 5.0
+
+
+@dataclass(frozen=True)
+class _CachedKey:
+    """What the store said about a key, and when it was asked."""
+
+    asked_at: float
+    fresh_until: float
+    record: KeyRecord
+    policy: TenantPolicy | None
 
 
 def provisioner_principal(token: ProvisioningToken) -> Principal:
@@ -252,6 +275,8 @@ class Authenticator:
         throttle: FailedAuthThrottle | None = None,
         unknown_key_throttle: FailedAuthThrottle | None = None,
         max_unknown_cached: int = 1_000,
+        stale_s: float = 600.0,
+        max_known: int = 100_000,
         clock: Callable[[], float] = time.monotonic,
         now: Callable[[], datetime] = utc_now,
     ):
@@ -273,20 +298,28 @@ class Authenticator:
         # exists. Past the limit such a key is a 429 with no lookup.
         self._unknown_keys = unknown_key_throttle or FailedAuthThrottle(limit=300, clock=clock)
         # Hashes the store has shown to exist, most recent last: never held
-        # back by the throttle. Apart from _cache, because forget() (every
-        # plan change) empties that, and a tenant's keys must not then wait
-        # out a window opened by another tenant's stale key on the same address.
+        # back by the throttle. learn_known_keys() fills it at the start and
+        # while an address is throttled, so a valid key's first use here is
+        # not mistaken for one more of its neighbours' guesses. Apart from
+        # _cache, because forget() (every plan change) ends what that says, and
+        # a tenant's keys must not then wait out a window opened by another
+        # tenant's stale key on the same address.
         self._known_keys: dict[str, None] = {}
+        self._max_known = max_known
+        self._known_keys_asked_at = -math.inf
+        self._learning: asyncio.Task[int] | None = None
         self._max_unknown_cached = max_unknown_cached
         # key hash -> when "unknown" stops being trusted: kept apart from
         # _cache, so unknown keys never push a real key's entry out.
         self._unknown_cache: dict[str, float] = {}
         self._cache_ttl_s = cache_ttl_s
+        self._stale_s = stale_s
+        # Until then the store is taken to be away, and a key that may be served stale is, without asking.
+        self._store_away_until = -math.inf
         self._max_cached = max_cached
         self._clock = clock
         self._now = now  # wall time, for key and token expiry
-        # key hash -> (expires_at, the record, the tenant's policy); unknown keys go in _unknown_cache
-        self._cache: dict[str, tuple[float, KeyRecord | None, TenantPolicy | None]] = {}
+        self._cache: dict[str, _CachedKey] = {}  # by key hash; unknown keys go in _unknown_cache
         # provisioning token hash -> (expires_at, record or None for "unknown")
         self._token_cache: dict[str, tuple[float, ProvisioningToken | None]] = {}
         # key hash -> the store lookup under way for it. Concurrent calls of one
@@ -303,9 +336,10 @@ class Authenticator:
         return admin_token_matches(self._admin_digest, token)
 
     async def authenticate(self, authorization: str | None, *, on_loopback: bool = True,
-                           address: str | None = None) -> Principal:
+                           address: str | None = None, stale_ok: bool = False) -> Principal:
         """The caller, or a GatewayError: 401 bad key, 403 open mode off loopback, 429 too many
-        failed attempts from `address` (the client's), 503 registry down."""
+        failed attempts from `address` (the client's), 503 registry down. `stale_ok`: with the registry
+        down, a key it vouched for within stale_s is served all the same (for calls that store nothing)."""
         token = bearer_token(authorization)
         self._refuse_while_throttled(token, address)
         if self.is_admin_token(token):
@@ -326,7 +360,7 @@ class Authenticator:
                          "to serve other hosts", error_type="permission_error", code="open_mode_loopback_only")
             return Principal(tenant_id=tenant_id_for_key(token))
         try:
-            return await self._principal_for_key(token, address)
+            return await self._principal_for_key(token, address, stale_ok=stale_ok)
         except GatewayError as e:
             if e.status == 401:
                 self._failed(address, e.code)
@@ -380,10 +414,12 @@ class Authenticator:
         or a plan changes, only that the store need not be shielded from them.
         A lookup under way is let go too: a call after this one starts its
         own, and the older one's answer, possibly read before the change, is
-        not cached.
+        not cached. Dropping them all (a plan change) only ends the entries'
+        freshness: during an outage they still say which keys exist. Dropping
+        one (a revocation) removes it: that key is never served stale here.
         """
         if key_hash is None:
-            self._cache.clear()
+            self._cache = {known: replace(entry, fresh_until=-math.inf) for known, entry in self._cache.items()}
             self._token_cache.clear()
             self._unknown_cache.clear()
             self._in_flight.clear()
@@ -405,6 +441,8 @@ class Authenticator:
             return False  # a key that exists (or did): never held back for its neighbours' guesses
         wait = self._unknown_keys.retry_after(address)
         if wait is not None:
+            # A key issued since the keys were last read passes after the next read, not after the whole window.
+            wait = min(wait, math.ceil(KNOWN_KEYS_REFRESH_S))
             auth_failures_total.labels(reason="unknown_keys_throttled").inc()
             raise GatewayError(429, f"Too many unknown API keys from this address; try again in {wait} s",
                                error_type="rate_limit_error", code="too_many_unknown_keys",
@@ -412,12 +450,49 @@ class Authenticator:
         self._unknown_keys.failed(address)
         return True
 
-    async def _principal_for_key(self, token: str, address: str | None = None) -> Principal:
+    async def learn_known_keys(self) -> int:
+        """Read which keys exist from the store, so none of them is held back as unknown. How many were read.
+
+        Run at the start (app/main.py) and by _know_before_refusing().
+        Raises KeyStoreError while the store is away.
+        """
+        if self.registry is None:
+            return 0
+        self._known_keys_asked_at = self._clock()
+        hashes = await self.registry.known_key_hashes(self._max_known)
+        if len(hashes) >= self._max_known:
+            logger.warning("The registry holds %d active keys or more, the most kept in memory: an older key's first "
+                           "use on this instance can be refused (429) while made-up keys flood in from its address",
+                           self._max_known)
+        for key_hash in hashes:
+            if len(self._known_keys) >= self._max_known:
+                break  # never in place of a key that was seen in use
+            self._known_keys.setdefault(key_hash)
+        return len(hashes)
+
+    async def _know_before_refusing(self, key_hash: str, address: str | None) -> None:
+        """Before a key is held back for its neighbours' guesses: whether the store knows it, asked for all at once.
+
+        One query every KNOWN_KEYS_REFRESH_S, however many made-up keys come
+        in, where a lookup for each is what the throttle exists to prevent.
+        """
+        if key_hash in self._known_keys or self._unknown_keys.retry_after(address) is None:
+            return
+        if self._learning is None or self._learning.done():
+            if self._clock() - self._known_keys_asked_at < KNOWN_KEYS_REFRESH_S:
+                return
+            self._learning = asyncio.create_task(self.learn_known_keys())
+            self._learning.add_done_callback(lambda done: done.cancelled() or done.exception())
+        # Waited for, not awaited: see _lookup. A store that is away leaves the key held back, as before.
+        await asyncio.wait({self._learning}, timeout=STORE_PATIENCE_S)
+
+    async def _principal_for_key(self, token: str, address: str | None = None, *,
+                                 stale_ok: bool = False) -> Principal:
         if not token:
             raise _unauthorized("Missing API key: send it as 'Authorization: Bearer ir_...'", "missing_api_key")
         if not looks_like_api_key(token):
             raise _unauthorized("Invalid API key", "invalid_api_key")
-        record, policy = await self._lookup(hash_api_key(token), address)
+        record, policy = await self._lookup(hash_api_key(token), address, stale_ok=stale_ok)
         if record is None:
             raise _unauthorized("Invalid API key", "invalid_api_key")
         if record.is_revoked:
@@ -456,15 +531,20 @@ class Authenticator:
             raise _unauthorized("Invalid, revoked or expired provisioning token", "invalid_api_key")
         return provisioner_principal(record)
 
-    async def _lookup(self, key_hash: str, address: str | None = None) -> tuple[KeyRecord | None, TenantPolicy | None]:
+    async def _lookup(self, key_hash: str, address: str | None = None, *,
+                      stale_ok: bool = False) -> tuple[KeyRecord | None, TenantPolicy | None]:
         now = self._clock()
         cached = self._cache.get(key_hash)
-        if cached and cached[0] > now:
-            return cached[1], cached[2]
+        if cached and cached.fresh_until > now:
+            return cached.record, cached.policy
+        stale = cached if stale_ok and cached and now - cached.asked_at < self._stale_s else None
+        if stale and now < self._store_away_until:
+            return stale.record, stale.policy
         if self._unknown_cache.get(key_hash, 0.0) > now:
             # Answered without the store: neither counted nor refused, so a
             # stale key retried costs its address one lookup per TTL, not one per try.
             return None, None
+        await self._know_before_refusing(key_hash, address)
         lookup = self._in_flight.get(key_hash)
         if lookup is None:
             # One reservation per store lookup, not per call; kept when the store fails: it was asked all the same.
@@ -476,8 +556,25 @@ class Authenticator:
         # does not cancel the lookup the other callers of this key are waiting
         # on. Not asyncio.shield: from Python 3.14 it logs the failure of a
         # lookup whose caller left as an unhandled error, one per caller.
-        await asyncio.wait({lookup})
-        return lookup.result()
+        await asyncio.wait({lookup}, timeout=STORE_PATIENCE_S if stale else None)
+        if stale and key_hash not in self._cache:
+            stale = None  # revoked here while the store was asked
+        if stale and not lookup.done():
+            self._store_is_away(f"no answer within {STORE_PATIENCE_S:g} s")
+            return stale.record, stale.policy  # the lookup goes on, and is cached when it ends
+        await asyncio.wait({lookup})  # for a key revoked here meanwhile: the store's own answer, however late
+        try:
+            return lookup.result()
+        except GatewayError:  # the 503 of a registry that cannot be asked
+            if stale:
+                return stale.record, stale.policy
+            raise
+
+    def _store_is_away(self, why: object) -> None:
+        if self._store_away_until == -math.inf:  # it answered until now: said once per outage
+            logger.warning("Key registry unavailable (%s): keys it vouched for in the last %.0f s go on working for "
+                           "model calls", why, self._stale_s)
+        self._store_away_until = self._clock() + STORE_RETRY_S
 
     def _lookup_finished(self, key_hash: str, lookup: asyncio.Task) -> None:
         if self._in_flight.get(key_hash) is lookup:
@@ -492,9 +589,15 @@ class Authenticator:
             policy = await self.registry.tenant_policy(record.tenant) if record and not record.is_revoked else None
         except KeyStoreError as e:
             # Fail closed: a registry we cannot read must not let callers through.
-            logger.error("Key registry unavailable, refusing the request: %s", e)
+            logger.error("Key registry unavailable, refusing keys it has not vouched for lately: %s", e)
+            self._store_is_away(type(e).__name__)
             raise GatewayError(503, "The key registry is unavailable; try again shortly",
                                error_type="server_error", code="key_registry_unavailable") from None
+        self._store_away_until = -math.inf
+        if record is None or record.is_revoked:
+            # The store has ended this key (its tenant deleted, or the key revoked, perhaps elsewhere). What it said
+            # before must not serve the key again once the store cannot be asked.
+            self._cache.pop(key_hash, None)
         # Unknown keys are cached too: an issued key is fresh randomness, so a
         # key that is unknown now cannot become valid later.
         if record is None:
@@ -505,12 +608,12 @@ class Authenticator:
                 self._unknown_keys.give_back(address)
             self._remember_known(key_hash)
             if self._in_flight.get(key_hash) is asyncio.current_task():  # else forget() ran while it was under way
-                self._remember(key_hash, (now + self._cache_ttl_s, record, policy))
+                self._remember(key_hash, _CachedKey(now, now + self._cache_ttl_s, record, policy))
         return record, policy
 
     def _remember_known(self, key_hash: str) -> None:
         self._known_keys.pop(key_hash, None)  # re-added last: the most recently seen
-        if len(self._known_keys) >= self._max_cached:
+        if len(self._known_keys) >= self._max_known:
             self._known_keys.pop(next(iter(self._known_keys)))  # the longest unseen
         self._known_keys[key_hash] = None
 
@@ -519,7 +622,8 @@ class Authenticator:
             self._unknown_cache.pop(next(iter(self._unknown_cache)))  # the oldest entry
         self._unknown_cache[key_hash] = until
 
-    def _remember(self, key_hash: str, entry: tuple) -> None:
+    def _remember(self, key_hash: str, entry: _CachedKey) -> None:
+        self._cache.pop(key_hash, None)
         if len(self._cache) >= self._max_cached:
             self._cache.pop(next(iter(self._cache)))  # the oldest entry
         self._cache[key_hash] = entry

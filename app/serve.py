@@ -88,6 +88,7 @@ def production_config(gateway: FastAPI, config: Settings = settings) -> uvicorn.
         workers=1,
         timeout_lame_duck=config.shutdown_drain_s,
         timeout_graceful_shutdown=config.graceful_shutdown_timeout_s,
+        forwarded_allow_ips=config.trusted_proxies or None,  # None: uvicorn's own default
         log_level="info",
     )
 

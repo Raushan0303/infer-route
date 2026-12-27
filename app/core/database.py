@@ -619,7 +619,7 @@ class Database:
         self._checks_schema = False
         self._migrated_by = migrated_by  # recorded in schema_migrations.applied_by
 
-    async def init(self, dsn: str = None, min_size: int = 2, max_size: int = 10, *, migrate: bool | None = None):
+    async def init(self, dsn: str = None, min_size: int = 2, max_size: int | None = None, *, migrate: bool | None = None):
         """Connect, and migrate (`migrate`, default INFERROUTE_MIGRATE_ON_START): the startup path.
 
         Raises when Postgres cannot be reached, or when a migration fails;
@@ -668,7 +668,7 @@ class Database:
         missing = [name for name in ONLINE_INDEXES if name not in valid]
         return "ok" if not missing else "missing: " + ", ".join(missing)
 
-    async def connect(self, dsn: str = None, min_size: int = 2, max_size: int = 10):
+    async def connect(self, dsn: str = None, min_size: int = 2, max_size: int | None = None):
         """Open the pool and nothing else. A failure starts the reconnect backoff.
 
         So does a connect cancelled part way: a caller's deadline (the usage
@@ -678,12 +678,13 @@ class Database:
         """
         self._pool = await self._open(dsn, min_size, max_size)
 
-    async def _open(self, dsn: str | None = None, min_size: int = 2, max_size: int = 10) -> asyncpg.Pool:
+    async def _open(self, dsn: str | None = None, min_size: int = 2, max_size: int | None = None) -> asyncpg.Pool:
         dsn = dsn or settings.postgres_dsn
+        max_size = max_size or settings.postgres_pool_max_size
         try:
             pool = await asyncpg.create_pool(
                 dsn=dsn,
-                min_size=min_size,
+                min_size=min(min_size, max_size),
                 max_size=max_size,
                 timeout=settings.postgres_connect_timeout_s,
                 command_timeout=settings.postgres_command_timeout_s,

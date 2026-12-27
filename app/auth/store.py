@@ -94,6 +94,10 @@ class KeyStore(Protocol):
 
     async def list_keys(self, tenant: str | None = None) -> list[KeyRecord]: ...
 
+    async def key_hashes(self, limit: int) -> list[str]:
+        """The hashes of the newest `limit` keys not revoked, newest first."""
+        ...
+
     async def revoke_key(self, key_id: str, revoked_at: datetime, audit: AuditEntry) -> KeyRecord | None:
         """The key, revoked (an earlier revocation time is kept), or None if no such key."""
         ...
@@ -182,6 +186,9 @@ class JsonFileKeyStore:
         self._refresh()
         records = sorted(self._by_hash.values(), key=lambda r: r.created_at)
         return [r for r in records if tenant is None or r.tenant == tenant]
+
+    async def key_hashes(self, limit: int) -> list[str]:
+        return [r.key_hash for r in reversed(await self.list_keys()) if not r.is_revoked][:limit]
 
     async def revoke_key(self, key_id: str, revoked_at: datetime, audit: AuditEntry) -> KeyRecord | None:
         found: list[KeyRecord] = []
@@ -498,6 +505,11 @@ class PostgresKeyStore:
             rows = await self._fetch(
                 f"SELECT {_KEY_COLUMNS} FROM api_keys WHERE tenant = $1 ORDER BY created_at", tenant)
         return [_key_from_row(row) for row in rows]
+
+    async def key_hashes(self, limit: int) -> list[str]:
+        rows = await self._fetch(
+            "SELECT key_hash FROM api_keys WHERE revoked_at IS NULL ORDER BY created_at DESC LIMIT $1", limit)
+        return [row["key_hash"] for row in rows]
 
     async def revoke_key(self, key_id: str, revoked_at: datetime, audit: AuditEntry) -> KeyRecord | None:
         async def revoke(conn) -> KeyRecord | None:

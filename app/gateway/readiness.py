@@ -9,6 +9,13 @@ and nobody was told (OP-03, RR-10). Readiness (GET /v1/health/ready, and the
 old GET /v1/health) runs one probe per dependency and answers 503 when any
 of them fails, or once shutdown has begun.
 
+Postgres is the exception (RUN-P1). A chat does not need it: its key is known
+from the cache and its usage row waits in the outbox. But every instance asks
+the same Postgres, so its failover of a minute took all of them out of the
+load balancer together, and stopped every call the outbox was built to save.
+So an instance stays ready through the outage for as long as it can serve one
+(PostgresRideOut). Its checks still say "down", and dependency_up is 0.
+
 Each probe is cut off after INFERROUTE_READY_CHECK_TIMEOUT_S, and every probe
 runs at once, so a ready check takes at most that long. The route is public
 (a load balancer has no key), so a verdict is reused for REUSE_S and callers
@@ -22,9 +29,11 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import shutil
 import time
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
+from pathlib import Path
 
 import asyncpg  # type: ignore[import-untyped]  # no stubs; ci/mypy-baseline.txt lists the other modules
 
@@ -49,6 +58,7 @@ class ReadyCheck:
 
     name: str
     probe: Callable[[], Awaitable[object]]
+    on_postgres: bool = False  # it fails whenever Postgres is away
 
 
 @dataclass(frozen=True)
@@ -56,18 +66,56 @@ class Verdict:
     """Each check's outcome: "ok", or "down: <why>" (an exception's type, never its text)."""
 
     checks: dict[str, str] = field(default_factory=dict)
+    ridden_out: frozenset[str] = frozenset()  # checks that are down and do not stop this instance for now
 
     @property
     def ready(self) -> bool:
-        return all(outcome == OK for outcome in self.checks.values())
+        return all(outcome == OK or name in self.ridden_out for name, outcome in self.checks.items())
+
+
+class PostgresRideOut:
+    """Whether this instance can go on serving model calls while Postgres is away.
+
+    It can when all three hold:
+    - it has had Postgres since it started: a new instance knows no key, and
+      would refuse every call it was sent;
+    - the outage is shorter than `limit_s`, after which the keys it knows
+      stop working (None: keys are not kept in Postgres);
+    - the volume of the usage outbox has room: every call's usage row waits
+      there, and a row that cannot be kept is a call nobody is billed for.
+    """
+
+    def __init__(self, *, outbox_path: str | Path, min_free_bytes: int, limit_s: float | None,
+                 clock: Callable[[], float] = time.monotonic):
+        self._outbox_path = Path(outbox_path)
+        self._min_free_bytes = min_free_bytes
+        self._limit_s = limit_s
+        self._clock = clock
+        self._answered_at: float | None = None
+
+    def postgres_answered(self) -> None:
+        self._answered_at = self._clock()
+
+    async def holds(self) -> bool:
+        if self._answered_at is None:
+            return False
+        if self._limit_s is not None and self._clock() - self._answered_at >= self._limit_s:
+            return False
+        return await asyncio.to_thread(self._has_room)
+
+    def _has_room(self) -> bool:
+        # The outbox's directory is made with its first row: until then, its nearest parent's volume.
+        folder = next((parent for parent in self._outbox_path.absolute().parents if parent.exists()), None)
+        return folder is not None and shutil.disk_usage(folder).free >= self._min_free_bytes
 
 
 class Readiness:
     """Runs the checks, at most once per REUSE_S, and keeps inferroute_dependency_up current."""
 
     def __init__(self, checks: list[ReadyCheck], *, timeout_s: float, reuse_s: float = REUSE_S,
-                 clock: Callable[[], float] = time.monotonic):
+                 ride_out: PostgresRideOut | None = None, clock: Callable[[], float] = time.monotonic):
         self.checks = list(checks)
+        self._ride_out = ride_out
         self._timeout_s = timeout_s
         self._reuse_s = reuse_s
         self._clock = clock
@@ -84,7 +132,27 @@ class Readiness:
 
     async def _run_checks(self) -> Verdict:
         outcomes = await asyncio.gather(*(self._outcome(check) for check in self.checks))
-        return Verdict(dict(zip((check.name for check in self.checks), outcomes, strict=True)))
+        checks = dict(zip((check.name for check in self.checks), outcomes, strict=True))
+        ridden_out = await self._ridden_out(checks)
+        if ridden_out and not (self._verdict and self._verdict.ridden_out):
+            logger.warning("Postgres is away: this instance stays ready, serves the keys it knows, and keeps usage "
+                           "rows in its outbox")
+        return Verdict(checks, ridden_out)
+
+    async def _ridden_out(self, checks: dict[str, str]) -> frozenset[str]:
+        """The checks that are down only because Postgres is, while this instance can do without it."""
+        on_postgres = [check.name for check in self.checks if check.on_postgres]
+        if self._ride_out is None or not on_postgres:
+            return frozenset()
+        down = frozenset(name for name in on_postgres if checks[name] != OK)
+        if not down:
+            self._ride_out.postgres_answered()
+            return frozenset()
+        # Postgres itself must be what is away. One that answers with a table missing or a schema behind is
+        # a fault that waiting does not mend.
+        if checks.get("postgres", OK) == OK or not await self._ride_out.holds():
+            return frozenset()
+        return down
 
     async def _outcome(self, check: ReadyCheck) -> str:
         previous = self._verdict.checks.get(check.name) if self._verdict else None
@@ -94,11 +162,11 @@ class Readiness:
             outcome = f"down: {type(e).__name__}"
             if previous != outcome:
                 # Logged when it changes, not on every probe: a load balancer asks every few seconds.
-                logger.warning("Not ready: %s is down (%s: %s)", check.name, type(e).__name__, e)
+                logger.warning("Dependency down: %s (%s: %s)", check.name, type(e).__name__, e)
         else:
             outcome = OK
             if previous not in (None, OK):
-                logger.info("Ready again: %s answers", check.name)
+                logger.info("Dependency back: %s answers", check.name)
         dependency_up.labels(dependency=check.name).set(1 if outcome == OK else 0)
         return outcome
 
@@ -107,8 +175,8 @@ def standard_checks(config, *, db, limits_redis, key_registry) -> list[ReadyChec
     """The dependencies a request needs, as these settings use them.
 
     - postgres: usage_log is the bill of record. While Postgres is away every
-      row waits in this instance's local outbox, so the instance stops taking
-      traffic rather than pile them up.
+      row waits in this instance's local outbox, and the instance takes
+      traffic for as long as postgres_ride_out() says.
     - schema: every migration this build needs is applied. Until then its
       queries name columns Postgres lacks: usage rows fail and wait.
     - redis: the ledger Redis, which holds USD budgets, token quotas and rate
@@ -122,17 +190,29 @@ def standard_checks(config, *, db, limits_redis, key_registry) -> list[ReadyChec
     # Half the timeout for a pooled connection, the rest for a connection of the probe's own.
     acquire_s = config.ready_check_timeout_s / 2
     dsn = config.postgres_dsn
-    checks = [ReadyCheck("postgres", PostgresCheck(db, dsn, acquire_s=acquire_s)),
-              ReadyCheck("schema", PostgresCheck(db, dsn, acquire_s=acquire_s, ask=refuse_schema_behind))]
+    checks = [ReadyCheck("postgres", PostgresCheck(db, dsn, acquire_s=acquire_s), on_postgres=True),
+              ReadyCheck("schema", PostgresCheck(db, dsn, acquire_s=acquire_s, ask=refuse_schema_behind),
+                         on_postgres=True)]
     if config.budget_enabled or config.quota_enabled or config.rate_limit_enabled:
         checks.append(ReadyCheck("redis", lambda: limits_redis.ping()))
     if config.auth_mode == "keys":
         if isinstance(key_registry.store, PostgresKeyStore):
             checks.append(ReadyCheck("key_store", PostgresCheck(
-                db, dsn, acquire_s=acquire_s, query=("SELECT 1 FROM api_keys WHERE key_hash = $1", _NO_SUCH_KEY_HASH))))
+                db, dsn, acquire_s=acquire_s, query=("SELECT 1 FROM api_keys WHERE key_hash = $1", _NO_SUCH_KEY_HASH)),
+                on_postgres=True))
         else:
             checks.append(ReadyCheck("key_store", lambda: key_registry.store.find_by_hash(_NO_SUCH_KEY_HASH)))
     return checks
+
+
+def postgres_ride_out(config, key_registry) -> PostgresRideOut:
+    """How long, and on what terms, these settings let an instance serve without Postgres."""
+    limit_s = None
+    if config.auth_mode == "keys" and isinstance(key_registry.store, PostgresKeyStore):
+        # A key in use was asked about at most key_cache_ttl_s before Postgres went: ready no longer than it works.
+        limit_s = max(0.0, config.key_cache_stale_s - config.key_cache_ttl_s)
+    return PostgresRideOut(outbox_path=config.usage_outbox_path, min_free_bytes=config.usage_outbox_min_free_bytes,
+                           limit_s=limit_s)
 
 
 class PostgresCheck:

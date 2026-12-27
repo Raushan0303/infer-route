@@ -50,6 +50,22 @@ async def test_a_key_is_issued_verified_listed_and_revoked(fresh_dsn):
 
 
 @pytest.mark.asyncio
+async def test_the_keys_that_exist_are_read_newest_first_without_the_revoked(fresh_dsn):
+    db = await migrated(fresh_dsn)
+    try:
+        registry = KeyRegistry(PostgresKeyStore(db))
+        hashes = []
+        for name in ("first", "second", "third"):
+            _, record = await registry.issue("acme", name)
+            hashes.append(record.key_hash)
+        await registry.revoke(record.key_id)
+        assert await registry.known_key_hashes(10) == [hashes[1], hashes[0]]
+        assert await registry.known_key_hashes(1) == [hashes[1]]
+    finally:
+        await db.close()
+
+
+@pytest.mark.asyncio
 async def test_a_tenant_plan_is_stored_and_replaced(fresh_dsn):
     db = await migrated(fresh_dsn)
     try:

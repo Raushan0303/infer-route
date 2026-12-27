@@ -19,7 +19,7 @@ def config(**overrides):
     values = dict(auth_mode="keys", gateway_host="127.0.0.1", tenant_id_secret="a-real-secret",
                   admin_token="x" * 40, metrics_token="", admin_readonly_token="", key_store="json", key_store_path="/nonexistent/keys.json",
                   key_cache_ttl_s=30.0, cors_allow_origins="", auth_failure_limit=20, auth_failure_window_s=60.0,
-                  unknown_key_limit=300,
+                  unknown_key_limit=300, key_cache_stale_s=600.0, trusted_proxies="",
                   usage_outbox_path=".inferroute/usage_outbox.jsonl")
     return SimpleNamespace(**{**values, **overrides})
 
@@ -183,3 +183,16 @@ async def test_the_start_names_the_active_keys_only_the_key_file_holds(tmp_path,
     # The JSON store reads the file itself, and a missing file holds nothing.
     assert await warn_of_keys_only_in_the_key_file(postgres, config(key_store_path=str(path))) == 0
     assert await warn_of_keys_only_in_the_key_file(postgres, config(key_store="postgres")) == 0
+
+
+def test_trusting_every_proxy_starts_with_a_warning(caplog):
+    caplog.set_level(logging.WARNING, logger="inferroute")
+    check_auth_settings(config(trusted_proxies="10.0.0.0/8"))
+    assert "TRUSTED_PROXIES" not in caplog.text
+    check_auth_settings(config(trusted_proxies="*"))
+    assert "INFERROUTE_TRUSTED_PROXIES" in caplog.text
+
+
+def test_the_authenticator_follows_the_stale_setting(tmp_path):
+    auth = build_authenticator(config(key_store_path=str(tmp_path / "keys.json"), key_cache_stale_s=77.0))
+    assert auth._stale_s == 77.0
