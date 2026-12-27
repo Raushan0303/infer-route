@@ -26,6 +26,18 @@ def test_each_kind_of_processor_has_its_own_figure(tmp_path, monkeypatch):
     assert set(json.loads(cpu_per_call.RESULT.read_text())) == {"arm64", "x86_64"}
 
 
+def test_a_processor_without_a_figure_gets_this_run_s_and_the_next_run_is_held_to_it(tmp_path, monkeypatch):
+    monkeypatch.setattr(cpu_per_call, "RESULT", tmp_path / "cpu.json")
+    monkeypatch.setattr(cpu_per_call.platform, "machine", lambda: "x86_64")
+    passed, told = cpu_per_call.judged(0.4, 3.4)
+    assert passed and "NOTHING COMPARED" in told and "x86_64" in told and "commit" in told
+    assert cpu_per_call.recorded() == 0.4
+    assert cpu_per_call.judged(0.59, 3.4)[0]
+    passed, told = cpu_per_call.judged(0.61, 5.2)
+    assert not passed and "0.6100" in told and "0.4000" in told
+    assert cpu_per_call.recorded() == 0.4  # a dearer run never becomes the figure
+
+
 def test_a_round_is_compared_with_the_reference_of_its_own_seconds():
     # The lowest of each side alone would be 4 against 8: a quiet reference beside busy calls.
     assert cpu_per_call.in_reference_units([(9.0, 10.0), (4.0, 5.0), (6.0, 8.0)]) == pytest.approx(0.75)

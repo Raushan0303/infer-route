@@ -554,3 +554,26 @@ tests:
         eval_time: 30m
         exp_samples:
           - {labels: '{alertname="UsageOutboxNotDraining", instance="330-seconds"}', value: 1}
+
+  # What no alert sees, as OPERATIONS.md says under CallersGivingUp: gw-1 hangs on almost half of its own calls,
+  # which is under 15% of the route's. The second route, with a little over half, is the control.
+  - name: one instance that hangs on some of its own calls
+    interval: 1m
+    input_series:
+      - series: 'inferroute_http_responses_total{route="/gw-1-left-48", status_code="499", cause="client_closed", provider="none", job="inferroute", instance="gw-1:8070"}'
+        values: '0+48x120'
+      - series: 'inferroute_http_responses_total{route="/gw-1-left-48", status_code="200", cause="none", provider="openai", job="inferroute", instance="gw-1:8070"}'
+        values: '0+52x120'
+      - series: 'inferroute_http_responses_total{route="/gw-1-left-48", status_code="200", cause="none", provider="openai", job="inferroute", instance="gw-2:8070"}'
+        values: '0+270x120'
+      - series: 'inferroute_http_responses_total{route="/gw-1-left-53", status_code="499", cause="client_closed", provider="none", job="inferroute", instance="gw-1:8070"}'
+        values: '0+53x120'
+      - series: 'inferroute_http_responses_total{route="/gw-1-left-53", status_code="200", cause="none", provider="openai", job="inferroute", instance="gw-1:8070"}'
+        values: '0+47x120'
+      - series: 'inferroute_http_responses_total{route="/gw-1-left-53", status_code="200", cause="none", provider="openai", job="inferroute", instance="gw-2:8070"}'
+        values: '0+270x120'
+    promql_expr_test:
+      - expr: 'count by (alertname, route) (ALERTS{alertstate="firing", alertname=~"CallersGivingUp|CallersGivingUpOnInstance|SomeCallersGivingUp"})'
+        eval_time: 2h
+        exp_samples:
+          - {labels: '{alertname="CallersGivingUpOnInstance", route="/gw-1-left-53"}', value: 1}

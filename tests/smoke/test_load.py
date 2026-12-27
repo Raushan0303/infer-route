@@ -12,13 +12,13 @@ import asyncio
 import http.server
 import json
 import os
-import platform
 import signal
 import threading
 import time
 import urllib.error
 import urllib.request
 import uuid
+import warnings
 from concurrent.futures import Future, ThreadPoolExecutor
 from contextlib import contextmanager
 from pathlib import Path
@@ -254,12 +254,6 @@ def test_a_call_costs_about_the_cpu_it_did_when_the_figure_was_recorded(world):
     if os.environ.get("LOAD_TEST_RECORD") == "1":
         cpu_per_call.record(units, cpu_ms)
         return
-    measured = f"a call costs {units:.4f} reference units of CPU ({cpu_ms:.2f} ms)"
-    print(f"\n{measured}")
-    figure = cpu_per_call.recorded()
-    assert figure is not None, (  # red, not skipped: nothing was compared
-        f"{measured} on {platform.machine()}, which has no figure in {cpu_per_call.RESULT}: "
-        "record one with LOAD_TEST_RECORD=1, and commit it")
-    assert not cpu_per_call.too_dear(units, figure), (
-        f"{measured}, against {figure:.4f} recorded in {cpu_per_call.RESULT}: "
-        "find what got dearer, or record the new figure if it is meant")
+    as_cheap, told = cpu_per_call.judged(units, cpu_ms)
+    warnings.warn(told, stacklevel=1)  # pytest prints a passing test's warnings, not what it printed
+    assert as_cheap, f"{told}: find what got dearer, or record the new figure if it is meant"

@@ -685,6 +685,35 @@ async def test_a_busy_answer_that_names_no_time_refuses_no_call_when_there_is_no
     assert sum(r.calls for r in busy) == 6 and adapter.pool.replicas[2].adapter.calls == 0
 
 
+@pytest.mark.parametrize("policy", ["prefix_aware", "least_outstanding", "round_robin"])
+def test_a_busy_replica_comes_last_only_while_the_others_have_room(policy):
+    """Past the load bound its share goes back to it: the others would be the next to refuse (SK3-ROUTE-1)."""
+    p = pool(3, policy)
+    p.clock = FakeClock()
+    busy, *others = p.replicas
+    p.note_wait(busy, "a", ProviderError.from_status("vllm", 429, "busy"))
+    chosen = []
+    for _ in range(9):
+        replica = p.pick(_mapped_to(p, "r0"), tenant="b")
+        replica.in_flight += 1
+        chosen.append(replica.replica_id)
+    assert set(chosen[:2]) == {"r1", "r2"}  # they have room: the busy one waits
+    assert max(r.in_flight for r in others) <= math.ceil(1.25 * 9 / 3) and busy.in_flight >= 1
+
+
+@pytest.mark.parametrize("policy, chosen", [("prefix_aware", "r2"), ("round_robin", "r1"), ("least_outstanding", "r0")])
+def test_with_no_replica_busy_the_policy_alone_decides(policy, chosen):
+    """r1 is over the load bound. Leaving it out lowered the bound for the others, and r2 lost its prefix (SK4-ROUTE-1)."""
+    p = pool(3, policy)
+    clock = p.clock = FakeClock()
+    p.note_wait(p.replicas[0], "a", ProviderError.from_status("vllm", 429, "busy"))
+    clock.advance(p.cooldown_s)  # and one that was busy a while ago is not
+    for replica, in_flight in zip(p.replicas, (2, 8, 6), strict=True):
+        replica.in_flight = in_flight
+    p._rr_next = 1
+    assert p.pick(_mapped_to(p, "r2"), tenant="b").replica_id == chosen
+
+
 @pytest.mark.asyncio
 async def test_a_shut_replica_whose_test_call_cannot_connect_keeps_its_test_for_the_next_call():
     server = Server(error=ProviderUnreachable("vllm"))
@@ -707,3 +736,39 @@ async def test_the_wait_left_counts_the_others_cooldowns_too():
     assert await _status(service, _mapped_to(adapter.pool, "r1"), "a") == (503, "10")
     adapter.pool.replicas[0].failed_probe = True  # only a probe that passes brings it back
     assert await _status(service, _mapped_to(adapter.pool, "r1"), "b") == (503, "60")
+
+
+@pytest.mark.asyncio
+async def test_a_call_held_back_is_told_when_the_first_replica_may_take_it_not_only_when_a_wait_ends():
+    """SK3-ROUTE-3: r1 asked for 60 s, and r0's breaker lets a test call through in 15 s."""
+    failing, busy = Server(), Busy(503, 60)
+    service, adapter = _provider(failing, busy)
+    clock = _on_a_fake_clock(service, adapter)
+    breaker = adapter.pool._breakers.deployment("r0")
+    breaker._clock = clock
+    for tenant in ("a", "b"):
+        assert await _status(service, _mapped_to(adapter.pool, "r1"), tenant) == (503, "1")  # r0 is ready
+        clock.advance(adapter.pool.cooldown_s)  # r1 no longer comes last: it is asked again
+    for _ in range(3):
+        for tenant in ("a", "b"):
+            await breaker.record_failure(tenant)
+    left_s = breaker.seconds_until_admitted()
+    assert 0 < left_s < 60
+    for tenant in ("a", "b", "c"):
+        assert await _status(service, _mapped_to(adapter.pool, "r0"), tenant) == (503, str(math.ceil(left_s)))
+    clock.advance(left_s)
+    assert await _status(service, _mapped_to(adapter.pool, "r1"), "c") == (200, None)
+    assert (failing.calls, busy.calls) == (1, 2)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("a_probe_failed, told", [(False, "10"), (True, "60")])
+async def test_a_call_held_back_counts_the_cooldown_of_a_replica_that_refused_its_connection(a_probe_failed, told):
+    gone, busy = Server(error=ProviderUnreachable("vllm")), Busy(503, 60)
+    service, adapter = _provider(gone, busy)
+    _on_a_fake_clock(service, adapter)
+    for tenant in ("a", "b"):
+        await _status(service, _mapped_to(adapter.pool, "r1"), tenant)
+    adapter.pool.replicas[0].failed_probe = a_probe_failed  # then only a probe that passes brings it back
+    assert await _status(service, _mapped_to(adapter.pool, "r0"), "c") == (503, told)
+    assert (gone.calls, busy.calls) == (2, 2)  # r0 was tried once more, and could not be reached

@@ -9,6 +9,7 @@ from app.cache.exact_cache import ExactMatchCache, request_hash
 from app.cache.semantic_cache import QuestionEmbedding, SemanticCache, semantic_eligible
 from app.cache.coalescer import RequestCoalescer
 from app.cache.policy import NOTHING_CACHED, CachePolicy
+from app.rag.degraded import SearchWatch, watching_searches
 from app.observability.metrics import (
     cache_hit_total,
     cache_miss_total,
@@ -165,18 +166,24 @@ class CachePipeline:
                 logger.debug("Semantic cache hit for tenant=%s", tenant_id)
                 return cached, "semantic"
 
+        search = SearchWatch()  # of the documents behind the answer, once they are searched
+
         async def call_upstream() -> InferRouteResponse:
+            nonlocal search
             # Apply transform (e.g. RAG augmentation) before routing.
             # Cache keys are derived from the original request, so the
             # transform only affects the upstream LLM call, not caching.
             route_request = request
             if transform is not None:
-                route_request = await transform(request)
+                with watching_searches() as search:
+                    route_request = await transform(request)
             return await self._routing.route(
                 route_request, extra_headers=extra_headers, preferred_provider=preferred_provider, inputs=inputs,
             )
 
         async def keep(response: InferRouteResponse) -> None:
+            if search.degraded:
+                return  # made without documents Postgres will have again: for this caller only (CACHE-SK10)
             await self._keep(tenant_id, keyed, response, policy, question)
 
         if not policy.read:

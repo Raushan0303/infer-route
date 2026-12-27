@@ -51,7 +51,10 @@ others go on serving; only when none is left does the provider ask its
 callers to wait, for as long as its first replica to be back needs. Whatever
 time it names, or none, a busy replica also comes last for `cooldown_s`: its
 caller is told to come back in a second, and the prompt's prefix sent it to
-the same busy replica each time, with the others idle.
+the same busy replica each time, with the others idle. It comes last only
+while the others have room under the load bound: they used to take its whole
+share however full they were, so one refusal pushed the next replica over its
+limit, then the next, and went round all of them (SK3-ROUTE-1).
 
 Health: each replica's probe has its own limit, inside the checker's, and
 the provider is healthy while any replica passes; one hung replica used to
@@ -105,7 +108,7 @@ class Replica:
     served: int = 0
     connect_errors: int = 0
     failed_probe: bool = False  # its last health probe failed: down until one passes
-    busy_until: float = 0.0  # it comes last until then: a guess, which puts the others first and refuses no call
+    busy_until: float = 0.0  # it comes last until then, while the others have room: a guess, so it refuses no call
 
     def is_up(self, now: float) -> bool:
         return self.seconds_down(now) <= 0
@@ -214,10 +217,18 @@ class ReplicaPool:
         self._waits.note(replica.replica_id, None, error, tenant)
 
     def waiting(self, provider_id: str, tenant: str | None) -> ProviderError | None:
-        """What a call of `tenant` gets when the replicas left have asked it to wait: the shortest wait, or None."""
+        """What a call of `tenant` gets when the replicas left have asked it to wait, or None when none has.
+
+        The time it names is until any replica may take the call: one whose
+        breaker is open may be tested, or one that was down tried, before
+        the wait that was asked for is over (SK3-ROUTE-3).
+        """
         refusals = [self._waits.refusal(provider_id, r.replica_id, None, tenant) for r in self.replicas
                     if self.gate(r, tenant).seconds_until_admitted() <= 0]
-        return min((r for r in refusals if r is not None), key=lambda r: r.retry_after_s or 0, default=None)
+        refusal = min((r for r in refusals if r is not None), key=lambda r: r.retry_after_s or 0, default=None)
+        if refusal is not None:
+            refusal.retry_after_s = min(refusal.retry_after_s or 0, self._seconds_until_any(self.replicas, tenant))
+        return refusal
 
     def _seconds_until_admitted(self, replica: Replica, tenant: str | None) -> float:
         """How long until the replica's breakers and its Retry-After let a call of `tenant` through."""
@@ -230,9 +241,12 @@ class ReplicaPool:
 
     def seconds_until_another(self, tenant: str | None, than: Replica) -> float:
         """How long until a replica other than `than` would take a call of `tenant`: 0 when one would now."""
+        return self._seconds_until_any([r for r in self.replicas if r is not than], tenant)
+
+    def _seconds_until_any(self, replicas: list[Replica], tenant: str | None) -> float:
         now = self.clock()
-        return min((max(r.seconds_down(now), self._seconds_until_admitted(r, tenant))
-                    for r in self.replicas if r is not than), default=math.inf)
+        return min((max(r.seconds_down(now), self._seconds_until_admitted(r, tenant)) for r in replicas),
+                   default=math.inf)
 
     def _candidates(self, exclude: set[str], tenant: str | None) -> list[Replica]:
         now = self.clock()
@@ -242,7 +256,23 @@ class ReplicaPool:
         # is not tried (it fails the calls it is given), nor is one that has
         # asked for no more calls yet.
         reachable = [r for r in admitted if r.is_up(now)] or admitted
-        return [r for r in reachable if r.busy_until <= now] or reachable
+        return self._not_busy_with_room(reachable, now) or reachable
+
+    def _not_busy_with_room(self, reachable: list[Replica], now: float) -> list[Replica]:
+        """Those that did not just answer "busy", as long as they can take a busy one's share.
+
+        Measured by the load bound over all of them, the busy ones too: past
+        it the call goes to the busy replica, which may refuse it. That is
+        one refusal; filling the others past what they can hold is a wave.
+        With nobody busy there is no share to take, and the policy alone
+        decides: this rule used to keep a prefix from its owner, under the
+        bound as it was, whenever a fuller replica had been left out
+        (SK4-ROUTE-1).
+        """
+        if not any(r.busy_until > now for r in reachable):
+            return reachable
+        bound = self.load_bound(reachable)
+        return [r for r in reachable if r.busy_until <= now and r.in_flight + 1 <= bound]
 
     # --- policies -------------------------------------------------------
 

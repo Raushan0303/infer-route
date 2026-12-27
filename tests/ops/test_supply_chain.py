@@ -70,6 +70,7 @@ CREDENTIALS = {
     "JSON web token": ".".join((_made_up("eyJ", 30), _made_up("eyJ", 60), _made_up("", 43))),
     "password in a URL": _made_up("postgresql://app:", 24) + "@db.internal/inferroute",
     "bearer token": _made_up("Bearer "), "value of a secret's name": _made_up(""),
+    "value of a secret's name, in code": _made_up(""),
     "value of a secret's name, on its own line": _made_up("a!", 20, _SYMBOLS),
 }
 _HEX = "0123456789abcdef"
@@ -77,7 +78,8 @@ _HEX = "0123456789abcdef"
 
 @pytest.mark.parametrize("kind", secret_scan.KINDS)
 def test_a_real_looking_credential_of_each_kind_is_found_once_under_its_own_name(kind):
-    line = f"KEY={CREDENTIALS[kind]}" if kind.endswith("on its own line") else f'KEY = "{CREDENTIALS[kind]}"'
+    line = {"value of a secret's name, on its own line": "KEY={}",
+            "value of a secret's name, in code": 'KEY: str = "{}"'}.get(kind, 'KEY = "{}"').format(CREDENTIALS[kind])
     [finding] = secret_scan.scan([("a.py:1", line), ("b.py:2", line)])
     assert (finding.where, finding.kind) == ("a.py:1", kind)
     assert not secret_scan.scan([("a.py:1", line)], allowed=frozenset({finding.fingerprint}))
@@ -90,6 +92,10 @@ def test_a_real_looking_credential_of_each_kind_is_found_once_under_its_own_name
     "INFERROUTE_ADMIN_TOKEN=${ADMIN_TOKEN_FROM_THE_STORE_1}", "admin_token = make_admin_token_for_tenant_1(folder)",
     "key=settings.provider_2_api_key_for_x9", "POSTGRES_PASSWORD=postgres", 'cache_key = "aaaaaaaaaaaaaaaaaaaaaaaa1"',
     "DB_PASSWORD=$(cat /run/secrets/db_password_2)", "DB_PASSWORD=<the-password-of-db-2>", 'key = "{tenant_1_id}:usage:2026"',
+    'call("/v1/admin/keys", "/v1/admin/tenants/by-name-2")', 'get(TOKEN, "?tenant_id=t_0123456789abcdef")',
+    "    cost_per_1k_tokens=cost_per_1k_tokens,", "output_tokens=_GPT_4O_MINI_IMAGE_TOKENS", r'KEYS = {"API key": r"\b(sk-[\w-]{20,}x7)"}', 'monkeypatch.setenv("ADMIN_TOKEN", "")',
+    'BYPASS_REASON: str = "a9d8f7e6c5b4a3f2e1d0"', 'admin_token: str = settings.admin_token or "not-set-in-this-test"',
+    'api_key = f"sk-live-{uuid.uuid4().hex}"', 'KEYS = [f"tenant-7/{request.headers[0]}/x"]', 'KEY = r"a9d8f7e6c5b4a3f2e1d0"',
     "  api_key: make_api_key_1(tenant,number)", 'KEY = "tenant_of(request_12)|x"',
 ])
 def test_a_placeholder_is_not_a_finding(line):
@@ -107,6 +113,24 @@ def test_the_gateway_s_own_secrets_have_no_shape_and_are_found_by_their_name(lin
         secret = _made_up("", length, _HEX)
         [finding] = secret_scan.scan([("a:1", line.format(secret))])
         assert finding.fingerprint == secret_scan.fingerprint(secret)
+
+
+@pytest.mark.parametrize("line", [
+    'monkeypatch.setenv("INFERROUTE_ADMIN_TOKEN", "{}")', "os.environ.setdefault('ADMIN_TOKEN', '{}')",
+    'os.environ["ADMIN_TOKEN"] = "{}"', 'ADMIN_TOKEN: str = "{}"', 'admin_token: str | None = "{}"',
+    'metrics_token: Annotated[str, Secret] = "{}"', 'admin_token=SecretStr("{}")', "admin_token: SecretStr = SecretStr('{}')",
+    'tenant_secret: SecretStr = Field(default=SecretStr("{}"))', 'token = os.getenv("ADMIN_TOKEN") or "{}"',
+    "token = os.environ.get('ADMIN_TOKEN', '{}')", 'token = settings.admin_token or b"{}"', 'SECRET = b"{}"',
+    'ADMIN_TOKEN = ("{}")', 'ADMIN_TOKEN = f"{}"', 'ADMIN_TOKEN = """{}"""', "ADMIN_TOKEN = '''{}'''",
+    'ADMIN_KEYS = ["{}"]', 'ADMIN_KEYS: set[str] = {{"{}", other}}', 'monkeypatch.setenv(name="ADMIN_TOKEN", value="{}")',
+    'admin_token: Annotated[str, Field(min_length=1)] = "{}"',
+    "ADMIN_TOKENS={}", "DB_CREDENTIALS={}", "KEY_PASSPHRASE: {}", 'ADMIN_SECRET_VALUE="{}"', "DBPASS={}",
+])
+def test_a_secret_is_found_in_the_shapes_python_code_gives_it(line):
+    """All of these went unseen, while the notes said the scan finds the gateway's own secrets by name (OPS-T1)."""
+    secret = _made_up("", 64, _HEX)
+    [finding] = secret_scan.scan([("a:1", line.format(secret))])
+    assert finding.fingerprint == secret_scan.fingerprint(secret)
 
 
 @pytest.mark.parametrize("line", [

@@ -16,6 +16,7 @@ from app.rag.retriever import HybridRetriever
 from app.rag.store import VectorStore
 from app.rag.versions import DocumentVersions
 from tests.postgres_server import migrated
+from tests.rag.fake_postgres import NoRagTable
 
 
 @pytest.fixture
@@ -24,7 +25,7 @@ def redis():
 
 
 def rag(redis, versions=None) -> RAGService:
-    store = VectorStore()
+    store = VectorStore(NoRagTable())
     return RAGService(store, HybridRetriever(store), redis, versions)
 
 
@@ -121,7 +122,7 @@ class WideEmbedder:
 
 def instance(redis, *, embedder=None, persisted=True) -> RAGService:
     """A gateway process: a store and versions of its own, with the cache of `redis` shared."""
-    store = VectorStore()
+    store = VectorStore(NoRagTable())
 
     async def persist(*args):
         return persisted
