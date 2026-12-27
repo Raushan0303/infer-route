@@ -21,7 +21,7 @@ from app.core.redis_store import redis_client as _breaker_redis_client
 from app.gateway.admin import admin_router
 from app.gateway.catalog import catalog_router
 from app.gateway import routes as gateway_routes
-from app.gateway.readiness import Readiness, standard_checks
+from app.gateway.readiness import Readiness, postgres_ride_out, standard_checks
 from app.gateway.routes import router as gateway_router, start_usage_replay, stop_usage_replay, usage_outbox_waiting
 from app.gateway.usage_export import usage_export_router
 from app.gateway.usage_retention import UsageRetention
@@ -337,7 +337,7 @@ async def lifespan(app: FastAPI):
     if settings.anthropic_api_key:
         anthropic_options: dict[str, Any] = dict(
             prompt_caching=settings.anthropic_prompt_caching,
-            cache_per_tenant=settings.anthropic_cache_per_tenant,
+            cache_per_tenant=settings.keeps_claude_caches_apart,
             refusal_fallbacks=settings.anthropic_refusal_fallbacks,
             default_max_tokens=settings.anthropic_default_max_tokens,
         )
@@ -531,7 +531,10 @@ async def lifespan(app: FastAPI):
     # What GET /v1/health/ready asks before it says this instance may take traffic.
     app.state.readiness = Readiness(
         standard_checks(settings, db=db, limits_redis=limits_redis, key_registry=app.state.key_registry),
-        timeout_s=settings.ready_check_timeout_s)
+        timeout_s=settings.ready_check_timeout_s, ride_out=postgres_ride_out(settings, app.state.key_registry))
+    if settings.auth_mode == "keys":  # so that no valid key is held back as unknown, its first use here included
+        loaders.append(start_outside_request(_load_from_postgres(
+            "API key hashes", app.state.auth.learn_known_keys, db.reconnect_backoff_s)))
     loaders.append(start_outside_request(warn_of_keys_only_in_the_key_file(app.state.key_registry)))
 
     # Config-based routing (Portkey-style per-tenant configs)

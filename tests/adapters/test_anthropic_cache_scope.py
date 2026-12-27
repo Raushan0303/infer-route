@@ -1,17 +1,17 @@
-"""Claude's prompt cache, kept apart per tenant when the operator asks (X-PROMPTCACHE-SIDECHANNEL).
+"""Claude's prompt cache, kept apart per tenant (X-PROMPTCACHE-SIDECHANNEL, SEC-N4).
 
 Claude keeps one cache per workspace, and every tenant's calls go through
 the gateway's. At 720cead two tenants sending the same prompt sent the very
 same cached prefix (tools and system), so a reply's cached_tokens could tell
 tenant B that someone sent that prefix in the last minutes. The setting
-INFERROUTE_ANTHROPIC_CACHE_PER_TENANT (off by default) opens every cached
+INFERROUTE_ANTHROPIC_CACHE_PER_TENANT (on by default in keys mode) opens every cached
 prefix with a block naming the tenant's upstream ID.
 """
 import pytest
 from fastapi.testclient import TestClient
 
 from app.adapters.anthropic import AnthropicAdapter
-from app.core.config import settings
+from app.core.config import Settings, settings
 from app.gateway.models import InferRouteRequest
 
 SYSTEM = "You are the support agent. " * 200
@@ -34,8 +34,14 @@ def prefix(sent: dict) -> tuple:
     return sent.get("tools"), sent["system"]
 
 
-def test_off_by_default_tenants_share_the_cached_prefix_as_the_docs_say():
-    assert settings.anthropic_cache_per_tenant is False
+@pytest.mark.parametrize("mode, chosen, apart", [
+    ("keys", None, True), ("open", None, False), ("keys", False, False), ("open", True, True)])
+def test_tenants_are_kept_apart_by_default_where_there_are_tenants(mode, chosen, apart):
+    fields = {} if chosen is None else {"anthropic_cache_per_tenant": chosen}
+    assert Settings(_env_file=None, auth_mode=mode, **fields).keeps_claude_caches_apart is apart
+
+
+def test_off_tenants_share_the_cached_prefix_as_the_docs_say():
     shared = adapter(per_tenant=False)
     assert prefix(params(shared, "u_aaaa")) == prefix(params(shared, "u_bbbb"))
 
@@ -69,9 +75,12 @@ def test_a_call_with_no_tenant_is_sent_as_before():
     assert prefix(params(adapter(), None)) == prefix(params(adapter(per_tenant=False), None))
 
 
-def test_the_setting_reaches_the_registered_claude_adapters(monkeypatch):
-    for name, value in {"anthropic_api_key": "sk-ant-test-wiring", "anthropic_cache_per_tenant": True,
-                        "auth_mode": "open", "gateway_host": "127.0.0.1", "health_check_interval_s": 3600.0}.items():
+@pytest.mark.parametrize("mode, chosen", [("keys", None), ("open", True)])
+def test_the_choice_reaches_the_registered_claude_adapters(monkeypatch, tmp_path, mode, chosen):
+    for name, value in {"anthropic_api_key": "sk-ant-test-wiring", "anthropic_cache_per_tenant": chosen,
+                        "auth_mode": mode, "tenant_id_secret": "a-secret-of-this-test", "budget_enabled": False, "ledger_redis_skip_config_check": True,
+                        "key_store_path": str(tmp_path / "keys.json"),
+                        "gateway_host": "127.0.0.1", "health_check_interval_s": 3600.0}.items():
         monkeypatch.setattr(settings, name, value)
     from app.main import app
     with TestClient(app, base_url="http://127.0.0.1"):

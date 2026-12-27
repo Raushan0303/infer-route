@@ -1070,7 +1070,7 @@ No tenant can take service from another. Every item was reproduced at abdea11 fi
 - Counts shared across processes (above), and shares of the accounts' token limits.
 - Embedding calls (`/v1/embeddings`, RAG) are held to the in-flight limits but do not go through the routing service, so they take no upstream share and have no breaker.
 - `NoProviderAvailable`'s 503 still has no Retry-After (RR-9).
-- A chat body near the 32 MiB byte cap whose JSON holds objects with millions of keys still holds the event loop for about 1.5 s while it is decoded and validated (above). The owner's levers: a lower chat byte cap (`INFERROUTE_MAX_BODY_BYTES_CHAT`, 32 MiB so that images fit as data URLs, which a lower cap would refuse), or decoding and validating chat bodies over a few MiB in a worker thread.
+- (Done in lane edge, below: such a body is refused before it is parsed. A worker thread would not have helped, since json holds the GIL.) A chat body near the 32 MiB byte cap whose JSON holds objects with millions of keys held the event loop while it was decoded and validated.
 
 ## Package 7 (CAPS-THAT-HOLD): what changed and why
 
@@ -2123,6 +2123,81 @@ Packages 11, 13, 17 and 18 changed five of the mutated modules after package 21 
 
 One was a fault, not a gap: a key lookup that failed after its caller had left was logged as an unhandled error on Python 3.14, where `asyncio.shield` reports it. `Authenticator._lookup` waits for the shared lookup instead.
 
+## Lane edge (6.4 to 8): what changed and why
+
+Five findings of the second scorecard, on the edge of the gateway: what a request may cost before it is served, who it is, and what happens to it while Postgres is away.
+
+### SEC-N1: one body could stop the gateway
+
+**Before.** The byte cap (32 MiB for a chat) said nothing about what a body costs. 25 MiB of small keys is 2.1 million Python objects. One such call, served or refused by its quota, held the event loop for 5.15 s in the probe (every other tenant's calls stood still) and added 784 MiB.
+
+**Now**, in `app/gateway/body.py` and `BodySizeLimitMiddleware`:
+
+- **The body is counted while it arrives, before anything is parsed**: its JSON keys and values, its nesting, and its bytes outside strings. The chunk that goes past a limit ends it. A text counts as one value whatever its length, so a long prompt or an image as a data URL passes as before. The probe's body is refused in about 0.1 s without holding the loop for more than 23 ms, and adds about 1 MiB, whether or not the tenant has quota (on a laptop under load).
+- **The long texts of a body of 1 MiB or more are decoded in steps** of 256 KiB, with the event loop let go in between, and put back into what json parsed of the rest. A thread does not help: json holds the GIL for the whole parse, and in a thread it stopped the loop for as long as inline. The first version parsed in a second interpreter, which copies the body there and back: for 27 MiB of text with one emoji it took 328 MiB at its peak and 193 ms, where the steps take 115 MiB and 41 ms and hold the loop for 10 ms. The steps give what `json.loads` gives (90,000 random bodies cut at random places, and a smaller such test in the suite).
+- **The JSON in a tool call's `arguments` counts too**, against the same limits. It arrives as one string, so the first version counted it as one value; the Claude adapter then parsed it on the event loop. 26 MiB of small keys in it held the loop for 0.7 to 2.3 s, on a tenant with the default quota, and cost the sender nothing. The same body is now a 400 `too_much_json` whose `param` names the call, with no step of the loop over 4 ms in the probe. The text in arguments has no limit of its own, since it costs what a message's does: a tool call that writes a 24 MiB file held the loop for 164 ms, a 24 MiB message for 146 ms. The costliest arguments still allowed (numbers of 4,300 digits) held it for 92 ms.
+- **The memory of the bodies held at once is bounded**: 128 MiB for a tenant, 320 MiB for the process, counted until the response is sent.
+  - A body counts for what it takes in Python, not for its bytes on the wire: twice its size for plain text, up to six times for text with an emoji, since one emoji makes Python keep the whole text around it at 4 bytes a letter. That is what a call was measured to hold while Claude worked (55 MiB for 27 MiB of plain text, 161 with one emoji). The text inside a tool call's `arguments` counts again, since the Claude adapter keeps it parsed. (The first version counted bytes on the wire, so eight bodies inside its limits took a process from 193 MiB to over 4 GiB on macOS.)
+  - A body alone always fits. A tenant's share counts what its calls announce, so one too many is refused at its first chunk; the process's total counts only what has arrived, so nobody fills it by announcing.
+  - A refused body stops counting at once. (It counted until its answer was sent, so of ten 28 MiB bodies sent together none or one was served where nine fitted. Now all that fit are served: 5 of 10, with the memory counted as above.)
+  - A body that counts for 256 KiB or less (128 KiB of plain text) is never refused for the process's total. (Five tenants with large bodies had every other tenant's 20 KB chat refused for as long as their calls ran.) The 512 calls in flight hold all such bodies together to 128 MiB.
+- **A body has 120 s to arrive** (`INFERROUTE_BODY_READ_TIMEOUT_S`), then a 408 `request_timeout`. Nothing bounded a chat's body before, so one that never ended held its bytes and its call's place for good.
+- **The request is measured once.** The budget's bound and the exact cache's key each walked the whole request again; `once_per_object` (`app/core/per_object.py`) keeps the answer for as long as the request lives.
+- A body in UTF-16 or UTF-32 is refused. JSON is UTF-8, and Python's parser read the others too, which would have hidden a body from the count.
+
+The limits are defaults taken 2026-12-26, owner to confirm: `INFERROUTE_MAX_JSON_VALUES` 100,000, `INFERROUTE_MAX_JSON_VALUES_EMBEDDINGS` 350,000 (room for OpenAI's 300,000 token ids), `INFERROUTE_MAX_JSON_DEPTH` 100, `INFERROUTE_MAX_CHAT_SCHEMA_BYTES` 1 MiB, `INFERROUTE_MAX_BODY_BYTES_IN_FLIGHT_PER_TENANT` 128 MiB, `INFERROUTE_MAX_BODY_BYTES_IN_FLIGHT` 320 MiB and `INFERROUTE_BODY_READ_TIMEOUT_S` 120.
+
+**What an instance needs.** Real processes that start at 193 MiB, 27 MiB bodies, the provider holding each call for 6 s. Peak memory, the base first:
+
+| Bodies sent together | Plain text | With one emoji |
+|---|---|---|
+| 1 | 299, now 282 MiB | 507, now 458 MiB |
+| 2, one tenant | 418, now 355 MiB | 658, now 488 MiB (the second is a 429) |
+| 8, four tenants | 1053, now 600 MiB (5 served) | 1857, now 578 MiB (1 served) |
+
+These are from macOS with its allocator told not to keep large freed blocks (`MallocLargeCache=0`). With the allocator as it comes, which keeps them, the most was 928 MiB. The Linux image was not measured. By the count, the worst mix is about 900 MiB: 193 for the process, 320 for the bodies, 128 for small ones beside them, and about 256 for the one call being written for its provider.
+
+**What stays.** Texts of less than 64 KiB, and those of up to 256 KiB that arrive in one piece, are parsed with the rest at once: 30 MiB of 330-byte texts full of line breaks hold the loop for about 95 ms, the costliest parse the limits leave. While large bodies fill the process's 320 MiB, a medium one (400 KB, say) from another tenant still gets the 503. A body refused before all of it has arrived is answered at once and its connection closed: a client that does not read while it sends (Python's urllib) can see a dropped connection in place of the 400 or 429. A legal 27 to 30 MiB body still holds the loop for 56 to 260 ms at one time, while it is validated or written for the provider (the base: 73 to 490 ms for the same bodies). JSON that Python reads and cannot write (`NaN`, `1e999`, half of a surrogate pair), in a schema or in arguments, is lane wire's to refuse, by the field's place.
+
+### SEC-N2: other people's junk keys could lock a valid key out
+
+**Before.** Behind a load balancer every caller had its address. 300 made-up keys a minute from anyone then refused every key the instance had not seen yet with a 429 for up to a minute: after a deploy, that is every key.
+
+**Now**:
+
+- `INFERROUTE_TRUSTED_PROXIES` names the load balancers, and `python -m app.serve` gives them to uvicorn, so `X-Forwarded-For` names the caller. A value that is not an address, a network or `*` stops the start (uvicorn would have taken it for a host name that matches nobody). Empty is as before.
+- A request with forwarded headers from an address that is not trusted logs a warning that names the setting, once per address and for at most 10 addresses.
+- **Each instance knows which keys exist.** It reads the hashes of the store's active keys when it starts (up to 100,000), and again before it refuses one it does not know, at most every 5 s. So a real key is looked up whatever the junk does, also right after a deploy or when it was issued a moment ago. The 429 for a key that is not in the store says to try again in at most 5 s, not at the end of the window.
+
+**What stays.** The admin and metrics tokens are still held back by bad tokens from the same address: behind a load balancer, set the setting. `*` lets whoever can connect pose as any address.
+
+### RUN-P1: a Postgres outage stopped chat
+
+**Before.** With the Postgres key store, a known key got a 503 31 s into an outage, and readiness took every instance out of the load balancer within seconds, chat included, though a chat needs Postgres for nothing else (usage rows wait in the outbox).
+
+**Now** (default taken 2026-12-26, owner to confirm):
+
+- A key Postgres vouched for in the last `INFERROUTE_KEY_CACHE_STALE_S` (600 s) goes on working on that instance while Postgres is away, for chat, embeddings and the model list, with the plan it had. A Postgres that hangs costs a call 1 s, once per 5 s; then it is not waited for. `0` turns it off.
+- Everything else is refused as before with a 503 `key_registry_unavailable`: a key the instance has not served in that time, and a known key's admin, feedback and RAG calls.
+- `/v1/health/ready` stays 200 without Postgres while three things hold: Postgres has answered since the start; less than 570 s have passed since (the 600 s less the 30 s key cache); and the outbox's disk has `INFERROUTE_USAGE_OUTBOX_MIN_FREE_BYTES` (256 MiB) free. A new instance is not ready until it has had Postgres.
+- **The price: a revocation, or a tenant's deletion, can take up to 10 minutes** on an instance that cannot reach Postgres while another can. Once an instance has heard from Postgres that a key is revoked or gone, it refuses the key through any later outage. (In the first version a deleted tenant's key, already refused, worked again when Postgres went away.) A revocation or deletion made through the instance itself applies at once, and an expiry applies on the second. Restarting an instance ends its cached keys.
+
+Proven with a real process behind a proxy that refused or hung its Postgres connection: the known key was served throughout and refused once its time was up, an unseen key was refused, readiness came back within 1.5 s of Postgres, and the 33 provider calls left 33 usage rows. `tests/test_lifespan_outage.py` holds what `app/main.py` joins up for this, on the app as it starts.
+
+The log lines "Not ready: X is down" and "Ready again" are now "Dependency down: X" and "Dependency back: X answers", since the instance may still be ready.
+
+### SEC-N4: Claude's prompt cache is one per tenant
+
+Claude keeps one cache per workspace, so a reply's `cached_tokens` could tell a tenant that another had sent the same long prefix. `INFERROUTE_ANTHROPIC_CACHE_PER_TENANT` split it but was off. Unset, it is now on in keys mode and off in open mode (default taken 2026-12-26, owner to confirm).
+
+What it costs: about 90 characters in front of every Claude prompt, and one cache write (1.25x the input rate) per tenant for a prefix that several tenants share, where one write served them all. A tenant's own hits are as before. Right after the upgrade every cached prefix is written once more. For tenants that are all yours, set it to `false`. OpenAI caches per organization and this does not change that.
+
+### RUN-P7: the Postgres pool
+
+`INFERROUTE_POSTGRES_POOL_MAX_SIZE` sets the most connections of a process (10, as before). A value under the pool's minimum lowers that too.
+
+The advised stop grace period should be 75 s, not 45: the drain (5 s), the requests in flight (30 s) and the streams finishing after their clients left (10 s) already add up to 45 (default taken 2026-12-26, owner to confirm). The text and the compose file are lane ops's.
+
 ## What an existing caller will notice (changed on purpose)
 
 1. A call without an `ir_` key gets a 401. For local use, `INFERROUTE_AUTH_MODE=open`.
@@ -2168,6 +2243,11 @@ One was a fault, not a gap: a key lookup that failed after its caller had left w
 41. A client that leaves before its call was sent cancels it; one that leaves after has it finished and billed from the provider's usage, a stream too, where a stream was cut and charged an estimate.
 42. A silent stream gets `: keep-alive` SSE comment lines every 15 s, and a stream ends after 1800 s with an error event.
 43. An `"auto"` call waits at most 2 s for the LLM classifier.
+44. A body with more than 100,000 JSON keys and values (350,000 for embeddings and RAG) is a 400 `too_much_json`, and one nested more than 100 levels a 400 `json_too_deep`, before it is parsed. A chat with, say, 50,000 short messages gets this instead of `too_many_messages`. The JSON inside tool calls' `arguments` counts towards both. A chat's `tools` and `response_format` over 1 MiB together are a 400 `schemas_too_large`. A body in UTF-16 or UTF-32 is a 400 `invalid_json`.
+45. A tenant whose calls in flight hold 128 MiB of memory in request bodies gets a 429 `tenant_concurrency_limit` with `Retry-After: 1` for the next one that does not fit; a process that holds 320 MiB answers 503 `gateway_overloaded`, except to small bodies. Plain text and images count twice their size, text with an emoji up to six times: a tenant can have two 28 MiB images in flight at once, or one such text with an emoji. A body still arriving after 120 s is a 408 `request_timeout`: at 32 MiB, an upload slower than about 2.3 Mbit/s.
+46. While Postgres is away, a key used in the last 10 minutes goes on working for chat, embeddings and the model list, and `/v1/health/ready` stays 200 for about as long. A key revoked, or a tenant deleted, meanwhile can work for up to 10 minutes on an instance that cannot reach Postgres.
+47. In keys mode, tenants no longer share Claude's prompt cache: a prefix common to several is written once for each, so the first call of each costs more.
+48. A 429 `too_many_unknown_keys` says to try again in at most 5 s.
 
 ## Found and left for later
 

@@ -21,7 +21,14 @@ from app.auth.store import JsonFileKeyStore, PostgresKeyStore
 from app.core.config import Settings
 from app.core.database import Database
 from app.core.redis_store import redis_client
-from app.gateway.readiness import PostgresCheck, Readiness, ReadyCheck, standard_checks
+from app.gateway.readiness import (
+    PostgresCheck,
+    PostgresRideOut,
+    Readiness,
+    ReadyCheck,
+    postgres_ride_out,
+    standard_checks,
+)
 from tests.gateway.app_harness import ADMIN_TOKEN
 from tests.postgres_server import migrated
 
@@ -102,8 +109,8 @@ async def test_the_log_says_when_a_dependency_goes_and_comes_back_not_at_every_p
     for _ in range(3):
         await readiness.verdict()
     messages = [r.getMessage() for r in caplog.records if r.name == "inferroute"]
-    assert sum("Not ready: postgres is down" in m for m in messages) == 1
-    assert sum("Ready again: postgres answers" in m for m in messages) == 1
+    assert sum("Dependency down: postgres" in m for m in messages) == 1
+    assert sum("Dependency back: postgres answers" in m for m in messages) == 1
 
 
 # -- which checks the settings call for ----------------------------------------
@@ -397,3 +404,94 @@ def test_the_real_app_is_not_ready_while_postgres_is_away():
     assert ready.status_code == 503, json.dumps(ready.json())
     # Open mode's local caller is the operator: it sees which checks failed.
     assert ready.json()["checks"]["postgres"].startswith("down: ")
+
+
+# -- riding out a Postgres outage (RUN-P1) -----------------------------------------
+
+
+class Outage:
+    """Checks whose Postgres can go away, and a readiness over them with a clock of its own."""
+
+    def __init__(self, tmp_path, *, limit_s: float | None = 570, min_free_bytes: int = 0):
+        self.now = 1_000.0
+        self.state = {name: _fine for name in ("postgres", "schema", "redis", "key_store")}
+        self.ride_out = PostgresRideOut(outbox_path=tmp_path / "not-made-yet" / "outbox.jsonl",
+                                        min_free_bytes=min_free_bytes, limit_s=limit_s, clock=lambda: self.now)
+        self.readiness = Readiness([ReadyCheck(name, lambda name=name: self.state[name](), on_postgres=name != "redis")
+                                    for name in self.state], timeout_s=1, reuse_s=0, ride_out=self.ride_out)
+
+    def postgres_goes(self) -> None:
+        self.state.update(postgres=_refused, schema=_refused, key_store=_refused)
+
+    async def ready(self) -> bool:
+        return (await self.readiness.verdict()).ready
+
+
+@pytest.mark.asyncio
+async def test_an_instance_that_had_postgres_stays_ready_without_it_up_to_the_limit(tmp_path, caplog):
+    outage = Outage(tmp_path)
+    assert await outage.ready()
+    outage.postgres_goes()
+    for since in (0, 60, 569):
+        outage.now = 1_000 + since
+        verdict = await outage.readiness.verdict()
+        assert verdict.ready, since
+        assert verdict.checks["postgres"] == "down: ConnectionRefusedError"  # said all the same
+        assert _up("postgres") == 0  # and the alert on it still fires
+    assert caplog.text.count("this instance stays ready") == 1
+    outage.now = 1_570
+    assert not await outage.ready()
+    outage.state.update({name: _fine for name in outage.state})
+    assert await outage.ready()
+
+
+@pytest.mark.asyncio
+async def test_an_instance_that_never_had_postgres_is_not_ready_without_it(tmp_path):
+    outage = Outage(tmp_path)  # it knows no key yet
+    outage.postgres_goes()
+    assert not await outage.ready()
+
+
+@pytest.mark.asyncio
+async def test_an_instance_without_room_for_usage_rows_is_not_ready_without_postgres(tmp_path):
+    outage = Outage(tmp_path, min_free_bytes=2**62)
+    assert await outage.ready()  # Postgres takes the rows
+    outage.postgres_goes()
+    assert not await outage.ready()
+
+
+@pytest.mark.asyncio
+async def test_another_dependency_down_is_not_ridden_out(tmp_path):
+    outage = Outage(tmp_path)
+    await outage.ready()
+    outage.postgres_goes()
+    outage.state["redis"] = _refused
+    assert not await outage.ready()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("broken", ["schema", "key_store"])
+async def test_a_postgres_that_answers_with_a_fault_is_not_ridden_out(tmp_path, broken):
+    outage = Outage(tmp_path)
+    await outage.ready()
+    outage.state[broken] = _refused  # a table missing, a migration not applied: waiting mends neither
+    assert not await outage.ready()
+
+
+@pytest.mark.asyncio
+async def test_a_schema_that_was_behind_does_not_become_ready_by_losing_postgres(tmp_path):
+    outage = Outage(tmp_path)
+    outage.state["schema"] = _refused
+    await outage.ready()
+    outage.postgres_goes()
+    assert not await outage.ready()
+
+
+@pytest.mark.parametrize("fields, store, limit_s", [
+    ({"auth_mode": "keys"}, PostgresKeyStore(None), 570),
+    ({"auth_mode": "keys", "key_cache_stale_s": 0}, PostgresKeyStore(None), 0),
+    ({"auth_mode": "keys"}, JsonFileKeyStore("/nonexistent/keys.json"), None),
+    ({"auth_mode": "open"}, PostgresKeyStore(None), None),
+])
+def test_how_long_it_is_ridden_out_follows_the_keys(fields, store, limit_s):
+    assert postgres_ride_out(Settings(**fields), KeyRegistry(store))._limit_s == limit_s

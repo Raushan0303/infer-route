@@ -389,13 +389,18 @@ async def test_with_the_postgres_key_store_down_a_cached_key_is_served_and_an_un
     harness.keys = registry = KeyRegistry(store)
     harness.set_state(key_registry=registry)
     harness.sonnet()
-    harness.keys_mode()
+    auth = harness.keys_mode()
     cached, other = await harness.issue("acme", "cached"), await harness.issue("acme", "other")
     assert (await harness.chat(cached, max_tokens=50)).status_code == 200
 
     store._db = Database()  # Postgres goes away: the closed port
     try:
         assert (await harness.chat(cached, max_tokens=50)).status_code == 200  # from the 30 s cache
+        auth._clock = lambda: time.monotonic() + settings.key_cache_ttl_s + 1  # which has run out by now
+        assert (await harness.chat(cached, max_tokens=50)).status_code == 200  # vouched for in the last 10 minutes
+        assert (await harness.request("GET", "/v1/models", key=cached)).status_code == 200
+        feedback = await harness.request("POST", "/v1/feedback", key=cached, json={"trace_id": "t", "thumbs": "up"})
+        expect(feedback, 503, "key_registry_unavailable")  # it would be stored, so it needs the registry's word
         expect(await harness.chat(other, max_tokens=50), 503, "key_registry_unavailable")
     finally:
         await db.close()

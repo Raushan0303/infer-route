@@ -1,3 +1,4 @@
+import asyncio
 import ipaddress
 import logging
 from collections.abc import Callable
@@ -9,7 +10,16 @@ from starlette.types import ASGIApp, Message, Receive, Scope, Send
 from app.auth.authenticator import Authenticator, Principal, bearer_token, is_loopback_host
 from app.core.config import settings
 from app.gateway.attribution import REQUEST_ID_HEADER, new_request_id
+from app.gateway.body import (
+    BODY_HOLD_STATE_KEY,
+    JSON_SCAN_STATE_KEY,
+    SCAN_STEP_BYTES,
+    BodiesInFlight,
+    BodyHold,
+    JsonScan,
+)
 from app.gateway.errors import GatewayError, limits_unavailable
+from app.gateway.in_flight import RETRY_AFTER_S
 from app.observability import genai
 from app.observability.access_log import error_cause, noted, route_template
 from app.gateway.write_deadline import mark_admitted
@@ -115,44 +125,60 @@ def body_limit_for(path: str) -> int:
     return settings.max_body_bytes_default
 
 
-class _BodyTooLarge(Exception):
-    """Raised from receive() at the chunk that takes a body past its limit."""
+def json_values_limit_for(path: str) -> int:
+    """The most JSON keys and values a body to `path` may hold."""
+    if path == "/v1/embeddings" or path.startswith("/v1/rag/"):
+        return settings.max_json_values_embeddings
+    return settings.max_json_values
 
 
 class BodySizeLimitMiddleware:
-    """413 for a request body larger than its endpoint takes, before it fills the gateway's memory.
+    """Refuses a request body that costs too much, before it fills the gateway's memory or holds its event loop.
 
     A body is read whole, then parsed and validated into several copies, so
-    without a cap one caller can exhaust the gateway with a few big requests.
-    A declared Content-Length over the limit is refused before a byte of the
-    body is read; a body sent without one (chunked) is counted as it arrives
-    and refused at the chunk that passes the limit. Pure ASGI: every route
-    reads its body through the counted receive().
+    without limits one caller can exhaust the gateway with a few requests.
+    Four limits, each checked as the body arrives:
+
+    - its bytes, by endpoint: a 413. A declared Content-Length over the limit
+      is refused before a byte of the body is read; a body sent without one
+      (chunked) is counted and refused at the chunk that passes it;
+    - its JSON values and nesting: a 400 (app/gateway/body.py, JsonScan);
+    - the memory of all the bodies held at once: a 429 for the caller's own
+      share, a 503 for the whole process. Counted until the response is sent,
+      or until the body is refused;
+    - the time it takes to arrive: a 408. A body that never ends would hold
+      its bytes, and its call's place among the calls in flight, for good.
+
+    Pure ASGI: every route reads its body through the counted receive(), which
+    raises the refusal. Nothing is counted for a request refused earlier (a
+    bad key, a rate limit): its body is never read.
     """
 
-    def __init__(self, app: ASGIApp, limit_for: Callable[[str], int] = body_limit_for):
+    def __init__(self, app: ASGIApp, limit_for: Callable[[str], int] = body_limit_for,
+                 bodies: BodiesInFlight | None = None):
         self.app = app
         self._limit_for = limit_for
+        self.bodies = bodies or BodiesInFlight()
 
     async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
         if scope["type"] != "http":
             await self.app(scope, receive, send)
             return
-        limit = self._limit_for(get_route_path(scope))
-        declared = Headers(scope=scope).get("content-length", "")
-        if declared.isdigit() and int(declared) > limit:
-            await _too_large(limit)(scope, receive, send)
+        path = get_route_path(scope)
+        limit = self._limit_for(path)
+        header = Headers(scope=scope).get("content-length", "")
+        declared = int(header) if header.isdigit() else 0
+        if declared > limit:
+            await _answer(_too_large(limit))(scope, receive, send)
             return
-        received = 0
+        body = _ArrivingBody(self.bodies, scope, declared=declared, limit=limit, max_values=json_values_limit_for(path))
+
         started = False
 
         async def counted_receive() -> Message:
-            nonlocal received
-            message = await receive()
+            message = await body.next_message(receive)
             if message["type"] == "http.request":
-                received += len(message.get("body", b""))
-                if received > limit:
-                    raise _BodyTooLarge()
+                await body.take(message.get("body", b""))
             return message
 
         async def watched_send(message: Message) -> None:
@@ -162,24 +188,105 @@ class BodySizeLimitMiddleware:
 
         try:
             await self.app(scope, counted_receive, watched_send)
-        except Exception as e:
-            if started or not _is_body_too_large(e):
+        except Exception:
+            # Each http middleware (BaseHTTPMiddleware) reads the body in a task group, which wraps the
+            # refusal in an exception group. A route that does not unwrap it (body.py does) ends up here.
+            if started or body.refusal is None:
                 raise
-            await _too_large(limit)(scope, receive, send)
+            await _answer(body.refusal)(scope, receive, send)
+        finally:
+            body.done()
 
 
-def _is_body_too_large(exc: BaseException) -> bool:
-    # Each http middleware (BaseHTTPMiddleware) reads the body in a task
-    # group, so on its way out the exception arrives wrapped in a group.
-    if isinstance(exc, BaseExceptionGroup):
-        return any(_is_body_too_large(inner) for inner in exc.exceptions)
-    return isinstance(exc, _BodyTooLarge)
+class _ArrivingBody:
+    """One request's body as its chunks come in, held to the limits: each raises the GatewayError for the one it breaks."""
+
+    def __init__(self, bodies: BodiesInFlight, scope: Scope, *, declared: int, limit: int, max_values: int):
+        self._bodies = bodies
+        self._scope = scope
+        self._declared = declared
+        self._limit = limit
+        self._received = 0
+        self._arrive_by: float | None = None  # set when the body is first asked for
+        self._arrived = False
+        self._scan = JsonScan(max_values=max_values, max_depth=settings.max_json_depth)
+        scope.setdefault("state", {})[JSON_SCAN_STATE_KEY] = self._scan
+        self._hold: BodyHold | None = None
+        self.refusal: GatewayError | None = None
+
+    async def next_message(self, receive: Receive) -> Message:
+        """`receive()`'s message, within the time the whole body has to arrive."""
+        if self.refusal is not None:
+            raise self.refusal
+        if self._arrived:
+            return await receive()  # the client leaving, which may be waited for as long as the call lasts
+        if self._arrive_by is None:
+            self._arrive_by = asyncio.get_running_loop().time() + settings.body_read_timeout_s
+        timeout = asyncio.timeout_at(self._arrive_by)
+        try:
+            async with timeout:
+                message = await receive()
+        except TimeoutError:
+            if not timeout.expired():
+                raise  # the server's own, not this limit's
+            raise self._refuse(_too_slow()) from None
+        self._arrived = not message.get("more_body", False)
+        return message
+
+    async def take(self, chunk: bytes) -> None:
+        if self.refusal is not None:
+            raise self.refusal  # read on after the refusal: the same answer, and nothing more is counted
+        try:
+            await self._take(chunk)
+        except GatewayError as error:
+            self._refuse(error)
+            raise
+
+    async def _take(self, chunk: bytes) -> None:
+        self._received += len(chunk)
+        if self._received > self._limit:
+            raise _too_large(self._limit)
+        self._hold_bytes()  # what was declared, at the first chunk: refused before the rest is read
+        for start in range(0, len(chunk), SCAN_STEP_BYTES):
+            if start:
+                await asyncio.sleep(0)
+            self._scan.feed(chunk[start:start + SCAN_STEP_BYTES])
+        self._hold_bytes()
+
+    def _hold_bytes(self) -> None:
+        """Count what the body takes in memory, for the caller auth named; a 429 or 503 when that is too much."""
+        state = self._scope.setdefault("state", {})
+        if self._hold is None:
+            self._hold = state[BODY_HOLD_STATE_KEY] = BodyHold(self._bodies, state.get("principal"))
+        # Its texts once in Python, and its bytes: as they came, then as the provider's client writes them.
+        arrived = self._received + self._scan.held_bytes
+        self._hold.grow_to(announced=max(2 * self._declared, arrived), arrived=arrived)
+
+    def _refuse(self, error: GatewayError) -> GatewayError:
+        """The answer from now on. What came in is not kept, so it counts no more: while it still did, bodies that
+        arrived together refused each other, where all but one fitted."""
+        self.refusal = error
+        if self._hold is not None:
+            self._hold.give_back()
+        return error
+
+    def done(self) -> None:
+        if self._hold is not None:
+            self._hold.release()
 
 
-def _too_large(limit: int) -> JSONResponse:
-    error = GatewayError(413, f"The request body is larger than this endpoint takes ({limit} bytes)",
-                         code="request_too_large")
-    return JSONResponse(status_code=413, content=error.body())
+def _answer(error: GatewayError) -> JSONResponse:
+    return JSONResponse(status_code=error.status, content=error.body(), headers=error.headers)
+
+
+def _too_slow() -> GatewayError:
+    return GatewayError(408, f"The request body did not arrive within {settings.body_read_timeout_s:g} s. Send the "
+                             "request again", code="request_timeout", headers={"Retry-After": str(RETRY_AFTER_S)})
+
+
+def _too_large(limit: int) -> GatewayError:
+    return GatewayError(413, f"The request body is larger than this endpoint takes ({limit} bytes)",
+                        code="request_too_large")
 
 
 class TraceContextMiddleware:
@@ -256,6 +363,36 @@ def client_address(request: Request) -> str | None:
     return client[0] if client else None
 
 
+class UntrustedProxyNotice:
+    """Says in the log, once per peer, that a proxy's X-Forwarded-For is being ignored (SEC-N2).
+
+    Behind a load balancer the gateway was not told of, every caller has the
+    balancer's address and shares its limits on failed authentications, and
+    nothing said so. Any client can send the header, so few peers are named.
+    """
+
+    MOST_PEERS = 10
+
+    def __init__(self) -> None:
+        self._named: set[str] = set()
+
+    def look_at(self, request: Request) -> None:
+        forwarded = ",".join(request.headers.getlist("x-forwarded-for"))
+        peer = client_address(request)
+        if not forwarded or not peer or peer in self._named or len(self._named) >= self.MOST_PEERS:
+            return
+        # From a trusted proxy, uvicorn has already put one of the header's addresses in the peer's place.
+        if peer.lower() in {_host_name(address) for address in forwarded.split(",")}:
+            return
+        self._named.add(peer)
+        logger.warning("Requests from %s carry X-Forwarded-For, which is ignored: that address is not a trusted "
+                       "proxy, so every caller behind it counts as one for the limits on failed authentications. If "
+                       "it is your load balancer, name it in INFERROUTE_TRUSTED_PROXIES", peer)
+
+
+_untrusted_proxies = UntrustedProxyNotice()
+
+
 def open_mode_refusal(request: Request) -> str | None:
     """Why open mode may not trust this request, or None when it provably comes from this machine.
 
@@ -313,11 +450,18 @@ def route_path(request: Request) -> str:
     return get_route_path(request.scope)
 
 
+# The calls a key may make on what the registry last said of it, while the registry cannot be asked: they
+# store nothing for the tenant, so what a deletion promises (tenant_deletion.repeat_deletion_after_s, built on
+# key_cache_ttl_s) holds. Every other route needs Postgres itself.
+STALE_KEY_PATHS = frozenset({CHAT_PATH, "/v1/embeddings", "/v1/models"})
+
+
 async def _authorize(request: Request) -> Principal | None:
     """The caller of a keyed route, or None for the metrics scrape. Raises GatewayError (401/403/429/503)."""
     authenticator = get_authenticator(request.app)
     authorization = request.headers.get("authorization")
     address = client_address(request)
+    _untrusted_proxies.look_at(request)
     if route_path(request) == METRICS_PATH:
         if not (authenticator.mode == "open" and open_mode_refusal(request) is None):
             authenticator.authorize_scrape(authorization, address=address)
@@ -325,7 +469,7 @@ async def _authorize(request: Request) -> Principal | None:
     if authenticator.mode == "open" and not authenticator.is_admin_token(bearer_token(authorization)):
         _refuse_untrusted_open_mode_caller(request)
     principal = await authenticator.authenticate(authorization, on_loopback=_arrived_on_loopback(request),
-                                                 address=address)
+                                                 address=address, stale_ok=route_path(request) in STALE_KEY_PATHS)
     if authenticator.mode == "keys" and not principal.is_admin and route_path(request) in _api_doc_paths(request.app):
         raise GatewayError(403, "The API schema and docs need the admin token", error_type="permission_error",
                            code="admin_required")

@@ -39,6 +39,12 @@ characters), `INFERROUTE_KEY_STORE=postgres`, `INFERROUTE_POSTGRES_DSN`, `INFERR
 `INFERROUTE_LEDGER_REDIS_URL`, `INFERROUTE_METRICS_TOKEN` and the provider keys. Keep them in the
 platform's secret store.
 
+**Behind a load balancer**, set `INFERROUTE_TRUSTED_PROXIES` to its addresses or networks
+(`10.0.0.0/8`), so that `X-Forwarded-For` names the caller. Without it every caller has the load
+balancer's address, and shares one limit on failed authentications: bad tokens from anyone then hold
+the admin token back too. The log warns once for each address that sends forwarded headers and is
+not listed. `*` trusts anyone who can connect, who can then pose as any address.
+
 **Volumes.** Mount a persistent volume at `/var/lib/inferroute`: the usage outbox lives there. A
 container whose outbox is on its own writable layer loses every row in it when it is replaced.
 
@@ -76,11 +82,15 @@ and run at least two behind the load balancer, so a deploy or a lost node never 
 down. The gateway mostly waits on providers; what bounds an instance is
 `INFERROUTE_GATEWAY_MAX_IN_FLIGHT` (512 calls at once, then 503 `gateway_overloaded`) and its
 connection pools, so add instances when `inferroute_gateway_calls_in_flight` stays near it or
-`inferroute_gateway_overloaded_total` rises. Size the stores from the instance count:
+`inferroute_gateway_overloaded_total` rises. Large request bodies are the other bound: of the 1 GiB,
+the process takes about 200 MiB and the bodies in flight up to `INFERROUTE_MAX_BODY_BYTES_IN_FLIGHT`
+(320 MiB, about five prompts or images of 28 MiB at once); past it, large bodies get the same 503,
+counted under `cause="body_bytes"`. The rest is for small bodies and for the call being written to its
+provider. With more memory, raise the setting by as much. Size the stores from the instance count:
 
 | Store | Per instance | So the server needs |
 |---|---|---|
-| Postgres | a pool of up to 10 connections | `max_connections` at least 10 x instances, plus about 20 for backups, the admin CLI and migrations |
+| Postgres | a pool of up to `INFERROUTE_POSTGRES_POOL_MAX_SIZE` (10) connections | `max_connections` at least that x instances, plus about 20 for backups, the admin CLI and migrations |
 | The ledger Redis | up to `INFERROUTE_REDIS_MAX_CONNECTIONS` (100) | `maxclients` above 100 x instances; AOF on, `noeviction` |
 | The cache Redis | up to 100 (cache) + 100 (classifier) | `maxclients` above 200 x instances; an eviction policy is fine here |
 | Disk for the outbox | about 1 KB per usage row while Postgres is away | a few GB covers a long outage; `inferroute_usage_outbox_pending_bytes` shows it |
@@ -90,10 +100,10 @@ connection pools, so add instances when `inferroute_gateway_calls_in_flight` sta
 | Path | 200 means | 503 means | Use it for |
 |---|---|---|---|
 | `/v1/health/live` | the process answers | shutdown has begun | the image's `HEALTHCHECK`, a liveness probe |
-| `/v1/health/ready` | live, and every dependency answered its check | `not_ready` (a check failed), `starting`, or `shutting_down` | a readiness probe, a load balancer's health check |
+| `/v1/health/ready` | live, and every dependency answered its check, or only Postgres did not and the instance can do without it for now (below) | `not_ready` (a check failed), `starting`, or `shutting_down` | a readiness probe, a load balancer's health check |
 | `/v1/health` | as ready (kept for existing callers) | as ready | the operator's view: with the admin token it also lists each check, the providers, breakers, MCP replicas and the migration state |
 
-Liveness asks no dependency on purpose: when Postgres goes away every instance fails readiness at
+Liveness asks no dependency on purpose: when Redis goes away every instance fails readiness at
 once, and an orchestrator that restarts unhealthy containers would restart all of them, cutting
 off the requests they were serving.
 
@@ -103,7 +113,7 @@ Readiness runs these checks at once, each cut off after `INFERROUTE_READY_CHECK_
 |---|---|---|---|
 | `postgres` | always | `SELECT 1` on a pooled connection; when none frees within half the timeout (the pool is busy), on a connection of the check's own | usage rows spool to the local outbox; `/v1/usage` and the admin API fail |
 | `redis` | when a budget, quota or rate limit is on | `PING` to the ledger Redis | capped tenants get 503 `limits_unavailable`; rate limits and quotas fail open (or refuse, by plan) |
-| `key_store` | keys mode | the Postgres store: a lookup in `api_keys`, asked as the `postgres` check is (a missing table is down); the JSON store: a lookup in its file | every keyed request gets 503 `key_registry_unavailable` |
+| `key_store` | keys mode | the Postgres store: a lookup in `api_keys`, asked as the `postgres` check is (a missing table is down); the JSON store: a lookup in its file | keys the instance knows keep working for `INFERROUTE_KEY_CACHE_STALE_S` (10 minutes); every other keyed request gets 503 `key_registry_unavailable` |
 | `schema` | always | reads `schema_migrations`, asked as the `postgres` check is | this build needs a migration Postgres lacks: it is still being applied, it failed, or migrations are off here (run `python -m app.migrate`) |
 
 A verdict is reused for 1 s, and callers that arrive while one is being worked out wait for it, so
@@ -124,8 +134,15 @@ recovering primary, TLS across regions) would otherwise never finish.
 
 To add a check, add one `ReadyCheck` line to `standard_checks()` in `app/gateway/readiness.py`.
 
-What readiness cannot tell you: Postgres and Redis are shared, so when one of them is down, every
-instance is unready together, and the load balancer has nowhere to send traffic. That is the
+**Without Postgres an instance stays ready** (default taken 2026-12-26, owner to confirm), since it
+can serve the keys it knows and keep their usage rows in its outbox. That holds while all of these
+do: Postgres has answered since the instance started; with the Postgres key store, less than
+`INFERROUTE_KEY_CACHE_STALE_S` less `INFERROUTE_KEY_CACHE_TTL_S` (570 s) has passed since it last did;
+and the outbox's disk has `INFERROUTE_USAGE_OUTBOX_MIN_FREE_BYTES` (256 MiB) free. The operator's view
+still shows the check as down, and `inferroute_dependency_up` is 0.
+
+What readiness cannot tell you: Postgres and Redis are shared, so when Redis is down (or Postgres,
+for longer than above), every instance is unready together, and the load balancer has nowhere to send traffic. That is the
 intended trade (a client gets a fast refusal from the load balancer instead of a request that
 writes its usage row to one instance's disk), but it means a Redis outage that would only have
 refused capped tenants takes every tenant down. If the owner prefers to keep serving uncapped
@@ -261,10 +278,10 @@ are floors, not a restore time objective: time the drill on a copy of production
 
 | What fails | What callers see | What shows it | What to do |
 |---|---|---|---|
-| Postgres down or unreachable | Behind a load balancer that routes by `/v1/health/ready` (as above), every instance is unready together, so callers get the load balancer's own refusal (often a 502 or 503, which meshloop retries twice) for every route, chat included. Only callers that reach an instance directly keep chat (its usage rows go to the outbox), and see `/v1/usage`, the admin API and RAG documents fail or degrade, and in keys mode with the Postgres key store, 503 `key_registry_unavailable` for a keyed call once its key's cache entry (30 s) runs out | [InferRouteNotReady](#inferroutenotready) (postgres), [UsageOutboxNotDraining](#usageoutboxnotdraining), [KeyStoreUnavailable](#keystoreunavailable) | Bring Postgres back; the outbox replays by itself. If it cannot come back, [restore](#backups-and-restore) |
+| Postgres down or unreachable | For the first 9.5 minutes or so, chat and embeddings go on for the keys each instance has served in the last 10 minutes (their usage rows wait in the outbox); a key it has not gets 503 `key_registry_unavailable`, and `/v1/usage`, the admin API and RAG documents fail or degrade. A key revoked just before the outage can work until those 10 minutes are up. After that every instance is unready, and callers get the load balancer's own refusal (often a 502 or 503, which meshloop retries twice) for every route | [InferRouteNotReady](#inferroutenotready) (postgres), [UsageOutboxNotDraining](#usageoutboxnotdraining), [KeyStoreUnavailable](#keystoreunavailable) | Bring Postgres back; the outbox replays by itself. If it cannot come back, [restore](#backups-and-restore) |
 | The ledger Redis down | Capped tenants: 503 `limits_unavailable` with Retry-After; rate limits and quotas fail open (or refuse, as each plan chose) | [LedgerRedisBreakerOpen](#ledgerredisbreakeropen), [LimitChecksFailingOpen](#limitchecksfailingopen), [BudgetStoreErrors](#budgetstoreerrors), InferRouteNotReady (redis) | Bring Redis back. Budgets are rebuilt from `usage_log` when Redis lost them. A restart in keys mode while it is down fails (the startup check) |
 | The cache Redis down | Nothing but latency: every lookup misses | `inferroute_redis_breaker_open{client="cache"}` | Bring it back; caches refill |
-| The key store down (keys mode) | Every keyed call: 503 `key_registry_unavailable` | [KeyStoreUnavailable](#keystoreunavailable), InferRouteNotReady (key_store) | With the Postgres store, this is Postgres: as above |
+| The key store down (keys mode) | As the row on Postgres: known keys keep working for 10 minutes, every other keyed call is a 503 `key_registry_unavailable` | [KeyStoreUnavailable](#keystoreunavailable), InferRouteNotReady (key_store) | With the Postgres store, this is Postgres: as above |
 | One provider down | Failover to the next provider; a little latency | [ProviderErrorRatioHigh](#providererrorratiohigh), [CircuitBreakerOpen](#circuitbreakeropen) | Check the provider's status page. Nothing to do on the gateway unless it is a key problem (401s): rotate the key |
 | Every provider for a model down | 502 or 503 with Retry-After; meshloop retries twice | ProviderErrorRatioHigh, CircuitBreakerOpen for each | As above; tell the tenants |
 | The outbox disk full, or not writable | Calls still served, but their usage rows are lost while Postgres is also away | [UsageRowsDropped](#usagerowsdropped) | Free the volume; find out why Postgres refuses rows |
@@ -328,8 +345,9 @@ something probes readiness.
 
 Keyed requests are being refused with 503 `key_registry_unavailable`: the key store could not be
 read. With `INFERROUTE_KEY_STORE=postgres` this is Postgres (see InferRouteNotReady); with the JSON
-store, the key file is unreadable or malformed (the log says which). Cached key lookups keep
-working for `INFERROUTE_KEY_CACHE_TTL_S` (30 s) per key.
+store, the key file is unreadable or malformed (the log says which). Keys the instance has
+served keep working for `INFERROUTE_KEY_CACHE_STALE_S` (10 minutes); the refused calls are of keys it
+does not know, or of routes other than chat, embeddings and the model list.
 
 ### ProviderErrorRatioHigh
 
@@ -434,8 +452,10 @@ As package 17 built it. Every rotation of a tenant key or a provisioning token i
 replacement with the same tenant, limits, models and scopes, printed once. The old key keeps
 working for `INFERROUTE_KEY_ROTATION_GRACE_S` (24 h), then gets 401 `invalid_api_key`. For a leaked
 key, rotate with `{"grace_s": 0}`: the old key ends at once (other instances see it within
-`INFERROUTE_KEY_CACHE_TTL_S`, 30 s). `POST /v1/admin/keys/{key_id}/revoke` ends a key with no
-replacement. A provisioning token (distribution-os) may rotate and revoke the keys of its own
+`INFERROUTE_KEY_CACHE_TTL_S`, 30 s; one that cannot reach Postgres, within
+`INFERROUTE_KEY_CACHE_STALE_S`, 10 minutes: restart it to end the key there now).
+`POST /v1/admin/keys/{key_id}/revoke` ends a key with no replacement. A provisioning token
+(distribution-os) may rotate and revoke the keys of its own
 tenants.
 
 ### Provisioning tokens

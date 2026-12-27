@@ -1,4 +1,5 @@
 import difflib
+import ipaddress
 import logging
 import os
 from collections.abc import Mapping
@@ -30,6 +31,14 @@ class Settings(BaseSettings):
     # choice, and auth_mode "open" refuses it.
     gateway_host: str = "127.0.0.1"
     gateway_port: int = Field(default=8070, ge=1, le=65535)
+    # The load balancers or reverse proxies in front of this gateway: addresses
+    # and networks, comma-separated ("10.0.0.0/8,fd00::1"), whose
+    # X-Forwarded-For names the caller (uvicorn's forwarded_allow_ips). Behind
+    # one that is not listed every caller has its address, and shares one limit
+    # on failed authentications. "*" believes the header from anyone who
+    # connects, so only where nothing but the proxy can. Empty = uvicorn's own
+    # default: FORWARDED_ALLOW_IPS, else this machine.
+    trusted_proxies: str = ""
     # An INFERROUTE_ environment variable that names no setting (a typo, or a
     # setting since removed) stops the start: a misspelt cap would otherwise
     # leave every tenant uncapped in silence. "warn" logs it and starts.
@@ -94,6 +103,19 @@ class Settings(BaseSettings):
             raise ValueError(f"request_deadline_max_s ({seconds}) is shorter than request_deadline_s ({default})")
         return seconds
 
+    @field_validator("trusted_proxies")
+    @classmethod
+    def _names_addresses(cls, value: str) -> str:
+        # uvicorn takes an entry it cannot read as a literal host name, which then matches nobody, in silence.
+        entries = [entry.strip() for entry in value.split(",") if entry.strip()]
+        for entry in entries if entries != ["*"] else ():
+            try:
+                ipaddress.ip_network(entry)
+            except ValueError as e:
+                raise ValueError(f"trusted_proxies: {e}. Give addresses and networks, comma-separated, or \"*\" alone"
+                                 ) from None
+        return ",".join(entries)
+
     @field_validator("upstream_read_timeouts")
     @classmethod
     def _read_timeouts_parse(cls, value: str) -> str:
@@ -139,6 +161,10 @@ class Settings(BaseSettings):
     # directory; it must be on a volume that outlives the container, or
     # rows waiting at a crash are lost with it.
     usage_outbox_path: str = ".inferroute/usage_outbox.jsonl"
+    # While Postgres is away an instance stays ready (app/gateway/readiness.py)
+    # as long as the outbox's volume has at least this much free. A row is
+    # well under 2 KB: 256 MiB is more than 100,000 calls.
+    usage_outbox_min_free_bytes: int = Field(default=256 * 1024 * 1024, ge=0)
     # Every usage row goes to the outbox first, and the writer moves them to
     # usage_log in batches, off the reply path (PERF-03): a pass starts once
     # this many rows have come in, or this long after the first, whichever
@@ -158,6 +184,14 @@ class Settings(BaseSettings):
     # How long one instance reuses a key lookup. A key revoked through another
     # instance keeps working here for up to this long.
     key_cache_ttl_s: float = Field(default=30.0, ge=0)
+    # While the key store cannot be asked (a Postgres failover), a key it
+    # vouched for this recently goes on working on this instance for chat,
+    # embeddings and the model list, with the plan it had then; every other
+    # call, and every other key, is a 503. So a key revoked through an
+    # instance that still reaches Postgres can work here for up to this long
+    # when this one does not. It is also how long Postgres may be away before
+    # GET /v1/health/ready says so. 0 = neither.
+    key_cache_stale_s: float = Field(default=600.0, ge=0)
     # The most time a write that a tenant's key let in may take, counted from
     # the moment the key was checked: reading its body, its embedding call and
     # its store write together (app/gateway/write_deadline.py). Past it the
@@ -174,6 +208,34 @@ class Settings(BaseSettings):
     max_body_bytes_chat: int = Field(default=32 * 1024 * 1024, gt=0)
     max_body_bytes_embeddings: int = Field(default=8 * 1024 * 1024, gt=0)  # /v1/embeddings and /v1/rag/*
     max_body_bytes_default: int = Field(default=1024 * 1024, gt=0)
+    # The JSON keys and values one body may hold, and how deep it may nest
+    # (app/gateway/body.py): each becomes a Python object, so 25 MiB of small
+    # keys held the event loop for seconds and took 700 MiB, where 25 MiB of
+    # text takes neither. Text of any length counts as one value. Embeddings
+    # have room for OpenAI's 300,000 token ids a request.
+    max_json_values: int = Field(default=100_000, gt=0)
+    max_json_values_embeddings: int = Field(default=350_000, gt=0)  # /v1/embeddings and /v1/rag/*
+    max_json_depth: int = Field(default=100, gt=0)
+    # A chat request's tools and response_format together, as JSON.
+    max_chat_schema_bytes: int = Field(default=1024 * 1024, gt=0)
+    # How long a body may take to arrive, from when it is first read; then a
+    # 408. 32 MiB in 120 s is 2.3 Mbit/s. (Writes have tenant_write_deadline_s
+    # besides, for the body and the write together.)
+    body_read_timeout_s: float = Field(default=120.0, gt=0)
+    # Memory that request bodies hold at once, in this process: each counts from
+    # its first byte until its response has been sent. What counts is what a
+    # body takes in Python, not its size on the wire: twice that for plain text
+    # or an image, up to six times for text with an emoji (app/gateway/body.py).
+    # Past its own share, which counts a body's announced size, a tenant gets a
+    # 429 tenant_concurrency_limit; past the total, which counts what has come
+    # in, a 503 gateway_overloaded. One body alone always fits, and one of up to
+    # 256 KiB (as counted) is never refused for the total.
+    # In the 1 GiB an instance is advised, the total leaves room for the process
+    # itself (about 200 MiB), the small bodies beside it (128 MiB at most) and
+    # what one call takes for a moment while it is written for its provider
+    # (about 250 MiB for 32 MiB of text with an emoji). Raise it with the memory.
+    max_body_bytes_in_flight_per_tenant: int = Field(default=128 * 1024 * 1024, gt=0)
+    max_body_bytes_in_flight: int = Field(default=320 * 1024 * 1024, gt=0)
 
     # --- USD budgets (app/budget) ---
     budget_enabled: bool = True
@@ -241,6 +303,11 @@ class Settings(BaseSettings):
     # statement after postgres_command_timeout_s (the index builds have their own).
     postgres_connect_timeout_s: float = Field(default=10.0, gt=0)
     postgres_command_timeout_s: float = Field(default=30.0, gt=0)
+    # The most connections this process's Postgres pool opens. Usage rows, key
+    # lookups, the admin API and RAG share it, and nothing a chat's reply waits
+    # for is in it. The server needs room for this times the instances, and
+    # about 20 more (OPERATIONS.md, Sizing).
+    postgres_pool_max_size: int = Field(default=10, gt=0)
     # Startup applies the schema migrations this build needs (app/core/migrations.py).
     # Off: the one-off job `python -m app.migrate` applies them, and a start
     # that finds the schema behind this build refuses to serve.
@@ -267,7 +334,18 @@ class Settings(BaseSettings):
     # tenant's upstream ID opens every cached prefix (X-PROMPTCACHE-SIDECHANNEL).
     # Off: tenants share entries for identical prefixes, and a reply's cache
     # hits can tell one tenant that another sent the same prefix lately.
-    anthropic_cache_per_tenant: bool = False
+    # Unset = on in auth_mode "keys", where tenants are strangers to each
+    # other, and off in "open". On costs a cache write of a shared prefix per
+    # tenant, where one served them all (README, Auth and keys).
+    anthropic_cache_per_tenant: bool | None = None
+
+    @property
+    def keeps_claude_caches_apart(self) -> bool:
+        """anthropic_cache_per_tenant, or auth_mode's choice while it is unset."""
+        if self.anthropic_cache_per_tenant is None:
+            return self.auth_mode == "keys"
+        return self.anthropic_cache_per_tenant
+
     anthropic_refusal_fallbacks: bool = True    # fallbacks: "default" on models that offer it
     anthropic_default_max_tokens: int = Field(default=16000, gt=0)  # when the caller sets no output limit
 

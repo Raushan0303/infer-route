@@ -58,6 +58,10 @@ def check_auth_settings(settings=default_settings) -> None:
     if settings.metrics_token:
         # It reads every tenant's spend, and a scrape guesses at the gateway's speed like any bearer.
         _refuse_short_token("INFERROUTE_METRICS_TOKEN", settings.metrics_token)
+    if settings.trusted_proxies == "*":
+        logger.warning("INFERROUTE_TRUSTED_PROXIES is \"*\": whoever connects names its own address in "
+                       "X-Forwarded-For, so the limits on failed authentications hold only if nothing but your proxy "
+                       "can reach this port")
     _check_durable_state(settings)
 
 
@@ -157,6 +161,7 @@ def build_authenticator(settings=default_settings, registry: KeyRegistry | None 
         metrics_token=settings.metrics_token,
         readonly_admin_token=settings.admin_readonly_token,
         cache_ttl_s=settings.key_cache_ttl_s,
+        stale_s=settings.key_cache_stale_s,
         throttle=FailedAuthThrottle(settings.auth_failure_limit, settings.auth_failure_window_s),
         unknown_key_throttle=FailedAuthThrottle(settings.unknown_key_limit, settings.auth_failure_window_s),
     )

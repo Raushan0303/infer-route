@@ -96,3 +96,20 @@ async def test_the_postgres_timeouts_come_from_the_settings(monkeypatch):
         await Database().connect("postgresql://db.internal/inferroute")
     # asyncpg's own connect timeout is 60 s: a host that drops packets held a start for a minute.
     assert (seen["timeout"], seen["command_timeout"]) == (3.5, 12.0)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("setting, smallest, largest", [(10, 2, 10), (40, 2, 40), (1, 1, 1)])
+async def test_the_postgres_pool_follows_its_size_setting_also_when_it_reconnects(monkeypatch, setting, smallest, largest):
+    opened = []
+
+    async def create_pool(**kwargs):
+        opened.append((kwargs["min_size"], kwargs["max_size"]))
+        return object()
+
+    monkeypatch.setattr(database.asyncpg, "create_pool", create_pool)
+    monkeypatch.setattr(database.settings, "postgres_pool_max_size", setting)
+    await Database().connect()
+    await Database().get_pool()
+    await Database().connect(max_size=3)  # a tool that names its own
+    assert opened == [(smallest, largest), (smallest, largest), (2, 3)]

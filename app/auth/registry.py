@@ -91,6 +91,10 @@ class KeyRegistry:
             return None
         return record
 
+    async def known_key_hashes(self, limit: int) -> list[str]:
+        """The hashes of the newest `limit` keys not revoked, newest first."""
+        return await self.store.key_hashes(limit)
+
     async def find_key(self, key_id: str) -> KeyRecord | None:
         return await self.store.find_key(key_id)
 

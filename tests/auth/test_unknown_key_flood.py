@@ -73,7 +73,8 @@ async def test_an_address_past_its_unknown_key_limit_gets_a_429_without_a_store_
     for _ in range(5):
         assert (await status(auth, new_api_key(), FLOODER))[0] == 401
     assert registry.lookups == 5
-    assert await status(auth, new_api_key(), FLOODER) == (429, "too_many_unknown_keys", "60")
+    # Not the rest of the window: a key issued a moment ago is known here once the keys are read again.
+    assert await status(auth, new_api_key(), FLOODER) == (429, "too_many_unknown_keys", "5")
     assert registry.lookups == 5  # the store was not asked
     assert (await status(auth, new_api_key(), ELSEWHERE))[0] == 401  # another address is not held back
     clock.now += 61
@@ -389,7 +390,10 @@ async def test_a_key_the_store_no_longer_has_is_throttled_like_any_unknown_key(r
 
     async def gone(key_hash):
         return None
-    registry.lookup = gone
+
+    async def none(limit):
+        return []
+    registry.lookup, registry.known_key_hashes = gone, none
     clock.now += 31
     assert (await status(auth, real, NEIGHBOUR))[0] == 401  # deleted: known to exist no longer
     clock.now += 31
@@ -399,7 +403,12 @@ async def test_a_key_the_store_no_longer_has_is_throttled_like_any_unknown_key(r
 
 @pytest.mark.asyncio
 async def test_the_known_keys_are_bounded_and_the_longest_unseen_goes_first(registry, clock):
-    auth = authenticator(registry, clock, limit=1, max_cached=2)
+    auth = Authenticator(mode="keys", registry=registry, clock=clock, max_known=2,
+                         unknown_key_throttle=FailedAuthThrottle(limit=1, window_s=60, clock=clock))
+
+    async def cannot_say(limit):
+        raise KeyStoreError("the database is down")
+    registry.known_key_hashes = cannot_say  # else b would be learned again
     a, b, c = [(await registry.issue(f"ws-{n}", "agent"))[0] for n in "abc"]
 
     async def ask(key, address=FLOODER):
@@ -444,3 +453,99 @@ async def test_a_failed_lookup_whose_caller_left_is_not_reported_as_an_unhandled
 
 def test_an_authenticator_given_no_throttle_allows_300_unknown_keys_a_window(registry):
     assert Authenticator(mode="keys", registry=registry)._unknown_keys._limit == 300
+
+
+# -- a valid key's first use, behind an address flooded with made-up keys (SEC-N2) --------------------------------
+
+
+class ListingRegistry(CountingRegistry):
+    def __init__(self, store):
+        super().__init__(store)
+        self.listings = 0
+
+    async def known_key_hashes(self, limit):
+        self.listings += 1
+        return await super().known_key_hashes(limit)
+
+
+async def flood(auth, keys, address=FLOODER):
+    return [(await status(auth, new_api_key(), address))[0] for _ in range(keys)]
+
+
+@pytest.mark.asyncio
+async def test_a_valid_key_never_used_here_passes_a_flood_from_its_address_at_the_cost_of_one_query(tmp_path, clock):
+    registry = ListingRegistry(JsonFileKeyStore(tmp_path / "keys.json"))
+    auth = authenticator(registry, clock)
+    paying, _ = await registry.issue("paying", "prod")
+    assert await flood(auth, 50) == [401] * 5 + [429] * 45
+    assert await status(auth, paying, NEIGHBOUR) == 200
+    assert (registry.listings, registry.lookups) == (1, 6)
+
+
+@pytest.mark.asyncio
+async def test_a_key_issued_during_the_flood_passes_within_seconds(tmp_path, clock):
+    registry = ListingRegistry(JsonFileKeyStore(tmp_path / "keys.json"))
+    auth = authenticator(registry, clock)
+    assert (await flood(auth, 6))[-1] == 429
+    fresh, _ = await registry.issue("new-tenant", "prod")  # through another instance, say
+    refused = await status(auth, fresh, NEIGHBOUR)
+    assert refused == (429, "too_many_unknown_keys", "5")
+    clock.now += int(refused[2])
+    assert await status(auth, fresh, NEIGHBOUR) == 200
+    assert registry.listings == 2
+
+
+@pytest.mark.asyncio
+async def test_calls_at_once_under_a_flood_share_one_reading_of_the_keys(tmp_path, clock):
+    registry = ListingRegistry(JsonFileKeyStore(tmp_path / "keys.json"))
+    auth = authenticator(registry, clock)
+    paying = [(await registry.issue(f"ws-{n}", "prod"))[0] for n in range(8)]
+    await flood(auth, 5)
+    assert await asyncio.gather(*(status(auth, key, NEIGHBOUR) for key in paying)) == [200] * 8
+    assert registry.listings == 1
+
+
+@pytest.mark.asyncio
+async def test_a_revoked_key_is_not_learned(tmp_path, clock):
+    registry = ListingRegistry(JsonFileKeyStore(tmp_path / "keys.json"))
+    kept, _ = await registry.issue("acme", "kept")
+    _, record = await registry.issue("acme", "revoked")
+    await registry.revoke(record.key_id)
+    auth = authenticator(registry, clock)
+    assert await auth.learn_known_keys() == 1
+    assert list(auth._known_keys) == [hash_api_key(kept)]
+
+
+@pytest.mark.asyncio
+async def test_more_keys_than_are_kept_never_push_out_one_in_use_and_are_said_in_the_log(tmp_path, clock, caplog):
+    registry = ListingRegistry(JsonFileKeyStore(tmp_path / "keys.json"))
+    in_use, _ = await registry.issue("acme", "oldest")
+    for n in range(4):
+        await registry.issue("acme", f"later-{n}")
+    auth = Authenticator(mode="keys", registry=registry, clock=clock, max_known=3)
+    assert await status(auth, in_use, ELSEWHERE) == 200
+    await auth.learn_known_keys()
+    assert hash_api_key(in_use) in auth._known_keys and len(auth._known_keys) == 3
+    assert "3 active keys or more" in caplog.text
+
+
+@pytest.mark.asyncio
+async def test_with_the_store_away_an_unknown_key_stays_held_back(tmp_path, clock):
+    registry = ListingRegistry(JsonFileKeyStore(tmp_path / "keys.json"))
+    auth = authenticator(registry, clock)
+    await flood(auth, 5)
+
+    async def down(limit):
+        raise KeyStoreError("the database is down")
+    registry.known_key_hashes = down
+    unhandled = []
+    asyncio.get_running_loop().set_exception_handler(lambda loop, context: unhandled.append(context["message"]))
+    assert (await status(auth, new_api_key(), NEIGHBOUR))[:2] == (429, "too_many_unknown_keys")
+    auth._learning = None
+    gc.collect()
+    assert unhandled == []  # the failure is expected: no "exception was never retrieved" in the log
+
+
+@pytest.mark.asyncio
+async def test_open_mode_has_no_keys_to_learn():
+    assert await Authenticator(mode="open", registry=None).learn_known_keys() == 0
