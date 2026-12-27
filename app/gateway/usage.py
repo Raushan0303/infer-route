@@ -25,6 +25,7 @@ from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal
 from weakref import WeakValueDictionary
 
+from asyncpg import Pool  # type: ignore[import-untyped]  # no stubs
 from fastapi import APIRouter, Request
 
 from app.auth.authenticator import Principal, default_tenant_limits
@@ -191,7 +192,7 @@ class _Turn:
     """One caller's reads run one at a time: `place` is held by the one whose turn it is."""
 
     place: asyncio.Semaphore = field(default_factory=lambda: asyncio.Semaphore(1))
-    reading: bool = False  # that one is at Postgres, or has been: it is slow itself, and does not only wait for others
+    reading: bool = False  # that one has had a connection: it is slow itself, and does not only wait for others
 
 
 @asynccontextmanager
@@ -206,9 +207,9 @@ async def _held(place: asyncio.Semaphore, within_s: float) -> AsyncIterator[None
         place.release()
 
 
-async def _read(query: UsageQuery) -> tuple[list, list]:
-    pool = await db.get_pool()
+async def _read(pool: Pool, query: UsageQuery, turn: _Turn) -> tuple[list, list]:
     async with pool.acquire(timeout=POOL_ACQUIRE_TIMEOUT_S) as conn:
+        turn.reading = True
         sql, args = query.sql()
         rows = await conn.fetch(sql, *args)
         if query.after is None and len(rows) <= MAX_GROUPS:
@@ -224,19 +225,20 @@ async def _read_among_the_others(query: UsageQuery, turn: _Turn) -> tuple[list, 
     other tenant's read was refused. A quick place now comes free within
     QUICK_S, and the slow reads never have all of them.
     """
-    at_once = max(1, settings.postgres_pool_max_size // 5)
+    pool = await db.get_pool()  # under no limit of ours: a connect cut off part way keeps everyone out for 30 s
+    size = settings.postgres_pool_max_size
+    at_once = max(2, size // 5) if size >= 4 else 1  # two, so that a slow read leaves one
     places = _places.setdefault("every caller", asyncio.Semaphore(at_once))
     slow = _places.setdefault("slow reads", asyncio.Semaphore(max(1, at_once - 1)))
     async with _held(places, POOL_ACQUIRE_TIMEOUT_S):
-        turn.reading = True
         try:
             async with asyncio.timeout(QUICK_S) as quick:
-                return await _read(query)
+                return await _read(pool, query, turn)
         except TimeoutError:
             if not quick.expired():
                 raise
     async with _held(slow, READ_TIMEOUT_S), _held(places, POOL_ACQUIRE_TIMEOUT_S), asyncio.timeout(READ_TIMEOUT_S):
-        return await _read(query)
+        return await _read(pool, query, turn)
 
 
 async def fetch_usage(query: UsageQuery, caller: str) -> tuple[list, list]:
