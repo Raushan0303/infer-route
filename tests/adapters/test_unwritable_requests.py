@@ -67,8 +67,8 @@ UNWRITABLE_ARGUMENTS = [
     *((_body(SONNET[0], _tool(), number), "tools[0].function.parameters") for number in ("NaN", "1e999")),
     *((_body(SONNET[0], _replayed(arguments)), ARGUMENTS) for arguments in UNWRITABLE_ARGUMENTS),
 ], ids=["tool NaN", "tool 1e999", "NaN", "-Infinity", "1e999", "surrogate", "surrogate key", "digits", "depth"])
-async def test_one_tenants_unwritable_requests_leave_claude_up_for_the_others(  # noqa: F811
-        harness, monkeypatch, body, param, stream):
+async def test_one_tenants_unwritable_requests_leave_claude_up_for_the_others(
+        harness, monkeypatch, body, param, stream):  # noqa: F811
     for limit in ("max_json_depth", "max_json_values"):  # as shipped, the edge refuses the "depth" case by its own limits
         monkeypatch.setattr(settings, limit, 10**6)
     fake = FakeAnthropic(message(text("ok")))

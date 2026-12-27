@@ -13,8 +13,6 @@ from ci import secret_scan
 
 REPO = Path(__file__).resolve().parents[2]
 WORKFLOWS = sorted((REPO / ".github" / "workflows").glob("*.yml"))
-# Still by tag: this lane had no network to look its commit up with. Pin it, then empty this.
-UNPINNED = {"actions/upload-artifact@v4"}
 
 
 def _uses(workflow: Path) -> list[str]:
@@ -26,7 +24,7 @@ def test_every_action_is_pinned_by_commit_with_its_version_beside_it():
     uses = [line for workflow in WORKFLOWS for line in _uses(workflow)]
     assert len(uses) > 8
     loose = {line for line in uses if not re.fullmatch(r"[\w./-]+@[0-9a-f]{40} # v\d+(\.\d+)*", line)}
-    assert loose == UNPINNED
+    assert not loose
 
 
 def _commands(workflow: str) -> str:
