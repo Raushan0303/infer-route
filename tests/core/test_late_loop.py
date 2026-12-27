@@ -17,7 +17,7 @@ from redis.exceptions import TimeoutError as RedisTimeoutError
 from app.budget.ledger import BudgetLedger, BudgetStoreUnavailable, budget_scopes
 from app.core.config import settings
 from app.core.loop_lateness import LoopLateness
-from app.core.redis_store import RedisBreaker, redis_client
+from app.core.redis_store import RedisBreaker, RedisUnavailable, redis_client
 from app.observability.metrics import redis_late_loop_timeouts_total
 from tests.core.test_redis_store import Clock, _simple_answers
 
@@ -115,9 +115,55 @@ def test_a_test_command_that_met_a_late_loop_leaves_the_breaker_open_and_the_nex
     breaker.record_failure(ConnectionError("refused"))
     clock.now += 5.0
     breaker.admit()
-    breaker.record_late_loop(1.0)
+    breaker.record_late_loop(TimeoutError(), clock.now, 1.0)
     assert breaker.is_open
     breaker.admit()  # at once: nothing was learned, and nobody should wait a cooldown for it
+
+
+def test_an_older_command_that_met_a_late_loop_does_not_end_the_test_of_another():
+    clock = Clock()
+    breaker = RedisBreaker("late-old", failures=1, cooldown_s=5.0, clock=clock)
+    old = clock.now
+    breaker.record_failure(ConnectionError("refused"))
+    clock.now += 5.0
+    breaker.admit()
+    breaker.record_late_loop(TimeoutError(), old, 1.0)
+    with pytest.raises(RedisUnavailable):
+        breaker.admit()  # one test at a time
+
+
+def test_a_redis_that_answers_nothing_for_two_cooldowns_opens_the_breaker_on_a_late_loop_too():
+    """Else each request waits out every Redis step for as long as the overload lasts."""
+    clock = Clock()
+    breaker = RedisBreaker("late-hung", failures=3, cooldown_s=5.0, clock=clock)
+
+    def late(at: float, times: int = 1) -> None:
+        clock.now = at
+        for _ in range(times):
+            breaker.record_late_loop(TimeoutError(), clock.now, 1.0)
+
+    start = clock.now
+    late(start, times=400)  # one stall ends every command that is out: that is one moment, not 400 failures
+    late(start + 9.9)
+    assert not breaker.is_open
+    breaker.record_success()  # it lives
+    late(start + 10.0, times=50)
+    late(start + 19.9)
+    assert not breaker.is_open
+    late(start + 20.0)
+    assert breaker.is_open
+    with pytest.raises(RedisUnavailable):
+        breaker.admit()
+    clock.now += 5.0
+    breaker.admit()
+    late(clock.now)
+    breaker.admit()  # the count began again: the next test need not wait another cooldown
+
+    quiet = RedisBreaker("late-quiet", failures=3, cooldown_s=5.0, clock=clock)
+    for at in (100.0, 200.0):  # two in a minute and a half with nothing between them say little
+        clock.now = start + at
+        quiet.record_late_loop(TimeoutError(), clock.now, 1.0)
+    assert not quiet.is_open
 
 
 @LOOPS

@@ -232,6 +232,7 @@ async def test_few_calls_share_few_connections():
         for _ in range(5):
             await asyncio.gather(*(adapter.complete(ask()) for _ in range(4)))
         assert server.connections == 4  # kept, and found again
+        assert len(split(adapter)._shards) == 1
         await adapter.close()
 
 
@@ -248,7 +249,75 @@ async def test_the_connections_a_burst_leaves_are_closed_once_they_have_expired(
             now[0] = 6.0
             await client.post(server.url, json=body)
             await until(lambda: len(server._open) <= SHARD_CONNECTIONS)
+            await until(lambda: not client._transport._closing)
             await asyncio.gather(*(client.post(server.url, json=body) for _ in range(70)))  # and open again
+
+
+async def test_a_shard_in_use_is_not_dropped_however_long_ago_a_call_last_ended_on_it():
+    now, provider = [0.0], Provider()
+    async with loopback(provider) as server:
+        transport = SplitTransport(100, clock=lambda: now[0])
+        async with httpx.AsyncClient(transport=transport, timeout=30) as client:
+            body = {"messages": [{"content": "hi"}]}
+            await client.post(server.url, json=body)
+            now[0] = 3.0
+            running = asyncio.create_task(client.post(server.url, json={"messages": [{"content": "hold"}]}))
+            await until(lambda: len(server.received) == 2)
+            now[0] = 60.0
+            await client.post(server.url, json=body)
+            assert len(transport._shards) == 1 and not running.done()
+            running.cancel()
+            await asyncio.gather(running, return_exceptions=True)
+        assert_no_place_is_lost(transport)
+
+
+async def test_a_call_neither_waits_for_the_close_of_an_unused_shard_nor_fails_with_it(caplog):
+    now = [0.0]
+    async with loopback(lambda served, body: REPLY) as server:
+        transport = SplitTransport(100, clock=lambda: now[0])
+        async with httpx.AsyncClient(transport=transport) as client:
+            body = {"messages": [{"content": "hi"}]}
+            await client.post(server.url, json=body)
+            closing = asyncio.Event()
+
+            async def fails_late() -> None:
+                await closing.wait()
+                raise RuntimeError("cannot close")
+
+            unused = transport._shards[0]
+            unused.client.aclose = fails_late
+            now[0] = 6.0
+            async with asyncio.timeout(10):
+                assert (await client.post(server.url, json=body)).status_code == 200
+            assert transport._closing and unused not in transport._shards
+            asyncio.get_running_loop().call_later(0.1, closing.set)
+        assert "cannot close" in caplog.text  # closing the adapter waited for it
+        assert_no_place_is_lost(transport)
+
+
+async def test_a_shard_that_cannot_be_made_loses_no_place(monkeypatch):
+    monkeypatch.setenv("ALL_PROXY", "nonsense://x")
+    transport = SplitTransport(2)
+    for _ in range(3):
+        with pytest.raises(ValueError, match="proxy"):
+            await transport.handle_async_request(httpx.Request(
+                "GET", "http://127.0.0.1:1", extensions={"timeout": {"pool": 1}}))
+    assert_no_place_is_lost(transport)
+
+
+async def test_calls_go_through_the_environment_s_proxy_and_past_it_for_no_proxy(monkeypatch):
+    async with loopback(lambda served, body: REPLY) as proxy, loopback(lambda served, body: REPLY) as server:
+        monkeypatch.setenv("HTTP_PROXY", proxy.url)
+        monkeypatch.setenv("NO_PROXY", "")
+        through = OpenAIAdapter("http://provider.invalid/v1", "")
+        await through.complete(ask())
+        assert (len(proxy.received), len(server.received)) == (1, 0)
+        monkeypatch.setenv("NO_PROXY", "127.0.0.1")
+        past = OpenAIAdapter(server.url, "")
+        await past.complete(ask())
+        assert (len(proxy.received), len(server.received)) == (1, 1)
+        await through.close()
+        await past.close()
 
 
 async def test_closing_the_adapter_closes_every_connection():

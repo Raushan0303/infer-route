@@ -72,6 +72,8 @@ _NO_ANSWER = (RedisConnectionError, RedisTimeoutError, OSError, asyncio.TimeoutE
 # an answer takes a healthy one a few milliseconds, but the loop needs up to three rounds to send, read and
 # hand it over. Half leaves room for them, and a hung Redis on a busy loop still opens the breaker.
 ON_TIME_SHARE = 0.5
+# Timeouts of a late loop count all the same once Redis has answered nothing for this many cooldowns.
+LATE_LOOP_COOLDOWNS = 2
 
 
 class RedisUnavailable(RedisConnectionError):
@@ -100,6 +102,8 @@ class RedisBreaker:
         self._failures = 0
         self._open_until: float | None = None  # None: closed
         self._test_started_at: float | None = None  # a test command is out (half-open)
+        self._late_timeouts = 0  # since Redis last answered, not counted against it
+        self._late_since = 0.0  # the first of them
         self.lateness = LoopLateness()  # of the loop its clients' commands run on
         self._late_loop_logged_at: float | None = None
 
@@ -134,7 +138,7 @@ class RedisBreaker:
         self._test_started_at = now
 
     def record_success(self) -> None:
-        self._failures = 0
+        self._failures = self._late_timeouts = 0
         if self._open_until is not None:
             logger.info("Redis (%s) answers again: breaker closed", self.name)
             self._show(False)
@@ -152,11 +156,27 @@ class RedisBreaker:
         self._open_until = self._clock() + self._cooldown_s
         self._test_started_at = None
 
-    def record_late_loop(self, late_s: float) -> None:
-        """A command timed out while the loop was late: no verdict on Redis. Another command may be the test."""
+    def record_late_loop(self, error: BaseException, began: float, late_s: float) -> None:
+        """A command that `began` then timed out while the loop was late: no verdict on Redis.
+
+        Unless Redis has answered nothing at all for LATE_LOOP_COOLDOWNS
+        cooldowns: a healthy one gets some answers through on the latest of
+        loops. By time and not by number alone, because one long stall ends
+        every command that was out in the same moment.
+        """
         redis_late_loop_timeouts_total.inc()
-        self._test_started_at = None
         now = self._clock()
+        if self._late_timeouts == 0:
+            self._late_since = now
+        self._late_timeouts += 1
+        if (self._late_timeouts >= self._threshold
+                and now - self._late_since >= LATE_LOOP_COOLDOWNS * self._cooldown_s):
+            self._late_timeouts = 0
+            self._failures = max(self._failures, self._threshold - 1)
+            self.record_failure(error)
+            return
+        if self._test_started_at is not None and began >= self._test_started_at:
+            self._test_started_at = None  # it was the test, and nothing was learned: another may be
         if self._late_loop_logged_at is None or now - self._late_loop_logged_at >= self._cooldown_s:
             self._late_loop_logged_at = now
             logger.warning("A command to Redis (%s) timed out while this process's event loop was %.1fs late: not "
@@ -205,7 +225,7 @@ class _BreakerConnection:
         if allowed_s and isinstance(error, (RedisTimeoutError, TimeoutError)):
             late_s = self.breaker.lateness.late_since(began)
             if time.monotonic() - began - late_s < allowed_s * ON_TIME_SHARE:
-                self.breaker.record_late_loop(late_s)
+                self.breaker.record_late_loop(error, began, late_s)
                 return
         self.breaker.record_failure(error)
 

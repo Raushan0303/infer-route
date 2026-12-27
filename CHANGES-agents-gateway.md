@@ -2958,6 +2958,14 @@ At 150 calls a second, in the same runs, the quiet tenant's slowest call went fr
 - `make figures` measures added latency at 1, 8 and 32 at a time, an exact hit, a curve of calls in flight and the calls a second one process keeps up with, with the limits, a USD cap and the exact cache on. The result has the machine, the load, the date and the commit.
 - README and OPERATIONS.md have the text, with `TO-FILL(<field of the JSON>)` where a number goes: to be run on a quiet machine. "Sizing" no longer says that 512 in flight is what bounds an instance. With replies of a few seconds it is CPU.
 
+**What the independent check found (2026-12-28), fixed**
+
+- A Redis that was really hung never opened the breaker while the loop was held 150 ms at a time: each request waited out every Redis step, for as long as the overload lasted. Late timeouts now count once Redis has answered nothing at all for two cooldowns (10 s): the same probe opens after 6 or 7 tries, 12 to 13 s. By time and not by number alone, since one long stall ends hundreds of commands in one moment.
+- A late timeout of an older command let another test command through beside the one that was out. Only the test's own does now.
+- An unused shard was closed inside the call that found it, which waited for that, and failed when it failed. It is dropped and closed in the background, the first shard too, which used to keep a burst's connections.
+- A shard that could not be made (a proxy setting httpx refuses) lost a place.
+- Tests for two lines that had none: a shard in use is not closed, and calls follow `HTTP_PROXY` and `NO_PROXY`.
+
 **Left**
 
 - A burst of several hundred calls that arrive in the same instant is worked off one after the other: 450 at once took about 1.6 s, the quiet tenant's among them. The loop serves in order of arrival.
@@ -2968,6 +2976,7 @@ At 150 calls a second, in the same runs, the quiet tenant's slowest call went fr
 
 - Default taken 2026-12-27, owner to confirm: 32 connections to a small client.
 - Default taken 2026-12-27, owner to confirm: a Redis timeout counts when the loop was on time for half of it.
+- Default taken 2026-12-28, owner to confirm: two cooldowns without any answer before timeouts of a late loop count.
 - Default taken 2026-12-27, owner to confirm: half of the places at most from a rate limit alone, and a sixteenth kept for tenants with at most one call in flight.
 - Default taken 2026-12-27, owner to confirm: "keeps up" means every call answered and p95 of the added wait under 100 ms. The first rate that fails twice in a row ends the curve.
 

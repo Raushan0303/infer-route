@@ -114,9 +114,9 @@ long your providers take to answer:
 - **Large request bodies**, below.
 
 One tenant cannot take all of the 512. Its limit is one call per 20 requests a minute of its plan, up to
-`INFERROUTE_TENANT_IN_FLIGHT_SHARE` (half) of them, and the last 32 are kept for tenants with at most one call in
-flight. A plan with a higher `max_in_flight` of its own gets it: the admin API's reply and the log warn, with the
-places left for everyone else. Give such a tenant instances of its own, or raise the ceiling.
+`INFERROUTE_TENANT_IN_FLIGHT_SHARE` (half) of them, and the last sixteenth (32; none under
+a ceiling of 16) is kept for tenants with at most one call in flight. A plan with a higher `max_in_flight` of
+its own gets it: the admin API's reply and the log warn, with the places left for everyone else. Give such a tenant instances of its own, or raise the ceiling.
 
 Of the 1 GiB, the process takes about 200 MiB and the bodies in flight up to `INFERROUTE_MAX_BODY_BYTES_IN_FLIGHT`
 (320 MiB in memory, which is about five prompts or three images of 28 MiB at once); past it, large bodies get the same 503,
