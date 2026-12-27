@@ -17,7 +17,7 @@ from dataclasses import replace
 
 from app.routing.config_registry import RoutingConfig, RoutingTarget
 from app.routing.pricing import prices_for
-from app.routing.provider_registry import ProviderRegistry, routable
+from app.routing.provider_registry import ProviderRegistry
 from app.routing.strategies import ProviderHealth
 from app.core.constants import STATUS_HEALTHY
 
@@ -133,17 +133,16 @@ class DynamicRouter:
         return entries
 
     def select(self, config: RoutingConfig) -> list[ProviderHealth]:
-        """The config's healthy targets, best score first, then its healthy fallback targets in their order.
+        """The config's targets, best score first (an unhealthy one last), then its fallback targets in their order.
 
-        Only what the config lists, ever: when none of it is healthy the call
-        goes to what it lists all the same, in the config's order (routable()),
-        where it used to go to any healthy provider, so a tenant that listed
-        one provider for data reasons could be sent to another. Fallback
-        targets are health-checked too; they used to be added unchecked.
-        Breakers are left to the failover chain, which skips an open one and
-        says so in the trail.
+        Only what the config lists, ever: a call used to go to any healthy
+        provider when none of these was, so a tenant that listed one provider
+        for data reasons could be sent to another. Which of them may be called
+        is routable()'s to say, for fallback targets too, once the ones that
+        cannot take the request are out (RoutingService). Breakers are left to
+        the failover chain, which skips an open one and says so in the trail.
         """
-        entries = {(p.provider_id, p.default_model): p for p in routable(self.targets(config))}
+        entries = {(p.provider_id, p.default_model): p for p in self.targets(config)}
         scored: list[tuple[float, ProviderHealth]] = []
         for target in config.targets:
             entry = entries.pop((target.provider, target.model), None)

@@ -167,7 +167,7 @@ tests:
           - exp_labels: {severity: ticket, provider: anthropic, instance: "gw-1:8070", job: inferroute}
             exp_annotations:
               summary: "anthropic has been out of routing for 10 minutes at gw-1:8070"
-              description: "Its models list fails, and no call to its default model has succeeded lately. Calls go to the other providers, or to it when there is no other."
+              description: "Its models list fails, and no call to its default model has succeeded lately. Calls go to the other providers. When its list answers with an error it is tried after them; when it does not answer, it gets none."
               runbook: "OPERATIONS.md#provideroutofrouting"
 
   - name: a process died during two calls, and the next one bills them
@@ -580,6 +580,21 @@ tests:
       - eval_time: 95m
         alertname: CallerRequestsFailing
         exp_alerts: []
+
+  # The provider told one tenant to wait, and its client goes on asking once a second. The others are served.
+  - name: one tenant that does not wait pages nobody
+    interval: 1m
+    input_series:
+      - series: 'inferroute_http_responses_total{route="/v1/chat/completions", status_code="429", cause="told_to_wait", provider="anthropic"}'
+        values: '0+58x120'
+      - series: 'inferroute_http_responses_total{route="/v1/chat/completions", status_code="429", cause="provider_rate_limited", provider="anthropic"}'
+        values: '0+2x120'
+      - series: 'inferroute_http_responses_total{route="/v1/chat/completions", status_code="200", cause="none", provider="anthropic"}'
+        values: '0+540x120'
+    promql_expr_test:
+      - expr: 'count by (alertname) (ALERTS{alertname=~"Caller.*"})'
+        eval_time: 110m
+        exp_samples: []
 
   - name: four percent of requests fail for hours
     interval: 5m

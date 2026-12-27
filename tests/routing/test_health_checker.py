@@ -1,11 +1,11 @@
 import asyncio
-import time
 from unittest.mock import AsyncMock
 
 import pytest
 from prometheus_client import REGISTRY
 
-from app.routing.health_checker import SERVED_LATELY_S, HealthChecker
+from app.adapters.base import UNSURE
+from app.routing.health_checker import HealthChecker
 from app.routing.provider_registry import ProviderRegistry, routable
 
 
@@ -250,21 +250,33 @@ async def test_a_provider_never_seen_working_leaves_routing_on_its_first_failed_
 async def test_a_provider_that_serves_calls_stays_in_routing_while_its_probe_fails():
     registry, checker = checked(("hc_serves", ScriptedProbe(True, False)), threshold=3)
     await checker.check_once()
-    registry.note_served("hc_serves")
     for _ in range(5):
+        registry.note_served("hc_serves")
         await checker.check_once()
     assert status_of(registry, "hc_serves") == "HEALTHY"
     assert healthy_gauge("hc_serves") == 1
 
 
 @pytest.mark.asyncio
-async def test_a_call_served_over_a_minute_ago_no_longer_speaks_for_the_provider():
+async def test_a_call_served_before_the_last_round_no_longer_speaks_for_the_provider():
+    """It did for a minute: a provider that hung after one good call kept its place 80 s, where it was 30."""
     registry, checker = checked(("hc_quiet", ScriptedProbe(True, False)), threshold=3)
     await checker.check_once()
-    registry.get_all()[0].last_served_at = time.monotonic() - SERVED_LATELY_S - 1
-    for _ in range(3):
+    registry.note_served("hc_quiet")
+    seen = []
+    for _ in range(4):
         await checker.check_once()
-    assert status_of(registry, "hc_quiet") == "UNHEALTHY"
+        seen.append((status_of(registry, "hc_quiet"), checker.consecutive_failures("hc_quiet")))
+    assert seen == [("HEALTHY", 0), ("HEALTHY", 1), ("HEALTHY", 2), ("UNHEALTHY", 3)]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("answer, asked", [(UNSURE, ["hc_last"]), (False, []), (HANG, []), (RuntimeError("refused"), [])])
+async def test_an_unhealthy_provider_is_a_last_resort_only_when_its_probe_was_answered(answer, asked):
+    registry, checker = checked(("hc_last", ScriptedProbe(answer)), timeout_s=0.05)
+    await checker.check_once()
+    assert status_of(registry, "hc_last") == "UNHEALTHY"
+    assert [p.provider_id for p in routable(registry.get_all())] == asked
 
 
 @pytest.mark.asyncio

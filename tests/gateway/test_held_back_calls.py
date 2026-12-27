@@ -76,6 +76,24 @@ async def test_a_call_held_back_counts_against_the_provider_that_asked_for_the_w
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("stream", [False, True])
+async def test_calls_before_the_end_of_a_wait_only_this_tenant_was_told_are_its_own(harness, stream):
+    """One tenant's oversized prompts got one 429; the 59 calls it then sent into the wait paged on-call, with every
+    other tenant served."""
+    adapter = harness.sonnet(busy(429))
+    acme, bravo = await _tenants(harness, "acme", "bravo")
+    told = "told_to_wait"
+    moved = counted(responses(429, "provider_rate_limited", "anthropic"), responses(429, told, "anthropic"),
+                    held("rate_limited"))
+    for _ in range(4):
+        assert (await harness.chat(acme, stream=stream)).status_code == 429
+    assert moved() == [1, 3, 3] and len(adapter.requests) == 1
+    assert (await harness.chat(bravo, stream=stream)).status_code == 429  # told too: now it is everyone's wait
+    assert (await harness.chat(acme, stream=stream)).status_code == 429
+    assert moved() == [3, 3, 4]
+
+
+@pytest.mark.asyncio
 async def test_a_call_that_shares_anothers_rate_limited_answer_names_the_provider_too(harness):
     """A coalesced call makes no attempt of its own, so nothing had named the provider: its 429 was "the caller's"."""
     started, go_on = asyncio.Event(), asyncio.Event()

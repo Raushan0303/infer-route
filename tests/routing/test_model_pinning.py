@@ -136,7 +136,7 @@ async def test_images_only_go_to_providers_that_read_them():
 @pytest.mark.asyncio
 async def test_a_serving_provider_that_is_unhealthy_is_asked_and_refused_only_by_its_breaker():
     service, adapters = _service(**CATALOG)
-    service._registry.mark_unhealthy("anthropic")
+    service._registry.mark_unhealthy("anthropic", may_serve=True)
     assert (await service.route(_req("claude-sonnet-5-5"))).provider == "anthropic"  # nobody else serves it
     for _ in range(3):
         await service._circuit_breakers["anthropic"].record_failure()

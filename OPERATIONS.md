@@ -182,10 +182,11 @@ unready: failover and the breakers handle them, and every instance shares the sa
 
 **The providers' own health check** asks each for its models list every
 `INFERROUTE_HEALTH_CHECK_INTERVAL_S`, since a real call would be paid for. The list can fail while
-calls work, so it decides only the order: a provider that fails it 3 times is left out while another
-healthy one can take the call. It stays in while calls to its default model succeed (one in the last
-minute), and when no healthy one is left it is called all the same. What refuses a call is the
-breaker, which counts real calls. A 429 there is a provider that is up; what its limit costs shows as
+calls work, so what a provider that fails it 3 times loses depends on how. One whose list answers with
+an error is tried last, after every healthy one that can take the call, and its breaker, which counts
+real calls, refuses it if they fail too. One that does not answer at all gets no call: each would wait
+out the read timeout and hold a place in the gateway. When no other can take a call, its caller gets a
+503 at once. Either stays in while calls to its default model succeed (one since the check before). A 429 there is a provider that is up; what its limit costs shows as
 [ProviderRateLimiting](#providerratelimiting).
 
 ## Upgrade and rollback
@@ -379,7 +380,8 @@ Callers' requests are failing, whatever the cause: this is the page for an outag
 names. It counts every response that is not the caller's own doing: a 5xx, a stream that broke
 after its 200, and a 429 a provider's rate limit caused, whether the provider said it or the gateway
 held the call back (until the provider's Retry-After is over, or because the tenant's share of the
-account is used up). A caller's mistake (a bad key or body, a
+account is used up). While only one tenant has been told to wait, what it sends before the wait is over
+is its own (`told_to_wait`), and is left out; ProviderRateLimiting still counts it. A caller's mistake (a bad key or body, a
 spent quota or budget, its own rate limit, leaving early) is left out of both sides of the ratio,
 as are health checks and `/metrics`.
 
@@ -577,13 +579,14 @@ answered, so with a single tenant calling, check that tenant's requests as well 
 
 ### ProviderOutOfRouting
 
-A provider that was in routing today has failed its health check (its models list) for 10 minutes, and
-no call to its default model has succeeded in the last minute. Calls go to the other providers; those
-only it can serve still go to it, and its breaker judges them. When
+A provider that was in routing this week has failed its health check (its models list) for 10 minutes,
+and no call to its default model has succeeded between two checks. Calls go to the other providers.
+When its list answers with an error, those only it can serve still go to it, and its breaker judges
+them; when it does not answer, they get a 503 `no_provider_available`. When
 `inferroute_provider_attempts_total` shows its calls succeeding, only the list is broken: a proxy that
 does not pass `/models`, or a key that may not read it. When it gets no calls, try the list with its
 key by hand; a 401 is the key ([rotate it](#provider-api-keys)). A provider taken away for good stops
-the alert after a day. One that has never been healthy raises nothing: vLLM is always registered.
+the alert after a week. One that has never been healthy raises nothing: vLLM is always registered.
 
 ### UsageRowsDropped
 

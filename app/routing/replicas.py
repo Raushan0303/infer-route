@@ -75,6 +75,7 @@ from dataclasses import dataclass, field
 import anyio
 import httpx
 
+from app.adapters.base import UNSURE, Verdict
 from app.adapters.errors import FailureKind, ProviderError, ProviderUnreachable
 from app.adapters.stream_events import StreamEnd, StreamEvent
 from app.core.config import settings
@@ -435,21 +436,23 @@ class VLLMReplicaAdapter:
             finally:
                 replica.in_flight -= 1
 
-    async def health_check(self) -> bool | None:
-        """True while any replica passes, None when none did and some gave no result, else False."""
+    async def health_check(self) -> Verdict:
+        """True while any replica passes, None when none did and some gave no result, then UNSURE if any was, else False."""
         results = await asyncio.gather(*(self._probe(r, _probe_limit_s()) for r in self.pool.replicas))
         for replica, ok in zip(self.pool.replicas, results):
-            if ok:
+            if ok is True:
                 self.pool.mark_up(replica)
-            elif ok is False:
+            elif ok is not None:
                 self.pool.mark_down(replica)
                 replica.failed_probe = True
         if True in results:
             return True
-        return None if None in results else False
+        if None in results:
+            return None
+        return UNSURE if UNSURE in results else False
 
     @staticmethod
-    async def _probe(replica: Replica, limit_s: float) -> bool | None:
+    async def _probe(replica: Replica, limit_s: float) -> Verdict:
         """One replica's own probe, cut off at its own limit: a hung one costs the others nothing."""
         try:
             with anyio.fail_after(limit_s):
@@ -457,7 +460,7 @@ class VLLMReplicaAdapter:
         except Exception as e:  # a TimeoutError: it hangs, or its host is gone
             logger.debug("Health check failed for replica %s: %s", replica.replica_id, type(e).__name__)
             return False
-        return None if answer is None else answer is True
+        return answer if answer is None or answer is UNSURE else answer is True
 
     async def close(self) -> None:
         for r in self.pool.replicas:

@@ -2800,16 +2800,19 @@ What the re-score found in provider health and in what the operator can see. Eac
 **A failing models list took a working provider away from everybody (ROUTE-N1)**
 
 - The health check asks a provider for its models list, because a real call is paid for. When the list failed and chat worked (a rate limit on the list, a proxy that does not pass it, a key that may not read it), three probes later every call for that provider's models was a 503 `no_provider_available`, for every tenant, though no call had failed.
-- The rule now: the health check orders the providers, and the breakers refuse. With a healthy provider for the call, an unhealthy one is left out, as before. With none, all of them are asked. A provider that is really down fails a few calls, its breaker opens, and callers get the 503 with the breaker's own `Retry-After`. The same holds for a named model, for `"auto"` and for a tenant's routing config, which still never goes outside its list. (`routable()` in `app/routing/provider_registry.py`; `routing_service.py`, `dynamic_router.py`)
-- A probe says less than a call, so a provider that has served its default model in the last 60 s passes a failing probe, and comes back at the next one. Only the default model counts: a vLLM server that serves another model must not hide that its own is gone. (`app/routing/health_checker.py`)
+- The rule now depends on how the probe failed. A provider whose list answered with an error comes last, after every healthy one that can take the call, and its breaker refuses it if its calls fail too: callers then get the 503 with the breaker's own `Retry-After`. One that did not answer, or whose vLLM server lacks its model, gets no call, as before: a call only it could take is a 503 at once. The same holds for a named model, for `"auto"` and for a tenant's routing config, which still never goes outside its list. (`routable()` in `app/routing/provider_registry.py`; `UNSURE` in `app/adapters/base.py`; `routing_service.py`, `dynamic_router.py`)
+- The first version of this asked every unhealthy provider when none was healthy. An independent check showed what that cost: a hung provider kept each call until the read timeout, billed it as maybe run, and at a few calls a second took every place the gateway has, so a tenant of a healthy provider got 503s.
+- For `"auto"`, what a model can do now comes before health. With the only provider that reads images failing its probe, and a healthy one that does not read them, the caller got a 400 `unsupported_content`. It is asked now. (`_able_to_answer()`)
+- A probe says less than a call, so a provider that has served its default model since the check before passes a failing probe, and comes back at the next one. No older call counts: a provider that hangs would stay longer. A stream counts when it ends well, not when it starts. Only the default model counts: a vLLM server that serves another model must not hide that its own is gone. (`app/routing/health_checker.py`)
 - A probe answered 429 is a provider that is up. One answered 503 or 529 proves nothing for a hosted provider and changes nothing. For vLLM a 503 is still down: it is a proxy with no server behind it. (`app/adapters/base.py` `shows_up()`)
-- What it costs: with no healthy provider left, the first callers wait for a dead one until its breaker opens, where they got a 503 at once.
+- What it costs: a provider whose list and calls both fail takes a few failed calls until its breaker opens, where callers got a 503 at once. And one whose list hangs while its calls work is still refused once no call has been served between two checks.
 - Five existing tests stated the old rule, a 503 on the probe's word alone. They now state the new one. (`tests/routing/test_probe_against_calls.py` is new)
 
 **Calls held back after a provider's 429 counted as the caller's own rate limit (RUN-N1)**
 
 - After a 429 with a `Retry-After`, the gateway answers the next calls itself until the time is over. No provider was noted for them, so the cause was `rate_limited`, the caller's own limit, which the failure page leaves out. With the only provider for a model at its limit, nearly every call failed and nothing fired.
-- Such a call now names the provider that asked for the wait, and its cause is `provider_rate_limited` or `provider_overloaded`, on the access line and in the metric. So does one that joined an identical call in flight. A tenant past its share of the account's limit (`upstream_share_exhausted`) counts there too: it is inside its own plan, and the account is the operator's.
+- Such a call now names the provider that asked for the wait, and its cause is `provider_rate_limited` or `provider_overloaded`, on the access line and in the metric. So does one that joined an identical call in flight. A tenant past its share of the account's limit (`upstream_share_exhausted`) counts there too, as it did for chat: it is inside its own plan, and the account is the operator's.
+- While only one tenant has been told to wait, what it sends before the wait is over has a cause of its own, `told_to_wait`, which the failure page leaves out and CallersMostlyRefused counts. One client that ignored a 429 and asked once a second would page on-call otherwise, with every other tenant served. The provider's own 429 still counts, and so does every call held back once a second tenant is told. In a gateway with a single tenant, a provider at its limit is therefore a ticket (ProviderRateLimiting), not a page.
 - `inferroute_provider_held_back_total{provider, cause}` counts them (`rate_limited`, `overloaded`, `share_used_up`, `gateway_busy`). They used to be in `inferroute_provider_attempts_total` as the provider's errors, or nowhere; nothing was sent, so they are no attempt. ProviderRateLimiting and ProviderErrorRatioHigh add the ones that are the provider's.
 - How the two gaps meet: a provider that answers 429 stays healthy and closes its breaker, the hold keeps calls off it until the time it named, and the metrics and the page say that callers fail because of it. (`app/observability/attempts.py`, `access_log.py`, `app/gateway/errors.py`, `app/resilience/failover.py`; `tests/gateway/test_held_back_calls.py`)
 
@@ -2821,7 +2824,7 @@ What the re-score found in provider health and in what the operator can see. Eac
 
 **Five more signals have an alert (RUN-N2)**
 
-- Tickets, each with a promtool case and a runbook section: ProviderOutOfRouting, CallsInterrupted, CacheRedisBreakerOpen, TraceSpansLost, and InferRouteDependenciesUnchecked above. ProviderOutOfRouting asks only after a provider that was healthy within the day, because vLLM is always registered, also where no server runs.
+- Tickets, each with a promtool case and a runbook section: ProviderOutOfRouting, CallsInterrupted, CacheRedisBreakerOpen, TraceSpansLost, and InferRouteDependenciesUnchecked above. ProviderOutOfRouting asks only after a provider that was healthy within the week, because vLLM is always registered, also where no server runs.
 
 **Health checks and scrapes filled the logs and the trace store (RUN-N3)**
 
@@ -2847,8 +2850,9 @@ What the re-score found in provider health and in what the operator can see. Eac
 
 **Defaults taken**
 
-- Default taken 2026-12-27, owner to confirm: with no healthy provider, calls go out and the breakers decide.
-- Default taken 2026-12-27, owner to confirm: a call served in the last 60 s outweighs a failing probe.
+- Default taken 2026-12-27, owner to confirm: with no healthy provider, calls go to one whose models list answered with an error, and its breaker decides; never to one that did not answer.
+- Default taken 2026-12-27, owner to confirm: one tenant that ignores the wait a provider gave it raises a ticket, not a page.
+- Default taken 2026-12-27, owner to confirm: a call served since the check before outweighs a failing probe.
 - Default taken 2026-12-27, owner to confirm: a tenant past its share of the provider's limit counts as a failure, not as the caller's doing.
 - Default taken 2026-12-27, owner to confirm: the gateway checks its dependencies every 15 s, and the thresholds of the five new tickets.
 
@@ -2935,8 +2939,8 @@ What the re-score found in provider health and in what the operator can see. Eac
 79. `ledger reset` can now end with "Run the reset again". Counters before the named one are set, and that one and those after it are as they were.
 80. A capped tenant's first call after a Redis loss waits at most 10 s for the rebuild, then gets the 503 `limits_unavailable` it got before when usage_log could not be read. The rebuild goes on, so a later retry finds it done.
 81. A 429 `quota_exceeded` just after an outage can carry a short `Retry-After` (15 s at most) with `held_by_calls_in_flight` false. `reset_at` still says when the window ends.
-82. A provider that fails its health check is asked all the same when no healthy one can take the call. So a 503 `no_provider_available` means that breakers are open, and its `Retry-After` is the soonest breaker test, not the health check's interval.
-83. Dashboards: calls the gateway holds back left `inferroute_provider_attempts_total` for `inferroute_provider_held_back_total`. A response held back because of a provider's limit has the cause `provider_rate_limited`, with that provider, where it was `rate_limited` and `none`; so has `upstream_share_exhausted`.
+82. A provider whose models list answers with an error is tried last, where it was left out. A 503 `no_provider_available` still means that breakers are open (its `Retry-After` is the soonest breaker test) or that no provider for the call answers its health check (the check's interval).
+83. Dashboards: calls the gateway holds back left `inferroute_provider_attempts_total` for `inferroute_provider_held_back_total`. A response held back because of a provider's limit has the cause `provider_rate_limited`, with that provider, where it was `rate_limited` and `none`. While only one tenant was told to wait, the cause is `told_to_wait`, a new value: add it wherever a rule of your own lists the callers' causes.
 84. An answered health check or scrape writes no access line at `INFO` and no span.
 85. A Claude reply that stopped for a reason the gateway does not know has `finish_reason` `length`, where it was `stop`.
 

@@ -12,14 +12,17 @@ logger = logging.getLogger("inferroute")
 
 
 def routable(candidates: list[ProviderHealth]) -> list[ProviderHealth]:
-    """The healthy ones, or all of them when none is.
+    """The healthy ones, then those whose probe was answered with an error, each in the order given.
 
-    A probe is a models-list call, and that can fail while chat works: with
-    no healthy provider left, refusing on the probe's word alone made an
-    outage of it (ROUTE-N1). The breakers refuse what is really down, after a
-    few calls, and say when to come back.
+    A probe is a models-list call, and that can fail while chat works:
+    refusing on such an answer alone made an outage of it (ROUTE-N1). So that
+    provider comes last, and its breaker refuses it if its calls fail too. One
+    that did not answer at all is left out: it would keep each call until the
+    read timeout, and enough of them take every place the gateway has, other
+    tenants' and other providers' too.
     """
-    return [p for p in candidates if p.status == STATUS_HEALTHY] or candidates
+    return ([p for p in candidates if p.status == STATUS_HEALTHY]
+            + [p for p in candidates if p.status != STATUS_HEALTHY and p.may_serve])
 
 
 class ProviderRegistry:
@@ -88,8 +91,10 @@ class ProviderRegistry:
     async def select(self, request: object = None) -> ProviderHealth | None:
         return await self._strategy.select(self.get_all(), request=request)
 
-    def mark_unhealthy(self, provider_id: str):
+    def mark_unhealthy(self, provider_id: str, *, may_serve: bool = False):
+        """may_serve: its probe was answered, with an error, so it is still a last resort (routable())."""
         if provider_id in self._providers:
+            self._providers[provider_id].may_serve = may_serve
             old_status = self._providers[provider_id].status
             self._providers[provider_id].status = "UNHEALTHY"
             if old_status != "UNHEALTHY":

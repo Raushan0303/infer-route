@@ -1,6 +1,7 @@
 """vLLM (and Ollama) speak the OpenAI chat-completions API; only the defaults differ."""
 import httpx
 
+from app.adapters.base import Verdict, shows_up
 from app.adapters.openai import OpenAIAdapter
 from app.adapters.pool import DEFAULT_MAX_CONNECTIONS
 
@@ -29,7 +30,7 @@ class VLLMAdapter(OpenAIAdapter):
             **kwargs,
         )
 
-    def _shows_up(self, response: httpx.Response) -> bool:
+    def _shows_up(self, response: httpx.Response) -> Verdict:
         """Up only when the server lists the model "auto" requests are sent to.
 
         A server that is up without that model loaded answers every call with
@@ -37,8 +38,10 @@ class VLLMAdapter(OpenAIAdapter):
         down keeps routing off it until the model is there. A 503 is a proxy
         with no server behind it: down too, where a hosted API's is an overload.
         """
+        if response.status_code in (503, 529):
+            return False
         if response.status_code != 200:
-            return response.status_code == 429
+            return shows_up(response.status_code)
         if not self.default_model:
             return True
         data = response.json().get("data")

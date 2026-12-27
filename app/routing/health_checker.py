@@ -23,10 +23,13 @@ free, say) or was told "overloaded". No result proves nothing, so it leaves
 the provider, and its count of failed probes, as they were.
 
 A probe asks for the models list, never for a paid call, and the list can
-fail while calls are answered. So a call that succeeded in the last
-SERVED_LATELY_S counts for more than the probe that failed: the provider
-stays, or comes back, and its breaker judges its calls. And routing refuses
-nothing on the probe's word alone (routable(), app/routing/provider_registry.py).
+fail while calls are answered. So a call that succeeded since the round
+before counts for more than the probe that failed: the provider stays, or
+comes back, and its breaker judges its calls. No older call does: a provider
+that hangs would keep its place, and each call it gets, for longer. And a
+probe that was answered with an error (UNSURE) is a failed one, which leaves
+the provider a last resort; one that was not answered leaves it none
+(routable(), app/routing/provider_registry.py).
 """
 import asyncio
 import logging
@@ -34,6 +37,7 @@ import time
 
 import anyio
 
+from app.adapters.base import UNSURE, Verdict
 from app.core.constants import DEFAULT_HEALTH_CHECK_INTERVAL, DEFAULT_HEALTH_CHECK_TIMEOUT
 from app.observability.metrics import provider_healthy
 from app.routing.provider_registry import ProviderRegistry
@@ -42,7 +46,6 @@ from app.routing.strategies import ProviderHealth
 logger = logging.getLogger("inferroute")
 
 DEFAULT_FAILURE_THRESHOLD = 3
-SERVED_LATELY_S = 60.0
 
 
 class HealthChecker:
@@ -63,6 +66,8 @@ class HealthChecker:
         self._timeout_s = timeout_s
         self._failures: dict[str, int] = {}  # provider id -> failed probes in a row
         self._seen_working: set[str] = set()  # providers a probe has passed for
+        self._round_before = time.monotonic()  # when the last round but one began: a call served since is news
+        self._last_round = self._round_before
         self._running = False
         self._task: asyncio.Task | None = None
 
@@ -92,6 +97,7 @@ class HealthChecker:
 
     async def check_once(self) -> None:
         """Probe every provider once, all at the same time, and record what each probe showed."""
+        self._round_before, self._last_round = self._last_round, time.monotonic()
         providers = self._registry.get_all()
         results = await asyncio.gather(*(self._probe(p) for p in providers))
         for provider, healthy in zip(providers, results):
@@ -108,32 +114,33 @@ class HealthChecker:
         except Exception:  # a bug in one round must not end health checking for good
             logger.exception("Health check round failed")
 
-    async def _probe(self, provider: ProviderHealth) -> bool | None:
+    async def _probe(self, provider: ProviderHealth) -> Verdict:
         try:
             # An anyio deadline, which a probe of several servers can read and
             # stay inside (VLLMReplicaAdapter.health_check).
             with anyio.fail_after(self._timeout_s):
                 answer = await provider.adapter.health_check()
-            return None if answer is None else answer is True
+            return answer if answer is None or answer is UNSURE else answer is True
         except TimeoutError:
             logger.debug("Health check for %s timed out after %ss", provider.provider_id, self._timeout_s)
         except Exception as e:
             logger.debug("Health check failed for %s: %s", provider.provider_id, e)
         return False
 
-    @staticmethod
-    def _served_lately(provider: ProviderHealth) -> bool:
-        return provider.last_served_at is not None and time.monotonic() - provider.last_served_at < SERVED_LATELY_S
+    def _served_since(self, provider: ProviderHealth) -> bool:
+        """Whether a call to it succeeded since the round before this one began."""
+        return provider.last_served_at is not None and provider.last_served_at >= self._round_before
 
-    def _record(self, provider: ProviderHealth, healthy: bool | None) -> None:
+    def _record(self, provider: ProviderHealth, verdict: Verdict) -> None:
         provider_id = provider.provider_id
-        if healthy is None:
+        if verdict is None:
             logger.info("Health check for %s gave no result; it stays as it was", provider_id)
             return
         provider.last_check_time = time.time()
-        if not healthy and self._served_lately(provider):
-            logger.info("Health check failed for %s, which has served a call in the last %.0f s: it stays in routing",
-                        provider_id, SERVED_LATELY_S)
+        healthy = verdict is True
+        if not healthy and self._served_since(provider):
+            logger.info("Health check failed for %s, which has served a call since the check before: it stays in "
+                        "routing", provider_id)
             healthy = True
         if healthy:
             self._failures[provider_id] = 0
@@ -143,7 +150,7 @@ class HealthChecker:
             return
         failures = self._failures[provider_id] = self._failures.get(provider_id, 0) + 1
         if failures >= self._failure_threshold or provider_id not in self._seen_working:
-            self._registry.mark_unhealthy(provider_id)
+            self._registry.mark_unhealthy(provider_id, may_serve=verdict is UNSURE)
             provider_healthy.labels(provider=provider_id).set(0)
         else:
             logger.info("Health check failed for %s (%d of %d in a row before it leaves routing)",

@@ -34,7 +34,7 @@ import httpx2
 from anthropic._constants import ANTHROPIC_API_VERSION as SDK_API_VERSION
 from anthropic.lib.streaming import BetaAsyncMessageStream
 
-from app.adapters.base import shows_up, upstream_headers
+from app.adapters.base import Verdict, shows_up, upstream_headers
 from app.adapters.errors import (
     OVERLOADED_STATUSES,
     UNWRITABLE_JSON,
@@ -1181,8 +1181,8 @@ class AnthropicAdapter:
             return ProviderError.unavailable(self._provider_id, "could not reach Anthropic")
         return ProviderError.unavailable(self._provider_id, "unreadable reply from Anthropic")
 
-    async def health_check(self) -> bool | None:
-        """Whether Claude's API is up; None when the probe never went out, or met an overload (shows_up)."""
+    async def health_check(self) -> Verdict:
+        """Whether Claude's API is up: what its models list answered (shows_up), or None when the probe never went out."""
         # The Models API is free; a health check must never send a billed message.
         try:
             await self._probe_client.models.list(limit=1)

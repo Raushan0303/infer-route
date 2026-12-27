@@ -55,8 +55,6 @@ _CAUSE_BY_CODE = {
     "key_registry_unavailable": "key_store_unavailable",
     "no_provider_available": "no_provider",
     "provider_overloaded": "provider_overloaded",  # package 16: every provider tried was overloaded
-    # The account's limit ran out, which the operator buys: the tenant is inside its own plan (RUN-N1).
-    "upstream_share_exhausted": "provider_rate_limited",
     "schema_validation_failed": "unusable_reply",
     "schema_enforcement_failed": "unusable_reply",
     "streamed_text_withdrawn": "unusable_reply",
@@ -70,11 +68,15 @@ _PROVIDER_FAILURE_CODES = frozenset({"upstream_error", "upstream_timeout_maybe_b
                                      "upstream_disconnected_maybe_billed", "stream_cut_off_maybe_billed"})
 # The causes that are a provider's failure, whatever status the caller got for it.
 PROVIDER_CAUSES = frozenset({"provider_error", "provider_timeout", "provider_rate_limited", "provider_overloaded"})
+# A call held back because its tenant, and no other so far, was told by the provider to wait. The provider's 429 is
+# the provider's; what a tenant sends before the wait is over is its own, and paged on-call for one client in a loop.
+# With a second tenant told, the wait is everyone's, and the cause the provider's (app/resilience/retry_after.py).
+TOLD_TO_WAIT = "told_to_wait"
 # The causes that are the caller's own doing. Every other one, bar "none", is a request the gateway or a provider
 # failed, and counts in the failure ratio that pages (ops/prometheus/alerts.yml, CallerRequestsFailing).
 # A new cause counts as a failure there until it is named in both places: a needless page is seen, a silence is not.
 CALLER_CAUSES = frozenset({"authentication", "budget", "client_closed", "invalid_request", "permission", "quota",
-                           "rate_limited"})
+                           "rate_limited", TOLD_TO_WAIT})
 
 
 def error_cause(status: int, code: str | None, *, provider_tried: bool) -> str:
@@ -97,7 +99,7 @@ def error_cause(status: int, code: str | None, *, provider_tried: bool) -> str:
         return "permission"
     if status == 429:
         # The gateway's own limiter refuses before any provider is tried. A call held back until a provider's
-        # Retry-After is over has the same code, and names that provider (app/gateway/errors.py).
+        # Retry-After is over has the same code, and names that provider, or notes TOLD_TO_WAIT (app/gateway/errors.py).
         return "provider_rate_limited" if provider_tried else "rate_limited"
     if status == CLIENT_CLOSED:
         return "client_closed"
@@ -206,6 +208,8 @@ class _AccessLine:
         cause_status = (self.outcome.get("error_status") or status) if status < 400 else status  # None: it finished
         provider = self.outcome.get("provider") or NO_PROVIDER
         cause = error_cause(cause_status, error_code, provider_tried=provider != NO_PROVIDER)
+        if cause != "none":
+            cause = self.outcome.get("cause") or cause
         if cause == "none" and self.response.client_left:
             # The call is finished and billed all the same, but nobody got the reply: not one served. A gateway
             # that hangs looked healthy otherwise, since what clients do then is leave (CallersGivingUp).

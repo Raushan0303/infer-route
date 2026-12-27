@@ -44,38 +44,38 @@ groups:
     rules:
       - record: inferroute:failed_requests:ratio_rate5m
         expr: |
-          sum by (route) (rate(inferroute_http_responses_total{route!~"/v1/health|/v1/health/live|/v1/health/ready|/metrics|unmatched", cause!~"none|authentication|budget|client_closed|invalid_request|permission|quota|rate_limited"}[5m]))
+          sum by (route) (rate(inferroute_http_responses_total{route!~"/v1/health|/v1/health/live|/v1/health/ready|/metrics|unmatched", cause!~"none|authentication|budget|client_closed|invalid_request|permission|quota|rate_limited|told_to_wait"}[5m]))
             /
-          sum by (route) (rate(inferroute_http_responses_total{route!~"/v1/health|/v1/health/live|/v1/health/ready|/metrics|unmatched", cause!~"authentication|budget|client_closed|invalid_request|permission|quota|rate_limited"}[5m]))
+          sum by (route) (rate(inferroute_http_responses_total{route!~"/v1/health|/v1/health/live|/v1/health/ready|/metrics|unmatched", cause!~"authentication|budget|client_closed|invalid_request|permission|quota|rate_limited|told_to_wait"}[5m]))
       - record: inferroute:failed_requests:ratio_rate30m
         expr: |
-          sum by (route) (rate(inferroute_http_responses_total{route!~"/v1/health|/v1/health/live|/v1/health/ready|/metrics|unmatched", cause!~"none|authentication|budget|client_closed|invalid_request|permission|quota|rate_limited"}[30m]))
+          sum by (route) (rate(inferroute_http_responses_total{route!~"/v1/health|/v1/health/live|/v1/health/ready|/metrics|unmatched", cause!~"none|authentication|budget|client_closed|invalid_request|permission|quota|rate_limited|told_to_wait"}[30m]))
             /
-          sum by (route) (rate(inferroute_http_responses_total{route!~"/v1/health|/v1/health/live|/v1/health/ready|/metrics|unmatched", cause!~"authentication|budget|client_closed|invalid_request|permission|quota|rate_limited"}[30m]))
+          sum by (route) (rate(inferroute_http_responses_total{route!~"/v1/health|/v1/health/live|/v1/health/ready|/metrics|unmatched", cause!~"authentication|budget|client_closed|invalid_request|permission|quota|rate_limited|told_to_wait"}[30m]))
       - record: inferroute:failed_requests:ratio_rate1h
         expr: |
-          sum by (route) (rate(inferroute_http_responses_total{route!~"/v1/health|/v1/health/live|/v1/health/ready|/metrics|unmatched", cause!~"none|authentication|budget|client_closed|invalid_request|permission|quota|rate_limited"}[1h]))
+          sum by (route) (rate(inferroute_http_responses_total{route!~"/v1/health|/v1/health/live|/v1/health/ready|/metrics|unmatched", cause!~"none|authentication|budget|client_closed|invalid_request|permission|quota|rate_limited|told_to_wait"}[1h]))
             /
-          sum by (route) (rate(inferroute_http_responses_total{route!~"/v1/health|/v1/health/live|/v1/health/ready|/metrics|unmatched", cause!~"authentication|budget|client_closed|invalid_request|permission|quota|rate_limited"}[1h]))
+          sum by (route) (rate(inferroute_http_responses_total{route!~"/v1/health|/v1/health/live|/v1/health/ready|/metrics|unmatched", cause!~"authentication|budget|client_closed|invalid_request|permission|quota|rate_limited|told_to_wait"}[1h]))
       - record: inferroute:failed_requests:ratio_rate2h
         expr: |
-          sum by (route) (rate(inferroute_http_responses_total{route!~"/v1/health|/v1/health/live|/v1/health/ready|/metrics|unmatched", cause!~"none|authentication|budget|client_closed|invalid_request|permission|quota|rate_limited"}[2h]))
+          sum by (route) (rate(inferroute_http_responses_total{route!~"/v1/health|/v1/health/live|/v1/health/ready|/metrics|unmatched", cause!~"none|authentication|budget|client_closed|invalid_request|permission|quota|rate_limited|told_to_wait"}[2h]))
             /
-          sum by (route) (rate(inferroute_http_responses_total{route!~"/v1/health|/v1/health/live|/v1/health/ready|/metrics|unmatched", cause!~"authentication|budget|client_closed|invalid_request|permission|quota|rate_limited"}[2h]))
+          sum by (route) (rate(inferroute_http_responses_total{route!~"/v1/health|/v1/health/live|/v1/health/ready|/metrics|unmatched", cause!~"authentication|budget|client_closed|invalid_request|permission|quota|rate_limited|told_to_wait"}[2h]))
       - record: inferroute:failed_requests:ratio_rate6h
         expr: |
-          sum by (route) (rate(inferroute_http_responses_total{route!~"/v1/health|/v1/health/live|/v1/health/ready|/metrics|unmatched", cause!~"none|authentication|budget|client_closed|invalid_request|permission|quota|rate_limited"}[6h]))
+          sum by (route) (rate(inferroute_http_responses_total{route!~"/v1/health|/v1/health/live|/v1/health/ready|/metrics|unmatched", cause!~"none|authentication|budget|client_closed|invalid_request|permission|quota|rate_limited|told_to_wait"}[6h]))
             /
-          sum by (route) (rate(inferroute_http_responses_total{route!~"/v1/health|/v1/health/live|/v1/health/ready|/metrics|unmatched", cause!~"authentication|budget|client_closed|invalid_request|permission|quota|rate_limited"}[6h]))
+          sum by (route) (rate(inferroute_http_responses_total{route!~"/v1/health|/v1/health/live|/v1/health/ready|/metrics|unmatched", cause!~"authentication|budget|client_closed|invalid_request|permission|quota|rate_limited|told_to_wait"}[6h]))
       - record: inferroute:failed_requests:ratio_rate1d
         expr: |
-          sum by (route) (rate(inferroute_http_responses_total{route!~"/v1/health|/v1/health/live|/v1/health/ready|/metrics|unmatched", cause!~"none|authentication|budget|client_closed|invalid_request|permission|quota|rate_limited"}[1d]))
+          sum by (route) (rate(inferroute_http_responses_total{route!~"/v1/health|/v1/health/live|/v1/health/ready|/metrics|unmatched", cause!~"none|authentication|budget|client_closed|invalid_request|permission|quota|rate_limited|told_to_wait"}[1d]))
             /
-          sum by (route) (rate(inferroute_http_responses_total{route!~"/v1/health|/v1/health/live|/v1/health/ready|/metrics|unmatched", cause!~"authentication|budget|client_closed|invalid_request|permission|quota|rate_limited"}[1d]))
+          sum by (route) (rate(inferroute_http_responses_total{route!~"/v1/health|/v1/health/live|/v1/health/ready|/metrics|unmatched", cause!~"authentication|budget|client_closed|invalid_request|permission|quota|rate_limited|told_to_wait"}[1d]))
       - record: inferroute:failed_requests:increase1h
-        expr: 'sum by (route) (increase(inferroute_http_responses_total{route!~"/v1/health|/v1/health/live|/v1/health/ready|/metrics|unmatched", cause!~"none|authentication|budget|client_closed|invalid_request|permission|quota|rate_limited"}[1h]))'
+        expr: 'sum by (route) (increase(inferroute_http_responses_total{route!~"/v1/health|/v1/health/live|/v1/health/ready|/metrics|unmatched", cause!~"none|authentication|budget|client_closed|invalid_request|permission|quota|rate_limited|told_to_wait"}[1h]))'
       - record: inferroute:failed_requests:increase6h
-        expr: 'sum by (route) (increase(inferroute_http_responses_total{route!~"/v1/health|/v1/health/live|/v1/health/ready|/metrics|unmatched", cause!~"none|authentication|budget|client_closed|invalid_request|permission|quota|rate_limited"}[6h]))'
+        expr: 'sum by (route) (increase(inferroute_http_responses_total{route!~"/v1/health|/v1/health/live|/v1/health/ready|/metrics|unmatched", cause!~"none|authentication|budget|client_closed|invalid_request|permission|quota|rate_limited|told_to_wait"}[6h]))'
 
   - name: inferroute-availability
     rules:
@@ -141,7 +141,7 @@ groups:
           (
             sum by (route) (rate(inferroute_http_responses_total{route!~"/v1/health|/v1/health/live|/v1/health/ready|/metrics|unmatched", cause="client_closed"}[10m]))
               /
-            sum by (route) (rate(inferroute_http_responses_total{route!~"/v1/health|/v1/health/live|/v1/health/ready|/metrics|unmatched", cause!~"authentication|budget|invalid_request|permission|quota|rate_limited"}[10m]))
+            sum by (route) (rate(inferroute_http_responses_total{route!~"/v1/health|/v1/health/live|/v1/health/ready|/metrics|unmatched", cause!~"authentication|budget|invalid_request|permission|quota|rate_limited|told_to_wait"}[10m]))
           ) > 0.50
           and
           sum by (route) (increase(inferroute_http_responses_total{route!~"/v1/health|/v1/health/live|/v1/health/ready|/metrics|unmatched", cause="client_closed"}[10m])) >= 20
@@ -160,7 +160,7 @@ groups:
           (
             sum by (instance, route) (rate(inferroute_http_responses_total{route!~"/v1/health|/v1/health/live|/v1/health/ready|/metrics|unmatched", cause="client_closed"}[10m]))
               /
-            sum by (instance, route) (rate(inferroute_http_responses_total{route!~"/v1/health|/v1/health/live|/v1/health/ready|/metrics|unmatched", cause!~"authentication|budget|invalid_request|permission|quota|rate_limited"}[10m]))
+            sum by (instance, route) (rate(inferroute_http_responses_total{route!~"/v1/health|/v1/health/live|/v1/health/ready|/metrics|unmatched", cause!~"authentication|budget|invalid_request|permission|quota|rate_limited|told_to_wait"}[10m]))
           ) > 0.50
           and
           sum by (instance, route) (increase(inferroute_http_responses_total{route!~"/v1/health|/v1/health/live|/v1/health/ready|/metrics|unmatched", cause="client_closed"}[10m])) >= 20
@@ -179,7 +179,7 @@ groups:
           (
             sum by (route) (rate(inferroute_http_responses_total{route!~"/v1/health|/v1/health/live|/v1/health/ready|/metrics|unmatched", cause="client_closed"}[30m]))
               /
-            sum by (route) (rate(inferroute_http_responses_total{route!~"/v1/health|/v1/health/live|/v1/health/ready|/metrics|unmatched", cause!~"authentication|budget|invalid_request|permission|quota|rate_limited"}[30m]))
+            sum by (route) (rate(inferroute_http_responses_total{route!~"/v1/health|/v1/health/live|/v1/health/ready|/metrics|unmatched", cause!~"authentication|budget|invalid_request|permission|quota|rate_limited|told_to_wait"}[30m]))
           ) > 0.15
           and
           sum by (route) (increase(inferroute_http_responses_total{route!~"/v1/health|/v1/health/live|/v1/health/ready|/metrics|unmatched", cause="client_closed"}[30m])) >= 20
@@ -197,12 +197,12 @@ groups:
         # client looping on a bad key looks the same here, since the metric names no tenant.
         expr: |
           (
-            sum by (route, cause) (rate(inferroute_http_responses_total{route!~"/v1/health|/v1/health/live|/v1/health/ready|/metrics|unmatched", cause=~"authentication|budget|invalid_request|permission|quota|rate_limited"}[10m]))
+            sum by (route, cause) (rate(inferroute_http_responses_total{route!~"/v1/health|/v1/health/live|/v1/health/ready|/metrics|unmatched", cause=~"authentication|budget|invalid_request|permission|quota|rate_limited|told_to_wait"}[10m]))
               / on (route) group_left
             sum by (route) (rate(inferroute_http_responses_total{route!~"/v1/health|/v1/health/live|/v1/health/ready|/metrics|unmatched"}[10m]))
           ) > 0.50
           and
-          sum by (route, cause) (increase(inferroute_http_responses_total{route!~"/v1/health|/v1/health/live|/v1/health/ready|/metrics|unmatched", cause=~"authentication|budget|invalid_request|permission|quota|rate_limited"}[10m])) >= 20
+          sum by (route, cause) (increase(inferroute_http_responses_total{route!~"/v1/health|/v1/health/live|/v1/health/ready|/metrics|unmatched", cause=~"authentication|budget|invalid_request|permission|quota|rate_limited|told_to_wait"}[10m])) >= 20
         for: 5m
         labels:
           severity: ticket
@@ -215,12 +215,12 @@ groups:
         # One instance with the wrong keys, or an old release, beside healthy ones.
         expr: |
           (
-            sum by (instance, route, cause) (rate(inferroute_http_responses_total{route!~"/v1/health|/v1/health/live|/v1/health/ready|/metrics|unmatched", cause=~"authentication|budget|invalid_request|permission|quota|rate_limited"}[10m]))
+            sum by (instance, route, cause) (rate(inferroute_http_responses_total{route!~"/v1/health|/v1/health/live|/v1/health/ready|/metrics|unmatched", cause=~"authentication|budget|invalid_request|permission|quota|rate_limited|told_to_wait"}[10m]))
               / on (instance, route) group_left
             sum by (instance, route) (rate(inferroute_http_responses_total{route!~"/v1/health|/v1/health/live|/v1/health/ready|/metrics|unmatched"}[10m]))
           ) > 0.50
           and
-          sum by (instance, route, cause) (increase(inferroute_http_responses_total{route!~"/v1/health|/v1/health/live|/v1/health/ready|/metrics|unmatched", cause=~"authentication|budget|invalid_request|permission|quota|rate_limited"}[10m])) >= 20
+          sum by (instance, route, cause) (increase(inferroute_http_responses_total{route!~"/v1/health|/v1/health/live|/v1/health/ready|/metrics|unmatched", cause=~"authentication|budget|invalid_request|permission|quota|rate_limited|told_to_wait"}[10m])) >= 20
         for: 5m
         labels:
           severity: ticket
@@ -438,15 +438,15 @@ groups:
           runbook: "OPERATIONS.md#circuitbreakeropen"
 
       - alert: ProviderOutOfRouting
-        # Only a provider that was in routing within the day: vLLM is always registered, and where no
+        # Only a provider that was in routing within the week: vLLM is always registered, and where no
         # server runs behind it, it has never been healthy, which is nobody's ticket.
-        expr: inferroute_provider_healthy == 0 and max_over_time(inferroute_provider_healthy[1d]) == 1
+        expr: inferroute_provider_healthy == 0 and max_over_time(inferroute_provider_healthy[7d]) == 1
         for: 10m
         labels:
           severity: ticket
         annotations:
           summary: "{{ $labels.provider }} has been out of routing for 10 minutes at {{ $labels.instance }}"
-          description: "Its models list fails, and no call to its default model has succeeded lately. Calls go to the other providers, or to it when there is no other."
+          description: "Its models list fails, and no call to its default model has succeeded lately. Calls go to the other providers. When its list answers with an error it is tried after them; when it does not answer, it gets none."
           runbook: "OPERATIONS.md#provideroutofrouting"
 
   - name: inferroute-billing

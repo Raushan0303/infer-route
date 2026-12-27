@@ -80,8 +80,10 @@ class RetryAfterBook:
             return None
         left_s = wait.until - self._clock()
         if wait.rate_limited:
-            return ProviderError.held_back(provider_id, 429, "the provider is rate-limiting this model and asked for "
+            held = ProviderError.held_back(provider_id, 429, "the provider is rate-limiting this model and asked for "
                                            "no more calls yet", code="rate_limit_exceeded", retry_after_s=left_s)
+            held.tenants_own_wait = tenant is not None and set(self._in_force(account, model)) == {tenant}
+            return held
         return ProviderError.held_back(provider_id, 503, "the provider is overloaded and asked for no more calls to "
                                        "this model yet", code="provider_overloaded", retry_after_s=left_s)
 

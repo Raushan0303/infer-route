@@ -8,6 +8,7 @@ import httpx
 import pytest
 
 from app.core.config import settings
+from app.adapters.base import UNSURE
 from app.adapters.errors import FailureKind, ProviderError, ProviderUnreachable
 from app.adapters.stream_events import StreamStart
 
@@ -308,7 +309,7 @@ async def test_a_replicas_probe_gets_less_time_than_the_checker_gives_the_whole_
 @pytest.mark.asyncio
 @pytest.mark.parametrize("answers, expected", [
     ((True, False, None), True), ((False, None), None), ((None, None), None), ((False, False), False),
-    ((False, "yes"), False),
+    ((False, "yes"), False), ((UNSURE, False), UNSURE), ((UNSURE, None), None), ((UNSURE, True), True),
 ])
 async def test_the_provider_is_healthy_while_any_replica_passes(answers, expected):
     _, adapter = _provider(*[Server(probe=answer) for answer in answers])

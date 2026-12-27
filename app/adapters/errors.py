@@ -277,6 +277,8 @@ class ProviderError(Exception):
         # A finished reply the provider billed and the caller must not get:
         # its usage, without its content (unusable_reply).
         self.billed = billed
+        # A call held back for a wait that only its own tenant was told (RetryAfterBook): others' calls still go out.
+        self.tenants_own_wait = False
         self.provider_text = False  # `message` is the provider's own words (from_status)
         self.caller_text: str | None = None  # those words as the caller may read them, when it may
 

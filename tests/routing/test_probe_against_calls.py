@@ -7,8 +7,10 @@ so a fault of GET /models alone, 20 to 30 s long, gave every tenant's call a
 import httpx
 import pytest
 
+from app.adapters.base import UNSURE
 from app.adapters.errors import ProviderError
 from app.adapters.openai import OpenAIAdapter
+from app.adapters.stream_events import StreamStart
 from app.gateway.models import InferRouteRequest
 from app.resilience.breakers import TENANT_HEADER
 from app.resilience.circuit_breaker import CircuitBreaker
@@ -79,7 +81,7 @@ async def test_a_failing_models_list_leaves_a_provider_that_answers_calls_in_rou
 @pytest.mark.asyncio
 @pytest.mark.parametrize("model", ["auto", "gpt-4o"])
 async def test_with_no_provider_healthy_the_call_goes_out_all_the_same(model):
-    """Nobody called for a minute, or it was so from the start: no call served says the probe is wrong."""
+    """Nobody called since the last check, or it was so from the start: no call served says the probe is wrong."""
     service, checker = _service(Upstream(models=500))
     await checker.check_once()
     assert _status(service) == "UNHEALTHY"
@@ -131,6 +133,105 @@ async def test_with_none_healthy_auto_still_starts_at_the_tier_the_prompt_prefer
                       default_model="claude-sonnet-5-5")
     registry.register("cheap", FakeAdapter(reply(provider="cheap")), "", tier="cheap", default_model="gpt-4o-mini")
     for provider_id in ("premium", "cheap"):
-        registry.mark_unhealthy(provider_id)
+        registry.mark_unhealthy(provider_id, may_serve=True)
     plan = await RoutingService(registry).plan(_ask("auto"))
     assert [p.provider_id for p in plan.providers] == ["cheap", "premium"]
+
+
+# -- Not answered at all, and what the healthy ones cannot do --------------------
+
+
+class Probed(FakeAdapter):
+    """A fake whose health check gives `verdict`."""
+
+    def __init__(self, *replies, verdict=True):
+        super().__init__(*replies)
+        self.verdict = verdict
+
+    async def health_check(self):
+        return self.verdict
+
+
+async def _checked(**providers: tuple) -> RoutingService:
+    """Each provider as (adapter, model, accepts_images), after one round of probes."""
+    registry = ProviderRegistry(strategy=IntelligenceAware())
+    service = RoutingService(registry)
+    for provider_id, (adapter, model, images) in providers.items():
+        registry.register(provider_id, adapter, "", default_model=model, accepts_images=images)
+        service.register_circuit_breaker(provider_id, CircuitBreaker(provider_id, failure_threshold=5,
+                                                                     cooldown_seconds=30))
+    await HealthChecker(registry).check_once()
+    return service
+
+
+IMAGE = [{"role": "user", "content": [{"type": "image_url", "image_url": {"url": "data:image/png;base64,iVBORw0KGgo="}}]}]
+TOOLS = [{"type": "function", "function": {"name": "f", "parameters": {"type": "object", "properties": {}}}}]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("model", ["auto", "gpt-4o"])
+async def test_a_provider_that_does_not_answer_its_probe_gets_no_call(model):
+    """Asked all the same, a hung one kept each call until the read timeout, then billed it as maybe run. At a few
+    calls a second they took every place the gateway has, and a tenant of a healthy provider got 503s."""
+    def nobody_there(request):
+        raise httpx.ReadTimeout("no answer")
+
+    upstream = Upstream()
+    upstream.adapter = OpenAIAdapter("http://t/v1", "", provider_id="openai", transport=httpx.MockTransport(nobody_there))
+    service, checker = _service(upstream)
+    await checker.check_once()
+    with pytest.raises(NoProviderAvailable, match="answers its health check") as refused:
+        await service.route(_ask(model))
+    assert refused.value.retry_after_s == 10  # INFERROUTE_HEALTH_CHECK_INTERVAL_S
+
+
+@pytest.mark.asyncio
+async def test_auto_asks_the_one_provider_that_reads_images_though_its_probe_fails_and_another_is_healthy():
+    """The healthy ones were taken first, so the caller got a 400 "image input is not supported"."""
+    able = Probed(reply(provider="able"), verdict=UNSURE)
+    service = await _checked(able=(able, "claude-sonnet-5-5", True), text=(Probed(), "my-local", False))
+    request = InferRouteRequest(model="auto", messages=IMAGE)
+    assert (await service.route(request)).provider == "able"
+    able.verdict = False
+    await HealthChecker(service._registry).check_once()
+    with pytest.raises(NoProviderAvailable):  # waiting may help: not the caller's 400
+        await service.route(request)
+
+
+@pytest.mark.asyncio
+async def test_a_healthy_model_that_may_take_the_tools_comes_before_an_unhealthy_one_known_to():
+    service = await _checked(known=(Probed(verdict=UNSURE), "claude-sonnet-5-5", True), maybe=(Probed(), "my-local", True))
+    request = InferRouteRequest(model="auto", messages=[{"role": "user", "content": "hi"}], tools=TOOLS)
+    assert [p.provider_id for p in (await service.plan(request)).providers] == ["maybe", "known"]
+    service._registry.mark_healthy("known")
+    assert [p.provider_id for p in (await service.plan(request)).providers] == ["known"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("model", ["auto", "claude-sonnet-5-5"])
+async def test_when_the_healthy_provider_fails_its_calls_the_one_whose_probe_fails_is_tried_last(model):
+    """Five errors, then "no provider available", with a provider that answers never asked."""
+    last = Probed(reply(provider="last"), verdict=UNSURE)
+    down = Probed(ProviderError.unavailable("down", "refused"))
+    service = await _checked(last=(last, "claude-sonnet-5-5", True), down=(down, "claude-sonnet-5-5", True))
+    for call in range(8):
+        assert (await service.route(_ask(model), {TENANT_HEADER: f"t{call}"})).provider == "last"
+    assert len(down.requests) == 5  # first each time, until its breaker opens
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("whole", [True, False])
+async def test_a_stream_speaks_for_the_provider_only_when_it_ends_well(whole):
+    upstream = Upstream()
+    service, checker = _service(upstream)
+    if not whole:
+        broken = [StreamStart("x", "gpt-4o-mini"), ProviderError.unavailable("openai", "cut")]
+        service._registry.get_all()[0].adapter = Probed(broken)
+    await checker.check_once()
+    opened = await service.open_stream(_ask())
+    try:
+        [_ async for _ in opened]
+    except ProviderError:
+        assert not whole
+    await opened.aclose()
+    assert (service._registry.get_all()[0].last_served_at is not None) is whole

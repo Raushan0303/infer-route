@@ -46,7 +46,7 @@ from app.core.foreign_text import repeatable, shortened
 from app.gateway import models as gateway_models
 from app.gateway.billing_signal import BILLED_HEADER, Billed, most
 from app.gateway.models import UnsupportedValue
-from app.observability.access_log import note
+from app.observability.access_log import TOLD_TO_WAIT, note
 from app.ratelimit.outage import LimitsUnavailable
 from app.resilience.failover import NoProviderAvailable, ProvidersExhausted
 from app.routing.config_registry import ConfigLookupFailed, RoutingConfigNotFound, RoutingConfigUnusable
@@ -487,6 +487,8 @@ def _from_held_back(held: list[ProviderError]) -> GatewayError:
     soonest = min(held, key=lambda e: e.retry_after_s or 0)
     if soonest.code != "gateway_overloaded":  # that one is the gateway's own
         note(provider=soonest.provider_id)
+    if all(e.tenants_own_wait for e in held):
+        note(cause=TOLD_TO_WAIT)
     seconds = max(1, math.ceil(soonest.retry_after_s or 1))
     return GatewayError(soonest.status, f"{soonest.message} ({soonest.provider_id})",
                         error_type=soonest.error_type or "server_error", code=soonest.code,

@@ -628,7 +628,8 @@ def _record_response(tracing_ctx, span, request: Request, status: int) -> None:
     if status >= 400:
         code = getattr(request.state, "error_code", None)
         fields["error_type"] = code or str(status)
-        fields["error_cause"] = error_cause(status, code, provider_tried=bool(tried.get("provider")))
+        fields["error_cause"] = tried.get("cause") or error_cause(status, code,
+                                                                  provider_tried=bool(tried.get("provider")))
     if not span.provider and tried.get("provider"):
         fields["provider"] = tried["provider"]
     if not span.request_model and tried.get("model"):

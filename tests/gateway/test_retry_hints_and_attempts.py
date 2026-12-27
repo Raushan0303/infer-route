@@ -54,7 +54,7 @@ async def test_with_no_provider_healthy_the_breakers_wait_is_the_one_given(harne
     service = _two(harness, FakeAdapter(), FakeAdapter())
     harness.open_mode()
     for provider_id in ("anthropic", "openai"):
-        app.state.registry.mark_unhealthy(provider_id)
+        app.state.registry.mark_unhealthy(provider_id, may_serve=True)
     assert (await harness.chat(model="claude-sonnet-5-5")).status_code == 200
     await _trip(service._circuit_breakers["anthropic"])
     r = await harness.chat(model="claude-sonnet-5-5")
