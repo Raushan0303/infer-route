@@ -25,6 +25,7 @@ from app.rag.retriever import HybridRetriever
 from app.rag.store import Document, UpsertResult, VectorStore
 from tests.gateway.app_harness import FakeAdapter, reply
 from tests.gateway.test_budget_routes import capped_tenant, month_ledger
+from tests.rag.fake_postgres import NoRagTable
 
 
 class FakeEmbeddings:
@@ -179,7 +180,7 @@ def _rag_service(harness, calls: list) -> tuple[RAGService, RAGEmbeddingService,
 
     embedding = RAGEmbeddingService(base_url="https://api.openai.test/v1", api_key="sk-test",
                                     transport=httpx.MockTransport(embeddings_api))
-    store = VectorStore(database=_NoPostgres())
+    store = VectorStore(database=NoRagTable())  # it answers: with Postgres away nothing is cached
     service = RAGService(store, HybridRetriever(store, embedding), redis=harness.redis)
     harness.set_state(rag_service=service, rag_embedding=embedding)
     return service, embedding, store

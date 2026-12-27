@@ -2675,7 +2675,9 @@ The findings of the last review on the edge, the adapters and the usage writer. 
 ### GATE-SK2: an embeddings answer that is paid for and cannot be used
 
 - An embedding call whose answer cannot be used is booked as a chat's is: a 502 `unusable_reply` billed `yes`, a usage row `attempt:unusable`, charged at what the provider says it billed, or at the bound when it does not say. For `/v1/embeddings`, `/v1/rag/query` and `/v1/rag/upsert`. A chat whose retrieval failed that way books the embedding and stays billed `no`, since no model call was made.
-- What stays: the embeddings client (`app/rag/embeddings.py`) does not report such an answer yet. A `usage` that is not an object, a negative count and a body nested too deep are still a 500 billed `no`, a NaN in a vector a 500 billed `yes`, and a count has no upper bound.
+- The client reads the answer with the chat adapters' rules (`app/rag/embeddings.py`). Good vectors beside a `usage` that is no count (a list, text, a negative or fractional number, zero, `true`, one above 1,000,000,000) are served and charged at the bound. They were a 500 billed `no`, or charged as written: three billion tokens were $60 to a tenant with a $5 cap.
+- An answer without one vector of finite float32 numbers for each input is the 502 above. It was a 500, or passed on as it was: `null` for a vector, or fewer vectors than inputs.
+- A 200 with neither vectors nor a count of tokens, or nested too deep to read, is a 502 billed `no`, as on chat.
 
 ### Tests that depended on speed
 
@@ -2833,6 +2835,7 @@ What the last re-check left open in routing, the caches, the alerts and the secr
 74. A provider's 400, 422 or 429 with an unusual error body keeps its status and is billed `no`, where it could be a 502 billed `maybe`.
 75. A chat body with several texts that hold half of a surrogate pair is refused for the first of them, not one near the end. It is the same 400, with that field as its `param`.
 76. While Postgres is away, a repeated question with a `namespace` is not served from the cache: each one goes to the provider and is billed.
+77. `/v1/embeddings` and RAG answer 200, charged at the bound, when only the provider's usage cannot be read (it was a 500), and 502 `unusable_reply`, billed `yes`, when the vectors cannot be used.
 
 ## Found and left for later
 

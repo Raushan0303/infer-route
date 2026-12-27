@@ -1,4 +1,6 @@
 import logging
+import math
+from array import array
 from collections.abc import Sequence
 from dataclasses import dataclass
 
@@ -6,7 +8,9 @@ import httpx
 
 from app.adapters.errors import ProviderError, ProviderUnreachable
 from app.adapters.openai import status_error
+from app.adapters.token_counts import token_count
 from app.core.config import settings
+from app.gateway.models import InferRouteResponse, InferRouteUsage
 
 logger = logging.getLogger("inferroute")
 
@@ -74,12 +78,11 @@ class RAGEmbeddingService:
         if user is not None:
             body["user"] = user
         data = await self._post_embeddings(body)
-        try:
-            embeddings = [d["embedding"] for d in sorted(data["data"], key=lambda x: x["index"])]
-        except (KeyError, TypeError):
-            raise ProviderError.unavailable(_PROVIDER, "unreadable reply from the embeddings API") from None
-        tokens = (data.get("usage") or {}).get("prompt_tokens")
-        return embeddings, tokens if isinstance(tokens, int) else None
+        tokens = _billed_tokens(data)
+        embeddings = _vectors(data, len(texts))
+        if embeddings is None:
+            raise _unusable(data, tokens, body["model"])
+        return embeddings, tokens
 
     async def _post_embeddings(self, body: dict) -> dict:
         """The embeddings API's JSON reply to `body`; any failure to get one, as a ProviderError."""
@@ -103,7 +106,7 @@ class RAGEmbeddingService:
             raise status_error(_PROVIDER, resp, self._api_key, overflow_param="input")
         try:
             data = resp.json()
-        except ValueError:
+        except (ValueError, RecursionError):  # not JSON, or nested past what the stack holds
             raise ProviderError.unavailable(_PROVIDER, "unreadable reply from the embeddings API") from None
         if not isinstance(data, dict):
             raise ProviderError.unavailable(_PROVIDER, "unreadable reply from the embeddings API")
@@ -113,3 +116,53 @@ class RAGEmbeddingService:
         if self._client:
             await self._client.aclose()
             self._client = None
+
+
+def _billed_tokens(data: dict) -> int | None:
+    """The tokens the reply says it billed; None when it says nothing that is a count, which charges the bound.
+
+    Never an exception: the vectors beside a broken `usage` are good, and
+    paid for (GATE-SK2). Zero is none: every input has a token.
+    """
+    usage = data.get("usage")
+    try:
+        return token_count(usage.get("prompt_tokens") if isinstance(usage, dict) else None) or None
+    except ValueError:
+        return None
+
+
+def _vectors(data: dict, count: int) -> list[list[float]] | None:
+    """The reply's `count` vectors in input order, or None when it does not hold one for each input."""
+    try:
+        entries = sorted(data["data"], key=lambda entry: entry["index"])
+        vectors = [entry["embedding"] for entry in entries]
+    except (KeyError, TypeError):
+        return None
+    if [entry["index"] for entry in entries] != list(range(count)) or not all(map(_is_vector, vectors)):
+        return None
+    return vectors
+
+
+def _is_vector(value: object) -> bool:
+    """A list of numbers that fit float32, which a vector is made of. In C: a reply can hold six million of them."""
+    if not isinstance(value, list) or not value:
+        return False
+    try:
+        return math.isfinite(sum(array("f", value)))  # one NaN or Infinity in it makes the sum one
+    except (TypeError, OverflowError):
+        return False
+
+
+def _unusable(data: dict, tokens: int | None, model: str) -> ProviderError:
+    """The failure for a 200 without a vector for each input.
+
+    The provider ran the call when it says what it billed, or sent vectors at
+    all: a reply to pay for once, and to say `yes` about, so that no client
+    pays again without deciding to. Otherwise nothing says it ran.
+    """
+    if tokens is None and not data.get("data"):
+        return ProviderError.unavailable(_PROVIDER, "unreadable reply from the embeddings API")
+    usage = InferRouteUsage.not_reported() if tokens is None else InferRouteUsage(input_tokens=tokens, output_tokens=0)
+    return ProviderError.unusable_reply(
+        _PROVIDER, "its reply did not hold a usable vector for each input", code="unusable_reply",
+        billed=InferRouteResponse(model=model, usage=usage, provider=_PROVIDER))

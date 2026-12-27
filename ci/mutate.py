@@ -58,8 +58,9 @@ _TENANCY_GATEWAY = [
     "tests/gateway/test_admin_api.py", "tests/gateway/test_admin_plane.py", "tests/gateway/test_tenant_deletion.py",
     "tests/gateway/test_usage_endpoint.py",
 ]
-_CACHES = ["tests/cache", "tests/rag/test_document_versions.py", "tests/gateway/test_tenant_walls.py",
-           "tests/gateway/test_cancelled_attempts.py", "tests/gateway/test_tenant_deletion.py"]
+_CACHES = ["tests/cache", "tests/rag/test_document_versions.py", "tests/rag/test_degraded_search.py",
+           "tests/gateway/test_tenant_walls.py", "tests/gateway/test_cancelled_attempts.py",
+           "tests/gateway/test_tenant_deletion.py"]
 # Each target module, and the tests that pin it, the closest first (a run stops at its first failure).
 TARGETS: dict[str, list[str]] = {
     "app/budget/estimate.py": ["tests/budget/test_estimate.py", "tests/budget/test_true_bound.py", "tests/budget",

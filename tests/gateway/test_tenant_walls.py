@@ -38,6 +38,7 @@ from app.rag.retriever import HybridRetriever
 from app.rag.store import Document, VectorStore
 from tests.gateway.app_harness import ADMIN_TOKEN
 from tests.postgres_server import migrated
+from tests.rag.fake_postgres import NoRagTable
 
 REAL_REDIS_URL = "INFERROUTE_TEST_REDIS_URL"
 
@@ -200,7 +201,7 @@ async def test_one_tenant_asking_the_same_thing_twice_at_once_shares_one_call(re
 async def test_rag_results_cached_for_one_tenant_are_never_served_to_another(redis, run):
     tenant_a, tenant_b = _tenants(run)
     embedder = SameTextSameVector()
-    store = VectorStore()
+    store = VectorStore(NoRagTable())
     await store.upsert(tenant_a, "faq", [Document(id="a1", content="refunds take five days",
                                                   embedding=await embedder.embed("refunds take five days"))])
     service = RAGService(store, HybridRetriever(store, embedder), redis=redis)
