@@ -12,7 +12,7 @@ import pytest
 
 from app.core import database
 from app.core.database import Database
-from app.gateway import routes, usage
+from app.gateway import routes, usage, usage_writer
 from app.gateway.usage_row import UsageRow
 from tests.postgres_server import migrated as _migrated
 
@@ -115,14 +115,14 @@ async def test_a_start_with_nothing_to_add_waits_for_no_lock_on_its_tables(fresh
 @pytest.mark.asyncio
 async def test_rows_go_in_with_their_exact_cost_and_a_kept_rows_own_time(fresh_dsn, monkeypatch):
     db = await _migrated(fresh_dsn)
-    for module in (routes, usage):
+    for module in (usage_writer, usage):
         monkeypatch.setattr(module, "db", db)
     await routes._log_usage("t_1", "anthropic", "claude-haiku-5-5", 1000, 50, cost_usd=0.0000035,
                             request_id="req_1", metadata={"campaign": "c1"})
     await routes._log_usage("t_1", "anthropic", "claude-fable-x", 10, 5, cost_usd=None, request_id="req_2")
-    await routes.flush_usage()  # rows reach usage_log in batches, off the request's path
+    await usage_writer.flush_usage()  # rows reach usage_log in batches, off the request's path
     an_hour_ago = datetime.now(timezone.utc) - timedelta(hours=1)
-    kept = await routes._insert_usage(
+    kept = await usage_writer._insert_usage(
         UsageRow("t_1", "openai", "gpt-4o-mini", 1, 1, cost_usd=0.5, request_id="req_3"), an_hour_ago)
     assert kept is True  # added (False would mean usage_log had its row_id already)
     pool = await db.get_pool()
@@ -167,13 +167,13 @@ async def test_without_pgvector_the_gateway_still_gets_every_table_it_writes(pla
 @pytest.mark.asyncio
 async def test_rows_written_twice_before_the_row_id_index_existed_do_not_stop_its_build(fresh_dsn, monkeypatch):
     db = await _migrated(fresh_dsn)
-    monkeypatch.setattr(routes, "db", db)
+    monkeypatch.setattr(usage_writer, "db", db)
     pool = await db.get_pool()
     async with pool.acquire() as conn:
         await conn.execute("DROP INDEX idx_usage_log_row_id")  # as on an upgraded table, before the build
     twice = UsageRow("t_1", "anthropic", "claude-sonnet-5-5", 100, 10, cost_usd=0.0003, request_id="req_twice")
     for row in (twice, twice, UsageRow("t_1", "openai", "gpt-4o-mini", 5, 1, request_id="req_once")):
-        assert await routes._insert_usage(row) is True  # no index yet: both copies go in
+        assert await usage_writer._insert_usage(row) is True  # no index yet: both copies go in
     await db.close()
 
     db = await _migrated(fresh_dsn)  # the next start builds it
@@ -184,6 +184,6 @@ async def test_rows_written_twice_before_the_row_id_index_existed_do_not_stop_it
             ["req_twice", "req_once"]
         assert await conn.fetchval("SELECT indisvalid FROM pg_index WHERE indexrelid = "
                                    "'idx_usage_log_row_id'::regclass") is True
-    monkeypatch.setattr(routes, "db", db)
-    assert await routes._insert_usage(twice) is False  # from now on, once
+    monkeypatch.setattr(usage_writer, "db", db)
+    assert await usage_writer._insert_usage(twice) is False  # from now on, once
     await db.close()

@@ -104,12 +104,12 @@ from app.routing.strategies import ProviderHealth
 def _usage_outbox_per_test(monkeypatch, tmp_path):
     """Each test its own usage outbox: rows one test keeps (its Postgres is
     unreachable) never replay into another test's database fake."""
-    from app.gateway import routes
+    from app.gateway import usage_writer
     from app.gateway.usage_outbox import UsageOutbox
     outbox = UsageOutbox(tmp_path / "usage_outbox.jsonl")
-    monkeypatch.setattr(routes, "_outbox", outbox)
-    monkeypatch.setattr(routes, "_writer", routes.UsageWriter())  # each test its own batch writer
-    monkeypatch.setattr(routes, "_spooled", set())
+    monkeypatch.setattr(usage_writer, "_outbox", outbox)
+    monkeypatch.setattr(usage_writer, "_writer", usage_writer.UsageWriter())  # each test its own batch writer
+    monkeypatch.setattr(usage_writer, "_spooled", set())
     yield
     outbox.attempts.close()  # this process's journal lock, released
 

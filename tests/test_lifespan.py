@@ -14,7 +14,7 @@ import pytest
 from fastapi.testclient import TestClient
 
 from app.core.config import settings
-from app.gateway import routes
+from app.gateway import usage_writer
 from app.gateway.embeddings import ObservedEmbeddings
 from app.gateway.models import InferRouteRequest
 from app.main import _shutdown, app
@@ -256,9 +256,9 @@ def test_the_drain_of_finishing_streams_gets_its_grace_beyond_a_step_s_limit(mon
 def test_a_start_with_postgres_away_still_bills_what_an_earlier_process_left(production_keys, monkeypatch):
     """The replay started only when Postgres answered at startup: an idle instance never billed it (RUN-P6)."""
     db = PostgresAwayAtFirst()
-    monkeypatch.setattr(routes, "db", db)
+    monkeypatch.setattr(usage_writer, "db", db)
     monkeypatch.setattr(settings, "usage_writer_retry_s", 0.01)
-    journal = _dead_journal(routes._outbox, _attempt())
+    journal = _dead_journal(usage_writer._outbox, _attempt())
 
     with TestClient(app, base_url="http://127.0.0.1"):
         assert app.state.db is None and journal.exists()  # Postgres did not answer, and nothing is lost

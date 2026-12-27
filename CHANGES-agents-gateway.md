@@ -1103,7 +1103,7 @@ A cap must hold through anything Redis does: a FLUSHALL, a restart without persi
 
 - Reproduced: with Redis down, a key with rpm=1 and a 1-token daily quota got 3 of 3 calls through, uncounted.
 - A rate limit now counts in the gateway process (`app/ratelimit/outage.py`: the same bucket arithmetic as the Lua script), so it still holds, per process. A token quota refuses with a 503 `limits_unavailable` and a `Retry-After`. A USD budget refuses as before, now with the same code and a `Retry-After`. A plan (a tenant's limits, or a key's, which win) may choose with `rate_limit_on_outage` and `quota_on_outage`, `"local"` or `"closed"`; the gateway-wide defaults are `INFERROUTE_RATE_LIMIT_ON_STORE_OUTAGE` (`local`) and `INFERROUTE_QUOTA_ON_STORE_OUTAGE` (`closed`).
-- A quota counted locally starts from the last count Redis gave this process for that counter, not from zero, and what its calls used is added to Redis on the scope's next call that Redis answers: every counter it used, a past day's included when the outage spans midnight. If that sync fails, the use is kept for the next one. Use not yet synced is kept for the 100,000 most recent scopes per process; one that never calls again past those loses its outage use from the counters (usage_log still has it).
+- A quota counted locally starts from the last count Redis gave this process for that counter, not from zero, and what its calls used is added to Redis once it answers (how: Lane money, Round 9): every counter it used, a past day's included when the outage spans midnight. Use not yet synced is kept for the 100,000 most recent scopes per process; one that never calls again past those loses its outage use from the counters (usage_log still has it).
 - Each such check counts in `inferroute_limit_checks_without_store_total{limit="rate"|"quota"|"budget", outcome="counted_locally"|"refused"}`. `inferroute_limit_checks_failed_open_total` stays, and now moves only for the read-only `QuotaEnforcer.check`, which no route calls: no rate-limit or quota check is let through uncounted any more.
 - A model no provider serves is still a 404 while the quota cannot be checked: nothing can run, so the caller is told its mistake instead of being sent to retry.
 
@@ -2186,7 +2186,6 @@ One was a fault, not a gap: a key lookup that failed after its caller had left w
 - A chat's complexity classifier (`auto` only) still runs before the call's deadline starts, within its own `INFERROUTE_CLASSIFIER_TIMEOUT_S`.
 - A journal that cannot be read is logged at every pass, so a busy instance writes that ERROR several times a second until someone fixes the file.
 - The access log is still written on the event loop.
-- The usage writer and the replay still live in `routes.py`. A script that moves them into a module of their own is tested and waits for the branches to be merged, since tests in all of them patch these names.
 
 ## Lane money (2026-12-26): what changed and why
 
@@ -2211,8 +2210,8 @@ From the rescore of 2026-12-26 (MONEY-N1 to N4, N6 and the price part of QUAL-SU
 - Reproduced: after Redis lost its keys, a tenant at its daily limit had the whole day again. The USD ledger was rebuilt, the quota was not.
 - A quota counter Redis may have lost is rebuilt from usage_log before a limit is checked, with the ledger's epoch record. A window that began after Redis did is not asked about. Tested through the gateway's routes with Redis and Postgres; `tests/budget/test_app_wiring.py` checks that `app/main.py` connects it.
 - This replaces package 7's note that token quotas start again from zero. Rate buckets still do.
-- Not covered: usage_log has no tokens for a call no provider answered, so a rebuild leaves those out. Rows still waiting in another instance's outbox are not seen either (an instance's own tokens from an outage are: follow-up 2).
-- What callers will notice is in items 44 to 48 of the list below.
+- Not covered: usage_log has no tokens for a call no provider answered, so a rebuild leaves those out. Rows still waiting in another instance's outbox are not seen either (an instance's tokens from an outage are, once their rows are written: Round 9).
+- What callers will notice is in items 50 to 54 of the list below.
 
 **The ledger is rebuilt from what was charged (MONEY-N4)**
 
@@ -2246,9 +2245,8 @@ From the rescore of 2026-12-26 (MONEY-N1 to N4, N6 and the price part of QUAL-SU
 
 The bugs `ci/mutate.py` plants in the parts this follow-up changed were run again: each fails a test, or is in `tests/mutation/equivalent.json` with why it changes nothing.
 
-Not covered, all of them small and rare:
+Not covered, all of them small and rare (Round 9 adds to them):
 
-- If usage_log cannot be read when an instance hands in its outage tokens for a counter rebuilt meanwhile, those tokens may be missing until it can (it is asked again every 30 s).
 - A call that ends in the few milliseconds before that rebuild, and whose row is not in the outbox yet, is missed. So is a call held in Redis that could not settle, if Redis then lost its hold and another instance rebuilt the counter before the call's row was written.
 - A tenant whose sum always takes longer than 5 s is never rebuilt: its quota counts from what Redis has. The log says so each time.
 
@@ -2259,6 +2257,44 @@ Not covered, all of them small and rare:
 - Default taken 2026-12-26, owner to confirm: when usage_log cannot be read, a token quota counts from what Redis has and asks again after 30 s (for one tenant alone when only its sum is too slow); a budget still refuses. Why: a quota is a fairness limit, and refusing would turn a Postgres outage into an outage for everyone.
 - Default taken 2026-12-26, owner to confirm: a key's token limit set mid-window counts the key's earlier use. Why: the USD cap does.
 - Default taken 2026-12-26, owner to confirm: `ledger reset` drops expired holds. Why: they are what makes a counter too high. A stream that outlives its hold is counted when it settles.
+
+**Round 9 (2026-12-27): one rule for an outage's tokens, and few sums for many calls**
+
+This is about a token quota with `quota_on_outage` `local`: each instance counts for itself while Redis is away. usage_log is the truth, and Redis's counter is a cache of it. The new rule:
+
+1. An instance counts its calls' tokens itself until usage_log has their rows. Until then it adds them to what Redis says, in every check and in `/v1/usage`.
+2. Then it hands them in. Each time usage_log is read into a counter, the counter gets a new mark (its "build"). If the counter still has the build the instance last saw, no sum was read into it since, so the tokens cannot be in it: they are added.
+3. In any other case the hand-in has the counter rebuilt from usage_log. So is one whose first hand-in got no answer.
+4. The instance stops counting them itself only when the counter has them. If the tenant's sum takes too long to rebuild it, the tokens are added all the same: that can count them twice, never leave them out. (Not when it only got no connection: it is then tried again.)
+
+The hand-in runs in the background, starting about 1 s after the first such call, until it succeeds. It needs no further call of that tenant. The rule replaces the comparison of ages between two clocks, its 5 s of slack, the time of the last rebuild, the IDs that Redis kept for a day, and the choice of adding when usage_log cannot be read.
+
+- **An instance's outage tokens could be lost until the day or month ended (SK-MONEY-13).** Reproduced: 1,510 tokens used read as 10, when an instance was cut off from both Redis and Postgres and Redis came back first. Also when the one call that handed them in was cancelled. Now the count ends at 1,510.
+- **The same for a tenant whose sum always takes too long (SK-MONEY-18).** Reproduced: with 1,600 of 2,000 tokens used, 1,500 of them during an outage, the count read 100 after the hand-in and a call of 1,000 was let past. The first form of rule 3 left the tokens to a rebuild that never came. Rule 4 keeps them: the count reads 1,600 and the call is refused.
+- **Two ways to count them twice (SK-MONEY-14).** Reproduced: 1,900 for 1,000 when they arrived during a `ledger reset`, and 1,805 for 905 when a second instance finished reading usage_log late. The first now stops the reset for that counter, with a message to run it again. The second gives the counter a new build.
+- **Found on the way: a call during a `ledger reset` could double a lost counter, in tokens and in dollars.** Reproduced: 900 tokens read as 1,800, and $900 as $1,800, when a call rebuilt the counter during the 5 s the reset waits. It only refused early. The reset now stops with the same message.
+- **A burst of one tenant's first calls stopped every tenant's rebuild (SK-MONEY-15, and the rest of SK-MONEY-11).** Calls that wait for the same counter now share one rebuild. A tenant has one sum under way at a time, and all tenants together have a third of the Postgres pool. The dollar ledger does the same, with a third of its own. A sum that got no connection because all were in use is now a slow sum (that tenant waits 30 s), not a Postgres that is away (everyone does). Tested on real Postgres with 60 calls at once and a pool of 10 (the first form of the test had a pool of 4: SK-MONEY-21).
+- **A tenant with many keys does not wait in line for itself (SK-MONEY-17).** Reproduced on the first form of this change: 40 keys calling at once after Redis lost the counters, 0.3 s a sum. Each key summed the tenant's month and day again, one after another: 32 of 40 capped calls got a 503 after 10 s, and 25 of 40 keys at their token limit were let past. Now each counter is rebuilt once, the keys that wait are summed by one query, and so are the tenant's month and day in dollars. In the same test on real Postgres all 40 capped calls are let in, the slowest after 0.6 s, and none of the 40 full keys is. A dollar ledger that another instance has rebuilt meanwhile is not summed again.
+- **Slow sums do not hold up a small tenant (SK-MONEY-19).** Reproduced: beside 8 tenants whose sums take 3 s, a small tenant's first capped call got a 503 after 10 s. A sum that is not done after 0.25 s is now stopped and starts again among the slow ones, which leave one place free. The small tenant is let in after 0.5 s.
+- **A call refused only for tokens that may be counted twice is told to retry soon (SK-MONEY-20).** Until the hand-in, an instance adds its outage tokens to a count that may have them already, from another instance's rebuild. Reproduced: with 490 tokens left, a call of 100 was refused with a `Retry-After` of over 4 days. It is still refused, now with 15 s at most.
+- **The random test now runs on one clock (SK-MONEY-16).** It also cuts instances off from Postgres, loses replies, and lets hand-ins and resets land while usage_log is read. 4,000 random orders were played for this change, and every count came out exact. The suite plays 60 of them, and 40 more in which sums are too slow at times: there the count is never too low. The wiring test for the shared wait now holds the pass until every caller waits: with the wait not shared it failed 5 times out of 5.
+- **The planted bugs were run again over all 24 modules of `ci/mutate.py`, on the merged tree, and once more over the five modules that changed after that.** 1,809 of 1,903 were killed (95%), and `tests/mutation/equivalent.json` says why each of the other 94 changes nothing that matters. Two modules are at 87%, with every survivor listed: `app/rag/versions.py` and `app/gateway/attempt_journal.py`. Three tests of real time were left out of the runs, because a loaded laptop fails them on the unchanged tree. One listed survivor was a real gap by now (a reconciliation that raises nothing must not stop a `ledger reset`): it has a test instead. Two runs at once on one Redis no longer share databases when their URLs name numbers far enough apart.
+
+What an existing caller will notice is in items 78 to 81 of the list below.
+
+Not covered:
+
+- An instance that stops before its hand-in is through leaves those tokens out of the counters until something rebuilds them (usage_log has them). A normal shutdown tries once more (`app/main.py`).
+- A counter that is rebuilt after an outage, rather than added to, is as good as usage_log is then: another instance's rows of the last quarter of a second, and calls no provider answered, may be missing from the difference.
+- When many large tenants come at once after a Redis loss, some of them wait too long: two slow sums run at a time (with a pool of 10). With 8 tenants and 3 s sums in dollars, 2 of the 8 first calls got the 503 after 10 s; with 4 tenants, none. Before this round none of the 8 did, but from about 10 slow sums every tenant's rebuild stopped for 30 s.
+- Tokens added because a sum takes too long (rule 4) may be in the counter already, from an earlier rebuild or a hand-in whose answer was lost. The tenant is then refused early until the window ends, or until `ledger reset`.
+- Between Redis's return and the hand-in, `/v1/usage` on that instance can show outage tokens twice (3,010 for 1,510 in the test). It lasted 1.5 s with the app's own waits, and lasts longer if Postgres goes away before the hand-in.
+- An ordinary call whose instance cannot write its row (Postgres away) is not in usage_log, so a counter that Redis loses then is rebuilt without it.
+
+- Default taken 2026-12-27, owner to confirm: outage tokens stay with the instance that counted them until their rows are in usage_log, even when that takes long. Why: added earlier, they could be lost for the rest of the month, or counted twice, by a rebuild in between.
+- Default taken 2026-12-27, owner to confirm: when a tenant's sum takes too long, its outage tokens are added to a counter that may have them. Why: counted twice they refuse the tenant early, left out they let it past its limit.
+- Default taken 2026-12-27, owner to confirm: a sum has 0.25 s before it counts as slow and starts again. Why: a small tenant's sum takes milliseconds, and a large one loses little by starting again.
+- Default taken 2026-12-27, owner to confirm: rebuilds may use at most a third of the Postgres pool per kind (tokens, dollars). Why: usage rows and key lookups need the rest, and a rebuild itself waits for usage rows.
 
 ## Lane wire (2026-12-26): what changed and why
 
@@ -2836,6 +2872,10 @@ What the last re-check left open in routing, the caches, the alerts and the secr
 75. A chat body with several texts that hold half of a surrogate pair is refused for the first of them, not one near the end. It is the same 400, with that field as its `param`.
 76. While Postgres is away, a repeated question with a `namespace` is not served from the cache: each one goes to the provider and is billed.
 77. `/v1/embeddings` and RAG answer 200, charged at the bound, when only the provider's usage cannot be read (it was a 500), and 502 `unusable_reply`, billed `yes`, when the vectors cannot be used.
+78. After an outage, other instances see an instance's tokens a few seconds after Redis is back (and the rows are written), not at the tenant's next call there. While Postgres is away too, each instance goes on counting its own, so the limit is up to N times looser with N instances, as during the outage.
+79. `ledger reset` can now end with "Run the reset again". Counters before the named one are set, and that one and those after it are as they were.
+80. A capped tenant's first call after a Redis loss waits at most 10 s for the rebuild, then gets the 503 `limits_unavailable` it got before when usage_log could not be read. The rebuild goes on, so a later retry finds it done.
+81. A 429 `quota_exceeded` just after an outage can carry a short `Retry-After` (15 s at most) with `held_by_calls_in_flight` false. `reset_at` still says when the window ends.
 
 ## Found and left for later
 

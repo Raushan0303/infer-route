@@ -24,7 +24,7 @@ import pytest
 
 from app.core.config import settings
 from app.core.database import USAGE_ROW_ID_INDEX, DatabaseUnavailable
-from app.gateway import routes
+from app.gateway import usage_writer
 from app.gateway.usage_outbox import BatchCutShort, ReplayResult, UsageOutbox, _LineCounter
 
 
@@ -79,31 +79,31 @@ def _keep_rows(count: int) -> list[str]:
     """`count` rows in the outbox, as replies leave them; their row ids."""
     ids = []
     for _ in range(count):
-        row = routes.UsageRow(tenant_id="t_1", provider="anthropic", model="claude-sonnet-5-5", input_tokens=1,
+        row = usage_writer.UsageRow(tenant_id="t_1", provider="anthropic", model="claude-sonnet-5-5", input_tokens=1,
                               output_tokens=1, cost_usd=0.001, routing_decision="direct")
-        routes._outbox.append({"row": row.to_outbox(), "created_at": datetime.now(timezone.utc).isoformat()})
+        usage_writer._outbox.append({"row": row.to_outbox(), "created_at": datetime.now(timezone.utc).isoformat()})
         ids.append(row.row_id)
     return ids
 
 
 def _claims() -> list:
-    path = routes._outbox.path
+    path = usage_writer._outbox.path
     return sorted(path.parent.glob(f"{path.name}.replaying.*"))
 
 
 @pytest.mark.asyncio
 async def test_a_refused_batch_drains_on_a_slow_postgres(monkeypatch):
     # 10x scaled down: a 0.2 s deadline and 3 ms a round trip; 200 rows one by one take 0.6 s.
-    monkeypatch.setattr(routes, "USAGE_INSERT_TIMEOUT_S", 0.2)
+    monkeypatch.setattr(usage_writer, "USAGE_INSERT_TIMEOUT_S", 0.2)
     db = SlowUniqueDB(per_trip_s=0.003)
-    monkeypatch.setattr(routes, "db", db)
+    monkeypatch.setattr(usage_writer, "db", db)
     ids = _keep_rows(settings.usage_batch_max_rows)
     db.ids.add(ids[0])  # its INSERT went in before a pass was cut off
 
-    await routes.replay_usage_outbox()
+    await usage_writer.replay_usage_outbox()
 
     assert db.ids == set(ids)
-    assert not routes._outbox.pending()
+    assert not usage_writer._outbox.pending()
 
 
 @pytest.mark.asyncio
@@ -111,12 +111,12 @@ async def test_a_pass_postgres_leaves_partway_keeps_only_the_rows_it_did_not_wri
     ids = _keep_rows(10)
     db = SlowUniqueDB(answers=1 + 4)  # the refused batch, then four rows, then Postgres is gone
     db.ids.add(ids[0])
-    monkeypatch.setattr(routes, "db", db)
-    await routes.replay_usage_outbox()
+    monkeypatch.setattr(usage_writer, "db", db)
+    await usage_writer.replay_usage_outbox()
     assert db.ids == set(ids[:4])
 
     db.answers = None  # back
-    await routes.replay_usage_outbox()
+    await usage_writer.replay_usage_outbox()
 
     assert db.ids == set(ids)
     assert db.inserts.count(ids[1]) == 1  # written once: the next pass started after it, not at the top
@@ -146,20 +146,20 @@ async def test_a_write_batch_cut_short_keeps_the_claim_from_the_first_row_it_did
 
 @pytest.mark.asyncio
 async def test_a_pass_during_an_outage_leaves_the_claim_as_it_is_and_makes_no_new_one(monkeypatch):
-    monkeypatch.setattr(routes, "db", SlowUniqueDB(down=True))
+    monkeypatch.setattr(usage_writer, "db", SlowUniqueDB(down=True))
     _keep_rows(500)
-    await routes.replay_usage_outbox()  # the outage's first pass claims the outbox
+    await usage_writer.replay_usage_outbox()  # the outage's first pass claims the outbox
     [claim] = _claims()
     before = os.stat(claim)
 
     for _ in range(3):
         _keep_rows(1)  # a reply meanwhile
-        await routes.replay_usage_outbox()
+        await usage_writer.replay_usage_outbox()
 
     assert _claims() == [claim]  # the new rows wait in the outbox, not in a claim a pass
     after = os.stat(claim)
     assert (after.st_ino, after.st_size) == (before.st_ino, before.st_size)  # not rewritten
-    assert routes._outbox.waiting().rows == 503
+    assert usage_writer._outbox.waiting().rows == 503
 
 
 def test_the_depth_count_reads_only_what_was_appended(tmp_path):
@@ -197,42 +197,42 @@ async def test_a_row_that_comes_in_while_the_writer_waits_to_retry_wakes_it(monk
     monkeypatch.setattr(settings, "usage_writer_retry_s", 5.0)
     monkeypatch.setattr(settings, "usage_batch_max_wait_ms", 50)
     db = SlowUniqueDB(down=True)
-    monkeypatch.setattr(routes, "db", db)
+    monkeypatch.setattr(usage_writer, "db", db)
     ids = _keep_rows(1)
-    routes._writer.notify()
+    usage_writer._writer.notify()
     await asyncio.sleep(0.2)  # its pass found Postgres away; it waits to retry
     assert not db.ids
 
     db.down = False  # Postgres is back, and a reply comes in
     ids += _keep_rows(1)
-    routes._writer.notify()
+    usage_writer._writer.notify()
     started = time.monotonic()
     while db.ids != set(ids):
         assert time.monotonic() - started < 2.0, "the row waited out the retry"
         await asyncio.sleep(0.01)
-    await routes._writer.stop()
+    await usage_writer._writer.stop()
 
 
 @pytest.mark.asyncio
 async def test_rows_arriving_through_an_outage_cost_a_pass_per_batch_window_at_most(monkeypatch):
     monkeypatch.setattr(settings, "usage_writer_retry_s", 5.0)
     monkeypatch.setattr(settings, "usage_batch_max_wait_ms", 100)
-    monkeypatch.setattr(routes, "db", SlowUniqueDB(down=True))
+    monkeypatch.setattr(usage_writer, "db", SlowUniqueDB(down=True))
     passes = 0
-    real_pass = routes._replay_pass
+    real_pass = usage_writer._replay_pass
 
     async def counted_pass() -> ReplayResult:
         nonlocal passes
         passes += 1
         return await real_pass()
 
-    monkeypatch.setattr(routes, "_replay_pass", counted_pass)
+    monkeypatch.setattr(usage_writer, "_replay_pass", counted_pass)
     started = time.monotonic()
     for _ in range(25):  # a reply every 20 ms for half a second, Postgres away throughout
         _keep_rows(1)
-        routes._writer.notify()
+        usage_writer._writer.notify()
         await asyncio.sleep(0.02)
-    await routes._writer.stop()
+    await usage_writer._writer.stop()
     windows = (time.monotonic() - started) / 0.1
     assert passes <= windows + 2  # about one per 100 ms window, not one per row (25)
 
@@ -291,15 +291,15 @@ async def test_a_row_waiting_on_another_workers_pass_is_written_soon_after_that_
     monkeypatch.setattr(settings, "usage_writer_retry_s", 3.0)
     monkeypatch.setattr(settings, "usage_batch_max_wait_ms", 50)
     db = SlowUniqueDB()
-    monkeypatch.setattr(routes, "db", db)
-    routes._outbox.path.parent.mkdir(parents=True, exist_ok=True)
-    other = _another_workers_pass(routes._outbox.path)
+    monkeypatch.setattr(usage_writer, "db", db)
+    usage_writer._outbox.path.parent.mkdir(parents=True, exist_ok=True)
+    other = _another_workers_pass(usage_writer._outbox.path)
     ids = _keep_rows(1)
-    routes._writer.notify()
+    usage_writer._writer.notify()
     await asyncio.sleep(0.2)
     other.close()  # its pass ends
     released = time.monotonic()
     while db.ids != set(ids):
         assert time.monotonic() - released < 1.0, "the row waited out the outage retry"
         await asyncio.sleep(0.01)
-    await routes._writer.stop()
+    await usage_writer._writer.stop()

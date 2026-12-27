@@ -35,7 +35,7 @@ from app.cache.pipeline import CachePipeline
 from app.core.config import settings
 from app.core.database import Database
 from app.core.redis_store import RedisBreakers, redis_client
-from app.gateway import routes, usage
+from app.gateway import routes, usage, usage_writer
 from app.gateway.tenancy import tenant_id_for_name
 from app.ratelimit.quota import QuotaEnforcer
 from app.ratelimit.token_bucket import TokenBucketRateLimiter
@@ -315,7 +315,7 @@ async def test_a_real_redis_that_hangs_then_wakes_is_used_again_after_the_breake
 async def usage_db(fresh_dsn, monkeypatch):
     """usage_log on a real Postgres, written by the real _log_usage."""
     db = await migrated(fresh_dsn)
-    for module in (routes, usage, rebuild):
+    for module in (usage_writer, usage, rebuild):
         monkeypatch.setattr(module, "db", db)
     monkeypatch.setattr(routes, "_log_usage", REAL_LOG_USAGE)
     yield db
@@ -337,7 +337,7 @@ async def test_redis_flushed(harness, usage_db):
     await delete_money_keys(ledger_redis)
     harness.sonnet()
     harness.keys_mode()
-    harness.set_state(budget_ledger=BudgetLedger(ledger_redis, spend_log=routes.spent_on_record))
+    harness.set_state(budget_ledger=BudgetLedger(ledger_redis, spend_log=usage_writer.spent_on_record))
     key = await plan(harness, "acme", Limits(monthly_usd=0.05))
     statuses = []
     while 402 not in statuses and len(statuses) < 60:
@@ -362,18 +362,19 @@ async def test_postgres_down(harness, monkeypatch, fresh_dsn):
     harness.keys_mode()
     key = await harness.issue("acme")
     monkeypatch.setattr(routes, "_log_usage", REAL_LOG_USAGE)
-    monkeypatch.setattr(routes, "db", Database())  # its DSN is the test settings' closed port
+    monkeypatch.setattr(usage_writer, "db", Database())  # its DSN is the test settings' closed port
     started = time.monotonic()
     served = [await harness.chat(key, max_tokens=50) for _ in range(3)]
     assert [r.status_code for r in served] == [200] * 3
     assert time.monotonic() - started < 2.0
-    assert len(routes._outbox.path.read_text().splitlines()) == 3  # each row waits in the outbox
+    assert len(usage_writer._outbox.path.read_text().splitlines()) == 3  # each row waits in the outbox
 
     back = await migrated(fresh_dsn)  # Postgres is back
-    monkeypatch.setattr(routes, "db", back)
+    await usage_writer._writer.stop()  # its own try at the closed port may still run, and one pass runs at a time
+    monkeypatch.setattr(usage_writer, "db", back)
     try:
-        assert await routes.replay_usage_outbox() == 3
-        assert await routes.replay_usage_outbox() == 0  # written once
+        assert await usage_writer.replay_usage_outbox() == 3
+        assert await usage_writer.replay_usage_outbox() == 0  # written once
         rows = await usage_rows(back)
         assert sorted(row["request_id"] for row in rows) == sorted(r.headers["x-request-id"] for r in served)
     finally:
@@ -409,7 +410,7 @@ async def test_with_the_postgres_key_store_down_a_cached_key_is_served_and_an_un
 @pytest.mark.asyncio
 @proves("Postgres slow")
 async def test_postgres_slow(harness, monkeypatch, usage_db, fresh_dsn):
-    monkeypatch.setattr(routes, "USAGE_INSERT_TIMEOUT_S", 60.0)  # a reply that waited for its row would be stuck
+    monkeypatch.setattr(usage_writer, "USAGE_INSERT_TIMEOUT_S", 60.0)  # a reply that waited for its row would be stuck
     harness.sonnet()
     harness.keys_mode()
     key = await harness.issue("acme")
@@ -420,12 +421,12 @@ async def test_postgres_slow(harness, monkeypatch, usage_db, fresh_dsn):
     try:
         async with asyncio.timeout(NOT_FOR_EVER_S):
             r = await harness.chat(key, max_tokens=50)
-        assert routes._outbox.pending()  # the row waits on disk, not in the request
+        assert usage_writer._outbox.pending()  # the row waits on disk, not in the request
     finally:
         await transaction.rollback()
         await locker.close()
     assert r.status_code == 200
-    await routes.flush_usage()
+    await usage_writer.flush_usage()
     assert [row["request_id"] for row in await usage_rows(usage_db)] == [r.headers["x-request-id"]]
 
 

@@ -145,3 +145,13 @@ def test_a_kill_names_the_test_that_failed(tmp_path):
     outcome, _, killed_by = mutate._pytest(tmp_path, ["test_x.py"], {"PATH": "", "PYTHONDONTWRITEBYTECODE": "1"},
                                            timeout_s=60)
     assert (outcome, killed_by) == ("killed", "test_x.py::test_broken")
+
+
+@pytest.mark.parametrize("url, first, second", [
+    ("redis://127.0.0.1:6390/10", "redis://127.0.0.1:6390/11", "redis://127.0.0.1:6390/12"),
+    ("redis://127.0.0.1:6390", "redis://127.0.0.1:6390/1", "redis://127.0.0.1:6390/2"),
+])
+def test_each_worker_has_a_redis_database_of_its_own_after_the_one_the_url_names(monkeypatch, url, first, second):
+    # Every run used 1, 2, 3...: two at once on one server would delete each other's keys, and call that a kill.
+    monkeypatch.setenv("INFERROUTE_TEST_REDIS_URL", url)
+    assert [mutate._worker_env(worker)["INFERROUTE_TEST_REDIS_URL"] for worker in (0, 1)] == [first, second]

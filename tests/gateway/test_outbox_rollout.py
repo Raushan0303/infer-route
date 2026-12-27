@@ -15,7 +15,7 @@ from pathlib import Path
 
 import pytest
 
-from app.gateway import routes
+from app.gateway import routes, usage_writer
 from app.gateway.usage_outbox import UsageOutbox
 
 REAL_LOG_USAGE = routes._log_usage
@@ -72,8 +72,8 @@ def _held(lock_path: Path) -> Iterator[None]:
 def shared(monkeypatch, tmp_path):
     """INFERROUTE_USAGE_OUTBOX_PATH as old and new workers both see it, and this build's outbox for it."""
     configured = tmp_path / "usage_outbox.jsonl"
-    outbox = routes.usage_outbox_at(str(configured))
-    monkeypatch.setattr(routes, "_outbox", outbox)
+    outbox = usage_writer.usage_outbox_at(str(configured))
+    monkeypatch.setattr(usage_writer, "_outbox", outbox)
     monkeypatch.setattr(routes, "_log_usage", REAL_LOG_USAGE)
     yield configured
     outbox.attempts.close()
@@ -81,10 +81,10 @@ def shared(monkeypatch, tmp_path):
 
 @pytest.mark.asyncio
 async def test_an_older_worker_never_sees_a_row_this_build_keeps(monkeypatch, shared):
-    monkeypatch.setattr(routes, "db", RecordingDB())
+    monkeypatch.setattr(usage_writer, "db", RecordingDB())
     await routes._log_usage("t_new", "anthropic", "claude-sonnet-5-5", 100, 10, cost_usd=0.0003,
                             request_id="req_new", purpose="tenant", part=0, price_version="prices-x")
-    await routes._writer.stop()
+    await usage_writer._writer.stop()
 
     unreadable_to_it: list[list[str]] = []
 
@@ -96,8 +96,8 @@ async def test_an_older_worker_never_sees_a_row_this_build_keeps(monkeypatch, sh
     assert unreadable_to_it == []
 
     db = RecordingDB()
-    monkeypatch.setattr(routes, "db", db)
-    assert await routes.replay_usage_outbox() == 1
+    monkeypatch.setattr(usage_writer, "db", db)
+    assert await usage_writer.replay_usage_outbox() == 1
     assert [args[10] for args in db.rows] == ["req_new"]
 
 
@@ -107,27 +107,27 @@ async def test_rows_an_older_worker_kept_are_written_first_by_this_build(monkeyp
     claim = shared.with_name(f"{shared.name}.replaying.00000000000000000001")
     claim.write_text(json.dumps(_older_build_line("req_old1")) + "\n")
     UsageOutbox(shared).append(_older_build_line("req_old2"))
-    monkeypatch.setattr(routes, "db", RecordingDB())
+    monkeypatch.setattr(usage_writer, "db", RecordingDB())
     await routes._log_usage("t_new", "anthropic", "claude-sonnet-5-5", 100, 10, cost_usd=0.0003, request_id="req_new")
-    await routes._writer.stop()
-    assert routes._outbox.waiting().rows == 3
+    await usage_writer._writer.stop()
+    assert usage_writer._outbox.waiting().rows == 3
 
     db = RecordingDB()
-    monkeypatch.setattr(routes, "db", db)
-    assert await routes.replay_usage_outbox() == 3
+    monkeypatch.setattr(usage_writer, "db", db)
+    assert await usage_writer.replay_usage_outbox() == 3
     assert [args[10] for args in db.rows] == ["req_old1", "req_old2", "req_new"]
-    assert not routes._outbox.pending()
+    assert not usage_writer._outbox.pending()
 
 
 @pytest.mark.asyncio
 async def test_an_older_workers_running_replay_keeps_its_file_to_itself(monkeypatch, shared):
     UsageOutbox(shared).append(_older_build_line("req_old1"))
-    monkeypatch.setattr(routes, "db", RecordingDB())
+    monkeypatch.setattr(usage_writer, "db", RecordingDB())
     await routes._log_usage("t_new", "anthropic", "claude-sonnet-5-5", 100, 10, cost_usd=0.0003, request_id="req_new")
-    await routes._writer.stop()
+    await usage_writer._writer.stop()
     db = RecordingDB()
-    monkeypatch.setattr(routes, "db", db)
+    monkeypatch.setattr(usage_writer, "db", db)
     with _held(shared.with_name(f"{shared.name}.replay.lock")):  # an older worker's replay is running
-        assert await routes.replay_usage_outbox() == 1
+        assert await usage_writer.replay_usage_outbox() == 1
     assert [args[10] for args in db.rows] == ["req_new"]
-    assert routes._outbox.pending()  # the older worker's row is its own replay's, or the next pass's
+    assert usage_writer._outbox.pending()  # the older worker's row is its own replay's, or the next pass's

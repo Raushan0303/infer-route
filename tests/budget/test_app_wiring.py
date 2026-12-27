@@ -36,7 +36,7 @@ def app_state(monkeypatch):
 
 def test_the_apps_counters_are_rebuilt_from_usage_log(app_state):
     assert app_state.quota_enforcer._token_log is main._tokens_on_record
-    assert app_state.budget_ledger._spend_log is main.gateway_routes.spent_on_record
+    assert app_state.budget_ledger._spend_log is main.usage_writer.spent_on_record
 
 
 def test_shutdown_closes_the_late_holds_while_redis_is_still_open(app_state, monkeypatch):
@@ -54,6 +54,8 @@ def test_shutdown_closes_the_late_holds_while_redis_is_still_open(app_state, mon
         for name, counters in (("budget hold", app_state.budget_ledger), ("quota hold", app_state.quota_enforcer)):
             counters.late_closes._sleep = never
             counters.late_closes.add(close(name))
+        app_state.quota_enforcer.outage_use._sleep = never
+        app_state.quota_enforcer.outage_use.add(close("outage use"))
 
     app_state.on_the_loop(queue)
     close_redis = app_state.limits_redis.aclose
@@ -64,4 +66,4 @@ def test_shutdown_closes_the_late_holds_while_redis_is_still_open(app_state, mon
 
     monkeypatch.setattr(app_state.limits_redis, "aclose", closing_redis)
     app_state.stop_app()
-    assert done == ["budget hold", "quota hold", "Redis"]
+    assert done == ["budget hold", "quota hold", "outage use", "Redis"]

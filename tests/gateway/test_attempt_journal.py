@@ -24,7 +24,7 @@ from prometheus_client import CollectorRegistry, generate_latest
 
 from app.core.config import settings
 from app.core.database import USAGE_ROW_ID_INDEX
-from app.gateway import attempt_journal, routes
+from app.gateway import attempt_journal, routes, usage_writer
 from app.gateway.attempt_journal import COMPACT_AT_BYTES, AttemptJournal, dead_journals, journal_glob, take_orphans
 from app.gateway.usage_outbox import UsageOutbox, Waiting
 from app.observability.outbox_gauge import PENDING_BYTES, register_outbox_gauge
@@ -91,7 +91,7 @@ def _attempt(row_id: str = ROW_ID, **fields) -> dict:
 
 def _kept_row(outbox, row_id: str, routing_decision: str = "direct") -> None:
     """The row a process appended for its call before it died."""
-    row = routes.UsageRow(tenant_id="t_1", provider="anthropic", model="claude-sonnet-5-5", input_tokens=100,
+    row = usage_writer.UsageRow(tenant_id="t_1", provider="anthropic", model="claude-sonnet-5-5", input_tokens=100,
                           output_tokens=10, cost_usd=0.0003, routing_decision=routing_decision, row_id=row_id)
     outbox.append({"row": row.to_outbox(), "created_at": "2026-12-26T08:00:01+00:00"})
 
@@ -100,12 +100,12 @@ def _kept_row(outbox, row_id: str, routing_decision: str = "direct") -> None:
 async def test_an_attempt_line_is_on_disk_while_the_provider_has_the_call(harness, monkeypatch):
     monkeypatch.setattr(routes, "_log_usage", REAL_LOG_USAGE)
     db = UniqueRowsDB()
-    monkeypatch.setattr(routes, "db", db)
+    monkeypatch.setattr(usage_writer, "db", db)
     seen: list[dict] = []
 
     class Watching(FakeAdapter):
         async def complete(self, request, extra_headers=None):
-            [journal] = _journals(routes._outbox)
+            [journal] = _journals(usage_writer._outbox)
             seen.extend(json.loads(line) for line in journal.read_text().splitlines())
             return await super().complete(request, extra_headers)
 
@@ -118,23 +118,23 @@ async def test_an_attempt_line_is_on_disk_while_the_provider_has_the_call(harnes
     assert (begun["provider"], begun["model"], begun["metadata"]) == ("anthropic", "claude-sonnet-5-5",
                                                                        {"campaign": "q4"})
     assert begun["bound_usd"] > 0 and begun["request_id"]
-    await routes.flush_usage()
+    await usage_writer.flush_usage()
     [row] = db.rows
     assert row[19] == begun["row_id"]  # the call's row carries the attempt's id
     # And the attempt is closed once its row is safe: a crash now bills nothing more.
-    [journal] = _journals(routes._outbox)
+    [journal] = _journals(usage_writer._outbox)
     assert json.loads(journal.read_text().splitlines()[-1]) == {"end": begun["row_id"]}
-    assert not routes._outbox.attempts.is_open(begun["row_id"])
+    assert not usage_writer._outbox.attempts.is_open(begun["row_id"])
 
 
 @pytest.mark.asyncio
 async def test_a_call_whose_process_died_is_billed_at_its_bound_and_marked_unconfirmed(monkeypatch, outbox):
     db = UniqueRowsDB()
-    monkeypatch.setattr(routes, "db", db)
+    monkeypatch.setattr(usage_writer, "db", db)
     journal = _dead_journal(outbox, _attempt(), _attempt("0d4a3f6e-2b1c-4e8d-9f7a-5c6b7d8e9f00"),
                             ended=("0d4a3f6e-2b1c-4e8d-9f7a-5c6b7d8e9f00",))
 
-    assert await routes.replay_usage_outbox() == 1
+    assert await usage_writer.replay_usage_outbox() == 1
 
     [row] = db.rows
     assert (row[0], row[1], row[2], row[3], row[4]) == ("t_1", "anthropic", "claude-sonnet-5-5", 0, 0)
@@ -156,10 +156,10 @@ def _locked(path: Path):
 @pytest.mark.asyncio
 async def test_the_journal_of_a_living_process_is_left_alone(monkeypatch, outbox):
     db = UniqueRowsDB()
-    monkeypatch.setattr(routes, "db", db)
+    monkeypatch.setattr(usage_writer, "db", db)
     journal = _dead_journal(outbox, _attempt())
     with _locked(journal):  # its process holds the lock: the call may still be running
-        await routes.replay_usage_outbox()
+        await usage_writer.replay_usage_outbox()
     assert db.rows == [] and journal.exists()
 
 
@@ -167,11 +167,11 @@ async def test_the_journal_of_a_living_process_is_left_alone(monkeypatch, outbox
 async def test_a_call_whose_row_reached_the_outbox_is_billed_once_at_its_true_cost(monkeypatch, outbox):
     # The process appended the row, then died before its end line: the row wins, not the bound.
     db = UniqueRowsDB()
-    monkeypatch.setattr(routes, "db", db)
+    monkeypatch.setattr(usage_writer, "db", db)
     _dead_journal(outbox, _attempt())
     _kept_row(outbox, ROW_ID)
 
-    await routes.replay_usage_outbox()
+    await usage_writer.replay_usage_outbox()
 
     [row] = db.rows
     assert (row[8], row[6], row[19]) == ("direct", 0.0003, ROW_ID)
@@ -181,15 +181,15 @@ async def test_a_call_whose_row_reached_the_outbox_is_billed_once_at_its_true_co
 async def test_open_attempts_wait_until_every_row_their_process_left_is_written(monkeypatch, outbox):
     # Billed first, the bound would take the row id, and the call's own row would be refused.
     flaky = UniqueRowsDB(batches_fail=True)
-    monkeypatch.setattr(routes, "db", flaky)
+    monkeypatch.setattr(usage_writer, "db", flaky)
     journal = _dead_journal(outbox, _attempt())
     _kept_row(outbox, ROW_ID)
 
-    await routes.replay_usage_outbox()
+    await usage_writer.replay_usage_outbox()
     assert flaky.rows == [] and journal.exists()  # the outbox's rows did not go in: nothing is billed yet
 
     flaky.batches_fail = False
-    await routes.replay_usage_outbox()
+    await usage_writer.replay_usage_outbox()
     [row] = flaky.rows
     assert row[8] == "direct" and not journal.exists()
 
@@ -199,7 +199,7 @@ _CHILD = textwrap.dedent('''
     import asyncio, os, signal, sys
     from pathlib import Path
 
-    from app.gateway import routes
+    from app.gateway import routes, usage_writer
     from app.gateway.usage_outbox import UsageOutbox
     from tests.gateway.app_harness import FakeAdapter, Harness
 
@@ -215,7 +215,7 @@ _CHILD = textwrap.dedent('''
         real_log_usage = routes._log_usage
         harness = Harness(Plain(), Path(sys.argv[1]))
         routes._log_usage = real_log_usage
-        routes._outbox = UsageOutbox(sys.argv[2])
+        usage_writer._outbox = UsageOutbox(sys.argv[2])
         harness.keys_mode()
         harness.providers(anthropic=("claude-sonnet-5-5", ("claude-*",), DiesMidCall()))
         key = await harness.issue("acme")
@@ -243,8 +243,8 @@ async def test_a_process_killed_during_a_call_leaves_a_row_for_it(monkeypatch, o
     assert child.returncode == -9, child.stderr[-2000:]
 
     db = UniqueRowsDB()
-    monkeypatch.setattr(routes, "db", db)
-    await routes.replay_usage_outbox()
+    monkeypatch.setattr(usage_writer, "db", db)
+    await usage_writer.replay_usage_outbox()
 
     [row] = db.rows
     assert (row[8], row[20], row[12], json.loads(row[16])) == (
@@ -257,7 +257,7 @@ async def test_a_process_killed_during_a_call_leaves_a_row_for_it(monkeypatch, o
 async def test_an_attempt_that_failed_before_reaching_the_provider_is_closed(harness, monkeypatch):
     # A refusal, or a cancel while it waited for a pooled connection: nothing to bill after a crash either.
     from app.adapters.errors import ProviderError
-    monkeypatch.setattr(routes, "db", UniqueRowsDB())
+    monkeypatch.setattr(usage_writer, "db", UniqueRowsDB())
 
     class NeverSent(FakeAdapter):
         async def complete(self, request, extra_headers=None):
@@ -268,7 +268,7 @@ async def test_an_attempt_that_failed_before_reaching_the_provider_is_closed(har
     harness.keys_mode()
     key = await harness.issue()
     await harness.chat(key)
-    journal = routes._outbox.attempts
+    journal = usage_writer._outbox.attempts
     assert journal.path is not None and not journal._open
 
     harness.providers(anthropic=("claude-sonnet-5-5", ("claude-*",), NeverSent()))
@@ -281,7 +281,7 @@ async def test_an_attempt_that_failed_before_reaching_the_provider_is_closed(har
 
 @pytest.fixture
 def outbox(monkeypatch, tmp_path):
-    return routes._outbox  # tests/conftest.py gives each test its own
+    return usage_writer._outbox  # tests/conftest.py gives each test its own
 
 
 def _a_call(row_id: str) -> dict:
@@ -395,7 +395,7 @@ async def test_a_call_two_models_billed_for_is_kept_whole_or_its_attempt_stays_o
         async def get_pool(self):
             raise DatabaseUnavailable("backing off")  # the rows stay in the outbox, to be read
 
-    monkeypatch.setattr(routes, "db", Away())
+    monkeypatch.setattr(usage_writer, "db", Away())
     outbox.attempts.begin(_attempt(ROW_ID))
     real_append, writes = outbox._append_lines, []
 
@@ -414,7 +414,7 @@ async def test_a_call_two_models_billed_for_is_kept_whole_or_its_attempt_stays_o
                                charged_usd=0.0009, routing_decision="direct")
     except _Killed:
         pass
-    await routes._writer.stop()
+    await usage_writer._writer.stop()
 
     kept = [json.loads(line)["row"] for line in outbox.path.read_text().splitlines()]
     assert [row["part"] for row in kept] == [0, 1]  # both, in one write
@@ -452,26 +452,26 @@ async def _until(condition) -> None:
 async def test_an_idle_instance_bills_a_dead_processes_calls_once_postgres_answers(monkeypatch, outbox):
     """Its first pass, at startup, found Postgres away: no row waits in the outbox, and no call comes in to start another."""
     db = PostgresAwayAtFirst()
-    monkeypatch.setattr(routes, "db", db)
+    monkeypatch.setattr(usage_writer, "db", db)
     monkeypatch.setattr(settings, "usage_writer_retry_s", 0.01)
     journal = _dead_journal(outbox, _attempt())
 
-    routes.start_usage_replay()
+    usage_writer.start_usage_replay()
     await _until(lambda: db.refused >= 2)
     db.up = True
     await _until(lambda: not journal.exists())
 
     assert [(row[8], row[19]) for row in db.rows] == [("attempt:interrupted", ROW_ID)]
-    await _until(lambda: not routes._writer._running())  # nothing left to look for
+    await _until(lambda: not usage_writer._writer._running())  # nothing left to look for
 
 
 @pytest.mark.asyncio
 async def test_the_writer_does_not_keep_looking_for_a_living_processes_journal(monkeypatch, outbox):
-    monkeypatch.setattr(routes, "db", UniqueRowsDB())
+    monkeypatch.setattr(usage_writer, "db", UniqueRowsDB())
     journal = _dead_journal(outbox, _attempt())
     with _locked(journal):
-        routes.start_usage_replay()
-        await _until(lambda: not routes._writer._running())
+        usage_writer.start_usage_replay()
+        await _until(lambda: not usage_writer._writer._running())
         assert outbox.has_journals() and not outbox.has_dead_journals()
     assert journal.exists()
 
@@ -536,9 +536,9 @@ def test_a_damaged_line_in_a_dead_journal_does_not_break_the_gauges(outbox):
 @pytest.mark.asyncio
 async def test_the_calls_around_a_damaged_line_are_billed_and_the_line_is_reported(monkeypatch, outbox, caplog):
     db = UniqueRowsDB()
-    monkeypatch.setattr(routes, "db", db)
+    monkeypatch.setattr(usage_writer, "db", db)
     journal = _damaged_journal(outbox)
-    assert await routes.replay_usage_outbox() == 2
+    assert await usage_writer.replay_usage_outbox() == 2
     assert [row[19] for row in db.rows] == [ROW_ID, SECOND_ROW_ID]
     assert not journal.exists()
     assert "Dropped 1 unreadable lines of the attempt journal" in caplog.text
@@ -551,13 +551,13 @@ DEEP = b"[" * 200_000 + b"\n"
 async def test_a_line_nested_past_the_parsers_stack_costs_only_itself(monkeypatch, outbox):
     """In a journal or in the outbox, it failed the scrape and every pass, and no row was written again."""
     db = UniqueRowsDB()
-    monkeypatch.setattr(routes, "db", db)
+    monkeypatch.setattr(usage_writer, "db", db)
     journal = outbox.path.with_name(f"{outbox.path.name}.attempts.99999.1")
     journal.write_bytes(DEEP + json.dumps({"begin": _attempt()}).encode() + b"\n")
     outbox.path.write_bytes(DEEP)
     _kept_row(outbox, SECOND_ROW_ID)
     assert PENDING_BYTES in _scraped(outbox)
-    assert await routes.replay_usage_outbox() == 2
+    assert await usage_writer.replay_usage_outbox() == 2
     assert [row[19] for row in db.rows] == [SECOND_ROW_ID, ROW_ID] and not journal.exists()
 
 
@@ -568,9 +568,9 @@ def test_a_time_without_a_zone_does_not_break_the_gauges(outbox):
 
 @pytest.mark.asyncio
 async def test_a_torn_last_line_is_not_reported_as_damage(monkeypatch, outbox, caplog):
-    monkeypatch.setattr(routes, "db", UniqueRowsDB())
+    monkeypatch.setattr(usage_writer, "db", UniqueRowsDB())
     _dead_journal(outbox, _attempt())
-    assert await routes.replay_usage_outbox() == 1
+    assert await usage_writer.replay_usage_outbox() == 1
     assert "unreadable" not in caplog.text
 
 
@@ -580,17 +580,17 @@ async def test_a_lost_ledger_is_rebuilt_beside_a_damaged_journal(monkeypatch, ou
     async def spent_in_log(scope) -> int:
         return 7
 
-    monkeypatch.setattr(routes, "db", UniqueRowsDB())
-    monkeypatch.setattr(routes, "spent_in_log", spent_in_log)
+    monkeypatch.setattr(usage_writer, "db", UniqueRowsDB())
+    monkeypatch.setattr(usage_writer, "spent_in_log", spent_in_log)
     _damaged_journal(outbox)
     _kept_row(outbox, "0d4a3f6e-2b1c-4e8d-9f7a-5c6b7d8e9f00")
-    assert await routes.spent_on_record(None) == 7
+    assert await usage_writer.spent_on_record(None) == 7
 
 
 @pytest.mark.asyncio
 async def test_a_journal_the_disk_cannot_read_stays_and_holds_up_no_other(monkeypatch, outbox, caplog):
     db = UniqueRowsDB()
-    monkeypatch.setattr(routes, "db", db)
+    monkeypatch.setattr(usage_writer, "db", db)
     unreadable = _damaged_journal(outbox)  # listed first: its name sorts before the other's
     readable = outbox.path.with_name(f"{outbox.path.name}.attempts.99999.2")
     readable.write_text(json.dumps({"begin": _attempt("0d4a3f6e-2b1c-4e8d-9f7a-5c6b7d8e9f00")}) + "\n")
@@ -598,7 +598,7 @@ async def test_a_journal_the_disk_cannot_read_stays_and_holds_up_no_other(monkey
 
     assert outbox.waiting().rows == 1
     assert f"{PENDING_BYTES} {float(readable.stat().st_size)}" in _scraped(outbox)
-    assert await routes.replay_usage_outbox() == 1
+    assert await usage_writer.replay_usage_outbox() == 1
     assert [row[19] for row in db.rows] == ["0d4a3f6e-2b1c-4e8d-9f7a-5c6b7d8e9f00"]
     assert unreadable.exists() and not readable.exists()
     assert "cannot be read" in caplog.text
@@ -610,20 +610,20 @@ async def test_a_journal_the_disk_cannot_read_stays_and_holds_up_no_other(monkey
 async def test_a_journal_this_process_may_not_open_is_reported_and_holds_up_no_other(monkeypatch, outbox, caplog, mode):
     """Left by a process of another user, say. It was passed over in silence: its calls were never billed or seen."""
     db = UniqueRowsDB()
-    monkeypatch.setattr(routes, "db", db)
+    monkeypatch.setattr(usage_writer, "db", db)
     closed = _dead_journal(outbox, _attempt())  # listed first: its name sorts before the other's
     open_to_us = outbox.path.with_name(f"{outbox.path.name}.attempts.99999.2")
     open_to_us.write_text(json.dumps({"begin": _attempt(SECOND_ROW_ID)}) + "\n")
     closed.chmod(mode)
 
     assert outbox.waiting().rows == 1
-    assert await routes.replay_usage_outbox() == 1
+    assert await usage_writer.replay_usage_outbox() == 1
     assert closed.exists() and not open_to_us.exists()
     [error] = [record for record in caplog.records if record.levelname == "ERROR"]
     assert closed.name in error.getMessage() and "cannot be read" in error.getMessage()
 
     closed.chmod(0o600)  # put right by the operator: the next pass bills it
-    assert await routes.replay_usage_outbox() == 1
+    assert await usage_writer.replay_usage_outbox() == 1
     assert [row[19] for row in db.rows] == [SECOND_ROW_ID, ROW_ID]
 
 
@@ -638,7 +638,7 @@ def test_a_journal_another_pass_removed_meanwhile_is_not_reported_or_made_again(
 async def test_a_pass_that_fails_in_a_way_nobody_foresaw_is_tried_again(monkeypatch, outbox):
     """The writer's task died with the pass, and nothing wrote usage rows until the next call came in."""
     db = UniqueRowsDB()
-    monkeypatch.setattr(routes, "db", db)
+    monkeypatch.setattr(usage_writer, "db", db)
     monkeypatch.setattr(settings, "usage_writer_retry_s", 0.01)
     _kept_row(outbox, ROW_ID)
     real_replay, passes = outbox.replay_batches, []
@@ -650,6 +650,6 @@ async def test_a_pass_that_fails_in_a_way_nobody_foresaw_is_tried_again(monkeypa
         return await real_replay(*args, **kwargs)
 
     monkeypatch.setattr(outbox, "replay_batches", fails_once)
-    routes.start_usage_replay()
+    usage_writer.start_usage_replay()
     await _until(lambda: db.rows)
     assert [row[19] for row in db.rows] == [ROW_ID]

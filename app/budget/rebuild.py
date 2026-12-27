@@ -18,11 +18,11 @@ import asyncio
 import logging
 import time
 from collections import defaultdict
-from collections.abc import Awaitable, Callable, Coroutine
+from collections.abc import Awaitable, Callable, Coroutine, Hashable
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal
-from typing import Any
+from typing import Any, TypeVar
 
 from app.budget.ledger import NANOS_PER_USD, BudgetLedger, BudgetScope, budget_scopes, to_usd
 from app.core.config import settings
@@ -34,9 +34,13 @@ from app.observability.metrics import (
     budget_ledger_rebuilds_total,
     budget_reconcile_last_success,
 )
-from app.ratelimit.quota import TokenSumTooSlow
+from app.ratelimit.quota import NoConnectionFree, TokenSumTooSlow
 
 logger = logging.getLogger("inferroute")
+
+Answer = TypeVar("Answer")
+Window = tuple[datetime, datetime]  # from, until
+SumsOf = Callable[[list], Awaitable[dict]]
 
 # A rebuild runs on a request's path, after Redis lost the ledger: long enough
 # to sum a busy tenant's month on the (tenant_id, created_at) index, short
@@ -44,7 +48,8 @@ logger = logging.getLogger("inferroute")
 REBUILD_QUERY_TIMEOUT_S = 5.0
 # How often a rebuild looks again whether another pass has written the outbox's rows.
 _BUSY_WAIT_S = 0.02
-# The part of the time left that Postgres gives a token sum: the rest is for its answer to come back in.
+# The part of the time left that Postgres gives a token sum, and the outbox its rows' write: the rest is for the
+# answer to come back in, before the caller gives up without one.
 _SUM_TIME_SHARE = 0.9
 # The nightly query sums a whole month for every tenant.
 RECONCILE_QUERY_TIMEOUT_S = 300.0
@@ -56,7 +61,8 @@ _COST = "COALESCE(charged_usd, cost_usd_exact, cost_usd)"
 # {cost} is _counted_cost(): what the ledger is charged for a row.
 _SPENT_SQL = ("SELECT COALESCE(SUM({cost}), 0) FROM usage_log "
               "WHERE tenant_id = $1 AND created_at >= $2 AND created_at < $3")
-_KEY_SPENT_SQL = _SPENT_SQL + " AND key_id = $4"
+_KEY_SPENT_SQL = (_SPENT_SQL.replace(" FROM usage_log", ", key_id FROM usage_log")
+                  + " AND key_id = ANY($4::text[]) GROUP BY key_id")
 
 # Per tenant and key: the month's and the day's spend and row count, up to the cutoff.
 _RECONCILE_SQL = """
@@ -82,6 +88,23 @@ def _nanos(usd) -> int:
     return int((Decimal(usd or 0) * NANOS_PER_USD).to_integral_value())
 
 
+def _no_answer(what: str) -> TimeoutError:
+    """The error for `what` that did not come in time: a pool that is busy is not a Postgres that is away.
+
+    What waits for a connection while every one the pool may open is in use has learned nothing of Postgres.
+    """
+    pool = db._pool  # as it is: get_pool() would connect, and wait for that
+    if pool is not None and pool.get_idle_size() == 0 and pool.get_size() >= pool.get_max_size():
+        return NoConnectionFree(f"{what}: every Postgres connection was in use")
+    return TimeoutError(what)
+
+
+def _nobody_may_read(task: asyncio.Task) -> None:
+    """Take a finished task's error, so that asyncio does not report it when every caller has left."""
+    if not task.cancelled():
+        task.exception()
+
+
 class WaitingRows:
     """The usage rows this instance's outbox holds, and one wait for them that every rebuild shares.
 
@@ -101,9 +124,17 @@ class WaitingRows:
         """Return once usage_log has the rows the outbox held when this was called.
 
         Raises when they cannot be written: a counter rebuilt without them
-        would pass for whole. No limit of its own: run it inside the caller's
-        timeout. A caller that gives up leaves the write to the others.
+        would pass for whole. It ends a little before a rebuild's limit, so
+        that its caller learns why (_no_answer). One that gives up leaves the
+        write to the others.
         """
+        try:
+            async with asyncio.timeout(REBUILD_QUERY_TIMEOUT_S * _SUM_TIME_SHARE):
+                await self._written()
+        except TimeoutError:
+            raise _no_answer("usage rows in the outbox were not written in time") from None
+
+    async def _written(self) -> None:
         before = self._write
         if before is not None and not before.done():
             await asyncio.wait([before])  # it may have begun before this caller's rows came in
@@ -111,6 +142,7 @@ class WaitingRows:
             return
         if self._write is before:  # else another caller that waited for it has started the next one
             self._write = start_outside_request(self._write_them())
+            self._write.add_done_callback(_nobody_may_read)
         write = self._write
         assert write is not None
         await asyncio.wait([write])
@@ -118,20 +150,17 @@ class WaitingRows:
             raise RuntimeError("usage rows in the outbox could not be written")
 
     async def _write_them(self) -> bool:
-        """Whether what waited when it began is written, by this pass or another. False: Postgres does not take the rows in time."""
-        try:
-            async with asyncio.timeout(REBUILD_QUERY_TIMEOUT_S):  # as long as its first caller may wait
-                while self._waiting():
-                    result = await self._replay_pass()
-                    if not result.busy:
-                        return result.finished  # what came in since is of calls after this one began
-                    await asyncio.sleep(_BUSY_WAIT_S)  # another pass is writing them
-                return True
-        except TimeoutError:
-            return False
+        """Whether what waited when it began is written, by this pass or another. False: Postgres does not take the rows."""
+        async with asyncio.timeout(REBUILD_QUERY_TIMEOUT_S):  # as long as its first caller may wait
+            while self._waiting():
+                result = await self._replay_pass()
+                if not result.busy:
+                    return result.finished  # what came in since is of calls after this one began
+                await asyncio.sleep(_BUSY_WAIT_S)  # another pass is writing them
+            return True
 
 
-async def _answered_within(seconds: float, query: Coroutine[Any, Any, int]) -> int:
+async def _answered_within(seconds: float, query: Coroutine[Any, Any, Answer]) -> Answer:
     """`query`'s result, or TimeoutError once `seconds` are over: not later, whatever its connection does.
 
     A cancelled asyncpg query first waits for the server to confirm the
@@ -140,7 +169,7 @@ async def _answered_within(seconds: float, query: Coroutine[Any, Any, int]) -> i
     query that ran out of time cleans up on its own, with nobody waiting.
     """
     task = asyncio.create_task(query)
-    task.add_done_callback(lambda done: done.cancelled() or done.exception())  # nobody may be left to read it
+    task.add_done_callback(_nobody_may_read)
     try:
         await asyncio.wait([task], timeout=seconds)
         if not task.done():
@@ -150,20 +179,86 @@ async def _answered_within(seconds: float, query: Coroutine[Any, Any, int]) -> i
         task.cancel()  # does nothing to one that is done
 
 
+class _OneQuery:
+    """Sums asked for in the same moment that one query can answer: a tenant's month and day, or its keys' over one window.
+
+    They are rebuilt together (app/budget/shared_runs.py), and each asks for
+    its own sum. One query reads the rows of them all anyway: the index is by
+    tenant and time.
+    """
+
+    def __init__(self) -> None:
+        self._asked: dict[Hashable, _Asked] = {}  # by what they have in common, until their query is sent
+
+    async def sum(self, common: Hashable, each: Hashable, query: SumsOf) -> int:
+        """The sum for `each`, 0 when the answer has none. The first caller's `query` answers for all of `common`."""
+        asked = self._asked.get(common)
+        if asked is None:
+            asked = self._asked[common] = _Asked()
+            asked.answer = asyncio.create_task(self._send(common, asked, query))
+            asked.answer.add_done_callback(_nobody_may_read)
+        asked.of.append(each)
+        asked.callers += 1
+        try:
+            await asyncio.wait([asked.answer])
+            return asked.answer.result().get(each, 0)
+        finally:
+            asked.callers -= 1
+            if not asked.callers:
+                asked.answer.cancel()  # does nothing to one that is done
+
+    async def _send(self, common: Hashable, asked: "_Asked", query: SumsOf) -> dict:
+        try:
+            await asyncio.sleep(0)  # until every caller that is ready now has asked
+        finally:
+            del self._asked[common]
+        return await query(asked.of)
+
+
+class _Asked:
+    def __init__(self) -> None:
+        self.of: list = []
+        self.callers = 0
+        self.answer: asyncio.Task[dict]
+
+
+_spends, _key_tokens = _OneQuery(), _OneQuery()
+
+
 async def spent_in_log(scope: BudgetScope) -> int:
     """What usage_log has for the scope's tenant (or key) in its period, in nano-dollars. Raises when Postgres does."""
-    starts = datetime.fromtimestamp(scope.starts_at, timezone.utc)
-    ends = datetime.fromtimestamp(scope.resets_at, timezone.utc)
-    sql, args = (_KEY_SPENT_SQL, [scope.tenant_id, starts, ends, scope.key_id]) if scope.key_id else \
-        (_SPENT_SQL, [scope.tenant_id, starts, ends])
-    sql = sql.format(cost=_counted_cost())
+    window = (datetime.fromtimestamp(scope.starts_at, timezone.utc),
+              datetime.fromtimestamp(scope.resets_at, timezone.utc))
+    if scope.key_id:
+        return await _spends.sum((scope.tenant_id, window), scope.key_id,
+                                 lambda keys: _spent_by_key(scope.tenant_id, window, keys))
+    # The caller needs the month and the day both, so a day that waits for the month's rows costs it nothing.
+    return await _spends.sum(scope.tenant_id, window, lambda windows: _spent_by_window(scope.tenant_id, windows))
 
-    async def total() -> int:
+
+async def _spent_by_key(tenant_id: str, window: Window, keys: list[str]) -> dict[str, int]:
+    return {key: _nanos(usd) for usd, key in await _spent_rows(_KEY_SPENT_SQL, tenant_id, *window, keys)}
+
+
+async def _spent_by_window(tenant_id: str, windows: list[Window]) -> dict[Window, int]:
+    """One pass over the rows of them all, with a column for the part in each."""
+    starts, ends = zip(*windows, strict=True)
+    columns, args = "", [tenant_id, min(starts), max(ends)]
+    for window in windows:
+        columns += (f", COALESCE(SUM({{cost}}) FILTER (WHERE created_at >= ${len(args) + 1} "
+                    f"AND created_at < ${len(args) + 2}), 0)")
+        args += window
+    [(_, *spent)] = await _spent_rows(_SPENT_SQL.replace(" FROM usage_log", columns + " FROM usage_log"), *args)
+    return {window: _nanos(usd) for window, usd in zip(windows, spent, strict=True)}
+
+
+async def _spent_rows(sql: str, *args) -> list:
+    async def rows() -> list:
         pool = await db.get_pool()
         async with pool.acquire() as conn:
-            return _nanos(await conn.fetchval(sql, *args))
+            return await conn.fetch(sql.replace("{cost}", _counted_cost()), *args)
 
-    return await _answered_within(REBUILD_QUERY_TIMEOUT_S, total())
+    return await _answered_within(REBUILD_QUERY_TIMEOUT_S, rows())
 
 
 # What a token quota counts: the calls a provider billed the tenant's own requests for. A cache hit used
@@ -171,7 +266,8 @@ async def spent_in_log(scope: BudgetScope) -> int:
 _TOKENS_SQL = ("SELECT COALESCE(SUM(input_tokens + output_tokens), 0) FROM usage_log "
                "WHERE tenant_id = $1 AND created_at >= $2 AND NOT COALESCE(cache_hit, FALSE) "
                "AND purpose <> 'gateway_internal'")
-_KEY_TOKENS_SQL = _TOKENS_SQL + " AND key_id = $3"
+_KEY_TOKENS_SQL = (_TOKENS_SQL.replace(" FROM usage_log", ", key_id FROM usage_log")
+                   + " AND key_id = ANY($3::text[]) GROUP BY key_id")
 
 
 async def tokens_in_log(tenant_id: str, key_id: str | None, since: datetime, *,
@@ -181,26 +277,48 @@ async def tokens_in_log(tenant_id: str, key_id: str | None, since: datetime, *,
     What a token quota is rebuilt from when Redis lost it (app/ratelimit/quota.py).
     An attempt that was never answered is in the log without its tokens (the
     provider never said), so the hold the quota charged for it is not here.
+    """
+    async def by_key(keys: list[str]) -> dict[str, int]:
+        return {key: int(tokens) for tokens, key in await _token_rows(within_s, _KEY_TOKENS_SQL, tenant_id, since, keys)}
+
+    if key_id:
+        return await _key_tokens.sum((tenant_id, since), key_id, by_key)
+    [[tokens]] = await _token_rows(within_s, _TOKENS_SQL, tenant_id, since)
+    return int(tokens)
+
+
+async def _token_rows(within_s: float, sql: str, *args) -> list:
+    """The rows of a token sum.
 
     Postgres itself stops a sum that takes too long, a little before
     `within_s` is over: its answer (TokenSumTooSlow) says that it is there and
-    this one sum is slow. No answer at all is a TimeoutError.
+    this one sum is slow. So does a busy pool, when the sum never got a
+    connection. No answer at all is a TimeoutError.
     """
-    sql, args = (_KEY_TOKENS_SQL, [tenant_id, since, key_id]) if key_id else (_TOKENS_SQL, [tenant_id, since])
     loop = asyncio.get_running_loop()
     deadline = loop.time() + within_s
+    asked = False
 
-    async def total() -> int:
+    async def rows() -> list:
+        nonlocal asked
         pool = await db.get_pool()
         async with pool.acquire() as conn, conn.transaction(readonly=True):
+            asked = True
             limit_ms = max(1, int((deadline - loop.time()) * _SUM_TIME_SHARE * 1000))
             await conn.execute(f"SET LOCAL statement_timeout = {limit_ms}")  # for this transaction alone
             try:
-                return int(await conn.fetchval(sql, *args))
+                return await conn.fetch(sql, *args)
             except QueryCanceledError as e:
                 raise TokenSumTooSlow(f"the sum was stopped after {limit_ms} ms") from e
 
-    return await _answered_within(within_s, total())
+    try:
+        return await _answered_within(within_s, rows())
+    except TokenSumTooSlow:
+        raise
+    except TimeoutError as e:
+        if asked:
+            raise
+        raise _no_answer(str(e)) from None
 
 
 @dataclass

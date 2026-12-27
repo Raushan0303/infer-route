@@ -10,7 +10,7 @@ from pathlib import Path
 
 import pytest
 
-from app.gateway import routes
+from app.gateway import routes, usage_writer
 from app.gateway.usage_outbox import UsageOutbox
 from app.gateway.usage_row import OUTBOX_LINE_FIELDS, OUTBOX_LINE_VERSION, UsageRow, outbox_file
 from app.observability.metrics import usage_rows_dropped_total
@@ -34,7 +34,7 @@ def test_a_change_to_the_row_s_fields_is_a_new_line_format():
 
 def test_each_format_has_its_own_file_and_a_build_drains_the_older_ones(tmp_path):
     configured = str(tmp_path / "usage_outbox.jsonl")
-    outbox = routes.usage_outbox_at(configured)
+    outbox = usage_writer.usage_outbox_at(configured)
     assert outbox.path.name == f"usage_outbox.jsonl.v{OUTBOX_LINE_VERSION}"
     assert [str(p) for p in outbox.paths()] == [outbox_file(configured, v) for v in range(1, OUTBOX_LINE_VERSION + 1)]
 
@@ -48,43 +48,43 @@ def _line(version: int | None, request_id: str, **extra) -> dict:
 
 @pytest.mark.asyncio
 async def test_a_kept_row_s_line_says_its_format(monkeypatch):
-    monkeypatch.setattr(routes._writer, "notify", lambda rows=1: None)  # the line is what is checked here
+    monkeypatch.setattr(usage_writer._writer, "notify", lambda rows=1: None)  # the line is what is checked here
     await routes._log_usage("t_1", "openai", "gpt-4o-mini", 3, 1, request_id="req_v")
-    (line,) = _lines(routes._outbox.path)
+    (line,) = _lines(usage_writer._outbox.path)
     assert line["v"] == OUTBOX_LINE_VERSION and line["row"]["request_id"] == "req_v"
 
 
 @pytest.mark.asyncio
 async def test_lines_of_every_format_this_build_knows_are_written(monkeypatch):
     database = RecordingDB()
-    monkeypatch.setattr(routes, "db", database)
+    monkeypatch.setattr(usage_writer, "db", database)
     for line in (_line(None, "req_unversioned"), _line(1, "req_v1"), _line(OUTBOX_LINE_VERSION, "req_v2")):
-        routes._outbox.append(line)
-    assert await routes.flush_usage() == 3
+        usage_writer._outbox.append(line)
+    assert await usage_writer.flush_usage() == 3
     assert sorted(args[10] for args in database.rows) == ["req_unversioned", "req_v1", "req_v2"]
 
 
 @pytest.mark.asyncio
 async def test_a_line_of_a_newer_format_is_moved_to_that_format_s_file_never_dropped(monkeypatch):
     database = RecordingDB()
-    monkeypatch.setattr(routes, "db", database)
+    monkeypatch.setattr(usage_writer, "db", database)
     newer = {"v": OUTBOX_LINE_VERSION + 1, "row": {"tenant_id": "t_1", "a_field_from_later": 1}, "created_at": MADE}
-    routes._outbox.append(newer)
-    routes._outbox.append(_line(OUTBOX_LINE_VERSION, "req_now"))
+    usage_writer._outbox.append(newer)
+    usage_writer._outbox.append(_line(OUTBOX_LINE_VERSION, "req_now"))
     dropped = usage_rows_dropped_total._value.get()
-    assert await routes.flush_usage() == 1
+    assert await usage_writer.flush_usage() == 1
     assert [args[10] for args in database.rows] == ["req_now"]
     assert usage_rows_dropped_total._value.get() == dropped  # it used to be a TypeError, and dropped
-    target = outbox_file(str(routes._outbox.path), OUTBOX_LINE_VERSION + 1)
+    target = outbox_file(str(usage_writer._outbox.path), OUTBOX_LINE_VERSION + 1)
     assert _lines(target) == [newer]
 
 
 @pytest.mark.asyncio
 async def test_a_line_with_a_field_its_format_does_not_have_is_not_a_row(monkeypatch):
-    monkeypatch.setattr(routes, "db", RecordingDB())
-    routes._outbox.append(_line(1, "req_odd", purpose="tenant"))  # format 1 has no purpose
+    monkeypatch.setattr(usage_writer, "db", RecordingDB())
+    usage_writer._outbox.append(_line(1, "req_odd", purpose="tenant"))  # format 1 has no purpose
     dropped = usage_rows_dropped_total._value.get()
-    assert await routes.flush_usage() == 0
+    assert await usage_writer.flush_usage() == 0
     assert usage_rows_dropped_total._value.get() == dropped + 1
 
 

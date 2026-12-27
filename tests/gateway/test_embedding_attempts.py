@@ -18,7 +18,7 @@ from app.adapters.errors import ProviderError
 from app.auth.keys import Limits
 from app.budget.ledger import to_nanos
 from app.core.config import settings
-from app.gateway import routes
+from app.gateway import routes, usage_writer
 from app.gateway.embeddings import ObservedEmbeddings
 from app.gateway.models import InferRouteResponse, InferRouteUsage
 from app.gateway.tenancy import tenant_id_for_name
@@ -284,7 +284,7 @@ async def test_an_upsert_cut_off_by_its_deadline_while_embedding_says_maybe_and_
 async def test_an_embedding_calls_attempt_line_ends_with_the_call(harness, monkeypatch, tmp_path, server):
     """Its row, or nothing to bill: either way a crash after it must not bill it once more."""
     outbox = UsageOutbox(tmp_path / "outbox.jsonl")
-    monkeypatch.setattr(routes, "_outbox", outbox)
+    monkeypatch.setattr(usage_writer, "_outbox", outbox)
     seen: list[str] = []
     monkeypatch.setattr(routes, "_log_usage", _ends_its_attempt(outbox, seen))
     _embeddings_from(harness, server)

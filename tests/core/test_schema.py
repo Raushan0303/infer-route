@@ -6,7 +6,7 @@ import re
 from app.core import database
 from app.core.config import Settings
 from app.core.database import Database, MIGRATION_LOCK, MIGRATIONS, ONLINE_INDEXES, RAG_SCHEMA_SQL, loggable_dsn
-from app.gateway.routes import _USAGE_INSERT
+from app.gateway.usage_writer import _USAGE_INSERT
 
 # Changed on purpose: the schema is numbered migrations now (package 13). The
 # ones every Postgres gets, and the pgvector ones.

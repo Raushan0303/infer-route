@@ -19,9 +19,10 @@ quiet only by its receiver (a logger, or a metric the module imports from app.ob
 by its method's name: a `self._local.observe(...)` or a `self._redis.set(...)` is money code and is mutated.
 
 Services: the tests that need Postgres run where INFERROUTE_TEST_POSTGRES_DSN is set (each test makes its
-own database, so workers do not collide). Each worker gets its own database number on the Redis
-INFERROUTE_TEST_REDIS_URL names, and the suites that FLUSHALL or pause the whole server are left out
-(INFERROUTE_TEST_REDIS_FLUSHABLE is unset for the workers).
+own database, so workers do not collide). Each worker gets a database of its own on the Redis
+INFERROUTE_TEST_REDIS_URL names, the ones after the number in the URL, so two runs at once on one server
+do not collide when their URLs name numbers far enough apart. The suites that FLUSHALL or pause the whole
+server are left out (INFERROUTE_TEST_REDIS_FLUSHABLE is unset for the workers).
 """
 from __future__ import annotations
 
@@ -73,7 +74,10 @@ TARGETS: dict[str, list[str]] = {
                               "tests/gateway/test_usage_export_postgres.py"],
     "app/budget/late_closes.py": ["tests/budget/test_late_closes.py", "tests/budget/test_lost_replies.py",
                                   "tests/ratelimit/test_quota_lost_replies.py"],
-    "app/budget/reset.py": ["tests/budget/test_reset.py", "tests/budget/test_ledger_reset_command.py"],
+    "app/budget/shared_runs.py": ["tests/budget/test_shared_runs.py", "tests/budget/test_ledger_rebuild.py",
+                                  "tests/ratelimit/test_quota_rebuild.py"],
+    "app/budget/reset.py": ["tests/budget/test_reset.py", "tests/budget/test_ledger_reset_command.py",
+                            "tests/ratelimit/test_outage_use_and_rebuild.py"],
     # What every call is billed at. The table is pinned to a reviewed copy (tests/routing/reviewed_prices.py).
     "app/routing/pricing.py": ["tests/routing/test_reviewed_prices.py", "tests/routing/test_cost_arithmetic.py",
                                "tests/routing/test_pricing.py", "tests/routing/test_price_coverage.py", "tests/budget", *_MONEY_GATEWAY],
@@ -87,7 +91,8 @@ TARGETS: dict[str, list[str]] = {
     "app/auth/authenticator.py": ["tests/auth", *_TENANCY_GATEWAY],
     # A key's expiry and revocation, the model allowlist match, and a plan's limits over the defaults.
     "app/auth/keys.py": ["tests/auth/test_keys.py", "tests/auth", *_TENANCY_GATEWAY,
-                         "tests/gateway/test_tenant_limits.py", "tests/gateway/test_budget_routes.py"],
+                         "tests/gateway/test_tenant_limits.py", "tests/gateway/test_budget_routes.py",
+                         "tests/gateway/test_semantic_cache_opt_in.py"],
     # The caches: a wrong key, partition or lifetime serves somebody the answer to another question.
     "app/cache/exact_cache.py": _CACHES,
     "app/cache/semantic_cache.py": _CACHES,
@@ -406,7 +411,9 @@ def _worker_env(worker: int) -> dict[str, str]:
     env.pop("INFERROUTE_TEST_REDIS_FLUSHABLE", None)
     url = env.get("INFERROUTE_TEST_REDIS_URL")
     if url:  # a database of its own per worker: the suites delete their keys by pattern, in their database
-        env["INFERROUTE_TEST_REDIS_URL"] = urlunsplit(urlsplit(url)._replace(path=f"/{worker + 1}"))
+        parts = urlsplit(url)
+        first = int(parts.path.strip("/") or 0) + 1
+        env["INFERROUTE_TEST_REDIS_URL"] = urlunsplit(parts._replace(path=f"/{first + worker}"))
     return env
 
 

@@ -18,7 +18,7 @@ from prometheus_client.registry import CollectorRegistry
 import app.main  # noqa: F401 - registers the outbox gauge on the gateway's registry
 from app.adapters.errors import ProviderError
 from app.budget.ledger import BudgetLedger
-from app.gateway import routes
+from app.gateway import usage_writer
 from app.gateway.usage_outbox import UsageOutbox
 from app.observability.outbox_gauge import OLDEST_ROW_AGE, PENDING_BYTES, register_outbox_gauge
 from tests.budget.test_hold import DownRedis, hold_for
@@ -92,7 +92,7 @@ def test_a_new_process_reports_rows_an_earlier_one_left(tmp_path):
 
 def test_the_gateway_exports_the_outbox_its_routes_write_to(monkeypatch, tmp_path):
     box = UsageOutbox(tmp_path / "elsewhere.jsonl")
-    monkeypatch.setattr(routes, "_outbox", box)
+    monkeypatch.setattr(usage_writer, "_outbox", box)
     assert _pending_bytes() == 0
     box.append({"row": {"request_id": "req_1"}})
     assert _pending_bytes() == box.path.stat().st_size

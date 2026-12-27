@@ -20,7 +20,7 @@ from app.auth.authenticator import Authenticator
 from app.budget import rebuild
 from app.budget.ledger import budget_scopes
 from app.core.config import settings
-from app.gateway import routes, usage, usage_export
+from app.gateway import routes, usage, usage_export, usage_writer
 from app.gateway.models import InferRouteUsage, ModelUsage
 from app.gateway.tenancy import tenant_id_for_name
 from app.gateway.usage_row import UsageRow
@@ -34,7 +34,7 @@ REAL_LOG_USAGE = routes._log_usage  # taken before a harness swaps in its captur
 @pytest_asyncio.fixture
 async def bill(fresh_dsn, monkeypatch, harness):
     db = await migrated(fresh_dsn)
-    for module in (routes, usage, usage_export, rebuild):
+    for module in (usage_writer, usage, usage_export, rebuild):
         monkeypatch.setattr(module, "db", db)
     monkeypatch.setattr(routes, "_log_usage", REAL_LOG_USAGE)
     harness.set_state(auth=Authenticator(mode="keys", registry=harness.keys, admin_token=ADMIN_TOKEN,
@@ -44,7 +44,7 @@ async def bill(fresh_dsn, monkeypatch, harness):
 
 
 async def _rows(db) -> list:
-    await routes.flush_usage()
+    await usage_writer.flush_usage()
     pool = await db.get_pool()
     async with pool.acquire() as conn:
         return await conn.fetch("SELECT * FROM usage_log ORDER BY id")
@@ -55,7 +55,7 @@ async def _insert(db, tenant: str, made: str, cost: float, request_id: str) -> N
     row = UsageRow(tenant_id_for_name(tenant), "anthropic", "claude-sonnet-5-5", 100, 10, cost_usd=cost,
                    request_id=request_id, routing_decision="direct", cost_status="priced",
                    price_version=PRICE_VERSION, unit_prices={"input": 2.0, "output": 10.0})
-    assert await routes._insert_usage(row, datetime.fromisoformat(made))
+    assert await usage_writer._insert_usage(row, datetime.fromisoformat(made))
 
 
 @pytest.mark.asyncio
@@ -164,7 +164,7 @@ async def test_a_close_waits_for_the_inserts_in_flight_so_none_lands_in_the_peri
         await transaction.start()
         row = UsageRow(tenant_id_for_name("acme"), "anthropic", "claude-sonnet-5-5", 1, 1, cost_usd=3.0,
                        request_id="req_in_flight")
-        await writer.execute(routes._USAGE_INSERT, *row.insert_args(), datetime(2026, 11, 20, tzinfo=timezone.utc))
+        await writer.execute(usage_writer._USAGE_INSERT, *row.insert_args(), datetime(2026, 11, 20, tzinfo=timezone.utc))
         close = asyncio.ensure_future(harness.request("POST", "/v1/admin/usage/periods/2026-11/close",
                                                       key=ADMIN_TOKEN))
         await asyncio.sleep(0.3)
@@ -186,7 +186,7 @@ async def test_the_gateways_own_rows_count_in_a_tenants_spend_only_when_the_sett
     for row in (UsageRow(acme, "anthropic", "claude-sonnet-5-5", 100, 10, cost_usd=1.0, request_id="req_1"),
                 UsageRow(acme, "anthropic", "claude-haiku-4-5", 400, 12, cost_usd=0.25, request_id="req_1",
                          purpose="gateway_internal", routing_decision="system:classifier")):
-        assert await routes._insert_usage(row, now)
+        assert await usage_writer._insert_usage(row, now)
     r = await harness.request("GET", "/v1/usage", key=key)
     assert r.status_code == 200, r.text
     expected = 1.25 if counted else 1.0

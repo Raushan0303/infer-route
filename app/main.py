@@ -22,9 +22,10 @@ from app.core.redis_store import redis_client as _breaker_redis_client
 from app.gateway.admin import admin_router
 from app.gateway.embeddings import ObservedEmbeddings
 from app.gateway.catalog import catalog_router
-from app.gateway import routes as gateway_routes
+from app.gateway import usage_writer
 from app.gateway.readiness import Readiness, postgres_ride_out, standard_checks
-from app.gateway.routes import router as gateway_router, start_usage_replay, stop_usage_replay, usage_outbox_waiting
+from app.gateway.routes import router as gateway_router
+from app.gateway.usage_writer import start_usage_replay, stop_usage_replay, usage_outbox_waiting
 from app.gateway.usage_export import usage_export_router
 from app.gateway.usage_retention import UsageRetention
 from app.gateway.usage import usage_router
@@ -241,7 +242,7 @@ async def _log_usage_outbox() -> None:
 
 
 # One for the process: every quota that is rebuilt waits for the same rows.
-_waiting_rows = WaitingRows(lambda: gateway_routes._outbox.pending(), lambda: gateway_routes._replay_pass())
+_waiting_rows = WaitingRows(lambda: usage_writer._outbox.pending(), lambda: usage_writer._replay_pass())
 
 
 async def _tokens_on_record(tenant_id: str, key_id: str | None, since: datetime) -> int:
@@ -488,7 +489,7 @@ async def lifespan(app: FastAPI):
     # from usage_log when Redis lost them, and reconciled with it each night.
     app.state.budget_ledger = (
         BudgetLedger(limits_redis, reservation_ttl_s=settings.budget_reservation_ttl_s,
-                     timeout_s=settings.budget_store_timeout_s, spend_log=gateway_routes.spent_on_record)
+                     timeout_s=settings.budget_store_timeout_s, spend_log=usage_writer.spent_on_record)
         if settings.budget_enabled else None
     )
     reconcile = None
@@ -658,6 +659,8 @@ async def lifespan(app: FastAPI):
         # Holds and settles Redis did not answer for: one last try while it is still open.
         ("late budget settles", app.state.budget_ledger and app.state.budget_ledger.late_closes.stop),
         ("late quota settles", app.state.quota_enforcer and app.state.quota_enforcer.late_closes.stop),
+        # Tokens this instance counted itself while Redis was away: their rows are written first, so Postgres is open too.
+        ("outage token use", app.state.quota_enforcer and app.state.quota_enforcer.outage_use.stop),
         ("semantic cache writes", cache_pipeline and cache_pipeline.drain),  # before Redis closes
         ("Redis", redis and redis.aclose),
         ("ledger Redis", limits_redis.aclose),
@@ -745,7 +748,7 @@ app.include_router(usage_export_router)
 
 # The outbox's depth, measured on disk at each scrape. Read through the routes
 # module at each scrape, so it is the outbox the routes write to.
-register_outbox_gauge(lambda: gateway_routes._outbox)
+register_outbox_gauge(lambda: usage_writer._outbox)
 
 
 # A plain def, so FastAPI runs it in its thread pool: rendering every series

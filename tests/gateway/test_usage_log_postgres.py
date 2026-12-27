@@ -14,7 +14,7 @@ import pytest_asyncio
 from app.adapters.errors import ProviderError
 from app.core.config import settings
 from app.core.database import DatabaseUnavailable
-from app.gateway import routes, usage
+from app.gateway import routes, usage, usage_writer
 from app.gateway.usage_outbox import UsageOutbox
 from app.gateway.usage_row import UsageRow
 from app.observability.metrics import usage_rows_dropped_total
@@ -28,10 +28,10 @@ REAL_LOG_USAGE = routes._log_usage  # taken before a harness swaps in its captur
 @pytest_asyncio.fixture
 async def usage_db(fresh_dsn, monkeypatch, tmp_path):
     db = await migrated(fresh_dsn)
-    for module in (routes, usage):
+    for module in (usage_writer, usage):
         monkeypatch.setattr(module, "db", db)
     # An outbox of this test's own: another test's kept rows must not replay into this database.
-    monkeypatch.setattr(routes, "_outbox", UsageOutbox(tmp_path / "usage_outbox.jsonl"))
+    monkeypatch.setattr(usage_writer, "_outbox", UsageOutbox(tmp_path / "usage_outbox.jsonl"))
     yield db
     await db.close()
 
@@ -45,7 +45,7 @@ def logged(harness, monkeypatch, usage_db):
 
 
 async def _rows(db) -> list:
-    await routes.flush_usage()  # rows reach usage_log in batches, off the request's path
+    await usage_writer.flush_usage()  # rows reach usage_log in batches, off the request's path
     pool = await db.get_pool()
     async with pool.acquire() as conn:
         return await conn.fetch("SELECT * FROM usage_log ORDER BY id")
@@ -112,8 +112,8 @@ async def test_a_row_postgres_refuses_as_written_goes_in_sanitized(logged, usage
 async def test_a_kept_row_postgres_refuses_goes_in_sanitized_when_replayed(usage_db):
     kept = UsageRow("t_1", "anthropic", "claude-sonnet-5-5", 100, 10, cost_usd=0.0003, request_id="req_kept",
                     metadata={"campaign": "q4\u0000"})
-    routes._outbox.append({"row": kept.to_outbox(), "created_at": "2026-12-26T08:00:00+00:00"})
-    assert await routes.replay_usage_outbox() == 1
+    usage_writer._outbox.append({"row": kept.to_outbox(), "created_at": "2026-12-26T08:00:00+00:00"})
+    assert await usage_writer.replay_usage_outbox() == 1
     [row] = await _rows(usage_db)
     assert (row["request_id"], row["sanitized"]) == ("req_kept", True)
     assert json.loads(row["metadata"]) == {"campaign": "q4\ufffd"}
@@ -127,33 +127,33 @@ class _Away:
 
 
 async def _kept_while_away(monkeypatch, usage_db, request_ids) -> None:
-    monkeypatch.setattr(routes, "db", _Away())
+    monkeypatch.setattr(usage_writer, "db", _Away())
     for request_id in request_ids:
         await REAL_LOG_USAGE("t_1", "anthropic", "claude-sonnet-5-5", 100, 10, cost_usd=0.0003,
                              request_id=request_id)
-    await routes._writer.stop()
-    monkeypatch.setattr(routes, "db", usage_db)
-    assert routes._outbox.pending()
+    await usage_writer._writer.stop()
+    monkeypatch.setattr(usage_writer, "db", usage_db)
+    assert usage_writer._outbox.pending()
 
 
 @pytest.mark.asyncio
 async def test_a_replay_cut_off_right_after_an_insert_writes_that_row_once(usage_db, monkeypatch, caplog):
     await _kept_while_away(monkeypatch, usage_db, ["req_a", "req_b", "req_c"])
     monkeypatch.setattr(settings, "usage_batch_max_rows", 2)
-    real_insert = routes._insert_batch
+    real_insert = usage_writer._insert_batch
 
     async def shutdown_after_the_first_batch(rows):
         await real_insert(rows)
         raise asyncio.CancelledError  # the INSERT went in; the outbox never heard back
 
-    monkeypatch.setattr(routes, "_insert_batch", shutdown_after_the_first_batch)
+    monkeypatch.setattr(usage_writer, "_insert_batch", shutdown_after_the_first_batch)
     with pytest.raises(asyncio.CancelledError):
-        await routes.replay_usage_outbox()
-    monkeypatch.setattr(routes, "_insert_batch", real_insert)
+        await usage_writer.replay_usage_outbox()
+    monkeypatch.setattr(usage_writer, "_insert_batch", real_insert)
     # Changed on purpose: rows go in two at a time here, so the cut came after req_a and req_b.
-    assert await routes.replay_usage_outbox() == 1  # req_c; req_a and req_b were in already
+    assert await usage_writer.replay_usage_outbox() == 1  # req_c; req_a and req_b were in already
     assert [row["request_id"] for row in await _rows(usage_db)] == ["req_a", "req_b", "req_c"]
-    assert not routes._outbox.pending()
+    assert not usage_writer._outbox.pending()
     # Skipped as written already, not refused: nothing is reported lost.
     assert [r.getMessage() for r in caplog.records if r.levelno >= logging.ERROR] == []
 
@@ -161,11 +161,11 @@ async def test_a_replay_cut_off_right_after_an_insert_writes_that_row_once(usage
 @pytest.mark.asyncio
 async def test_a_claim_left_whole_by_a_killed_replayer_adds_nothing_when_replayed(usage_db, monkeypatch):
     await _kept_while_away(monkeypatch, usage_db, ["req_a", "req_b"])
-    kept = routes._outbox.path.read_text()
-    assert await routes.replay_usage_outbox() == 2
+    kept = usage_writer._outbox.path.read_text()
+    assert await usage_writer.replay_usage_outbox() == 2
     # What a process killed after its INSERTs, before it trimmed its claim, leaves behind.
-    routes._outbox.path.with_name(f"{routes._outbox.path.name}.replaying.00000000000000000001").write_text(kept)
-    assert await routes.replay_usage_outbox() == 0
+    usage_writer._outbox.path.with_name(f"{usage_writer._outbox.path.name}.replaying.00000000000000000001").write_text(kept)
+    assert await usage_writer.replay_usage_outbox() == 0
     assert [row["request_id"] for row in await _rows(usage_db)] == ["req_a", "req_b"]
 
 
@@ -181,7 +181,7 @@ async def test_a_row_that_clashes_on_another_key_is_reported_lost_not_taken_for_
     dropped_before = usage_rows_dropped_total._value.get()
 
     await REAL_LOG_USAGE("t_live", "anthropic", "claude-sonnet-5-5", 100, 10, cost_usd=0.0003, request_id="req_1")
-    await routes.flush_usage()
+    await usage_writer.flush_usage()
 
     assert usage_rows_dropped_total._value.get() == dropped_before + 1
     (lost,) = [r.getMessage() for r in caplog.records if r.levelno >= logging.ERROR]
@@ -193,11 +193,11 @@ async def test_a_row_that_clashes_on_another_key_is_reported_lost_not_taken_for_
 async def test_rows_an_earlier_build_kept_go_in_once_even_when_replayed_twice(usage_db):
     lines = [_earlier_line(request_id) for request_id in ("req_a", "req_b")]
     for line in lines:
-        routes._outbox.append(line)
-    assert await routes.replay_usage_outbox() == 2
+        usage_writer._outbox.append(line)
+    assert await usage_writer.replay_usage_outbox() == 2
     for line in lines:  # what a replayer killed before it trimmed its claim leaves behind
-        routes._outbox.append(line)
-    assert await routes.replay_usage_outbox() == 0
+        usage_writer._outbox.append(line)
+    assert await usage_writer.replay_usage_outbox() == 0
 
     rows = [(row["request_id"], row["input_tokens"], str(row["cost_usd_exact"]), row["cost_status"],
              json.loads(row["metadata"])) for row in await _rows(usage_db)]

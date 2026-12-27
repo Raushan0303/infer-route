@@ -19,7 +19,7 @@ from app.auth.authenticator import Principal
 from app.auth.keys import Limits
 from app.budget.ledger import to_nanos
 from app.core.config import settings
-from app.gateway import routes
+from app.gateway import routes, usage_writer
 from app.gateway.billing_context import GatewayCall
 from app.gateway.models import InferRouteUsage
 from app.gateway.tenancy import tenant_id_for_name
@@ -175,8 +175,8 @@ async def test_a_call_its_process_died_in_is_charged_what_its_hold_had(harness, 
     class DiesMidCall(FakeAdapter):
         async def complete(self, request, extra_headers=None):
             _, reserved = await month_ledger(harness)
-            routes._outbox.attempts.flush()
-            [begun] = [json.loads(line)["begin"] for line in routes._outbox.attempts.path.read_text().splitlines()]
+            usage_writer._outbox.attempts.flush()
+            [begun] = [json.loads(line)["begin"] for line in usage_writer._outbox.attempts.path.read_text().splitlines()]
             lines.append((begun, reserved))
             return reply()
 
@@ -185,9 +185,9 @@ async def test_a_call_its_process_died_in_is_charged_what_its_hold_had(harness, 
     [(begun, reserved)] = lines
 
     db = UniqueRowsDB()
-    monkeypatch.setattr(routes, "db", db)
-    _dead_journal(routes._outbox, begun)
-    await routes.flush_usage()
+    monkeypatch.setattr(usage_writer, "db", db)
+    _dead_journal(usage_writer._outbox, begun)
+    await usage_writer.flush_usage()
     [row] = [row for row in db.rows if row[8] == "attempt:interrupted"]
     charged = row[-2]
     if capped:
@@ -199,10 +199,10 @@ async def test_a_call_its_process_died_in_is_charged_what_its_hold_had(harness, 
 @pytest.mark.asyncio
 async def test_the_charge_reaches_usage_log_through_the_outbox(monkeypatch):
     db = UniqueRowsDB()
-    monkeypatch.setattr(routes, "db", db)
+    monkeypatch.setattr(usage_writer, "db", db)
     await REAL_LOG_USAGE("t_1", "openai", "gpt-4o", 0, 0, cost_usd=None, charged_usd=0.42)
-    [kept] = [json.loads(line) for line in routes._outbox.path.read_text().splitlines()]
+    [kept] = [json.loads(line) for line in usage_writer._outbox.path.read_text().splitlines()]
     assert kept["v"] == 3 and kept["row"]["charged_usd"] == 0.42
-    await routes.flush_usage()
+    await usage_writer.flush_usage()
     [row] = db.rows
     assert row[6] is None and row[-2] == 0.42

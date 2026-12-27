@@ -22,7 +22,7 @@ import asyncpg
 import pytest
 
 from app.core.database import Database
-from app.gateway import routes, streaming
+from app.gateway import routes, streaming, usage_writer
 from app.gateway.usage_outbox import UsageOutbox
 
 
@@ -54,7 +54,7 @@ class StalledDB:
 @pytest.fixture
 def outbox(monkeypatch, tmp_path):
     box = UsageOutbox(tmp_path / "usage_outbox.jsonl")
-    monkeypatch.setattr(routes, "_outbox", box)
+    monkeypatch.setattr(usage_writer, "_outbox", box)
     return box
 
 
@@ -67,19 +67,19 @@ def _lines(outbox: UsageOutbox) -> list[str]:
 
 def test_the_insert_deadline_ends_before_the_stream_close_deadline():
     # Otherwise a stall would always reach the close's cancel first.
-    assert routes.USAGE_INSERT_TIMEOUT_S < streaming.CLOSE_TIMEOUT_S
+    assert usage_writer.USAGE_INSERT_TIMEOUT_S < streaming.CLOSE_TIMEOUT_S
 
 
 @pytest.mark.asyncio
 async def test_a_stalled_insert_keeps_the_row_in_the_outbox_at_its_deadline(monkeypatch, outbox):
     db = StalledDB()
-    monkeypatch.setattr(routes, "db", db)
-    monkeypatch.setattr(routes, "USAGE_INSERT_TIMEOUT_S", 0.05)
+    monkeypatch.setattr(usage_writer, "db", db)
+    monkeypatch.setattr(usage_writer, "USAGE_INSERT_TIMEOUT_S", 0.05)
 
     await asyncio.wait_for(routes._log_usage("t_1", "anthropic", "claude-sonnet-5-5", 100, 10,
                                              cost_usd=0.0003, request_id="req_stalled"), 5)
     assert db.inserts_started == 0  # the row's request never waits on Postgres
-    await asyncio.wait_for(routes.flush_usage(), 5)  # the writer's pass ends at its deadline
+    await asyncio.wait_for(usage_writer.flush_usage(), 5)  # the writer's pass ends at its deadline
 
     assert db.inserts_started == 1
     assert _lines(outbox) == ["req_stalled"]
@@ -88,20 +88,20 @@ async def test_a_stalled_insert_keeps_the_row_in_the_outbox_at_its_deadline(monk
 @pytest.mark.asyncio
 async def test_a_row_whose_insert_is_cancelled_is_kept_before_the_cancel_goes_on(monkeypatch, outbox):
     # The stream close's own deadline (move_on_after, shielded), cut short.
-    monkeypatch.setattr(routes, "db", StalledDB())
+    monkeypatch.setattr(usage_writer, "db", StalledDB())
     await routes._log_usage("t_1", "anthropic", "claude-sonnet-5-5", 100, 10, cost_usd=0.0003,
                             request_id="req_cancelled")
     with anyio.move_on_after(0.05, shield=True) as close_deadline:
-        await routes.flush_usage()
+        await usage_writer.flush_usage()
     assert close_deadline.cancelled_caught
     assert _lines(outbox) == ["req_cancelled"]
 
 
 @pytest.mark.asyncio
 async def test_a_cancelled_insert_is_still_a_cancel(monkeypatch, outbox):
-    monkeypatch.setattr(routes, "db", StalledDB())
+    monkeypatch.setattr(usage_writer, "db", StalledDB())
     await routes._log_usage("t_1", "p", "m", 1, 1, request_id="req_shutdown")
-    task = asyncio.ensure_future(routes.flush_usage())
+    task = asyncio.ensure_future(usage_writer.flush_usage())
     await asyncio.sleep(0.01)
     task.cancel()
     with pytest.raises(asyncio.CancelledError):
@@ -122,12 +122,12 @@ async def test_a_connect_the_deadline_cuts_starts_the_reconnect_backoff(monkeypa
         await asyncio.Event().wait()
 
     monkeypatch.setattr(asyncpg, "create_pool", hanging_connect)
-    monkeypatch.setattr(routes, "db", Database())
-    monkeypatch.setattr(routes, "USAGE_INSERT_TIMEOUT_S", 0.05)
+    monkeypatch.setattr(usage_writer, "db", Database())
+    monkeypatch.setattr(usage_writer, "USAGE_INSERT_TIMEOUT_S", 0.05)
 
     for request_id in ("req_1", "req_2", "req_3"):
         await asyncio.wait_for(routes._log_usage("t_1", "p", "m", 1, 1, request_id=request_id), 5)
-        await asyncio.wait_for(routes.flush_usage(), 5)
+        await asyncio.wait_for(usage_writer.flush_usage(), 5)
 
     assert len(attempts) == 1  # the next two passes met the backoff, and left the rows in the outbox
     assert _lines(outbox) == ["req_1", "req_2", "req_3"]

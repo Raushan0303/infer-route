@@ -62,7 +62,7 @@ from app.auth.keys import Limits, utc_now  # noqa: E402
 from app.auth.registry import KeyRegistry  # noqa: E402
 from app.auth.store import PostgresKeyStore  # noqa: E402
 from app.core.database import Database  # noqa: E402
-from app.gateway.routes import _USAGE_INSERT  # noqa: E402
+from app.gateway.usage_writer import _USAGE_INSERT  # noqa: E402
 from app.gateway.usage import UsageQuery, summarize  # noqa: E402
 from app.gateway.usage_row import UsageRow  # noqa: E402
 from ops.backup.carry_usage_rows import carry_usage_rows  # noqa: E402

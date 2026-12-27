@@ -35,9 +35,11 @@ _FIRST_WAIT_S = 1.0
 class LateCloses:
     """Closes waiting for Redis, each run until it succeeds or is older than `keep_s`."""
 
-    def __init__(self, what: str, *, keep_s: float, sleep: Callable[[float], Awaitable[None]] = asyncio.sleep,
+    def __init__(self, what: str, *, keep_s: float, let_go: str = "charged in full when it expires",
+                 sleep: Callable[[float], Awaitable[None]] = asyncio.sleep,
                  clock: Callable[[], float] = time.monotonic):
         self._what = what  # "budget hold" or "quota hold", for the log
+        self._let_go = let_go  # what becomes of one that is never closed, for the log
         self._keep_s = keep_s
         self._sleep = sleep
         self._clock = clock
@@ -51,8 +53,8 @@ class LateCloses:
         """Run `close` in the background until it succeeds. Never waits, never raises."""
         if len(self._waiting) >= _MOST_WAITING:
             self._waiting.popleft()
-            logger.error("More than %d %ss wait to be closed: the oldest is left to expire, charged in full",
-                         _MOST_WAITING, self._what)
+            logger.error("More than %d %ss wait to be closed: the oldest is let go, %s",
+                         _MOST_WAITING, self._what, self._let_go)
         self._waiting.append((self._clock(), close))
         if self._worker is None or self._worker.done():
             self._worker = start_outside_request(self._run())
@@ -79,8 +81,8 @@ class LateCloses:
             if self._clock() - added_at < self._keep_s:
                 self._waiting.append((added_at, close))
             else:
-                logger.error("A %s could not be closed for %.0f s and is let go: it stays charged in full (%s: %s)",
-                             self._what, self._keep_s, type(e).__name__, e)
+                logger.error("A %s could not be closed for %.0f s and is let go, %s (%s: %s)",
+                             self._what, self._keep_s, self._let_go, type(e).__name__, e)
             return retry_after_s(e)
         return 0
 
@@ -93,6 +95,6 @@ class LateCloses:
             if await self._try_first():  # Redis still does not answer: it will not for the others either
                 break
         if self._waiting:
-            logger.error("Stopping with %d %ss not closed: each is charged in full when it expires",
-                         len(self._waiting), self._what)
+            logger.error("Stopping with %d %ss not closed: each is %s",
+                         len(self._waiting), self._what, self._let_go)
             self._waiting.clear()

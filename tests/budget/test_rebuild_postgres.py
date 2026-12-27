@@ -13,14 +13,21 @@ import pytest
 import pytest_asyncio
 
 from app.auth.keys import Limits
-from app.budget import rebuild
+from app.budget import rebuild, shared_runs
 from app.budget.ledger import BudgetLedger, budget_scopes, to_nanos
-from app.gateway import routes, usage
+from app.budget.rebuild import WaitingRows
+from app.budget.shared_runs import rebuilds_at_once
+from app.core.config import settings
+from app.core.database import Database
+from app.gateway import routes, usage, usage_writer
 from app.gateway.tenancy import tenant_id_for_name
 from app.gateway.usage_outbox import UsageOutbox
+from app import main
 from app.main import _tokens_on_record
+from app.ratelimit import quota as quota_module
 from app.ratelimit.quota import QuotaEnforcer, TokenSumTooSlow
 from prometheus_client import REGISTRY
+from tests.budget.test_shared_runs import once_so_many_wait
 from tests.postgres_server import migrated
 from tests.redis_server import delete_money_keys, real_redis
 
@@ -28,15 +35,33 @@ REAL_LOG_USAGE = routes._log_usage  # taken before a harness swaps in its captur
 NOW = datetime(2026, 12, 25, 12, 0, tzinfo=timezone.utc)
 
 
+@pytest.fixture(autouse=True)
+def _no_run_is_slow(monkeypatch):
+    """However loaded the machine is: a slow run starts again (app/budget/shared_runs.py), and these tests count sums."""
+    monkeypatch.setattr(shared_runs, "QUICK_S", 3600)
+
+
 @pytest_asyncio.fixture
 async def usage_db(fresh_dsn, monkeypatch, tmp_path):
     db = await migrated(fresh_dsn)
     async with (await db.get_pool()).acquire() as conn:  # nothing to add once the schema has it
         await conn.execute("ALTER TABLE usage_log ADD COLUMN IF NOT EXISTS charged_usd NUMERIC(20, 10)")
-    for module in (routes, usage, rebuild):
+    for module in (usage_writer, usage, rebuild):
         monkeypatch.setattr(module, "db", db)
-    monkeypatch.setattr(routes, "_outbox", UsageOutbox(tmp_path / "usage_outbox.jsonl"))
+    monkeypatch.setattr(usage_writer, "_outbox", UsageOutbox(tmp_path / "usage_outbox.jsonl"))
     yield db
+    await db.close()
+
+
+@pytest_asyncio.fixture
+async def app_pool(usage_db, fresh_dsn, monkeypatch):
+    """usage_db through a pool of 10, as the app has: migrated() opens one of 4 (SK-MONEY-21)."""
+    monkeypatch.setattr(settings, "postgres_pool_max_size", 10)
+    db = Database()
+    await db.connect(fresh_dsn, 1, settings.postgres_pool_max_size)
+    for module in (usage_writer, usage, rebuild):
+        monkeypatch.setattr(module, "db", db)
+    yield await db.get_pool()
     await db.close()
 
 
@@ -142,7 +167,7 @@ async def test_a_quota_redis_lost_is_rebuilt_from_usage_log_and_the_rows_waiting
     """As app/main.py builds it: a tenant at its limit stays refused after Redis lost its counters (MONEY-N3)."""
     now = datetime.now(timezone.utc)
     await insert_row(usage_db, tenant_id="t-quota", input_tokens=500, output_tokens=100, created_at=now)
-    routes._outbox.append({"row": {"tenant_id": "t-quota", "provider": "p", "model": "m", "input_tokens": 300,
+    usage_writer._outbox.append({"row": {"tenant_id": "t-quota", "provider": "p", "model": "m", "input_tokens": 300,
                                    "output_tokens": 50, "cost_usd": 0.1}, "created_at": now.isoformat()})
     quota = QuotaEnforcer(ledger_redis, token_log=_tokens_on_record)
     refused, _ = await quota.reserve("t-quota", 51, daily_limit=1000, on_outage="closed")
@@ -150,10 +175,10 @@ async def test_a_quota_redis_lost_is_rebuilt_from_usage_log_and_the_rows_waiting
     assert await quota.used("t-quota") == (950, 950)
 
 
-def _bill_a_call(tenant_id: str, tokens: int) -> None:
+def _bill_a_call(tenant_id: str, tokens: int, key_id: str | None = None) -> None:
     """A call just served: its row waits in the outbox."""
-    routes._outbox.append({"row": {"tenant_id": tenant_id, "provider": "p", "model": "m", "input_tokens": tokens,
-                                   "output_tokens": 0, "cost_usd": 0.1},
+    usage_writer._outbox.append({"row": {"tenant_id": tenant_id, "provider": "p", "model": "m", "input_tokens": tokens,
+                                   "output_tokens": 0, "cost_usd": 0.1, "key_id": key_id},
                            "created_at": datetime.now(timezone.utc).isoformat()})
 
 
@@ -162,15 +187,15 @@ async def test_a_quota_waits_for_the_rows_another_pass_is_writing(usage_db, ledg
     # The pass that finds another one busy writes nothing: the quota was rebuilt without those rows, for good.
     _bill_a_call("t-busy", 1000)
     writing, go_on = asyncio.Event(), asyncio.Event()
-    insert_batch = routes._insert_batch
+    insert_batch = usage_writer._insert_batch
 
     async def slow(rows):
         writing.set()
         await go_on.wait()
         return await insert_batch(rows)
 
-    monkeypatch.setattr(routes, "_insert_batch", slow)
-    other_pass = asyncio.create_task(routes.replay_usage_outbox())
+    monkeypatch.setattr(usage_writer, "_insert_batch", slow)
+    other_pass = asyncio.create_task(usage_writer.replay_usage_outbox())
     await writing.wait()
     quota = QuotaEnforcer(ledger_redis, token_log=_tokens_on_record)
     call = asyncio.create_task(quota.reserve("t-busy", 100, daily_limit=1000, on_outage="closed"))
@@ -186,19 +211,19 @@ async def test_a_quota_waits_for_the_rows_another_pass_is_writing(usage_db, ledg
 @pytest.mark.asyncio
 async def test_a_quota_is_not_marked_whole_while_its_rows_cannot_be_written(usage_db, ledger_redis, monkeypatch):
     _bill_a_call("t-refused", 1000)
-    insert_batch = routes._insert_batch
+    insert_batch = usage_writer._insert_batch
 
     async def refuse(rows):
         raise ConnectionRefusedError("Postgres takes no writes")
 
-    monkeypatch.setattr(routes, "_insert_batch", refuse)
+    monkeypatch.setattr(usage_writer, "_insert_batch", refuse)
     now = [100.0]
     quota = QuotaEnforcer(ledger_redis, token_log=_tokens_on_record, clock=lambda: now[0])
     allowed, hold = await quota.reserve("t-refused", 100, daily_limit=1000, on_outage="closed")
     assert allowed.allowed  # a Postgres outage refuses nobody
     await hold.release()
 
-    monkeypatch.setattr(routes, "_insert_batch", insert_batch)
+    monkeypatch.setattr(usage_writer, "_insert_batch", insert_batch)
     now[0] += 30
     refused, _ = await quota.reserve("t-refused", 100, daily_limit=1000, on_outage="closed")
     assert not refused.allowed
@@ -218,16 +243,137 @@ async def test_a_tenants_slow_sum_is_told_apart_from_a_postgres_that_is_away(usa
 
 
 @pytest.mark.asyncio
+async def test_a_burst_of_one_tenants_slow_sums_leaves_the_others_their_rebuilds(usage_db, app_pool, ledger_redis,
+                                                                                monkeypatch):
+    # Each call summed for itself: from about 30 at once the pool's 10 connections were gone, a small tenant at its
+    # limit was let in, and nobody's counter was rebuilt for 30 s (SK-MONEY-15).
+    # The limits are long, so that a loaded machine is not taken for a full pool.
+    lock = 734_519
+    for module, name in ((rebuild, "REBUILD_QUERY_TIMEOUT_S"), (main, "REBUILD_QUERY_TIMEOUT_S"),
+                         (quota_module, "_REBUILD_WAIT_S")):
+        monkeypatch.setattr(module, name, 60.0)
+    monkeypatch.setattr(rebuild, "_TOKENS_SQL", rebuild._TOKENS_SQL.replace(
+        "SELECT ", f"SELECT (CASE WHEN $1 = 't-big' THEN (SELECT 0 FROM pg_advisory_xact_lock_shared({lock})) "
+                   "ELSE 0 END) + ", 1))
+    await insert_row(usage_db, tenant_id="t-small", input_tokens=2000, created_at=datetime.now(timezone.utc))
+    quota = QuotaEnforcer(ledger_redis, token_log=_tokens_on_record)
+    assert app_pool.get_max_size() == 10
+    async with (await usage_db.get_pool()).acquire() as conn:  # not one of the app's connections
+        await conn.execute(f"SELECT pg_advisory_lock({lock})")
+        burst = [asyncio.create_task(quota.reserve("t-big", 1, daily_limit=2000)) for _ in range(60)]
+        while not quota._rebuilds._runs:  # noqa: ASYNC110 - a dict, with no event to wait on
+            await asyncio.sleep(0.01)
+        refused, _ = await quota.reserve("t-small", 500, daily_limit=2000)
+        assert not refused.allowed
+        await conn.execute(f"SELECT pg_advisory_unlock({lock})")
+    assert all(result.allowed for result, _ in await asyncio.gather(*burst))
+    assert quota._log_asked_again_at < 0  # usage_log was never taken to be away
+
+
+class Queries(list):
+    """Every sum sent to Postgres, held back until `go_on`."""
+
+    def __init__(self):
+        super().__init__()
+        self.go_on = asyncio.Event()
+        self.go_on.set()
+
+
+@pytest.fixture
+def queries(monkeypatch) -> Queries:
+    sent, answered_within = Queries(), rebuild._answered_within
+
+    async def noted(seconds, query):
+        sent.append(query)
+        await sent.go_on.wait()
+        return await answered_within(seconds, query)
+
+    monkeypatch.setattr(rebuild, "_answered_within", noted)
+    return sent
+
+
+@pytest.mark.asyncio
+async def test_a_tenants_keys_are_summed_by_one_query_each_with_its_own_tokens(usage_db, queries):
+    for i, key in enumerate(("key_a", "key_b", "key_c", None)):
+        await insert_row(usage_db, tenant_id="t1", key_id=key, input_tokens=100 + i, charged_usd=i)
+    await insert_row(usage_db, tenant_id="t2", key_id="key_a", input_tokens=5000, charged_usd=50)
+    _bill_a_call("t1", 7, key_id="key_b")  # its row waits in the outbox
+    midnight = NOW.replace(hour=0)
+    asked = [("t1", "key_a"), ("t1", "key_b"), ("t1", "key_b"), ("t1", "none"), ("t2", "key_a")]
+    assert await asyncio.gather(*(_tokens_on_record(tenant, key, midnight) for tenant, key in asked)) \
+        == [100, 108, 108, 0, 5000]
+    assert len(queries) == 2  # one for each tenant
+
+    queries.clear()
+    scopes = {(tenant, key): budget_scopes(tenant, key, tenant_monthly_usd=None, tenant_daily_usd=None, now=NOW)[2]
+              for tenant, key in asked}
+    assert await asyncio.gather(*(usage_writer.spent_on_record(scopes[each]) for each in asked)) \
+        == [0, to_nanos(1.1), to_nanos(1.1), 0, to_nanos(50)]
+    assert len(queries) == 2
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("day_alone", [False, True])
+async def test_a_tenants_month_and_day_are_summed_by_one_query(usage_db, queries, day_alone):
+    await insert_charged_calls(usage_db, "t1", NOW)
+    await insert_row(usage_db, tenant_id="t1", charged_usd=4, created_at=NOW - timedelta(days=1))
+    await insert_row(usage_db, tenant_id="t1", charged_usd=8, created_at=NOW - timedelta(days=30))
+    await insert_row(usage_db, tenant_id="t1", charged_usd=16, created_at=NOW + timedelta(days=1))
+    month, day = budget_scopes("t1", None, tenant_monthly_usd=None, tenant_daily_usd=None, now=NOW)
+    today = await rebuild.spent_in_log(day)
+    queries.clear()
+    scopes = [day] if day_alone else [month, day]
+    assert await asyncio.gather(*(rebuild.spent_in_log(scope) for scope in scopes)) \
+        == [today + to_nanos(4 + 16), today][-len(scopes):]
+    assert today == to_nanos(19.75) and len(queries) == 1
+
+
+@pytest.mark.asyncio
+async def test_forty_keys_cost_a_few_sums_in_dollars_and_in_tokens(usage_db, ledger_redis, queries):
+    # One sum each and the tenant's own again for each: 160, one after another (SK-MONEY-17).
+    now = datetime.now(timezone.utc)
+    keys = [f"key_{i}" for i in range(40)]
+    for key in keys:
+        await insert_row(usage_db, tenant_id="t-keys", key_id=key, input_tokens=2000, charged_usd=1.0, created_at=now)
+    ledger = BudgetLedger(ledger_redis, spend_log=usage_writer.spent_on_record)
+    queries.go_on = once_so_many_wait(ledger._rebuilds, 4 * len(keys))
+    every = [budget_scopes("t-keys", key, tenant_monthly_usd=100, tenant_daily_usd=100, key_monthly_usd=2,
+                           key_daily_usd=2, now=now) for key in keys]
+    await asyncio.gather(*(ledger.reserve(scopes, 0.5) for scopes in every))
+    assert [balance.spent_usd for balance in await ledger.balances(every[7])] == [40.0, 40.0, 1.0, 1.0]
+    assert len(queries) == 3  # the tenant's month and day in one, the keys' months, and their days
+
+    queries.clear()
+    quota = QuotaEnforcer(ledger_redis, token_log=_tokens_on_record)
+    queries.go_on = once_so_many_wait(quota._rebuilds, len(keys))
+    results = await asyncio.gather(*(quota.reserve(f"t-keys:key:{key}", 1, daily_limit=2000) for key in keys))
+    assert not any(result.allowed for result, _ in results)
+    print(len(queries))
+    assert len(queries) <= 4  # for each window one that began with the first key, and one for the rest
+
+
+@pytest.mark.asyncio
 async def test_every_quota_the_app_rebuilds_at_once_waits_for_one_pass(usage_db, ledger_redis, monkeypatch):
-    passes = 0
-    replay_pass = routes._replay_pass
+    # The pass is held until every rebuild that may run at once waits for the rows: each with a wait of its own
+    # would have started another by then. (Unheld, it was often over first, and the test saw nothing.)
+    passes, waiting, all_wait = 0, 0, asyncio.Event()
+    replay_pass, written = usage_writer._replay_pass, WaitingRows.written
 
     async def counted():
         nonlocal passes
         passes += 1
+        await all_wait.wait()
         return await replay_pass()
 
-    monkeypatch.setattr(routes, "_replay_pass", counted)
+    async def noted(self):
+        nonlocal waiting
+        waiting += 1
+        if waiting == rebuilds_at_once():
+            asyncio.get_running_loop().call_soon(all_wait.set)  # once this one has done what it does first
+        return await written(self)
+
+    monkeypatch.setattr(usage_writer, "_replay_pass", counted)
+    monkeypatch.setattr(WaitingRows, "written", noted)
     quota = QuotaEnforcer(ledger_redis, token_log=_tokens_on_record)
     for i in range(20):
         _bill_a_call(f"t-herd-{i}", 1000)
@@ -247,20 +393,20 @@ async def test_a_rebuild_counts_the_rows_still_in_the_outbox_or_refuses(usage_db
     month = budget_scopes("t-waiting", None, tenant_monthly_usd=None, tenant_daily_usd=None, now=NOW)[0]
 
     def bill(usd: float) -> None:
-        routes._outbox.append({"row": {"tenant_id": "t-waiting", "provider": "p", "model": "m", "input_tokens": 1,
+        usage_writer._outbox.append({"row": {"tenant_id": "t-waiting", "provider": "p", "model": "m", "input_tokens": 1,
                                        "output_tokens": 1, "cost_usd": usd}, "created_at": NOW.isoformat()})
 
     bill(1.5)
     assert await rebuild.spent_in_log(month) == 0
-    assert await routes.spent_on_record(month) == to_nanos(1.5)
+    assert await usage_writer.spent_on_record(month) == to_nanos(1.5)
 
     async def refuse(rows):
         raise ConnectionRefusedError("Postgres takes no writes")
 
     bill(2.0)
-    monkeypatch.setattr(routes, "_insert_batch", refuse)
+    monkeypatch.setattr(usage_writer, "_insert_batch", refuse)
     with pytest.raises(RuntimeError, match="could not be written"):  # never $1.50, which the tenant is past
-        await routes.spent_on_record(month)
+        await usage_writer.spent_on_record(month)
 
 
 @pytest.mark.asyncio
@@ -315,7 +461,7 @@ async def test_a_flushall_mid_month_leaves_a_capped_tenant_at_its_cap(harness, m
     monkeypatch.setattr(routes, "_log_usage", REAL_LOG_USAGE)
     harness.sonnet()
     harness.keys_mode()
-    harness.set_state(budget_ledger=BudgetLedger(ledger_redis, spend_log=routes.spent_on_record))
+    harness.set_state(budget_ledger=BudgetLedger(ledger_redis, spend_log=usage_writer.spent_on_record))
     await harness.keys.set_tenant_limits("acme", Limits(monthly_usd=0.05))
     key = await harness.issue("acme")
     statuses = []
@@ -324,7 +470,7 @@ async def test_a_flushall_mid_month_leaves_a_capped_tenant_at_its_cap(harness, m
     assert statuses[-1] == 402 and set(statuses[:-1]) == {200}
     month = budget_scopes(tenant_id_for_name("acme"), None, tenant_monthly_usd=None, tenant_daily_usd=None)[0]
     spent = int(await ledger_redis.hget(month.ledger_key, "spent"))
-    assert spent == await routes.spent_on_record(month)  # every billed call has its row, in usage_log or on its way
+    assert spent == await usage_writer.spent_on_record(month)  # every billed call has its row, in usage_log or on its way
 
     await ledger_redis.flushall()
 

@@ -1,7 +1,7 @@
 """_log_usage: one row per served call, in the column order the INSERT names.
 
 Every row goes to the outbox first and reaches usage_log in a batch
-(routes.UsageWriter); routes.flush_usage() writes what the outbox holds and
+(usage_writer.UsageWriter); usage_writer.flush_usage() writes what the outbox holds and
 waits for it, so a test can look at the rows.
 """
 import json
@@ -14,7 +14,7 @@ import pytest
 from prometheus_client import REGISTRY
 
 from app.core.database import DatabaseUnavailable
-from app.gateway import routes
+from app.gateway import routes, usage_writer
 from app.gateway.usage_outbox import UsageOutbox
 
 
@@ -60,7 +60,7 @@ class RecordingDB:
 @pytest.mark.asyncio
 async def test_a_row_carries_every_attribution_field(monkeypatch):
     db = RecordingDB()
-    monkeypatch.setattr(routes, "db", db)
+    monkeypatch.setattr(usage_writer, "db", db)
     await routes._log_usage("t_1", "anthropic", "claude-opus-4-8", 5000, 300, cache_hit=False,
                             routing_decision="direct", trace_id="tr1", cost_usd=0.0321,
                             request_id="req_1", key_id="key_1", requested_model="claude-sonnet-5-5",
@@ -69,9 +69,9 @@ async def test_a_row_carries_every_attribution_field(monkeypatch):
                             unit_prices={"input": 5.0, "output": 25.0}, price_version="prices-x", region="us",
                             cache_write_1h_tokens=100, charged_usd=0.05)
     assert db.executed == []  # changed on purpose: the reply no longer waits for Postgres (PERF-03)
-    await routes.flush_usage()
+    await usage_writer.flush_usage()
     sql, args = db.executed[0]
-    assert sql == routes._USAGE_INSERT
+    assert sql == usage_writer._USAGE_INSERT
     # The cost goes in twice: cost_usd (six decimals on older tables) and
     # cost_usd_exact; sanitized False (stored as written); then the row's own
     # id and how its cost was arrived at; then how it was billed (purpose,
@@ -90,9 +90,9 @@ async def test_a_row_carries_every_attribution_field(monkeypatch):
 @pytest.mark.asyncio
 async def test_an_unknown_cost_is_null_and_metadata_defaults_to_an_empty_object(monkeypatch):
     db = RecordingDB()
-    monkeypatch.setattr(routes, "db", db)
+    monkeypatch.setattr(usage_writer, "db", db)
     await routes._log_usage("t_1", "openai", "gpt-9", 10, 1, cost_usd=None)
-    await routes.flush_usage()
+    await usage_writer.flush_usage()
     args = db.executed[0][1]
     assert args[6] is None and args[17] is None and args[16] == "{}"
     assert args[24] is None  # no unit prices: NULL, not the JSON text "null"
@@ -101,7 +101,7 @@ async def test_an_unknown_cost_is_null_and_metadata_defaults_to_an_empty_object(
 @pytest.fixture
 def outbox(monkeypatch, tmp_path):
     box = UsageOutbox(tmp_path / "usage_outbox.jsonl")
-    monkeypatch.setattr(routes, "_outbox", box)
+    monkeypatch.setattr(usage_writer, "_outbox", box)
     return box
 
 
@@ -131,12 +131,12 @@ class RowCounters:
 @pytest.mark.asyncio
 async def test_a_down_database_never_fails_the_request(monkeypatch, caplog, outbox):
     caplog.set_level(logging.DEBUG, logger="inferroute")
-    monkeypatch.setattr(routes, "db", RecordingDB(fail=DatabaseUnavailable("backing off")))
+    monkeypatch.setattr(usage_writer, "db", RecordingDB(fail=DatabaseUnavailable("backing off")))
     await routes._log_usage("t_1", "p", "m", 1, 1, request_id="req_9")
-    await routes.flush_usage()
-    monkeypatch.setattr(routes, "db", RecordingDB(fail=RuntimeError("column missing")))
+    await usage_writer.flush_usage()
+    monkeypatch.setattr(usage_writer, "db", RecordingDB(fail=RuntimeError("column missing")))
     await routes._log_usage("t_1", "p", "m", 1, 1, request_id="req_10")
-    await routes.flush_usage()
+    await usage_writer.flush_usage()
     warnings = [r.getMessage() for r in caplog.records if r.levelno == logging.WARNING
                 and "Postgres is unavailable" in r.getMessage()]
     # Changed on purpose: an outage used to drop the row with a DEBUG line;
@@ -149,17 +149,17 @@ async def test_a_down_database_never_fails_the_request(monkeypatch, caplog, outb
 @pytest.mark.asyncio
 async def test_rows_made_while_postgres_is_away_are_kept_and_written_when_it_is_back(monkeypatch, outbox):
     counters = RowCounters()
-    monkeypatch.setattr(routes, "db", RecordingDB(fail=DatabaseUnavailable("backing off")))
+    monkeypatch.setattr(usage_writer, "db", RecordingDB(fail=DatabaseUnavailable("backing off")))
     await routes._log_usage("t_1", "anthropic", "claude-sonnet-5-5", 100, 10, cost_usd=0.0003, request_id="req_a")
     await routes._log_usage("t_1", "anthropic", "claude-sonnet-5-5", 200, 20, cost_usd=0.0006, request_id="req_b")
-    await routes.flush_usage()
+    await usage_writer.flush_usage()
     assert outbox.pending()
-    await routes.flush_usage()  # still away: the rows are not counted as kept twice
+    await usage_writer.flush_usage()  # still away: the rows are not counted as kept twice
 
     back = RecordingDB()
-    monkeypatch.setattr(routes, "db", back)
+    monkeypatch.setattr(usage_writer, "db", back)
     await routes._log_usage("t_1", "anthropic", "claude-sonnet-5-5", 300, 30, cost_usd=0.0009, request_id="req_c")
-    await routes.flush_usage()
+    await usage_writer.flush_usage()
     request_ids = [args[10] for _, args in back.executed]
     # Changed on purpose: the outbox keeps the order rows were made in.
     assert request_ids == ["req_a", "req_b", "req_c"]
@@ -171,20 +171,20 @@ async def test_rows_made_while_postgres_is_away_are_kept_and_written_when_it_is_
 
 @pytest.mark.asyncio
 async def test_a_replay_that_fails_again_keeps_every_row_for_the_next_one(monkeypatch, outbox):
-    monkeypatch.setattr(routes, "db", RecordingDB(fail=DatabaseUnavailable("down")))
+    monkeypatch.setattr(usage_writer, "db", RecordingDB(fail=DatabaseUnavailable("down")))
     for request_id in ("req_a", "req_b"):
         await routes._log_usage("t_1", "p", "m", 1, 1, request_id=request_id)
-    await routes._writer.stop()
-    assert await routes.replay_usage_outbox() == 0
-    monkeypatch.setattr(routes, "db", RecordingDB())
-    assert await routes.replay_usage_outbox() == 2
+    await usage_writer._writer.stop()
+    assert await usage_writer.replay_usage_outbox() == 0
+    monkeypatch.setattr(usage_writer, "db", RecordingDB())
+    assert await usage_writer.replay_usage_outbox() == 2
 
 
 @pytest.mark.asyncio
 async def test_appends_from_another_worker_during_a_replay_are_not_lost(monkeypatch, outbox):
-    monkeypatch.setattr(routes, "db", RecordingDB(fail=DatabaseUnavailable("down")))
+    monkeypatch.setattr(usage_writer, "db", RecordingDB(fail=DatabaseUnavailable("down")))
     await routes._log_usage("t_1", "p", "m", 1, 1, request_id="req_a")
-    await routes._writer.stop()
+    await usage_writer._writer.stop()
     written = []
 
     async def write(kept):
@@ -200,9 +200,9 @@ async def test_appends_from_another_worker_during_a_replay_are_not_lost(monkeypa
 @pytest.mark.asyncio
 async def test_a_row_postgres_rejects_is_dropped_loudly_not_kept_to_fail_again(monkeypatch, caplog, outbox):
     counters = RowCounters()
-    monkeypatch.setattr(routes, "db", RecordingDB(fail=asyncpg.DataError("numeric field overflow")))
+    monkeypatch.setattr(usage_writer, "db", RecordingDB(fail=asyncpg.DataError("numeric field overflow")))
     await routes._log_usage("t_1", "p", "m", 1, 1, request_id="req_bad")
-    await routes.flush_usage()
+    await usage_writer.flush_usage()
     assert not outbox.pending()
     assert counters.moved() == {"dropped": 1}
     errors = [r for r in caplog.records if r.levelno == logging.ERROR]
@@ -220,10 +220,10 @@ def _refuse_over_wide_models(args):
 async def test_a_billed_row_postgres_refuses_goes_in_once_more_made_storable(monkeypatch, caplog, outbox):
     # A provider's own name for the model that answered can be longer than the column.
     db = RecordingDB(refuse=_refuse_over_wide_models)
-    monkeypatch.setattr(routes, "db", db)
+    monkeypatch.setattr(usage_writer, "db", db)
     counters = RowCounters()
     await routes._log_usage("t_1", "vllm", "m" * 200, 1000, 200, cost_usd=0.004, request_id="req_long")
-    await routes.flush_usage()
+    await usage_writer.flush_usage()
     assert counters.moved() == {"sanitized": 1, "written": 1}
     [(_, args)] = db.executed
     assert args[2] == "m" * 128 and args[18] is True  # model cut to its column, sanitized
@@ -235,12 +235,12 @@ async def test_a_billed_row_postgres_refuses_goes_in_once_more_made_storable(mon
 
 @pytest.mark.asyncio
 async def test_a_kept_row_postgres_refuses_on_replay_goes_in_made_storable(monkeypatch, outbox):
-    monkeypatch.setattr(routes, "db", RecordingDB(fail=DatabaseUnavailable("down")))
+    monkeypatch.setattr(usage_writer, "db", RecordingDB(fail=DatabaseUnavailable("down")))
     await routes._log_usage("t_1", "vllm", "m" * 200, 10, 1, request_id="req_kept")
-    await routes._writer.stop()
+    await usage_writer._writer.stop()
     back = RecordingDB(refuse=_refuse_over_wide_models)
-    monkeypatch.setattr(routes, "db", back)
-    assert await routes.replay_usage_outbox() == 1
+    monkeypatch.setattr(usage_writer, "db", back)
+    assert await usage_writer.replay_usage_outbox() == 1
     assert [(args[2], args[10], args[18]) for _, args in back.executed] == [("m" * 128, "req_kept", True)]
 
 
@@ -257,9 +257,9 @@ async def test_rows_an_earlier_build_kept_are_written_when_replayed(monkeypatch,
     for request_id in ("req_a", "req_b"):
         outbox.append(_earlier_line(request_id))
     back = RecordingDB()
-    monkeypatch.setattr(routes, "db", back)
+    monkeypatch.setattr(usage_writer, "db", back)
 
-    assert await routes.replay_usage_outbox() == 2
+    assert await usage_writer.replay_usage_outbox() == 2
 
     (_, first), (_, second) = back.executed
     *values, row_id, cost_status, _purpose, _part, _one_hour, _unit_prices, _version, _region, charged, created_at = first
@@ -274,9 +274,9 @@ async def test_rows_an_earlier_build_kept_are_written_when_replayed(monkeypatch,
 @pytest.mark.asyncio
 async def test_a_line_that_is_not_a_row_is_dropped_as_such_not_blamed_on_postgres(monkeypatch, caplog, outbox):
     outbox.append({"something": "else", "created_at": "2026-12-24T09:30:00+00:00"})
-    monkeypatch.setattr(routes, "db", RecordingDB())
+    monkeypatch.setattr(usage_writer, "db", RecordingDB())
     counters = RowCounters()
-    assert await routes.replay_usage_outbox() == 0
+    assert await usage_writer.replay_usage_outbox() == 0
     assert counters.moved() == {"dropped": 1}
     (error,) = [r.getMessage() for r in caplog.records if r.levelno == logging.ERROR]
     assert "not a usage row" in error and "Postgres" not in error and '"something": "else"' in error
@@ -289,7 +289,7 @@ def test_a_line_nested_too_deep_to_log_is_dropped_all_the_same(caplog):
     for _ in range(1_000_000):
         nested = [nested]
     counters = RowCounters()
-    routes._drop_unreadable(nested, TypeError("no row"))
+    usage_writer._drop_unreadable(nested, TypeError("no row"))
     assert counters.moved() == {"dropped": 1}
     (error,) = [r.getMessage() for r in caplog.records if r.levelno == logging.ERROR]
     assert "not a usage row" in error and "too deep" in error
@@ -301,7 +301,7 @@ async def test_a_row_the_outbox_cannot_keep_while_postgres_is_away_counts_as_dro
         raise OSError(28, "No space left on device")
 
     monkeypatch.setattr(outbox, "_append_lines", full_disk)  # every append goes through it
-    monkeypatch.setattr(routes, "db", RecordingDB(fail=DatabaseUnavailable("down")))
+    monkeypatch.setattr(usage_writer, "db", RecordingDB(fail=DatabaseUnavailable("down")))
     counters = RowCounters()
     await routes._log_usage("t_1", "p", "m", 1, 1, request_id="req_lost")
     assert counters.moved() == {"dropped": 1}  # lost, not kept: spooled stays where it was
@@ -317,7 +317,7 @@ async def test_a_row_the_outbox_cannot_keep_goes_straight_to_postgres(monkeypatc
 
     monkeypatch.setattr(outbox, "_append_lines", full_disk)  # every append goes through it
     db = RecordingDB()
-    monkeypatch.setattr(routes, "db", db)
+    monkeypatch.setattr(usage_writer, "db", db)
     counters = RowCounters()
     await routes._log_usage("t_1", "p", "m", 1, 1, request_id="req_direct")
     assert [args[10] for _, args in db.executed] == ["req_direct"]  # written before _log_usage returned

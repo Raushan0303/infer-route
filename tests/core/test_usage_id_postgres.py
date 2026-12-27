@@ -13,7 +13,7 @@ import logging
 import asyncpg
 import pytest
 
-from app.gateway import routes
+from app.gateway import usage_writer
 from app.gateway.usage_row import UsageRow
 from tests.core.test_migration_postgres import EARLIER_USAGE_LOG
 from tests.postgres_server import migrated
@@ -29,11 +29,11 @@ def _row() -> UsageRow:
 @pytest.mark.asyncio
 async def test_a_new_usage_log_takes_rows_past_the_32_bit_limit(fresh_dsn, monkeypatch):
     db = await migrated(fresh_dsn)
-    monkeypatch.setattr(routes, "db", db)
+    monkeypatch.setattr(usage_writer, "db", db)
     conn = await asyncpg.connect(fresh_dsn)
     try:
         await conn.execute("SELECT setval(pg_get_serial_sequence('usage_log', 'id'), $1)", INT4_MAX)
-        assert await routes._insert_usage(_row())
+        assert await usage_writer._insert_usage(_row())
         assert await conn.fetchval("SELECT MAX(id) FROM usage_log") == INT4_MAX + 1
     finally:
         await conn.close()

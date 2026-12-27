@@ -9,7 +9,7 @@ import pytest
 from app import main, migrate
 from app.core.config import settings
 from app.core.database import Database, SchemaBehind, schema_status
-from app.gateway import routes
+from app.gateway import usage_writer
 
 
 @pytest.mark.asyncio
@@ -133,9 +133,9 @@ async def test_the_operator_may_start_with_another_model_s_vectors_hidden(monkey
 
 @pytest.mark.asyncio
 async def test_the_start_says_where_usage_rows_wait_and_how_many(monkeypatch, tmp_path, caplog):
-    outbox = routes.usage_outbox_at(str(tmp_path / "usage_outbox.jsonl"))
+    outbox = usage_writer.usage_outbox_at(str(tmp_path / "usage_outbox.jsonl"))
     outbox.append({"v": 2, "row": {}, "created_at": "2026-12-26T08:00:00+00:00"})
-    monkeypatch.setattr(routes, "_outbox", outbox)
+    monkeypatch.setattr(usage_writer, "_outbox", outbox)
     caplog.set_level(logging.INFO, logger="inferroute")
     async with main.lifespan(main.app):
         pass

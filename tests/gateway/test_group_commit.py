@@ -22,7 +22,7 @@ from pathlib import Path
 
 import pytest
 
-from app.gateway import routes
+from app.gateway import routes, usage_writer
 from app.gateway.attempt_journal import AttemptJournal, journal_glob, open_attempts
 from app.gateway.billing_context import BillingContext
 from app.gateway.group_commit import GroupCommit, on_disk, write_lines
@@ -88,7 +88,7 @@ def disk_for(monkeypatch):
 def real_rows(harness, monkeypatch):
     """The harness with the real usage writer, and a usage_log to look into."""
     monkeypatch.setattr(routes, "_log_usage", REAL_LOG_USAGE)
-    monkeypatch.setattr(routes, "db", UniqueRowsDB())
+    monkeypatch.setattr(usage_writer, "db", UniqueRowsDB())
     harness.keys_mode()
     return harness
 
@@ -132,7 +132,7 @@ async def test_a_reply_waits_for_its_usage_row_while_other_calls_reach_their_pro
 async def test_the_calls_that_wait_share_one_sync(real_rows, disk_for):
     provider = real_rows.sonnet(*[reply() for _ in range(11)])
     key = await real_rows.issue("acme")
-    journal = routes._outbox.attempts
+    journal = usage_writer._outbox.attempts
     await on_disk(journal.begin_soon(_attempt("warm")))  # the file's own creation syncs too: not counted here
     disk = disk_for("attempt-journal")
 
@@ -184,12 +184,12 @@ async def test_a_client_that_leaves_while_the_attempt_line_is_synced_cancels_its
     leave.set()
     sent = await call  # while the disk still works: nobody waits for it any more
     disk.let_go()
-    journal = routes._outbox.attempts
+    journal = usage_writer._outbox.attempts
     journal.flush()
-    await routes.flush_usage()
+    await usage_writer.flush_usage()
 
     assert sent[0]["status"] == 499 and (b"x-inferroute-billed", b"no") in sent[0]["headers"]
-    assert provider.requests == [] and routes.db.rows == []
+    assert provider.requests == [] and usage_writer.db.rows == []
     assert open_attempts(journal.path) == []
 
 
@@ -197,23 +197,23 @@ async def test_a_client_that_leaves_while_the_attempt_line_is_synced_cancels_its
 @pytest.mark.parametrize("disk_refuses", [False, True])
 async def test_a_row_whose_call_is_cancelled_during_the_sync_is_still_kept(monkeypatch, disk_for, disk_refuses):
     db = UniqueRowsDB()
-    monkeypatch.setattr(routes, "db", db)
+    monkeypatch.setattr(usage_writer, "db", db)
     disk = disk_for("usage-outbox")
     if disk_refuses:
         def refuse(fd):
             disk.fsync(fd)
             raise OSError(errno.ENOSPC, "No space left on device")
         monkeypatch.setattr(os, "fsync", refuse)
-    recording = asyncio.create_task(routes._record(UsageRow("t1", "anthropic", "claude-sonnet-5-5", 100, 10, cost_usd=0.0003)))
+    recording = asyncio.create_task(usage_writer._record(UsageRow("t1", "anthropic", "claude-sonnet-5-5", 100, 10, cost_usd=0.0003)))
     await _until(disk.syncing.is_set)
 
     recording.cancel()
     with pytest.raises(asyncio.CancelledError):
         await recording
     disk.let_go()
-    await routes._rows_kept()
+    await usage_writer._rows_kept()
     monkeypatch.setattr(os, "fsync", disk.fsync)
-    await routes.replay_usage_outbox()
+    await usage_writer.replay_usage_outbox()
 
     assert len(db.rows) == 1
 
@@ -329,7 +329,7 @@ _BUSY_CHILD = textwrap.dedent('''
     import asyncio, os, signal, sys
     from pathlib import Path
 
-    from app.gateway import routes
+    from app.gateway import usage_writer
     from app.gateway.usage_outbox import UsageOutbox
     from tests.gateway.app_harness import FakeAdapter, Harness
 
@@ -351,7 +351,7 @@ _BUSY_CHILD = textwrap.dedent('''
 
     async def main():
         harness = Harness(Plain(), Path(sys.argv[1]))
-        routes._outbox = UsageOutbox(sys.argv[2])
+        usage_writer._outbox = UsageOutbox(sys.argv[2])
         harness.keys_mode()
         harness.providers(anthropic=("claude-sonnet-5-5", ("claude-*",), DiesWhenBusy()))
         key = await harness.issue("acme")

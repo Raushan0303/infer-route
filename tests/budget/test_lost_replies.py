@@ -47,6 +47,19 @@ class LateRedis:
     def pipeline(self):
         return self._redis.pipeline()
 
+    async def ping(self):
+        if self.refuse is not None:
+            raise self.refuse
+        return await self._redis.ping()
+
+    async def mget(self, keys):
+        return await self._redis.mget(keys)
+
+    async def hexists(self, key, field):
+        if self.refuse is not None:
+            raise self.refuse
+        return await self._redis.hexists(key, field)
+
     async def run_late(self) -> list:
         return [await command() for command in self.stuck]
 

@@ -28,7 +28,7 @@ from app.cache.pipeline import CachePipeline
 from app.cache.semantic_cache import SemanticCache
 from app.evals import feedback
 from app.evals.feedback import FeedbackStore
-from app.gateway import routes, usage
+from app.gateway import usage, usage_writer
 from app.gateway.models import InferRouteMessage, InferRouteRequest, InferRouteResponse, InferRouteUsage
 from app.gateway.tenancy import tenant_id_for_name
 from app.gateway.usage_row import UsageRow
@@ -224,7 +224,7 @@ async def test_rag_results_cached_for_one_tenant_are_never_served_to_another(red
 @pytest_asyncio.fixture
 async def two_tenant_db(fresh_dsn, monkeypatch):
     db = await migrated(fresh_dsn)
-    for module in (routes, usage, feedback):
+    for module in (usage_writer, usage, feedback):
         monkeypatch.setattr(module, "db", db)
     yield db
     await db.close()
@@ -234,9 +234,9 @@ async def two_tenant_db(fresh_dsn, monkeypatch):
 async def test_usage_totals_never_include_another_tenants_rows(harness, two_tenant_db):
     harness.keys_mode()
     acme, globex = await harness.issue("acme"), await harness.issue("globex")
-    await routes._insert_usage(UsageRow(tenant_id=tenant_id_for_name("acme"), provider="openai",
+    await usage_writer._insert_usage(UsageRow(tenant_id=tenant_id_for_name("acme"), provider="openai",
                                         model="gpt-4o-mini", input_tokens=10, output_tokens=1, cost_usd=0.25))
-    await routes._insert_usage(UsageRow(tenant_id=tenant_id_for_name("globex"), provider="openai",
+    await usage_writer._insert_usage(UsageRow(tenant_id=tenant_id_for_name("globex"), provider="openai",
                                         model="gpt-4o-mini", input_tokens=99, output_tokens=9, cost_usd=7.00))
 
     async def totals(key: str, query: str = "") -> dict:

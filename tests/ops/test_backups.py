@@ -190,7 +190,7 @@ def _row(n: int, row_id: str | None = None):
 
 
 async def _insert(conn, row) -> int:
-    from app.gateway.routes import _USAGE_INSERT
+    from app.gateway.usage_writer import _USAGE_INSERT
     return await conn.fetchval(_USAGE_INSERT + " RETURNING id", *row.insert_args(), None)
 
 

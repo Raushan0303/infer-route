@@ -619,7 +619,8 @@ python -m app.admin ledger reset acme             # set them to usage_log plus t
 It covers the tenant's and its active keys' dollars and tokens, for the day and the month, needs the
 admin token, and leaves a `ledger.reset` entry in the audit log. Run it while Postgres takes usage
 rows (no UsageOutboxNotDraining): a row still in an outbox is not counted. `usage_log` has no tokens
-for a call no provider answered, so a reset or a rebuild leaves those out.
+for a call no provider answered, so a reset or a rebuild leaves those out. If it says that a counter
+was rebuilt or got an outage's tokens in the meantime, run it again: that counter was left as it was.
 
 ### LedgerRedisBreakerOpen
 
