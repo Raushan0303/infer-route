@@ -5,9 +5,10 @@ priced at the most expensive model that might answer the request and bill.
 It is pessimistic on purpose; settling charges the true cost and gives the
 rest back.
 
-- Input: UTF-8 bytes of everything the model reads (text, tool calls and
-  results, tool definitions, a JSON schema) divided by a bytes-per-token
-  setting, plus a fixed allowance per message and for tools, and each image
+- Input: the bytes of the request as JSON, every field but the few the
+  gateway keeps to itself (_KEPT_BACK), divided by a bytes-per-token
+  setting, plus a fixed allowance per request, per message and for tools
+  (what a provider's own request shape adds), and each image
   at the most one image can bill on the candidate's model (the catalog's
   max_image_tokens, app/routing/model_catalog.py; for a model it lacks, the
   largest it lists), or at the budget_tokens_per_image setting when higher.
@@ -15,7 +16,11 @@ rest back.
   more tokens than the text has bytes, so this is a ceiling for every such
   model, dense text (base64, CJK, emoji) included. The total is capped at the
   model's context window where the catalog knows it: a longer prompt is
-  refused, not billed.
+  refused, not billed. Counting everything but a named few, rather than a
+  list of what is read, is what keeps a field nobody thought of from going
+  out uncounted: an assistant message's `refusal` did, and $32 was spent on
+  a $1 cap (MONEY-N1). tests/budget/test_sent_bytes.py holds each adapter's
+  real request body to it, field by field.
 - Cache writes are priced pessimistically: every input token at the higher
   of the uncached and the cache-write rate (writes cost 1.25x input on Claude),
   or the 1-hour write rate (2x) when the request may write 1-hour entries,
@@ -33,17 +38,39 @@ rest back.
 """
 import json
 import math
+import re
 from dataclasses import dataclass
+from typing import Any
 
-from app.gateway.models import ImagePart, InferRouteMessage, InferRouteRequest, TextPart
+from app.gateway.models import ImagePart, InferRouteMessage, InferRouteRequest, ResponseFormat, Tool
 from app.routing.model_catalog import context_window, max_image_tokens
 from app.routing.model_pinning import ModelTarget, parse_model, serving_providers
 from app.routing.pricing import ModelPrice, price_for
 from app.routing.strategies import ProviderHealth
 
-_TOKENS_PER_REQUEST = 16  # framing around the whole conversation
-_TOKENS_PER_MESSAGE = 8  # role markers and separators
+# What a provider's request shape, and the provider itself, add to the caller's own JSON.
+_TOKENS_PER_REQUEST = 384  # the envelope: the end user's ID, Claude's cache scope block and marks, stream options
+_TOKENS_PER_MESSAGE = 40  # role markers, and Claude's content blocks and <system-reminder> tags
 _TOKENS_FOR_TOOLS = 600  # the instructions a provider adds when tools are present
+_BYTES_PER_TOOL = 16  # the empty input schema Claude is sent for a tool without parameters
+_BYTES_PER_ENFORCED_OBJECT = 64  # what making a schema enforceable adds to each object in it
+
+# Fields whose value never goes to a provider: the gateway keeps them, or writes its own in their place
+# (routes._named_upstream names the end user, and every upstream stream asks for its usage), which is part of
+# _TOKENS_PER_REQUEST. Everything else is counted: a field added to the request is held for from the day it is
+# accepted, whether or not anyone remembers this file.
+_KEPT_BACK = {"metadata", "namespace", "prompt_cache", "store", "user", "safety_identifier", "stream",
+              "stream_options"}
+_KEPT_BACK_OF_A_MESSAGE: dict[str, Any] = {
+    "annotations": True,
+    # Where a piece of reasoning sat, for the gateway to put it back; a summary goes to no provider.
+    "reasoning_details": {"__all__": {"index", "id", "summary", "text_offset", "tool_call_offset",
+                                      "question_digest"}},
+}
+# The numbers that can be longer once read and written back (_growth_as_an_object): one with an exponent, and
+# one with a fraction after 17 digits or more. Python writes any other in its shortest form, never longer.
+# It looks for the letter or the point first and back from there: 2 to 20 times faster over a megabyte.
+_MAY_GROW = re.compile(r"[eE.](?:(?<=[0-9][eE])|(?<=[0-9]{17}\.))")
 
 
 class UnpricedModel(LookupError):
@@ -64,25 +91,60 @@ class CallBound:
     provider_id: str
 
 
-def _utf8(text: str | None) -> int:
-    return len(text.encode()) if text else 0
+def _json_bytes(value: object) -> int:
+    """The bytes of `value` as an adapter's HTTP client writes it: compact JSON, text left as UTF-8."""
+    # Arguments can spell out a lone surrogate ("\\ud800"), which has no UTF-8: counted at its three bytes.
+    return len(json.dumps(value, ensure_ascii=False, separators=(",", ":")).encode(errors="surrogatepass"))
 
 
 def _message_bytes_and_images(message: InferRouteMessage) -> tuple[int, int]:
-    size = _utf8(message.role) + _utf8(message.name) + _utf8(message.tool_call_id)
-    images = 0
-    if isinstance(message.content, str):
-        size += _utf8(message.content)
-    for part in message.content if isinstance(message.content, list) else ():
-        if isinstance(part, TextPart):
-            size += _utf8(part.text)
-        elif isinstance(part, ImagePart):
-            images += 1  # priced by pixels, not by the bytes of its URL
-    for call in message.tool_calls or ():
-        size += _utf8(call.id) + _utf8(call.function.name) + _utf8(call.function.arguments)
-    for detail in message.reasoning_details or ():  # thinking sent back is billed as input
-        size += _utf8(detail.text) + _utf8(detail.signature) + _utf8(detail.data)
-    return size, images
+    """A message's JSON, less its images: those are priced by pixels, not by the bytes of their URLs."""
+    images = [index for index, part in enumerate(message.content) if isinstance(part, ImagePart)] \
+        if isinstance(message.content, list) else []
+    kept_back = _KEPT_BACK_OF_A_MESSAGE
+    if images:
+        kept_back = {**kept_back, "content": {index: {"image_url": {"url"}} for index in images}}
+    # pydantic's own JSON (compact, UTF-8), not json.dumps: this runs on the event loop for every message of
+    # every call. A message holds no free-form values, so the two write the same bytes.
+    size = len(message.model_dump_json(exclude_none=True, exclude=kept_back).encode())
+    return size + sum(_growth_as_an_object(call.function.arguments) for call in message.tool_calls or ()), len(images)
+
+
+def _growth_as_an_object(arguments: str) -> int:
+    """How many bytes a tool call's arguments gain when they are sent as the object they hold (Claude) again.
+
+    Only a float can grow: 1e15 is written back as 1000000000000000.0. The
+    arguments are read only when they may hold such a number: this runs on
+    the event loop, and a megabyte of plain ones (coordinates, say) took 57 ms.
+    """
+    if not _MAY_GROW.search(arguments):
+        return 0
+    try:
+        as_an_object = _json_bytes(json.loads(arguments))
+    except (ValueError, RecursionError):
+        return 0  # not JSON: only a provider that takes the text as it is gets it
+    return max(0, as_an_object - len(arguments.encode()))
+
+
+def _enforced_growth(schema_json: str) -> int:
+    """The most bytes a schema gains when a provider rewrites it to enforce it (Claude, strict tools and formats).
+
+    Each object gets additionalProperties and may get a description, and a
+    keyword the provider cannot enforce moves into that description as text,
+    which escapes its backslashes and quotes again.
+    """
+    return (_BYTES_PER_ENFORCED_OBJECT * schema_json.count("{") + schema_json.count("\\")
+            + 2 * schema_json.count("'"))
+
+
+def _tool_bytes(tool: Tool) -> int:
+    text = json.dumps(tool.model_dump(mode="json", exclude_none=True))
+    return len(text) + _BYTES_PER_TOOL + (_enforced_growth(text) if tool.function.strict else 0)
+
+
+def _response_format_bytes(response_format: ResponseFormat) -> int:
+    text = json.dumps(response_format.model_dump(mode="json", by_alias=True, exclude_none=True))
+    return len(text) + (_enforced_growth(text) if response_format.type == "json_schema" else 0)
 
 
 @dataclass(frozen=True)
@@ -105,15 +167,17 @@ class InputBound:
 
 
 def measure_input(request: InferRouteRequest, *, bytes_per_token: float, tokens_per_image: int) -> InputBound:
-    size, images = 0, 0
+    # Every field but the messages, the tools and the format, which are counted one by one below.
+    size = _json_bytes(request.model_dump(mode="json", by_alias=True, exclude_none=True,
+                                          exclude=_KEPT_BACK | {"messages", "tools", "response_format"}))
+    images = 0
     for message in request.messages:
         message_size, message_images = _message_bytes_and_images(message)
         size += message_size
         images += message_images
-    if request.tools:
-        size += _utf8(json.dumps([tool.model_dump(mode="json", exclude_none=True) for tool in request.tools]))
-    if request.response_format is not None and request.response_format.type == "json_schema":
-        size += _utf8(json.dumps(request.response_format.model_dump(mode="json", by_alias=True, exclude_none=True)))
+    size += sum(_tool_bytes(tool) for tool in request.tools or ())
+    if request.response_format is not None:
+        size += _response_format_bytes(request.response_format)
     tokens = math.ceil(size / bytes_per_token) + _TOKENS_PER_REQUEST + _TOKENS_PER_MESSAGE * len(request.messages)
     return InputBound(tokens + (_TOKENS_FOR_TOOLS if request.tools else 0), images, tokens_per_image,
                       one_hour_cache_writes=request.may_write_one_hour_cache)

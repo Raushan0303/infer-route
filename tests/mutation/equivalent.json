@@ -1,5 +1,9 @@
 [
  {
+  "id": "app/budget/estimate.py::measure_input::constant::'True'->'False'#1",
+  "why": "The one field of a request with a name of its own on the wire is JSONSchemaSpec.schema_, and response_format is left out of this dump: _response_format_bytes counts it, by its wire names."
+ },
+ {
   "id": "app/budget/estimate.py::InputBound::constant::'False'->'True'#1",
   "why": "The default is never used: measure_input(), the only maker of an InputBound, always passes one_hour_cache_writes."
  },
@@ -21,7 +25,7 @@
  },
  {
   "id": "app/budget/ledger.py::<module>::lua::' > '->' >= '#1",
-  "why": "Pruning the expired set on every reservation, not only on one that charged an expiry, forgets an expired hold sooner, but only more than 24 h after it expired, past what _EXPIRED_MEMORY_MS promises to remember."
+  "why": "Pruning the expired set on every reservation, not only on one that charged an expiry, forgets an expired hold sooner, but only more than 24 h after it expired, past what EXPIRED_MEMORY_MS promises to remember."
  },
  {
   "id": "app/budget/ledger.py::<module>::lua::' <= '->' < '#1",
@@ -32,15 +36,7 @@
   "why": "A millisecond boundary on Redis's clock: an epoch field dropped in the millisecond its ledger expires or the next. The ledger itself is gone either way."
  },
  {
-  "id": "app/budget/ledger.py::<module>::lua::' - '->' + '#3",
-  "why": "Lua's numeric for stops at the floor of its limit: (#KEYS + 1) / 3 and (#KEYS - 1) / 3 run the same scopes, since #KEYS is 3n + 1."
- },
- {
-  "id": "app/budget/ledger.py::<module>::lua::' - '->' + '#9",
-  "why": "Lua's numeric for stops at the floor of its limit: (#KEYS + 1) / 3 and (#KEYS - 1) / 3 run the same scopes, since #KEYS is 3n + 1."
- },
- {
-  "id": "app/budget/ledger.py::<module>::lua::' and '->' or '#3",
+  "id": "app/budget/ledger.py::<module>::lua::' and '->' or '#4",
   "why": "A reservation's member is only ever in the :pending and :expired sets of the scopes it was held in, so the ZREMs for any other scope (or for the empty member) remove nothing."
  },
  {
@@ -68,11 +64,11 @@
   "why": "BaseException.__new__ stores the message in args whether or not __init__ passes it on, so str(error) is the message either way (tests/budget/test_ledger_edges.py checks it)."
  },
  {
-  "id": "app/budget/ledger.py::BudgetLedger.settle::constant::'0'->'1'#1",
+  "id": "app/budget/ledger.py::BudgetLedger._settle_once::constant::'0'->'1'#1",
   "why": "With no reservation the member is empty, and the script never reads the held amount for an empty member."
  },
  {
-  "id": "app/budget/ledger.py::BudgetLedger.settle::constant::'0'->'1'#2",
+  "id": "app/budget/ledger.py::BudgetLedger._settle_once::constant::'0'->'1'#3",
   "why": "held_here only lets the script look for the member in that scope's sets, where a reservation not held there is never found: nothing is given back either way."
  },
  {
@@ -178,5 +174,93 @@
  {
   "id": "app/budget/rebuild.py::ReconcileReport::constant::'0.0'->'1.0'#1",
   "why": "The default is never read: _publish(), which every reconcile() ends with, sets finished_at to the time."
+ },
+ {
+  "id": "app/routing/pricing.py::_claude::constant::'6'->'7'#1",
+  "why": "Every Claude input rate has at most two decimals, so a cache rate worked out from it (0.1x, 1.25x, 2x) has at most four: rounding to seven decimals instead of six gives the same rate."
+ },
+ {
+  "id": "app/routing/pricing.py::_claude::constant::'6'->'7'#2",
+  "why": "Every Claude input rate has at most two decimals, so a cache rate worked out from it (0.1x, 1.25x, 2x) has at most four: rounding to seven decimals instead of six gives the same rate."
+ },
+ {
+  "id": "app/routing/pricing.py::_claude::constant::'6'->'7'#3",
+  "why": "Every Claude input rate has at most two decimals, so a cache rate worked out from it (0.1x, 1.25x, 2x) has at most four: rounding to seven decimals instead of six gives the same rate."
+ },
+ {
+  "id": "app/routing/pricing.py::_usage_cost_usd::constant::'0.0'->'1.0'#2",
+  "why": "A call that wrote 5-minute entries at no published rate has already returned an unknown cost, so this default only ever multiplies zero tokens."
+ },
+ {
+  "id": "app/routing/pricing.py::_usage_cost_usd::constant::'0.0'->'1.0'#3",
+  "why": "A call that wrote 1-hour entries at no published rate has already returned an unknown cost, so this default only ever multiplies zero tokens."
+ },
+ {
+  "id": "app/routing/pricing.py::unit_prices_of.scaled::constant::'10'->'11'#1",
+  "why": "A rate has at most three decimals and a region's multiplier one, so the product has four: ten or eleven only trims the float's noise."
+ },
+ {
+  "id": "app/routing/pricing.py::embedding_cost::constant::'8'->'9'#1",
+  "why": "Every embedding rate has two decimals, so a cost is a whole number of hundred-millionths of a dollar: the ninth decimal is always zero."
+ },
+ {
+  "id": "app/ratelimit/quota.py::<module>::lua::' < '->' <= '#1",
+  "why": "A counter that is exactly 0 is set to 0 again; the EXPIRE on the next line gives it back the lifetime SET dropped."
+ },
+ {
+  "id": "app/ratelimit/quota.py::quota_counters::constant::'True'->'False'#1",
+  "why": "zip(strict=...) only matters when the lengths differ; every one of these is the pair (daily, monthly)."
+ },
+ {
+  "id": "app/budget/reset.py::plan_reset::constant::'True'->'False'#1",
+  "why": "zip(strict=...) only matters when the lengths differ; read and logged are both built from counters, one each."
+ },
+ {
+  "id": "app/budget/reset.py::Planned._shown::constant::'9'->'10'#1",
+  "why": "What the operator reads: a whole number of nano-dollars, so the tenth decimal is zero (checked on 300,000 amounts under $100,000)."
+ },
+ {
+  "id": "app/budget/late_closes.py::<module>::constant::'10_000'->'10001'#1",
+  "why": "Tuning: how many closes one process keeps while Redis is away (tests/budget/test_late_closes.py checks the bound with a small value)."
+ },
+ {
+  "id": "app/budget/rebuild.py::<module>::constant::'0.02'->'0.04'#1",
+  "why": "Tuning: how often a rebuild looks again whether another pass has written the outbox's rows. It delays one call by 20 ms at most."
+ },
+ {
+  "id": "app/ratelimit/quota.py::QuotaEnforcer._reserve_whole::constant::'True'->'False'#1",
+  "why": "zip(strict=...) only matters when the lengths differ; the reserve script adds a counter's number and what is settled in it together."
+ },
+ {
+  "id": "app/ratelimit/outage.py::LocalQuotaCounters.settle::constant::'8'->'9'#1",
+  "why": "The length of a random ID: one more byte makes no two batches the same."
+ },
+ {
+  "id": "app/ratelimit/quota.py::<module>::constant::'5.0'->'10.0'#1",
+  "why": "Tuning: how much earlier than measured an outage's use is said to have begun. Earlier costs one more read of usage_log, and no tokens."
+ },
+ {
+  "id": "app/ratelimit/quota.py::<module>::lua::' >= '->' > '#1",
+  "why": "A rebuild in the very millisecond an outage's use began: that moment is 5 s early already (_OUTAGE_AGE_SLACK_S)."
+ },
+ {
+  "id": "app/ratelimit/quota.py::<module>::lua::' > '->' >= '#1",
+  "why": "A lost counter with no hold left would be set to 0 instead of left out: Redis counts both as 0, and the record says it is not whole either way."
+ },
+ {
+  "id": "app/ratelimit/quota.py::QuotaHold::constant::'0.0'->'1.0'#1",
+  "why": "taken_at is read for a hold taken in this process's own counters alone, and that one is always given its time."
+ },
+ {
+  "id": "app/ratelimit/quota.py::QuotaEnforcer._sync_local::constant::'1000'->'1001'#1",
+  "why": "An outage's use is said to be 0.1% older than it is: earlier costs one more read of usage_log, and no tokens."
+ },
+ {
+  "id": "app/budget/rebuild.py::tokens_in_log.total::constant::'True'->'False'#1",
+  "why": "The transaction is there for SET LOCAL, and a sum writes nothing: read-only only says so."
+ },
+ {
+  "id": "app/budget/rebuild.py::tokens_in_log.total::constant::'1000'->'1001'#1",
+  "why": "0.1% more of a limit that keeps a tenth of the time in hand."
  }
 ]

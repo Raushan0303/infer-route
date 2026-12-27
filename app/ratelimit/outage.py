@@ -14,6 +14,7 @@ and INFERROUTE_QUOTA_ON_STORE_OUTAGE (closed); a plan's (or a key's)
 rate_limit_on_outage and quota_on_outage choose for it. USD budgets always
 refuse: a dollar cap counted from zero in each process is no cap.
 """
+import secrets
 import time
 from collections import OrderedDict
 from collections.abc import Callable
@@ -46,7 +47,9 @@ def outage_mode(field: str, default: OutageMode | None, *plans) -> OutageMode | 
     return default
 
 
-class _Lru(OrderedDict):
+class Lru(OrderedDict):
+    """A dict bounded to the _MAX_LOCAL_ENTRIES keys written last."""
+
     def touch(self, key, value) -> None:
         self[key] = value
         self.move_to_end(key)
@@ -59,7 +62,7 @@ class LocalTokenBuckets:
 
     def __init__(self, clock: Callable[[], float] = time.time):
         self._clock = clock
-        self._buckets: _Lru = _Lru()  # key -> (tokens, last refill time)
+        self._buckets: Lru = Lru()  # key -> (tokens, last refill time)
 
     def take(self, key: str, capacity: float, refill_per_s: float, cost: float) -> tuple[bool, int, int]:
         """(allowed, tokens left, seconds until `cost` would fit)."""
@@ -82,13 +85,27 @@ class LocalFit:
     used: tuple[int, int]  # (daily, monthly) before this call, as this process counts them
 
 
+@dataclass(frozen=True)
+class OutageUse:
+    """Tokens calls used while Redis was away, on their way to it.
+
+    It never changes once it has been sent: Redis may have added it and its
+    reply been lost, so what is sent again must be the same tokens under the
+    same ID, which Redis then knows and does not add twice.
+    """
+
+    id: str
+    tokens: dict[str, int]  # by counter key
+    began_at: float  # when the first of the calls took its hold: no row of theirs is older
+
+
 class LocalQuotaCounters:
     """Token counts per quota counter key while Redis cannot be asked.
 
     A counter starts from the last count Redis gave this process for it, not
     from zero: a tenant near its limit when Redis went away stays near it.
     What calls held here used is kept per quota scope, to add to Redis on the
-    scope's next reservation that Redis answers (take_unsynced), so the
+    scope's next reservation that Redis answers (next_unsynced), so the
     outage's tokens are not lost from the counters: every counter of the
     scope then, a past day's or month's included (an outage across midnight).
     Each map is bounded: a scope that never calls again, past the
@@ -96,9 +113,10 @@ class LocalQuotaCounters:
     """
 
     def __init__(self):
-        self._known: _Lru = _Lru()  # counter key -> Redis's last count
-        self._counted: _Lru = _Lru()  # counter key -> tokens counted here since then
-        self._unsynced: _Lru = _Lru()  # quota scope -> {counter key: tokens used here, not yet in Redis}
+        self._known: Lru = Lru()  # counter key -> Redis's last count
+        self._counted: Lru = Lru()  # counter key -> tokens counted here since then
+        self._unsynced: Lru = Lru()  # quota scope -> the OutageUse still growing, not yet sent to Redis
+        self._sent: Lru = Lru()  # quota scope -> the OutageUse sent to Redis, until Redis says it has it
 
     def observe(self, key: str, count: int) -> None:
         """Redis answered with `count` for `key`: count from there next time."""
@@ -117,20 +135,30 @@ class LocalQuotaCounters:
                 self._counted.touch(key, self._counted.get(key, 0) + tokens)
         return LocalFit(allowed=fits, used=used)
 
-    def settle(self, scope: str, keys: tuple[str, str], held: int, used: int) -> None:
+    def settle(self, scope: str, keys: tuple[str, str], held: int, used: int, *, taken_at: float) -> None:
         for key in keys:
             # Never below zero: a hold taken before Redis answered again (observe) gives back
             # tokens this count no longer has.
             self._counted.touch(key, max(0, self._counted.get(key, 0) + used - held))
         if used > 0:
-            self.restore_unsynced(scope, dict.fromkeys(keys, used))
+            before = self._unsynced.get(scope) or OutageUse(secrets.token_hex(8), {}, taken_at)
+            tokens = before.tokens | {key: before.tokens.get(key, 0) + used for key in keys}
+            self._unsynced.touch(scope, OutageUse(before.id, tokens, min(before.began_at, taken_at)))
 
-    def take_unsynced(self, scope: str) -> dict[str, int]:
-        """Every counter of `scope` with use not yet in Redis, and how much; forgotten here until restored."""
-        return self._unsynced.pop(scope, {})
+    def next_unsynced(self, scope: str) -> OutageUse | None:
+        """What `scope` used here that Redis is not known to have: the same answer until synced() says it does.
 
-    def restore_unsynced(self, scope: str, pending: dict[str, int]) -> None:
-        unsynced = self._unsynced.get(scope, {})
-        for key, tokens in pending.items():
-            unsynced[key] = unsynced.get(key, 0) + tokens
-        self._unsynced.touch(scope, unsynced)
+        Kept until then, so a call that fails or is cancelled while it sends
+        it loses nothing.
+        """
+        if scope not in self._sent:
+            use = self._unsynced.pop(scope, None)
+            if use is None:
+                return None
+            self._sent.touch(scope, use)
+        return self._sent[scope]
+
+    def synced(self, scope: str, use: OutageUse) -> None:
+        """Redis has `use`."""
+        if self._sent.get(scope) == use:  # else another call was told first, and the next use may be on its way
+            del self._sent[scope]

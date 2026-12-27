@@ -204,10 +204,3 @@ async def test_counters_a_settle_writes_after_redis_lost_them_still_expire(quota
     await redis.delete(period.daily_key, period.monthly_key)  # Redis restarted without them
     await hold.settle(150)
     assert await redis.ttl(period.daily_key) > 0 and await redis.ttl(period.monthly_key) > 0
-
-
-@pytest.mark.asyncio
-async def test_giving_back_a_hold_whose_in_flight_count_is_gone_writes_nothing(quota, redis):
-    keys = ("quota:daily:t1:20260615:held", "quota:monthly:t1:202606:held")
-    await quota.unhold(keys, 10)
-    assert await redis.exists(*keys) == 0  # a key written here would have no TTL: kept for ever

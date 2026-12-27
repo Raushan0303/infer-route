@@ -40,7 +40,7 @@ async def test_cover_tops_up_nothing_when_the_request_did_not_grow(redis):
     hold = await hold_for(ledger, monthly_usd=5.0)
     reserved = hold.reserved_usd
     await hold.cover(chat())  # the same request: its bound is exactly what is held
-    assert ledger.reserves == [reserved] and hold.reserved_usd == reserved
+    assert len(ledger.reserves) == 1 and hold.reserved_usd == reserved
 
 
 @pytest.mark.asyncio

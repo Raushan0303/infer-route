@@ -1,5 +1,6 @@
 """The upper bound a budget reserves: never less than what the call can bill."""
 import json
+import math
 
 import pytest
 
@@ -42,7 +43,10 @@ def test_input_bound_counts_every_byte_the_model_reads():
     text = "x" * 1000
     plain = input_token_bound(request(messages=[{"role": "user", "content": text}]),
                               bytes_per_token=2.0, tokens_per_image=5000)
-    assert plain == 500 + 2 + 16 + 8  # text/2, the role, the framing, one message
+    fields = '{"model":"auto"}'
+    message = '{"role":"user","content":""}'
+    # The JSON at two bytes a token, then the allowances for the request and for one message.
+    assert plain == math.ceil((len(text) + len(message) + len(fields)) / 2) + 384 + 40
     tool_turns = request(messages=[
         {"role": "user", "content": text},
         {"role": "assistant", "content": None,
@@ -144,6 +148,11 @@ def _with_images(model: str, images: int) -> InferRouteRequest:
                    messages=[{"role": "user", "content": [{"type": "text", "text": "describe"}] + [picture] * images}])
 
 
+# What an image adds beside its pixels: its part's JSON without the URL, at the byte a token of BYTE_BOUND.
+IMAGE_PART_TOKENS = len(',{"type":"image_url","image_url":{"detail":"high"}}')
+BYTE_BOUND = {**BOUND, "bytes_per_token": 1.0}
+
+
 def _gpt_4o_mini_image_tokens(width: int, height: int) -> int:
     # OpenAI's formula (developers.openai.com/api/docs/guides/images-vision): fit in 2048 x 2048,
     # the shortest side down to 768, then 2833 + 5667 per 512-px tile on gpt-4o-mini.
@@ -169,8 +178,9 @@ def test_an_image_on_gpt_4o_mini_is_reserved_at_the_most_one_image_can_bill():
 def test_a_model_the_catalog_lacks_is_reserved_at_the_largest_allowance_it_knows():
     vllm = provider("vllm", default_model="llava-next", patterns=("llava-*",), flat_price=True,
                     cost_per_1m_input=1.0, cost_per_1m_output=1.0)
-    no_images = call_bound(_with_images("llava-next", 0), [vllm], **BOUND).input_tokens
-    assert call_bound(_with_images("llava-next", 2), [vllm], **BOUND).input_tokens - no_images == 2 * 48_169
+    no_images = call_bound(_with_images("llava-next", 0), [vllm], **BYTE_BOUND).input_tokens
+    assert call_bound(_with_images("llava-next", 2), [vllm], **BYTE_BOUND).input_tokens - no_images == \
+        2 * (48_169 + IMAGE_PART_TOKENS)
 
 
 @pytest.mark.parametrize("model,per_image", [
@@ -182,12 +192,12 @@ def test_each_model_is_reserved_at_its_own_figure_and_the_setting_is_a_floor(mod
     serving = provider(default_model=model, patterns=(model,))
 
     def image_tokens(floor: int) -> int:
-        settings = {**BOUND, "tokens_per_image": floor}
+        settings = {**BYTE_BOUND, "tokens_per_image": floor}
         return (call_bound(_with_images(model, 1), [serving], **settings).input_tokens
                 - call_bound(_with_images(model, 0), [serving], **settings).input_tokens)
 
-    assert image_tokens(0) == per_image
-    assert image_tokens(5000) == max(5000, per_image)  # a deployer may hold more, never less
+    assert image_tokens(0) == per_image + IMAGE_PART_TOKENS
+    assert image_tokens(5000) == max(5000, per_image) + IMAGE_PART_TOKENS  # a deployer may hold more, never less
 
 
 def test_the_token_quota_bound_counts_an_image_at_its_models_figure():

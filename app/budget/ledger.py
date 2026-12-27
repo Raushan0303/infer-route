@@ -23,6 +23,13 @@ so it never frees room under the cap. A settle that does arrive later swaps
 that presumed charge for the true cost. A crash costs its tenant the call's
 upper bound, never the cap.
 
+A reserve or a settle that Redis did not answer in time may have run or not,
+and may still run later. Its reservation is closed again in the background
+until Redis answers (app/budget/late_closes.py, MONEY-N2): the hold is swapped for
+what the call cost ($0 for a refused reserve) only if it is there, and the
+member is noted in the tenant's `closed` set, where a late copy of the
+original command finds it and does nothing.
+
 usage_log is the record of truth; the ledger is rebuilt from it when Redis
 has lost it (MON-01). Each tenant has an epoch record: since when this
 Redis has every charge of the tenant (Redis's time when first seen), and
@@ -55,7 +62,8 @@ from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from typing import Sequence
 
-from app.core.redis_store import retry_after_s
+from app.budget.late_closes import LateCloses
+from app.core.redis_store import RedisUnavailable, retry_after_s
 from app.observability.metrics import budget_ledger_rebuilds_total
 
 logger = logging.getLogger("inferroute")
@@ -67,7 +75,7 @@ _LEDGER_GRACE_S = 7 * 86_400  # ledgers outlive their period by this much (late 
 _EPOCH_TTL_S = 62 * 86_400
 # How long an expired hold stays known after its expiry: a settle later than
 # this no longer takes back the presumed charge (the tenant keeps paying the bound).
-_EXPIRED_MEMORY_MS = 86_400_000
+EXPIRED_MEMORY_MS = 86_400_000
 
 # How often a reservation that records a new scope in its tenant's epoch also
 # drops the scopes whose ledgers have expired: the record stays as small as
@@ -75,16 +83,34 @@ _EXPIRED_MEMORY_MS = 86_400_000
 _EPOCH_PRUNE_EVERY_MS = 3_600_000
 
 # Redis's time in ms, so that instances with skewed clocks agree.
-_CLOCK_LUA = """
+CLOCK_LUA = """
 local clock = redis.call('TIME')
 local now_ms = tonumber(clock[1]) * 1000 + math.floor(tonumber(clock[2]) / 1000)
+"""
+
+# The reservations whose books a retry closed (`closed`, one sorted set per
+# tenant, scored by when). Redis runs commands of different connections in any
+# order, so the reserve or settle that got no answer may run after the retry
+# that made up for it: without this note a refused call would take its hold
+# then, or a settled one be charged twice.
+# Needs now_ms (CLOCK_LUA).
+CLOSED_LUA = """
+local function is_closed(closed, member)
+  return redis.call('ZSCORE', closed, member) ~= false
+end
+
+local function note_closed(closed, member)
+  redis.call('ZADD', closed, now_ms, member)
+  redis.call('ZREMRANGEBYSCORE', closed, '-inf', now_ms - """ + str(EXPIRED_MEMORY_MS) + """)
+  redis.call('PEXPIRE', closed, """ + str(EXPIRED_MEMORY_MS) + """)
+end
 """
 
 # charge_expired: reservations whose holders never settled in time are
 # charged as spent (they may still be spending), each kept in its scope's
 # `expired` set so a late settle takes that charge back.
 # Shared by the reserve script and the reconcile's (CHARGE_EXPIRED_SCRIPT).
-_EXPIRY_LUA = _CLOCK_LUA + """
+_EXPIRY_LUA = CLOCK_LUA + """
 local function charge_expired(ledger, pending, expired, ledger_ttl_s)
   local stale = redis.call('ZRANGEBYSCORE', pending, '-inf', now_ms, 'WITHSCORES')
   for j = 1, #stale, 2 do
@@ -96,7 +122,7 @@ local function charge_expired(ledger, pending, expired, ledger_ttl_s)
   end
   if #stale > 0 then
     redis.call('ZREMRANGEBYSCORE', pending, '-inf', now_ms)
-    redis.call('ZREMRANGEBYSCORE', expired, '-inf', now_ms - """ + str(_EXPIRED_MEMORY_MS) + """)
+    redis.call('ZREMRANGEBYSCORE', expired, '-inf', now_ms - """ + str(EXPIRED_MEMORY_MS) + """)
     redis.call('EXPIRE', expired, ledger_ttl_s)
   end
 end
@@ -113,8 +139,8 @@ end
 # alone, and once a cap is set mid-period, a ledger evicted meanwhile must
 # still read as lost (NEW-R1-01: it read as never created, and the key got
 # its whole cap again on top of what it had spent).
-# Needs now_ms (_CLOCK_LUA).
-_EPOCH_LUA = """
+# Needs now_ms (CLOCK_LUA).
+EPOCH_LUA = """
 local function epoch_since(epoch_key)
   local since = tonumber(redis.call('HGET', epoch_key, 'since') or '')
   if not since then
@@ -163,16 +189,21 @@ local function prune_epoch(epoch_key)
 end
 """
 
-# KEYS: ledger_1, pending_1, expired_1, ..., ledger_n, pending_n, expired_n, epoch
+# KEYS: ledger_1, pending_1, expired_1, ..., ledger_n, pending_n, expired_n, epoch, closed
 # ARGV: amount, reservation_id, reservation_ttl_ms, then per scope: cap, ledger_ttl_s, period_start_ms
 # Returns {1} when held everywhere, {0, scope_index, spent, reserved} for the
-# first full scope, or {2, scope_index, ...} for the scopes to rebuild from
-# usage_log first (nothing is held then).
-RESERVE_SCRIPT = _EXPIRY_LUA + _EPOCH_LUA + """
+# first full scope, {2, scope_index, ...} for the scopes to rebuild from
+# usage_log first (nothing is held then), or {3} for a call already refused:
+# it stopped waiting for this answer and closed the reservation, so nobody
+# reads the {3}.
+RESERVE_SCRIPT = _EXPIRY_LUA + EPOCH_LUA + CLOSED_LUA + """
 local amount = tonumber(ARGV[1])
 local member = ARGV[2] .. '|' .. ARGV[1]
-local n = (#KEYS - 1) / 3
-local epoch_key = KEYS[#KEYS]
+local n = (#KEYS - 2) / 3
+local epoch_key = KEYS[#KEYS - 1]
+if is_closed(KEYS[#KEYS], member) then
+  return {3}
+end
 
 -- Pass 0: a scope this Redis may not have whole is rebuilt from usage_log
 -- before any cap is read from it.
@@ -221,22 +252,39 @@ return {1}
 """
 
 # KEYS: ledger_1, pending_1, expired_1, ..., ledger_n, pending_n, expired_n (every scope the request
-#       is counted in), epoch
+#       is counted in), epoch, closed
 # ARGV: member ('' when nothing was reserved), held amount, actual amount,
+#       again ('1': a retry of a reserve or settle that got no answer. It acts only when the hold is
+#       still there, live or expired: gone, the first settle ran, or the reserve never did),
 #       then per scope: ledger_ttl_s, held_here ('1' when the reservation was taken in that scope),
 #       period_start_ms
-SETTLE_SCRIPT = _CLOCK_LUA + _EPOCH_LUA + """
-local member, held, actual = ARGV[1], ARGV[2], ARGV[3]
-local n = (#KEYS - 1) / 3
-local epoch_key = KEYS[#KEYS]
+# Returns 1 when it acted, else 0.
+SETTLE_SCRIPT = CLOCK_LUA + EPOCH_LUA + CLOSED_LUA + """
+local member, held, actual, again = ARGV[1], ARGV[2], ARGV[3], ARGV[4] == '1'
+local n = (#KEYS - 2) / 3
+local epoch_key, closed = KEYS[#KEYS - 1], KEYS[#KEYS]
+if member ~= '' and is_closed(closed, member) then
+  return 0
+end
+if again then
+  note_closed(closed, member)
+  local there = false
+  for i = 1, n do
+    there = there or redis.call('ZSCORE', KEYS[3 * i - 1], member) ~= false
+        or redis.call('ZSCORE', KEYS[3 * i], member) ~= false
+  end
+  if not there then
+    return 0
+  end
+end
 local since = epoch_since(epoch_key)
 local recorded = false
 for i = 1, n do
   local ledger, pending, expired = KEYS[3 * i - 2], KEYS[3 * i - 1], KEYS[3 * i]
   -- Noted before it is written: an uncapped scope's ledger is written here alone.
-  local _, new = note_scope(epoch_key, since, ledger, tonumber(ARGV[1 + 3 * i]), tonumber(ARGV[3 + 3 * i]))
+  local _, new = note_scope(epoch_key, since, ledger, tonumber(ARGV[2 + 3 * i]), tonumber(ARGV[4 + 3 * i]))
   recorded = recorded or new
-  if member ~= '' and ARGV[2 + 3 * i] == '1' then
+  if member ~= '' and ARGV[3 + 3 * i] == '1' then
     if redis.call('ZREM', pending, member) == 1 then
       -- Still live: the hold is given back. Below zero only when an eviction took the hash and left
       -- :pending (NEW-R2-01): the hold went with the hash, and the next reservation rebuilds the rest.
@@ -253,7 +301,7 @@ for i = 1, n do
   if actual ~= '0' then
     redis.call('HINCRBY', ledger, 'spent', actual)
   end
-  redis.call('EXPIRE', ledger, ARGV[1 + 3 * i])
+  redis.call('EXPIRE', ledger, ARGV[2 + 3 * i])
 end
 if recorded then
   prune_epoch(epoch_key)
@@ -365,6 +413,11 @@ class BudgetScope:
         return f"budget:{{{self.tenant_id}}}:epoch"
 
     @property
+    def closed_key(self) -> str:
+        """The tenant's reservations whose books a retry closed (CLOSED_LUA)."""
+        return f"budget:{{{self.tenant_id}}}:closed"
+
+    @property
     def period_word(self) -> str:
         """"monthly" or "daily", for messages."""
         return "daily" if self.period == "day" else "monthly"
@@ -408,9 +461,10 @@ class BudgetExceeded(Exception):
 class BudgetStoreUnavailable(Exception):
     """Redis could not be reached, or did not answer in time (or usage_log, for a rebuild)."""
 
-    def __init__(self, message: str, *, retry_after_s: int = 1):
+    def __init__(self, message: str, *, retry_after_s: int = 1, asked: bool = True):
         super().__init__(message)
         self.retry_after_s = retry_after_s  # the Retry-After its 503 carries
+        self.asked = asked  # False: the breaker kept the command back, so Redis cannot have run it
 
 
 # What a scope's period spent according to usage_log, in nano-dollars (app/budget/rebuild.py).
@@ -430,6 +484,8 @@ class BudgetLedger:
         self._reservation_ttl_ms = int(reservation_ttl_s * 1000)
         self._timeout_s = timeout_s
         self._spend_log = spend_log
+        # A hold's expiry is known for EXPIRED_MEMORY_MS after it: later than that, no close can take it back.
+        self.late_closes = LateCloses("budget hold", keep_s=reservation_ttl_s + EXPIRED_MEMORY_MS / 1000)
         self._reserve = redis.register_script(RESERVE_SCRIPT)
         self._settle = redis.register_script(SETTLE_SCRIPT)
         self._raise_to_log = redis.register_script(RAISE_TO_LOG_SCRIPT)
@@ -445,15 +501,21 @@ class BudgetLedger:
         args = [amount, reservation.member.split("|")[0], self._reservation_ttl_ms]
         for scope in capped:
             args += [to_nanos(scope.cap_usd), scope.ttl_s, scope.starts_at * 1000]
-        keys = _keys(capped) + [capped[0].epoch_key]
+        keys = _keys(capped) + [capped[0].epoch_key, capped[0].closed_key]
         for _ in range(_RESERVE_ATTEMPTS):
-            result = await self._run(self._reserve, keys, args)
+            try:
+                result = await self._run(self._reserve, keys, args)
+            except (BudgetStoreUnavailable, asyncio.CancelledError) as e:
+                # No answer (or nobody left to hear it): Redis may hold the amount for a call that never goes out.
+                if getattr(e, "asked", True):
+                    self.settle_late(capped, reservation, 0.0)
+                raise
             if int(result[0]) != 2:
                 break
             await self._rebuild([capped[int(i) - 1] for i in result[1:]])
         else:
             raise BudgetStoreUnavailable("the budget ledger lost its keys again while they were rebuilt")
-        if int(result[0]) != 1:
+        if int(result[0]) == 0:
             full = capped[int(result[1]) - 1]
             raise BudgetExceeded(full, spent_usd=to_usd(int(result[2])), reserved_usd=to_usd(int(result[3])),
                                  requested_usd=to_usd(amount))
@@ -500,17 +562,40 @@ class BudgetLedger:
 
     async def settle(self, scopes: Sequence[BudgetScope], reservation: Reservation | None,
                      actual_usd: float) -> None:
-        """Release the reservation (if any) and add `actual_usd` to every scope."""
+        """Release the reservation (if any) and add `actual_usd` to every scope.
+
+        When Redis does not answer, raises BudgetStoreUnavailable, and settles
+        the reservation in the background once it does (settle_late).
+        """
+        try:
+            await self._settle_once(scopes, reservation, actual_usd, again=False)
+        except (BudgetStoreUnavailable, asyncio.CancelledError):
+            self.settle_late(scopes, reservation, actual_usd)
+            raise
+
+    def settle_late(self, scopes: Sequence[BudgetScope], reservation: Reservation | None, actual_usd: float) -> None:
+        """Settle the reservation once Redis answers, in the background, if its hold is still there then.
+
+        Without a hold there is nothing that says whether the first settle
+        ran, so an uncapped tenant's spend is not tried again: it could be
+        added twice. The nightly reconcile adds it from usage_log.
+        """
+        if reservation is not None and reservation.scopes:
+            self.late_closes.add(lambda: self._settle_once(scopes, reservation, actual_usd, again=True))
+
+    async def _settle_once(self, scopes: Sequence[BudgetScope], reservation: Reservation | None, actual_usd: float,
+                           *, again: bool) -> None:
         counted = _unique(list(scopes) + list(reservation.scopes if reservation else ()))
         if not counted:
             return
         actual = to_nanos(actual_usd)
-        args = [reservation.member if reservation else "", reservation.amount_nanos if reservation else 0, actual]
+        args = [reservation.member if reservation else "", reservation.amount_nanos if reservation else 0, actual,
+                1 if again else 0]
         held_in = {scope.ledger_key for scope in reservation.scopes} if reservation else set()
         for scope in counted:
             args += [scope.ttl_s, 1 if scope.ledger_key in held_in else 0, scope.starts_at * 1000]
         # One request's scopes are all one tenant's, so one epoch record (and one Cluster slot).
-        await self._run(self._settle, _keys(counted) + [counted[0].epoch_key], args)
+        await self._run(self._settle, _keys(counted) + [counted[0].epoch_key, counted[0].closed_key], args)
 
     async def balances(self, scopes: Sequence[BudgetScope]) -> list[Balance]:
         async def read() -> list[Balance]:
@@ -532,7 +617,8 @@ class BudgetLedger:
             async with asyncio.timeout(self._timeout_s):
                 return await script(keys=keys, args=[str(a) for a in args])
         except Exception as e:  # connection refused, timeouts, script errors alike
-            raise BudgetStoreUnavailable(f"{type(e).__name__}: {e}", retry_after_s=retry_after_s(e)) from None
+            raise BudgetStoreUnavailable(f"{type(e).__name__}: {e}", retry_after_s=retry_after_s(e),
+                                         asked=not isinstance(e, RedisUnavailable)) from None
 
 
 def _keys(scopes: Sequence[BudgetScope]) -> list[str]:

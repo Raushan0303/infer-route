@@ -68,6 +68,12 @@ TARGETS: dict[str, list[str]] = {
     "app/budget/rebuild.py": ["tests/budget/test_ledger_rebuild.py", "tests/budget/test_rebuild_postgres.py",
                               "tests/budget", "tests/observability/test_operator_signals.py",
                               "tests/gateway/test_usage_export_postgres.py"],
+    "app/budget/late_closes.py": ["tests/budget/test_late_closes.py", "tests/budget/test_lost_replies.py",
+                                  "tests/ratelimit/test_quota_lost_replies.py"],
+    "app/budget/reset.py": ["tests/budget/test_reset.py", "tests/budget/test_ledger_reset_command.py"],
+    # What every call is billed at. The table is pinned to a reviewed copy (tests/routing/reviewed_prices.py).
+    "app/routing/pricing.py": ["tests/routing/test_reviewed_prices.py", "tests/routing/test_cost_arithmetic.py",
+                               "tests/routing/test_pricing.py", "tests/routing/test_price_coverage.py", "tests/budget", *_MONEY_GATEWAY],
     "app/ratelimit/quota.py": ["tests/ratelimit/test_quota_edges.py", "tests/ratelimit", *_MONEY_GATEWAY,
                                "tests/chaos"],
     "app/ratelimit/token_bucket.py": ["tests/ratelimit", "tests/gateway/test_tenant_limits.py", "tests/chaos"],

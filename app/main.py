@@ -4,6 +4,7 @@ from contextlib import asynccontextmanager
 import asyncio
 import inspect
 import logging
+from datetime import datetime
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 
@@ -14,7 +15,7 @@ from app.auth.setup import (
     warn_of_keys_only_in_the_key_file,
 )
 from app.budget.ledger import BudgetLedger
-from app.budget.rebuild import NightlyReconcile
+from app.budget.rebuild import REBUILD_QUERY_TIMEOUT_S, NightlyReconcile, WaitingRows, tokens_in_log
 from app.budget.startup import check_ledger_redis
 from app.core.redis_store import RedisBreakers
 from app.core.redis_store import redis_client as _breaker_redis_client
@@ -230,6 +231,19 @@ async def _log_usage_outbox() -> None:
         logger.warning("Usage outbox could not be read: %s", e)
         return
     logger.info("Usage outbox %s: %d rows waiting for Postgres", path, waiting.rows)
+
+
+# One for the process: every quota that is rebuilt waits for the same rows.
+_waiting_rows = WaitingRows(lambda: gateway_routes._outbox.pending(), lambda: gateway_routes._replay_pass())
+
+
+async def _tokens_on_record(tenant_id: str, key_id: str | None, since: datetime) -> int:
+    """The tokens usage_log has since a time, this instance's waiting rows included: what a lost quota is rebuilt from."""
+    loop = asyncio.get_running_loop()
+    deadline = loop.time() + REBUILD_QUERY_TIMEOUT_S  # for both: the rebuild is on a request's path
+    async with asyncio.timeout_at(deadline):
+        await _waiting_rows.written()
+    return await tokens_in_log(tenant_id, key_id, since, within_s=deadline - loop.time())
 
 
 def _limits_redis_client(breakers: RedisBreakers | None = None):
@@ -451,7 +465,7 @@ async def lifespan(app: FastAPI):
         app.state.rate_limiter = None
 
     if settings.quota_enabled:
-        app.state.quota_enforcer = QuotaEnforcer(limits_redis)
+        app.state.quota_enforcer = QuotaEnforcer(limits_redis, token_log=_tokens_on_record)
     else:
         app.state.quota_enforcer = None
 
@@ -545,7 +559,7 @@ async def lifespan(app: FastAPI):
 
     # Quota enforcement
     if settings.quota_enabled and limits_redis:
-        quota_enforcer = QuotaEnforcer(limits_redis)
+        quota_enforcer = QuotaEnforcer(limits_redis, token_log=_tokens_on_record)
         app.state.quota_enforcer = quota_enforcer
         logger.info("Quota enforcement enabled: daily=%d monthly=%d", settings.quota_daily_token_limit, settings.quota_monthly_token_limit)
     else:
@@ -621,6 +635,9 @@ async def lifespan(app: FastAPI):
         ("provider clients", app.state.routing_service.close),
         ("tracing flush", tracing_ctx and tracing_ctx.flush),
         ("budget reconcile", reconcile.stop if reconcile else None),  # before the ledger Redis closes
+        # Holds and settles Redis did not answer for: one last try while it is still open.
+        ("late budget settles", app.state.budget_ledger and app.state.budget_ledger.late_closes.stop),
+        ("late quota settles", app.state.quota_enforcer and app.state.quota_enforcer.late_closes.stop),
         ("semantic cache writes", cache_pipeline and cache_pipeline.drain),  # before Redis closes
         ("Redis", redis and redis.aclose),
         ("ledger Redis", limits_redis.aclose),

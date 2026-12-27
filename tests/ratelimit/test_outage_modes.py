@@ -7,13 +7,15 @@ process (the default) and the token quota refuses with a 503
 limits_unavailable and a Retry-After (the default); a plan may choose either
 for each (rate_limit_on_outage, quota_on_outage).
 """
+from dataclasses import replace
+
 import fakeredis
 import pytest
 
 from app.auth.keys import Limits
 from app.ratelimit import outage
 from app.ratelimit.outage import LimitsUnavailable, LocalQuotaCounters, LocalTokenBuckets, outage_mode
-from app.ratelimit.quota import QuotaEnforcer, QuotaPeriod
+from app.ratelimit.quota import QuotaEnforcer
 from app.ratelimit.token_bucket import BucketSize, TokenBucketRateLimiter
 
 
@@ -122,7 +124,7 @@ async def test_an_outage_across_midnight_hands_the_past_days_use_back_too():
     store.down = True
     _, hold = await quota.reserve("t-midnight", 100, daily_limit=1000, monthly_limit=10_000, on_outage="local")
     yesterday = "quota:daily:t-midnight:20000101"
-    hold.period = QuotaPeriod(yesterday, hold.period.monthly_key)
+    hold.period = replace(hold.period, daily_key=yesterday)
     await hold.settle(100)
     store.down = False
     _, hold = await quota.reserve("t-midnight", 10, daily_limit=1000, monthly_limit=10_000)
@@ -134,9 +136,9 @@ def test_use_counted_locally_is_kept_for_the_most_recent_scopes_only(monkeypatch
     monkeypatch.setattr(outage, "_MAX_LOCAL_ENTRIES", 10)
     counters = LocalQuotaCounters()
     for i in range(50):
-        counters.settle(f"t{i}", (f"d{i}", f"m{i}"), 10, 7)
-    assert counters.take_unsynced("t0") == {}  # the least recent went first: memory stays bounded
-    assert counters.take_unsynced("t49") == {"d49": 7, "m49": 7}
+        counters.settle(f"t{i}", (f"d{i}", f"m{i}"), 10, 7, taken_at=0.0)
+    assert counters.next_unsynced("t0") is None  # the least recent went first: memory stays bounded
+    assert counters.next_unsynced("t49").tokens == {"d49": 7, "m49": 7}
 
 
 @pytest.mark.asyncio
@@ -163,7 +165,7 @@ def test_a_local_count_never_drops_below_zero():
     counters.observe("d", 50)
     assert counters.reserve(("d", "m"), 10, (100, 100)).allowed
     counters.observe("d", 60)  # Redis answered again, its count includes nothing of the hold above
-    counters.settle("t", ("d", "m"), 10, 0)
+    counters.settle("t", ("d", "m"), 10, 0, taken_at=0.0)
     assert counters.reserve(("d", "m"), 40, (100, 100)).used == (60, 0)  # not 50: the -10 is not kept
 
 

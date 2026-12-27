@@ -18,6 +18,8 @@ from app.budget.ledger import BudgetLedger, budget_scopes, to_nanos
 from app.gateway import routes, usage
 from app.gateway.tenancy import tenant_id_for_name
 from app.gateway.usage_outbox import UsageOutbox
+from app.main import _tokens_on_record
+from app.ratelimit.quota import QuotaEnforcer, TokenSumTooSlow
 from prometheus_client import REGISTRY
 from tests.postgres_server import migrated
 from tests.redis_server import delete_money_keys, real_redis
@@ -29,6 +31,8 @@ NOW = datetime(2026, 12, 25, 12, 0, tzinfo=timezone.utc)
 @pytest_asyncio.fixture
 async def usage_db(fresh_dsn, monkeypatch, tmp_path):
     db = await migrated(fresh_dsn)
+    async with (await db.get_pool()).acquire() as conn:  # nothing to add once the schema has it
+        await conn.execute("ALTER TABLE usage_log ADD COLUMN IF NOT EXISTS charged_usd NUMERIC(20, 10)")
     for module in (routes, usage, rebuild):
         monkeypatch.setattr(module, "db", db)
     monkeypatch.setattr(routes, "_outbox", UsageOutbox(tmp_path / "usage_outbox.jsonl"))
@@ -54,11 +58,16 @@ async def ledger_redis():
 
 
 async def insert(db, tenant_id: str, *, cost=None, exact=None, key_id=None, at: datetime = NOW) -> None:
+    await insert_row(db, tenant_id=tenant_id, cost_usd=cost, cost_usd_exact=exact, key_id=key_id, created_at=at)
+
+
+async def insert_row(db, **values) -> None:
+    """A usage row with these columns; the rest are the table's defaults."""
+    row = {"provider": "anthropic", "model": "claude-haiku-5-5", "created_at": NOW} | values
+    places = ", ".join(f"${i}" for i in range(1, len(row) + 1))
     pool = await db.get_pool()
     async with pool.acquire() as conn:
-        await conn.execute(
-            "INSERT INTO usage_log (tenant_id, provider, model, cost_usd, cost_usd_exact, key_id, created_at) "
-            "VALUES ($1, 'anthropic', 'claude-haiku-5-5', $2, $3, $4, $5)", tenant_id, cost, exact, key_id, at)
+        await conn.execute(f"INSERT INTO usage_log ({', '.join(row)}) VALUES ({places})", *row.values())
 
 
 @pytest.mark.asyncio
@@ -75,6 +84,157 @@ async def test_spent_in_log_sums_the_scopes_own_rows_for_its_own_period(usage_db
     assert await rebuild.spent_in_log(month) == to_nanos(1.2345678901 + 0.5 + 2.0 + 3.0)
     assert await rebuild.spent_in_log(day) == to_nanos(1.2345678901 + 0.5 + 2.0)
     assert await rebuild.spent_in_log(key_month) == await rebuild.spent_in_log(key_day) == to_nanos(2.0)
+
+
+async def insert_charged_calls(db, tenant_id: str, at: datetime) -> float:
+    """Calls whose charge to the cap is not their cost, and one from before the column; what they were charged."""
+    for cost, exact, charged in [
+        (None, None, 15.0),  # never answered: its cost is unknown, and it was charged its bound
+        (0.02, 0.02, 1.5),  # a stream that broke off: the cost is a floor, and the whole hold was charged
+        (0.25, 0.25, 0.25),
+        (0.5, 0.5, 0.0),  # a cost the tenant was not charged for
+        (3.0, None, None),  # written before charged_usd
+    ]:
+        await insert_row(db, tenant_id=tenant_id, cost_usd=cost, cost_usd_exact=exact, charged_usd=charged,
+                         created_at=at)
+    return 15.0 + 1.5 + 0.25 + 3.0
+
+
+@pytest.mark.asyncio
+async def test_a_rebuilt_ledger_has_what_each_call_was_charged_not_what_it_cost(usage_db):
+    # Rebuilt from the costs, the cap reopened by $16.48 for the first two alone (MONEY-N4).
+    charged = await insert_charged_calls(usage_db, "t-charged", NOW)
+    for scope in budget_scopes("t-charged", None, tenant_monthly_usd=None, tenant_daily_usd=None, now=NOW):
+        assert await rebuild.spent_in_log(scope) == to_nanos(charged)
+
+
+@pytest.mark.asyncio
+async def test_the_reconcile_raises_a_ledger_to_what_was_charged(usage_db, ledger_redis):
+    charged = await insert_charged_calls(usage_db, "t-charged", NOW - timedelta(hours=1))
+    ledger = BudgetLedger(ledger_redis)
+    scopes = budget_scopes("t-charged", None, tenant_monthly_usd=None, tenant_daily_usd=None, now=NOW)
+    await ledger.settle(scopes, None, charged)
+    assert (await rebuild.reconcile(ledger, now=NOW)).raised == []  # level with the log: nothing to report either
+    await ledger_redis.delete(scopes[0].ledger_key)
+    assert (await rebuild.reconcile(ledger, now=NOW)).raised == [(scopes[0].ledger_key, to_nanos(charged))]
+
+
+@pytest.mark.asyncio
+async def test_tokens_in_log_sums_what_a_quota_counts(usage_db):
+    async def insert(**values):
+        await insert_row(usage_db, **({"tenant_id": "t1", "input_tokens": 100, "output_tokens": 10} | values))
+
+    await insert()
+    await insert(key_id="key_a", output_tokens=20)
+    await insert(created_at=NOW - timedelta(days=1), input_tokens=1000)
+    await insert(cache_hit=True)  # used nothing
+    await insert(purpose="gateway_internal")  # the gateway's own call: never held against a quota
+    await insert(tenant_id="t2")
+    midnight = NOW.replace(hour=0)
+    assert await rebuild.tokens_in_log("t1", None, midnight) == 110 + 120
+    assert await rebuild.tokens_in_log("t1", None, midnight.replace(day=1)) == 110 + 120 + 1010
+    assert await rebuild.tokens_in_log("t1", "key_a", midnight) == 120
+    assert await rebuild.tokens_in_log("nobody", None, midnight) == 0
+
+
+@pytest.mark.asyncio
+async def test_a_quota_redis_lost_is_rebuilt_from_usage_log_and_the_rows_waiting_for_it(usage_db, ledger_redis):
+    """As app/main.py builds it: a tenant at its limit stays refused after Redis lost its counters (MONEY-N3)."""
+    now = datetime.now(timezone.utc)
+    await insert_row(usage_db, tenant_id="t-quota", input_tokens=500, output_tokens=100, created_at=now)
+    routes._outbox.append({"row": {"tenant_id": "t-quota", "provider": "p", "model": "m", "input_tokens": 300,
+                                   "output_tokens": 50, "cost_usd": 0.1}, "created_at": now.isoformat()})
+    quota = QuotaEnforcer(ledger_redis, token_log=_tokens_on_record)
+    refused, _ = await quota.reserve("t-quota", 51, daily_limit=1000, on_outage="closed")
+    assert not refused.allowed and refused.daily_remaining == 50
+    assert await quota.used("t-quota") == (950, 950)
+
+
+def _bill_a_call(tenant_id: str, tokens: int) -> None:
+    """A call just served: its row waits in the outbox."""
+    routes._outbox.append({"row": {"tenant_id": tenant_id, "provider": "p", "model": "m", "input_tokens": tokens,
+                                   "output_tokens": 0, "cost_usd": 0.1},
+                           "created_at": datetime.now(timezone.utc).isoformat()})
+
+
+@pytest.mark.asyncio
+async def test_a_quota_waits_for_the_rows_another_pass_is_writing(usage_db, ledger_redis, monkeypatch):
+    # The pass that finds another one busy writes nothing: the quota was rebuilt without those rows, for good.
+    _bill_a_call("t-busy", 1000)
+    writing, go_on = asyncio.Event(), asyncio.Event()
+    insert_batch = routes._insert_batch
+
+    async def slow(rows):
+        writing.set()
+        await go_on.wait()
+        return await insert_batch(rows)
+
+    monkeypatch.setattr(routes, "_insert_batch", slow)
+    other_pass = asyncio.create_task(routes.replay_usage_outbox())
+    await writing.wait()
+    quota = QuotaEnforcer(ledger_redis, token_log=_tokens_on_record)
+    call = asyncio.create_task(quota.reserve("t-busy", 100, daily_limit=1000, on_outage="closed"))
+    await asyncio.wait([call], timeout=0.2)
+    assert not call.done()
+    go_on.set()
+    refused, _ = await call
+    await other_pass
+    assert not refused.allowed
+    assert await quota.used("t-busy") == (1000, 1000)
+
+
+@pytest.mark.asyncio
+async def test_a_quota_is_not_marked_whole_while_its_rows_cannot_be_written(usage_db, ledger_redis, monkeypatch):
+    _bill_a_call("t-refused", 1000)
+    insert_batch = routes._insert_batch
+
+    async def refuse(rows):
+        raise ConnectionRefusedError("Postgres takes no writes")
+
+    monkeypatch.setattr(routes, "_insert_batch", refuse)
+    now = [100.0]
+    quota = QuotaEnforcer(ledger_redis, token_log=_tokens_on_record, clock=lambda: now[0])
+    allowed, hold = await quota.reserve("t-refused", 100, daily_limit=1000, on_outage="closed")
+    assert allowed.allowed  # a Postgres outage refuses nobody
+    await hold.release()
+
+    monkeypatch.setattr(routes, "_insert_batch", insert_batch)
+    now[0] += 30
+    refused, _ = await quota.reserve("t-refused", 100, daily_limit=1000, on_outage="closed")
+    assert not refused.allowed
+    assert await quota.used("t-refused") == (1000, 1000)
+
+
+@pytest.mark.asyncio
+async def test_a_tenants_slow_sum_is_told_apart_from_a_postgres_that_is_away(usage_db, monkeypatch):
+    # Postgres stops the sum and says so. Its limit is made short, not the wait: a loaded machine changes nothing.
+    monkeypatch.setattr(rebuild, "_SUM_TIME_SHARE", 0.0001)
+    monkeypatch.setattr(rebuild, "_TOKENS_SQL", rebuild._TOKENS_SQL + " AND pg_sleep(600) IS NOT NULL")
+    await insert_row(usage_db, tenant_id="t-slow", input_tokens=1)
+    with pytest.raises(TokenSumTooSlow):
+        await rebuild.tokens_in_log("t-slow", None, NOW - timedelta(days=1), within_s=300)
+    async with (await usage_db.get_pool()).acquire() as conn:  # the limit was that sum's alone
+        assert await conn.fetchval("SHOW statement_timeout") == "0"
+
+
+@pytest.mark.asyncio
+async def test_every_quota_the_app_rebuilds_at_once_waits_for_one_pass(usage_db, ledger_redis, monkeypatch):
+    passes = 0
+    replay_pass = routes._replay_pass
+
+    async def counted():
+        nonlocal passes
+        passes += 1
+        return await replay_pass()
+
+    monkeypatch.setattr(routes, "_replay_pass", counted)
+    quota = QuotaEnforcer(ledger_redis, token_log=_tokens_on_record)
+    for i in range(20):
+        _bill_a_call(f"t-herd-{i}", 1000)
+    results = await asyncio.gather(*(quota.reserve(f"t-herd-{i}", 100, daily_limit=1000, on_outage="closed")
+                                     for i in range(20)))
+    assert not any(result.allowed for result, _ in results)
+    assert passes == 1
 
 
 def _drift(direction: str) -> float:
@@ -211,3 +371,24 @@ async def test_reconcile_counts_the_first_of_the_month_and_allows_a_nano_dollar_
 
     assert report.raised == [(first.ledger_key, 2)]
     assert (report.below_log_nanos, report.above_log_nanos) == (2, 0)
+
+
+@pytest.mark.asyncio
+async def test_a_tenant_past_its_token_quota_stays_refused_when_redis_loses_its_keys(harness, monkeypatch, usage_db,
+                                                                                    ledger_redis):
+    """The real app: a tenant uses its daily tokens, Redis loses every quota key, and the quota still holds."""
+    monkeypatch.setattr(routes, "_log_usage", REAL_LOG_USAGE)
+    harness.sonnet()
+    harness.keys_mode()
+    harness.set_state(quota_enforcer=QuotaEnforcer(ledger_redis, token_log=_tokens_on_record))
+    await harness.keys.set_tenant_limits("acme", Limits(daily_tokens=2_000))
+    key = await harness.issue("acme")
+    statuses = []
+    while 429 not in statuses and len(statuses) < 60:
+        statuses.append((await harness.chat(key, max_tokens=200)).status_code)
+    assert statuses[-1] == 429 and set(statuses[:-1]) == {200}
+
+    await delete_money_keys(ledger_redis)
+
+    r = await harness.chat(key, max_tokens=200)
+    assert (r.status_code, r.json()["error"]["code"]) == (429, "quota_exceeded")
