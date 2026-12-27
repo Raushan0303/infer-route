@@ -22,20 +22,21 @@ chat attempt is. /v1/embeddings, RAG and a chat's retrieval all embed through it
 """
 import asyncio
 import base64
+import json
 import math
 import struct
 from collections.abc import Iterator
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass
-from typing import Literal, Protocol
+from typing import Any, Literal, Protocol
 
 from app.auth.authenticator import Principal
 from app.gateway.errors import GatewayError
 from app.gateway.models import InferRouteUsage
 from app.observability import genai
 from app.observability.attempts import observed
-from app.rag.embeddings import EmbeddingCall
+from app.rag.embeddings import VECTORS_PER_STEP, EmbeddingCall
 from app.resilience.billable_attempts import report_cancelled_attempt
 from app.routing.pricing import CallCost
 
@@ -202,22 +203,35 @@ def _encoded(vector: list[float], encoding_format: EncodingFormat) -> list[float
     return base64.b64encode(struct.pack(f"<{len(vector)}f", *vector)).decode("ascii")
 
 
-def embeddings_reply(vectors: list[list[float]], request: EmbeddingRequest, *, prompt_tokens: int,
-                     cost: CallCost) -> dict:
-    """OpenAI's embeddings list, with InferRoute's cost_usd and x_routing.
+async def embeddings_reply(vectors: list[list[float]], request: EmbeddingRequest, *, prompt_tokens: int,
+                           cost: CallCost) -> bytes:
+    """OpenAI's embeddings list as JSON, with InferRoute's cost_usd and x_routing.
 
     `prompt_tokens` is what the call was charged for: the provider's own
     count, or the bound when it gave none (cost status "estimated").
+
+    Written here and not by FastAPI, which walks a returned dict number by
+    number and then writes it in one go: 4.6 s of the event loop for the
+    largest reply (SEC-R1). Some vectors at a time, the loop is let go in between.
     """
-    return {
-        "object": "list",
-        "data": [{"object": "embedding", "index": index, "embedding": _encoded(vector, request.encoding_format)}
-                 for index, vector in enumerate(vectors)],
+    written = []
+    for start in range(0, len(vectors), VECTORS_PER_STEP):
+        written.append(_json([
+            {"object": "embedding", "index": index, "embedding": _encoded(vector, request.encoding_format)}
+            for index, vector in enumerate(vectors[start:start + VECTORS_PER_STEP], start)])[1:-1])
+        await asyncio.sleep(0)
+    after = _json({
         "model": request.model,
         "usage": {"prompt_tokens": prompt_tokens, "total_tokens": prompt_tokens},
         "cost_usd": cost.usd,
         "x_routing": {"provider": "openai", "model": request.model, "cost_status": cost.status},
-    }
+    })
+    return b"".join([b'{"object":"list","data":[', b",".join(written), b"],", after[1:]])
+
+
+def _json(value: Any) -> bytes:
+    """`value` as FastAPI's own replies write it."""
+    return json.dumps(value, ensure_ascii=False, allow_nan=False, separators=(",", ":")).encode()
 
 
 class EmbeddingsClient(Protocol):

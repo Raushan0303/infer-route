@@ -5,6 +5,7 @@ must not leave its reservation pinned until it expires.
 """
 import asyncio
 import logging
+from datetime import datetime, timedelta, timezone
 
 import anyio
 import pytest
@@ -12,7 +13,7 @@ import pytest
 from app.auth.keys import Limits
 from app.budget.estimate import UnpricedModel, attempt_bound_usd
 from app.budget.hold import BoundSettings, BudgetHold, open_hold
-from app.budget.ledger import BudgetExceeded, BudgetLedger, BudgetStoreUnavailable, budget_scopes, to_nanos
+from app.budget.ledger import BudgetExceeded, BudgetLedger, BudgetStoreUnavailable, budget_scopes, scopes_at, to_nanos
 from app.gateway.models import InferRouteRequest
 from app.routing.strategies import ProviderHealth
 
@@ -261,3 +262,55 @@ async def test_an_unanswered_attempt_after_retrieval_is_bounded_with_the_context
     assert charged > attempt_bound_usd(chat(), SONNET, "claude-sonnet-5-5", bytes_per_token=SETTINGS.bytes_per_token,
                                        tokens_per_image=SETTINGS.tokens_per_image,
                                        assumed_output_tokens=SETTINGS.assumed_output_tokens)
+
+
+# -- a call over midnight (MONEY-R1) ------------------------------------------
+
+
+async def held_since(ledger, opened: datetime) -> BudgetHold:
+    return await open_hold(ledger, tenant_id="t1", key_id="key_1", tenant_limits=Limits(monthly_usd=5.0),
+                           key_limits=Limits(daily_usd=5.0), request=chat(), providers=[SONNET],
+                           bound_settings=SETTINGS, now=opened)
+
+
+async def spent_and_held(ledger, at: datetime) -> list[tuple[float, float]]:
+    """The tenant's month and day, then the key's, in the periods `at` is in."""
+    balances = await ledger.balances(budget_scopes("t1", "key_1", tenant_monthly_usd=None, tenant_daily_usd=None, now=at))
+    return [(balance.spent_usd, balance.reserved_usd) for balance in balances]
+
+
+@pytest.mark.asyncio
+async def test_a_call_that_outlives_its_period_is_charged_where_it_ends_and_only_there(ledger):
+    now = datetime.now(timezone.utc)
+    opened = now - timedelta(days=40)  # its month and its day are both over
+    hold = await held_since(ledger, opened)
+    assert [held > 0 for _, held in await spent_and_held(ledger, opened)] == [True, False, False, True]  # the caps
+    await hold.settle(0.002)
+    assert await spent_and_held(ledger, opened) == [(0, 0)] * 4
+    assert await spent_and_held(ledger, now) == [(0.002, 0)] * 4
+
+
+@pytest.mark.asyncio
+async def test_a_hold_charged_in_full_when_it_expired_is_taken_back_in_its_own_period(redis):
+    now = datetime.now(timezone.utc)
+    opened = now - timedelta(days=40)
+    ledger = BudgetLedger(redis, reservation_ttl_s=0.05)
+    hold = await held_since(ledger, opened)
+    await asyncio.sleep(0.1)
+    old = budget_scopes("t1", "key_1", tenant_monthly_usd=5.0, tenant_daily_usd=None, now=opened)
+    assert max(await ledger.charge_expired(old)) > 0
+    await hold.settle(0.002)
+    assert await spent_and_held(ledger, opened) == [(0, 0)] * 4
+    assert await spent_and_held(ledger, now) == [(0.002, 0)] * 4
+
+
+def test_only_the_periods_that_are_over_change():
+    def scopes(*at) -> list:
+        return budget_scopes("t1", "key_1", tenant_monthly_usd=5.0, tenant_daily_usd=1.0, key_daily_usd=0.5,
+                             now=datetime(*at, tzinfo=timezone.utc))
+
+    held = scopes(2026, 12, 30, 23, 59)
+    assert scopes_at(held, datetime(2026, 12, 30, 23, 59, 59, tzinfo=timezone.utc)) == held
+    next_day = scopes_at(held, datetime(2026, 12, 31, tzinfo=timezone.utc))
+    assert next_day == [held[0], scopes(2026, 12, 31)[1], held[2], scopes(2026, 12, 31)[3]]
+    assert scopes_at(held, datetime(2027, 1, 1, 0, 1, tzinfo=timezone.utc)) == scopes(2027, 1, 1, 0, 1)

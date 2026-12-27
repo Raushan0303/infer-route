@@ -14,6 +14,7 @@ import pytest_asyncio
 
 from app.auth.keys import Limits
 from app.budget import rebuild, shared_runs
+from app.budget.hold import BudgetHold
 from app.budget.ledger import BudgetLedger, budget_scopes, to_nanos
 from app.budget.rebuild import WaitingRows
 from app.budget.shared_runs import rebuilds_at_once
@@ -538,3 +539,23 @@ async def test_a_tenant_past_its_token_quota_stays_refused_when_redis_loses_its_
 
     r = await harness.chat(key, max_tokens=200)
     assert (r.status_code, r.json()["error"]["code"]) == (429, "quota_exceeded")
+
+
+@pytest.mark.asyncio
+async def test_a_call_over_the_end_of_a_month_is_counted_once_after_the_reconcile(usage_db, redis):
+    """Held in one month and answered in the next, which is where its row is dated (MONEY-R1)."""
+    ledger = BudgetLedger(redis)
+    now = datetime.now(timezone.utc)
+    held_in, ends_in = (budget_scopes("t-edge", None, tenant_monthly_usd=100, tenant_daily_usd=None, now=at)
+                        for at in (now - timedelta(days=40), now))
+    hold = BudgetHold(ledger, held_in, await ledger.reserve(held_in, 60.0), "t-edge")
+    await hold.settle(50.0)
+    async with (await usage_db.get_pool()).acquire() as conn:
+        await conn.execute("INSERT INTO usage_log (tenant_id, provider, model, input_tokens, output_tokens, cost_usd, "
+                           "cost_usd_exact, charged_usd, created_at) "
+                           "VALUES ('t-edge', 'anthropic', 'm', 1, 1, 50, 50, 50, $1)", now)
+
+    report = await rebuild.reconcile(ledger, now=now + timedelta(seconds=1), settle_margin_s=0)
+
+    assert report.raised == [] and (report.below_log_nanos, report.above_log_nanos) == (0, 0)
+    assert [balance.spent_usd for balance in await ledger.balances(held_in + ends_in)] == [0, 0, 50, 50]

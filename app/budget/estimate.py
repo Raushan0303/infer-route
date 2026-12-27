@@ -26,7 +26,8 @@ rest back.
   or the 1-hour write rate (2x) when the request may write 1-hour entries,
   in the dearest region the model can run in (US-only Claude is 1.1x).
 - Output: the request's max_tokens, else the provider's own default (the
-  Anthropic adapter's), else a setting.
+  Anthropic adapter's), else a setting. A `prediction` is counted here too, for
+  OpenAI, which is sent it: what the answer does not use of it bills as output.
 - Candidates: every registered provider that serves the model, healthy or
   not, so the bound holds whichever one the router picks. A server-side
   refusal fallback adds a second attempt at its dearest target model.
@@ -38,7 +39,6 @@ rest back.
 """
 import json
 import math
-import re
 from dataclasses import dataclass
 from typing import Any
 
@@ -70,8 +70,11 @@ _KEPT_BACK_OF_A_MESSAGE: dict[str, Any] = {
 }
 # The numbers that can be longer once read and written back (_growth_as_an_object): one with an exponent, and
 # one with a fraction after 17 digits or more. Python writes any other in its shortest form, never longer.
-# It looks for the letter or the point first and back from there: 2 to 20 times faster over a megabyte.
-_MAY_GROW = re.compile(r"[eE.](?:(?<=[0-9][eE])|(?<=[0-9]{17}\.))")
+# Looked for in the text's outline: every digit a 0, e and E an "e", the points kept, the rest blank. That takes
+# the same few ms a MiB whatever the text; a regex took 0.8 s for 28 MiB of "e." (SEC-R1).
+_OUTLINE = bytes(ord("0") if byte in b"0123456789" else ord("e") if byte in b"eE" else byte if byte in b"." else ord(" ")
+                 for byte in range(256))
+_GROWING = (b"0e", b"0" * 17 + b".")
 
 
 class UnpricedModel(LookupError):
@@ -111,6 +114,11 @@ def _message_bytes_and_images(message: InferRouteMessage) -> tuple[int, int]:
     return size + sum(_growth_as_an_object(call.function.arguments) for call in message.tool_calls or ()), len(images)
 
 
+def _may_grow(arguments: str) -> bool:
+    outline = arguments.encode(errors="surrogatepass").translate(_OUTLINE)
+    return any(number in outline for number in _GROWING)
+
+
 def _growth_as_an_object(arguments: str) -> int:
     """How many bytes a tool call's arguments gain when they are sent as the object they hold (Claude) again.
 
@@ -118,7 +126,7 @@ def _growth_as_an_object(arguments: str) -> int:
     arguments are read only when they may hold such a number: this runs on
     the event loop, and a megabyte of plain ones (coordinates, say) took 57 ms.
     """
-    if not _MAY_GROW.search(arguments):
+    if not _may_grow(arguments):
         return 0
     try:
         as_an_object = _json_bytes(json.loads(arguments))
@@ -199,10 +207,18 @@ def _class_hint(adapter: object, name: str):
 
 
 def output_token_bound(request: InferRouteRequest, adapter: object, assumed_output_tokens: int) -> int:
-    if request.output_cap:
-        return request.output_cap
     default = _class_hint(adapter, "default_max_tokens")
-    return default if isinstance(default, int) and default > 0 else assumed_output_tokens
+    cap = request.output_cap or (default if isinstance(default, int) and default > 0 else assumed_output_tokens)
+    if request.prediction is not None and _class_hint(adapter, "sends_prediction") is True:
+        # Its rejected tokens bill at the output rate. Held on top of the cap: whether OpenAI counts them within it
+        # has not been seen in a real reply (MONEY-R2). A byte is at least a token, as in the input's estimate.
+        cap += _prediction_bytes(request)
+    return cap
+
+
+@once_per_object  # as measure_input: up to 28 MiB, and asked for by the quota, the budget and each attempt
+def _prediction_bytes(request: InferRouteRequest) -> int:
+    return _json_bytes(request.prediction)
 
 
 def attempt_usd(price: ModelPrice, input_tokens: int, output_tokens: int, *,

@@ -13,12 +13,12 @@ before it unwinds, instead of leaving it to expire.
 """
 import logging
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import datetime, timezone
 
 import anyio
 
 from app.budget.estimate import CallBound, UnpricedModel, attempt_bound_usd, call_bound
-from app.budget.ledger import BudgetLedger, BudgetScope, BudgetStoreUnavailable, Reservation, budget_scopes
+from app.budget.ledger import BudgetLedger, BudgetScope, BudgetStoreUnavailable, Reservation, budget_scopes, scopes_at
 from app.gateway.models import InferRouteRequest
 from app.observability.metrics import budget_settle_failures_total, limit_checks_without_store_total
 from app.routing.strategies import ProviderHealth
@@ -147,8 +147,11 @@ class BudgetHold:
             return  # nothing held and nothing spent: no need to touch Redis
         with anyio.CancelScope(shield=True):
             to_give_back = list(self._top_ups)  # the cost is charged once, on the reservation
+            # Charged to the day and month the call ends in, as its usage row is dated. Charged where the hold was
+            # taken, a call over midnight was counted twice: the reconcile raised the new day to the row (MONEY-R1).
+            charged = scopes_at(self._scopes, datetime.now(timezone.utc))
             try:
-                await self._ledger.settle(self._scopes, self.reservation, actual_usd)
+                await self._ledger.settle(charged, self.reservation, actual_usd)
                 while to_give_back:
                     await self._ledger.settle([], to_give_back.pop(0), 0.0)
             except BudgetStoreUnavailable as e:

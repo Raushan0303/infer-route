@@ -4,8 +4,9 @@ import json
 import math
 import sys
 import time
-from collections import OrderedDict
+from collections import Counter, OrderedDict
 from dataclasses import dataclass, field
+from itertools import chain
 
 from app.core.config import settings
 from app.core.database import POOL_ACQUIRE_TIMEOUT_S, Database, UndefinedColumnError, UndefinedTableError, db
@@ -150,10 +151,19 @@ def _in_id_order(documents: list[Document]) -> list[Document]:
 _MEMORY_BYTES_PER_DOCUMENT = 640
 
 
+# How much of a query the keyword search reads: of a longer one (a chat's message may be 28 MiB) half from its beginning
+# and half from its end, as the classifier does. 25 MiB of different words held the event loop for 0.9 s.
+SEARCHED_CHARS = 64 * 1024
+
+
 def _keyword_entry(doc: Document) -> dict:
-    """The document's entry in the keyword (BM25) index."""
+    """The document's entry in the keyword (BM25) index: how often it holds each word, and how many words it is.
+
+    Counted once, here: counting at query time read every document again for
+    each word of the query, 21 s of the event loop for 200 documents (SEC-R1).
+    """
     tokens = doc.content.lower().split()
-    return {"id": doc.id, "tokens": set(tokens), "token_list": tokens, "content": doc.content}
+    return {"id": doc.id, "counts": Counter(tokens), "length": len(tokens), "content": doc.content}
 
 
 @dataclass
@@ -172,12 +182,12 @@ def _memory_cost(doc: Document, keyword_entry: dict) -> int:
     from the text's length alone left out the id and the metadata (40
     documents of 5-byte text with 1 MiB of metadata each held 10x the cap),
     and came out 3x low for text of many short distinct words, each its own
-    string in the token list.
+    string in the keyword index.
     """
-    tokens = keyword_entry["token_list"]
+    counts = keyword_entry["counts"]
     return (_MEMORY_BYTES_PER_DOCUMENT
             + sys.getsizeof(doc.id) + sys.getsizeof(doc.content)
-            + sys.getsizeof(tokens) + sum(map(sys.getsizeof, tokens)) + sys.getsizeof(keyword_entry["tokens"])
+            + sys.getsizeof(counts) + sum(map(sys.getsizeof, counts))
             + sys.getsizeof(doc.embedding) + sum(map(sys.getsizeof, doc.embedding))
             + _parsed_json_size(doc.metadata))
 
@@ -531,34 +541,31 @@ class VectorStore:
             return []
 
         top_k = top_k or settings.rag_top_k
+        if len(query) > SEARCHED_CHARS:
+            query = f"{query[:SEARCHED_CHARS // 2]} {query[-SEARCHED_CHARS // 2:]}"
         query_tokens = set(query.lower().split())
 
         entries = list(self._bm25_index[ns_key].values())
         if not entries:
             return []
 
-        avg_doc_len = sum(len(d["token_list"]) for d in entries) / len(entries)
+        avg_doc_len = sum(d["length"] for d in entries) / len(entries)
         k1 = 1.5
         b = 0.75
 
-        doc_freq = {}
-        for d in entries:
-            for token in d["tokens"]:
-                doc_freq[token] = doc_freq.get(token, 0) + 1
-
+        # The query's words each document holds. A set operation walks the smaller side, in C.
+        matches = [d["counts"].keys() & query_tokens for d in entries]
+        doc_freq = Counter(chain.from_iterable(matches))
         N = len(entries)
+        idf = {token: max(0, ((N - df + 0.5) / (df + 0.5) + 1)) for token, df in doc_freq.items()}
         scores = []
 
-        for d in entries:
+        for d, matched in zip(entries, matches):
             score = 0.0
-            doc_len = len(d["token_list"])
-            for token in query_tokens:
-                if token not in d["tokens"]:
-                    continue
-                df = doc_freq.get(token, 0)
-                idf = max(0, ((N - df + 0.5) / (df + 0.5) + 1))
-                tf = d["token_list"].count(token)
-                score += idf * (tf * (k1 + 1)) / (tf + k1 * (1 - b + b * doc_len / avg_doc_len))
+            length_norm = k1 * (1 - b + b * d["length"] / avg_doc_len) if matched else 0.0
+            for token in matched:
+                tf = d["counts"][token]
+                score += idf[token] * (tf * (k1 + 1)) / (tf + length_norm)
             if score > 0:
                 scores.append((d["id"], score))
 

@@ -161,6 +161,63 @@ COMPLEXITY_KEYWORDS = {
     ],
 }
 
+# Every keyword, found in one pass. Looked for ahead of each word's start, so that one inside another
+# ("design" in "system design") is found too.
+_KEYWORD = re.compile(r"\b(?=(" + "|".join(re.escape(keyword) for keywords in COMPLEXITY_KEYWORDS.values()
+                                           for keyword in keywords) + r")\b)")
+# How much of a prompt the keywords are looked for in. The search runs on the event loop, up to 0.2 ms for
+# 1,000 characters: over the whole of a 28 MiB prompt it held every tenant's calls for 10 s and more (SEC-R1).
+CLASSIFIED_CHARS = 64 * 1024
+
+
+def classified_text(request) -> tuple[str, int]:
+    """What the classifier reads of the request's prompt, and the length of all of it.
+
+    The whole of a prompt of up to CLASSIFIED_CHARS. Of a longer one half
+    that from its beginning, where the instructions are, and half from its
+    end, where the question usually is.
+    """
+    prompt = " ".join(message_text(m) for m in request.messages)
+    if len(prompt) <= CLASSIFIED_CHARS:
+        return prompt, len(prompt)
+    half = CLASSIFIED_CHARS // 2
+    return f"{prompt[:half]} {prompt[-half:]}", len(prompt)
+
+
+def heuristic_complexity(text: str, prompt_len: int, request: object) -> tuple[str, float]:
+    """Keyword + signal based classification of what classified_text() gave. Returns (complexity, confidence)."""
+    found = {match[1] for match in _KEYWORD.finditer(text.lower())}
+    complex_score = len(found.intersection(COMPLEXITY_KEYWORDS["complex"]))
+    simple_score = len(found.intersection(COMPLEXITY_KEYWORDS["simple"]))
+
+    output_cap = getattr(request, "output_cap", None) or getattr(request, "max_tokens", None)
+    if isinstance(output_cap, int) and output_cap > 2000:
+        complex_score += 2
+
+    if prompt_len > 2000:
+        complex_score += 2
+    elif prompt_len > 500:
+        complex_score += 1
+    elif prompt_len < 100:
+        simple_score += 1
+
+    # High confidence cases
+    if complex_score >= 3 and simple_score == 0:
+        return "complex", 0.9
+    if simple_score >= 2 and complex_score == 0:
+        return "simple", 0.9
+    if complex_score >= 4:
+        return "complex", 0.85
+    if simple_score >= 3 and complex_score <= 1:
+        return "simple", 0.80
+
+    # Low confidence: needs the LLM
+    if complex_score >= 3:
+        return "complex", 0.5
+    if simple_score >= 2:
+        return "simple", 0.5
+    return "medium", 0.4
+
 
 class IntelligenceAware:
 
@@ -173,45 +230,12 @@ class IntelligenceAware:
     async def classify_complexity(self, request: object) -> tuple[str, str]:
         """Returns (complexity, source) where source is 'heuristic', 'cache', or 'llm'."""
         if self._classifier is None:
-            complexity, confidence = self._heuristic_classify(request)
+            if request is None or not hasattr(request, "messages"):
+                return "medium", "heuristic"
+            complexity, _ = heuristic_complexity(*classified_text(request), request)
             return complexity, "heuristic"
         complexity, confidence, source = await self._classifier.classify(request)
         return complexity, source
-
-    def _heuristic_classify(self, request: object) -> tuple[str, float]:
-        if request is None or not hasattr(request, "messages"):
-            return "medium", 0.4
-
-        prompt = " ".join(message_text(m).lower() for m in request.messages)
-
-        complex_score = sum(1 for kw in COMPLEXITY_KEYWORDS["complex"] if re.search(r'\b' + re.escape(kw) + r'\b', prompt))
-        simple_score = sum(1 for kw in COMPLEXITY_KEYWORDS["simple"] if re.search(r'\b' + re.escape(kw) + r'\b', prompt))
-
-        output_cap = getattr(request, "output_cap", None) or getattr(request, "max_tokens", None)
-        if isinstance(output_cap, int) and output_cap > 2000:
-            complex_score += 2
-
-        prompt_len = len(prompt)
-        if prompt_len > 2000:
-            complex_score += 2
-        elif prompt_len > 500:
-            complex_score += 1
-        elif prompt_len < 100:
-            simple_score += 1
-
-        if complex_score >= 3 and simple_score == 0:
-            return "complex", 0.9
-        if simple_score >= 2 and complex_score == 0:
-            return "simple", 0.9
-        if complex_score >= 4:
-            return "complex", 0.85
-        if simple_score >= 3 and complex_score <= 1:
-            return "simple", 0.80
-        if complex_score >= 3:
-            return "complex", 0.5
-        if simple_score >= 2:
-            return "simple", 0.5
-        return "medium", 0.4
 
     async def select(self, providers: list[ProviderHealth], request: object = None, *,
                      complexity: str | None = None) -> ProviderHealth | None:

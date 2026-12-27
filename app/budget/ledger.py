@@ -257,8 +257,8 @@ return {1}
 # ARGV: member ('' when nothing was reserved), held amount, actual amount,
 #       again ('1': a retry of a reserve or settle that got no answer. It acts only when the hold is
 #       still there, live or expired: gone, the first settle ran, or the reserve never did),
-#       then per scope: ledger_ttl_s, held_here ('1' when the reservation was taken in that scope),
-#       period_start_ms
+#       then per scope: ledger_ttl_s, held_here ('1' when the reservation was taken in that scope, '2' when
+#       it was and the cost is charged elsewhere: its period ended first), period_start_ms
 # Returns 1 when it acted, else 0.
 SETTLE_SCRIPT = CLOCK_LUA + EPOCH_LUA + CLOSED_LUA + """
 local member, held, actual, again = ARGV[1], ARGV[2], ARGV[3], ARGV[4] == '1'
@@ -285,7 +285,7 @@ for i = 1, n do
   -- Noted before it is written: an uncapped scope's ledger is written here alone.
   local _, new = note_scope(epoch_key, since, ledger, tonumber(ARGV[2 + 3 * i]), tonumber(ARGV[4 + 3 * i]))
   recorded = recorded or new
-  if member ~= '' and ARGV[3 + 3 * i] == '1' then
+  if member ~= '' and ARGV[3 + 3 * i] ~= '0' then
     if redis.call('ZREM', pending, member) == 1 then
       -- Still live: the hold is given back. Below zero only when an eviction took the hash and left
       -- :pending (NEW-R2-01): the hold went with the hash, and the next reservation rebuilds the rest.
@@ -299,7 +299,7 @@ for i = 1, n do
     end
     -- Neither: Redis lost the hold (a flush), so there is nothing to give back.
   end
-  if actual ~= '0' then
+  if actual ~= '0' and ARGV[3 + 3 * i] ~= '2' then
     redis.call('HINCRBY', ledger, 'spent', actual)
   end
   redis.call('EXPIRE', ledger, ARGV[2 + 3 * i])
@@ -607,7 +607,10 @@ class BudgetLedger:
 
     async def settle(self, scopes: Sequence[BudgetScope], reservation: Reservation | None,
                      actual_usd: float) -> None:
-        """Release the reservation (if any) and add `actual_usd` to every scope.
+        """Release the reservation (if any) and add `actual_usd` to every one of `scopes`.
+
+        A scope that only the reservation has (a day that ended while the call
+        ran) gives its hold back and is charged nothing.
 
         When Redis does not answer, raises BudgetStoreUnavailable, and settles
         the reservation in the background once it does (settle_late).
@@ -637,8 +640,10 @@ class BudgetLedger:
         args = [reservation.member if reservation else "", reservation.amount_nanos if reservation else 0, actual,
                 1 if again else 0]
         held_in = {scope.ledger_key for scope in reservation.scopes} if reservation else set()
+        charged = {scope.ledger_key for scope in scopes}
         for scope in counted:
-            args += [scope.ttl_s, 1 if scope.ledger_key in held_in else 0, scope.starts_at * 1000]
+            role = 0 if scope.ledger_key not in held_in else 1 if scope.ledger_key in charged else 2
+            args += [scope.ttl_s, role, scope.starts_at * 1000]
         # One request's scopes are all one tenant's, so one epoch record (and one Cluster slot).
         await self._run(self._settle, _keys(counted) + [counted[0].epoch_key, counted[0].closed_key], args)
 
@@ -715,6 +720,14 @@ def _scope(level: str, owner: str, tenant_id: str, period: str, cap_usd: float |
         resets_at=int(ends.timestamp()),
         tenant_id=tenant_id, key_id=key_id, starts_at=int(_period_start(period, now).timestamp()),
     )
+
+
+def scopes_at(scopes: Sequence[BudgetScope], now: datetime) -> list[BudgetScope]:
+    """`scopes`, with each period that is over by `now` replaced by the one that `now` is in."""
+    return [scope if now.timestamp() < scope.resets_at else
+            _scope(scope.level, f"key:{scope.key_id}" if scope.level == "key" else "tenant", scope.tenant_id,
+                   scope.period, scope.cap_usd, now, scope.key_id)
+            for scope in scopes]
 
 
 def budget_scopes(tenant_id: str, key_id: str | None, *, tenant_monthly_usd: float | None,

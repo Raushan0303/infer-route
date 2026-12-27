@@ -133,7 +133,8 @@ async def test_rows_go_in_with_their_exact_cost_and_a_kept_rows_own_time(fresh_d
     assert rows["req_3"]["created_at"] == an_hour_ago
 
     query = usage.parse_usage_query({"group_by": "metadata.campaign"}, "t_1", datetime.now(timezone.utc).date())
-    totals, _ = usage.summarize(await usage.fetch_usage(query))
+    _, all_rows = await usage.fetch_usage(query, "t_1")
+    totals, _ = usage.summarize(all_rows)
     assert totals["cost_usd"] == pytest.approx(0.5000035)
     assert totals["unpriced_requests"] == 1
     await db.close()

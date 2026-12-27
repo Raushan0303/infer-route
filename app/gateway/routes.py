@@ -1742,7 +1742,8 @@ async def create_embeddings(request: Request):
                                                embed=embed)
     mark_billed("yes")  # a failure from here on loses embeddings the provider billed
     assert charge is not None  # embed() always makes a call: only a cached retrieval makes none
-    return embeddings_reply(vectors, asked, prompt_tokens=charge.tokens, cost=charge.cost)
+    return Response(await embeddings_reply(vectors, asked, prompt_tokens=charge.tokens, cost=charge.cost),
+                    media_type="application/json")
 
 
 def _body_namespace(body: dict) -> str:
