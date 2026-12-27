@@ -1,9 +1,9 @@
 name: Nightly
 
-# What is too slow or too heavy for every push: mutation testing on the money and tenancy modules
-# (ci/mutate.py, a few thousand test runs), two gateway processes sharing one Redis and one Postgres, and
-# the previous release against today's schema (tests/smoke). `make test-nightly` and `make mutate` run
-# the same steps on a developer's machine.
+# What is too slow or too heavy for every push: mutation testing on the code that bills, refuses and
+# serves (ci/mutate.py, a few thousand test runs, in four parallel jobs), two gateway processes sharing
+# one Redis and one Postgres, and the previous release against today's schema (tests/smoke).
+# `make test-nightly` and `make mutate` run the same steps on a developer's machine.
 on:
   schedule:
     - cron: "17 2 * * *"
@@ -89,12 +89,68 @@ jobs:
           name: cpu-per-call
           path: benchmarks/results/cpu_per_call.json
           if-no-files-found: ignore
+
+  # Each job takes whole modules, about a quarter of the mutants, and is held to the bar by itself. `--shard`
+  # deals out every module in TARGETS, so one added there is in one of the jobs without a change here.
+  mutation:
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2, 3, 4]
+    services:
+      redis:
+        image: redis:7
+        ports:
+          - 6390:6379
+        options: >-
+          --health-cmd "redis-cli ping"
+          --health-interval 5s
+          --health-timeout 3s
+          --health-retries 10
+      postgres-vector:
+        image: pgvector/pgvector:pg16
+        env:
+          POSTGRES_HOST_AUTH_METHOD: trust
+        ports:
+          - 5477:5432
+        options: >-
+          --health-cmd "pg_isready -U postgres"
+          --health-interval 5s
+          --health-timeout 3s
+          --health-retries 10
+      postgres-plain:
+        image: postgres:16
+        env:
+          POSTGRES_HOST_AUTH_METHOD: trust
+        ports:
+          - 5478:5432
+        options: >-
+          --health-cmd "pg_isready -U postgres"
+          --health-interval 5s
+          --health-timeout 3s
+          --health-retries 10
+    env:
+      INFERROUTE_TEST_REDIS_URL: redis://localhost:6390/0
+      INFERROUTE_TEST_REDIS_FLUSHABLE: "1"
+      INFERROUTE_TEST_POSTGRES_DSN: postgresql://postgres@localhost:5477/postgres
+      INFERROUTE_TEST_POSTGRES_PLAIN_DSN: postgresql://postgres@localhost:5478/postgres
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.14"
+          cache: pip
+          cache-dependency-path: requirements-dev.lock
+      - name: Install the locked dependencies
+        run: python -m pip install --require-hashes -r requirements-dev.lock
       - name: Mutation testing (90% killed, every survivor in tests/mutation/equivalent.json)
-        run: make mutate PYTHON=python
+        run: make mutate PYTHON=python SHARD=${{ matrix.shard }}/4
       - name: Keep the mutation report
         if: always()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
-          name: mutation-report
+          name: mutation-report-${{ matrix.shard }}
           path: mutation-report.json
           if-no-files-found: ignore

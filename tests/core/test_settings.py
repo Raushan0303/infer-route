@@ -52,7 +52,7 @@ def test_a_retired_setting_starts_with_a_warning_that_it_does_nothing(caplog):
     caplog.set_level(logging.WARNING, logger="inferroute")
     check_setting_names(defaults(fair_queue_enabled=False), {"INFERROUTE_FAIR_QUEUE_ENABLED": "false"})
     assert "INFERROUTE_FAIR_QUEUE_ENABLED is set but has no effect" in caplog.text
-    assert set(RETIRED_SETTINGS) == {"fair_queue_enabled", "eval_sample_rate", "mcp_health_check_interval",
+    assert set(RETIRED_SETTINGS) == {"default_strategy", "fair_queue_enabled", "eval_sample_rate", "mcp_health_check_interval",
                                      "langsmith_api_key", "langsmith_project", "langsmith_endpoint"}
 
 

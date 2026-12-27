@@ -9,7 +9,7 @@
 
 [Live Architecture Walkthrough →](https://uiagent-sigma.vercel.app/architecture) · [AgentMesh (sister project)](https://github.com/Raushan0303/agent-mesh)
 
-> Status: Weeks 1-13 complete. A 3-tier hybrid classifier (heuristic → Redis-cached LLM classification) routes `"auto"` prompts by complexity to a cheap, standard or premium provider (by default gpt-4o-mini, Llama-3.3-70B on Groq, Claude Sonnet 5.5); on a 60-prompt labeled mix, with GPT-4o as the premium tier, that is an estimated 66.8% cheaper than sending everything to GPT-4o at list prices (`benchmarks/routing_cost.py`). That estimate ignores quality; the measured eval (`benchmarks/routing_quality.py`, n=500, Claude Haiku 5.5 vs Sonnet 5.5) found the heuristic router sent 98.6% of GSM8K/MMLU questions to the strong model and saved nothing, while the cheap model alone was within 0.4 points at 7.6% of the cost (docs/PLAN.md §2.1); "medium" prompts now go to the cheap tier (`INFERROUTE_ROUTING_MEDIUM_TIER`), and the paid rerun is pending. A two-tier cache (exact-match + semantic cosine similarity, off unless a tenant's plan opts in) plus request coalescing: exact hits measured at 0.3 ms p50 against Redis in October 2026 (`benchmarks/cache_latency.py`; old figure, to be measured again). Per-tenant Redis token buckets: in a noisy-neighbor benchmark, a quiet tenant's 429 rate went from 96% to 0% after fixing the middleware order (`benchmarks/tenant_spillover.py`). Every response carries `cost_usd`, priced per model from a table of input, output, cache-read and cache-write rates, and `null` when no price is known. It is built for agents to run through in production: per-tenant `ir_` keys, USD budgets enforced before a provider is called, exact model pinning, OpenAI-format streaming, and attribution metadata in `/v1/usage` (a [meshloop](#use-it-from-meshloop) contract suite runs real agents through the real app). API keys never leave the auth layer: metrics, traces, logs and the usage table carry an opaque HMAC-derived tenant ID, and providers receive only W3C trace headers. v1.1 (in progress): replica load balancing and prefix-aware routing across vLLM replicas.
+> **Status:** the gateway is built and tested; v1.1 (replica load balancing and prefix-aware routing across vLLM replicas) is in progress. `"auto"` sends each prompt to a cheap, standard or premium model by its complexity; any other model name is served exactly as named. Tenants have their own `ir_` keys, rate limits, token quotas and USD budgets, checked before a provider is called, and every response says what it cost (`cost_usd`, `null` when no price is known). It is built for agents to run through: a contract suite runs real [meshloop](#use-it-from-meshloop) agents against the real app. What was measured, and what is an estimate or out of date: [Measured results](#measured-results). To work on it: [CONTRIBUTING.md](CONTRIBUTING.md).
 
 ### Three design decisions worth knowing before reading the code
 
@@ -146,8 +146,8 @@ make ci TEST_ENV=path/to/test-services.env
 # Every row of the error and outage tables below, each thing broken on purpose (tests/chaos; in make test too):
 make test-chaos TEST_ENV=path/to/test-services.env
 # What CI runs each night (.github/workflows/nightly.yml): two gateway processes on one Redis and one Postgres,
-# the previous commit against today's schema, the load tests, and mutation testing on the money, tenancy and
-# cache code (90% killed):
+# the previous commit against today's schema, the load tests, and mutation testing on the money, tenancy, cache,
+# streaming, failover and adapter code (90% killed):
 make test-nightly TEST_ENV=path/to/test-services.env
 # The load tests alone: a full connection pool, a disk that stops, CPU per call against benchmarks/results/cpu_per_call.json
 make test-load TEST_ENV=path/to/test-services.env

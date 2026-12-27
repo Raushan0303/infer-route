@@ -5,7 +5,6 @@ from app.routing.strategies import (
     LoadBalancingStrategy,
     create_strategy,
 )
-from app.core.config import settings
 from app.core.constants import STATUS_HEALTHY
 
 logger = logging.getLogger("inferroute")
@@ -32,14 +31,9 @@ def routable(candidates: list[ProviderHealth]) -> list[ProviderHealth]:
 
 class ProviderRegistry:
 
-    def __init__(self, strategy_name: str = None, strategy: LoadBalancingStrategy = None):
+    def __init__(self, strategy_name: str = "intelligence_aware", strategy: LoadBalancingStrategy | None = None):
         self._providers: dict[str, ProviderHealth] = {}
-        if strategy is not None:
-            self._strategy = strategy
-        else:
-            self._strategy = create_strategy(
-                strategy_name or settings.default_strategy
-            )
+        self._strategy = strategy if strategy is not None else create_strategy(strategy_name)
 
     def register(
         self,
@@ -155,10 +149,6 @@ class ProviderRegistry:
     async def close(self):
         for provider in self._providers.values():
             await provider.adapter.close()
-
-    @property
-    def strategy_name(self) -> str:
-        return settings.default_strategy
 
     @property
     def strategy_instance(self) -> LoadBalancingStrategy:

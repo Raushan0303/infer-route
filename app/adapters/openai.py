@@ -93,8 +93,9 @@ OUTPUT_CAP_FIELDS = ("max_tokens", "max_completion_tokens")
 # Two exceptions, told apart by the connection's history (Exchange): a kept
 # connection the server closed as the request arrived, without reading it
 # (Exchange.closed_unread), and an answer whose head is not HTTP (unreadable,
-# not still running).
-_UNANSWERED = (httpx.ReadTimeout, httpx.ReadError, httpx.RemoteProtocolError)
+# not still running). A 200 whose compression is broken (DecodingError, which
+# httpx does not count among its transport errors) breaks off like a dropped one.
+_UNANSWERED = (httpx.ReadTimeout, httpx.ReadError, httpx.RemoteProtocolError, httpx.DecodingError)
 _CLOSED = (httpx.ReadError, httpx.RemoteProtocolError)  # the connection closed under the request
 
 
@@ -425,8 +426,9 @@ class OpenAIAdapter:
     def _no_answer(self, error: Exception, model: str) -> ProviderError:
         if isinstance(error, httpx.ReadTimeout):
             return ProviderError.no_answer(self._provider_id, "timed out waiting for the provider", model=model)
-        return ProviderError.no_answer(self._provider_id, "the connection dropped before the provider answered",
-                                       model=model, status=502)
+        what = ("the provider's answer could not be unpacked" if isinstance(error, httpx.DecodingError)
+                else "the connection dropped before the provider answered")
+        return ProviderError.no_answer(self._provider_id, what, model=model, status=502)
 
     def _read_json(self, resp) -> dict:
         try:

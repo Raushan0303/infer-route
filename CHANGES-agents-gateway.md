@@ -1938,7 +1938,7 @@ Each fix has a test that fails with the fix taken out and passes once the file i
 - The keyword index is loaded at start only. A document another instance upserts later is found by dense search, and by this instance's keyword search only after a restart.
 - A tenant deletion that runs while the start is loading documents can bring that tenant's documents back into this process's memory until the next restart. Postgres no longer holds them.
 - `.env.example` and README's settings table are still kept by hand. They should be generated from `Settings`.
-- `default_strategy` is read by nothing.
+- `default_strategy` was read by nothing; it is a retired setting since lane tests (2026-12-27).
 - Package 11's note on line versions (its "Left for later") is done here.
 - A registration removed through one instance stays in the other instances' memory until they restart, as a new registration reaches them only at their next start.
 - A tenant's documents that did not fit `INFERROUTE_RAG_WARM_MAX_BYTES` at start are found by keyword search only once they are upserted again. Loading a tenant's index on its first keyword query would cover them.
@@ -2914,6 +2914,60 @@ What one tenant could do to the others on the same process, and two gaps in the 
 - Default taken 2026-12-27, owner to confirm: a call over midnight counts where it ends.
 - Default taken 2026-12-27, owner to confirm: a prediction is held on top of the output cap.
 
+## Lane tests (2026-12-27): what changed and why
+
+A review found that the mutation gate left out the code that writes the bill, streams, fails over and talks to the providers, and scored the tests 7.5 of 10. The new tests found one small bug in the gateway.
+
+**A provider's corrupt compressed reply was called the gateway's own failure**
+
+- httpx raises a `DecodingError` when a reply's gzip is broken, and does not count it among its transport errors, so the OpenAI-compatible adapter let it through as a bug of ours. A stream ended with `internal_error`, "The gateway failed while streaming the reply"; a plain call was a 502 that said "the gateway failed while reading its reply". The log had a traceback of ours, and the provider's breaker heard nothing. The bill was right: maybe billed, one row.
+- It is now treated like a connection that drops at the same point: the message names the provider, a stream ends with `stream_cut_off_maybe_billed`, and the breaker counts it. (`_UNANSWERED` in `app/adapters/openai.py`; `tests/adapters/test_openai_wire.py`)
+
+**Ten more modules in the mutation gate (QUAL-N1)**
+
+`ci/mutate.py` plants one small bug at a time and expects a test to fail; 90% must be caught, and each one that is not needs a reason in `tests/mutation/equivalent.json`. "Before" is each module's score with the tests as they were.
+
+| Module | Mutants | Before | After | Listed as equivalent |
+|---|---|---|---|---|
+| `app/adapters/anthropic.py` | 534 | 89.9% | 97.9% | 11 |
+| `app/adapters/openai.py` | 213 | 82.6% | 98.1% | 4 |
+| `app/gateway/billing_context.py` | 61 | 78.7% | 100% | 0 |
+| `app/gateway/streaming.py` | 157 | 79.6% | 93.0% | 11 |
+| `app/gateway/usage_outbox.py` | 153 | 77.8% | 88.2% | 18 |
+| `app/gateway/usage_row.py` | 65 | 69.2% | 96.9% | 2 |
+| `app/gateway/usage_writer.py` | 134 | 74.6% | 96.3% | 5 |
+| `app/resilience/breakers.py` | 86 | 88.4% | 96.5% | 3 |
+| `app/resilience/circuit_breaker.py` | 213 | 86.9% | 91.1% | 19 |
+| `app/resilience/failover.py` | 90 | 80.0% | 98.9% | 1 |
+| All ten | 1,706 | 83.6% | 95.7% | 74 |
+
+- Every mutant left is one of the 74 listed. `usage_outbox.py` stays under 90% by itself: its 18 are read sizes, locks let go just before the file closes, and starting values that are never read. The bar is on a whole run, so the nightly part passes, but `ci/mutate.py --only app/gateway/usage_outbox.py` ends with exit 1.
+- Bugs that no test would have noticed, and that fail one now: a failure of unknown kind written to the attempt journal as billable; a usage column's width off by one, which would lose the row it was meant to save; a row Postgres refuses twice, dropped without a word; the rows of a call cancelled during a shutdown; a budget rebuilt from a log that the waiting rows never reached; a stream whose client left after more than 64 events, never read to its end and never billed; a stream's failure after its client left, never told to the breaker; a test call of a breaker answered with a 4xx, which left the breaker shut; a system message to Claude dropped where it cannot stand.
+- The new tests: `tests/gateway/test_billing_context.py`, `test_usage_row_columns.py`, `test_outbox_depth.py`, `test_usage_writer_failures.py` and `test_stream_wire.py`; `tests/resilience/test_failover_answers.py` and `test_breaker_slots_and_waits.py`; `tests/adapters/test_openai_wire.py` and `test_anthropic_wire.py`.
+- The gate now holds 3,629 mutants, too many for one job of 120 minutes (about 160 by estimate; no run on GitHub's machines yet). The nightly has a `mutation` job of its own, in four parallel parts of about 900 (`ci/mutate.py --shard 2/4`, `make mutate SHARD=2/4`). A new target lands in one of the parts by itself, and a test fails if the workflow leaves a part out. Each part is held to the 90% by itself.
+
+**An outage test that timed itself (QUAL-N3)**
+
+- `test_postgres_down` said "replies do not wait for Postgres" by asserting that they took under 2 s. Postgres now refuses only when the test says so, and the test checks that all three calls were served before it did, that one connection was tried for all of them, and that each row went in once when it was back. (`tests/chaos/test_outage_table.py`)
+
+**`INFERROUTE_DEFAULT_STRATEGY` is retired (RUN-P7b)**
+
+- Nothing that serves a call read it: `auto` is always routed by complexity, or by a tenant's routing config. Someone who still sets it gets a warning at start that says so, as for the other retired settings (`RETIRED_SETTINGS` in `app/core/config.py`). `.env.example` still sets it.
+
+**The docs (part of QUAL-BIG-FILES)**
+
+- The README's opening paragraph is a third as long and no longer points at `docs/PLAN.md`, which is not in the repo. [CONTRIBUTING.md](CONTRIBUTING.md) is one page: set up, tests, lint, the mutation gate, and where things live.
+
+**Left**
+
+- `app/adapters/pool.py`, `app/core/redis_store.py` and `app/resilience/in_flight.py` are not in the gate: they were being changed in another lane. They go into `TARGETS` after the merge.
+- `app/main.py`'s `lifespan` and `app/gateway/routes.py` are as long as they were.
+- The release commit's image has not been run (RUN-N7, under Lane ops).
+
+**Defaults taken**
+
+- Default taken 2026-12-27, owner to confirm: four parallel mutation jobs a night.
+
 ## What an existing caller will notice (changed on purpose)
 
 1. A call without an `ir_` key gets a 401. For local use, `INFERROUTE_AUTH_MODE=open`.
@@ -3016,5 +3070,4 @@ What one tenant could do to the others on the same process, and two gaps in the 
 - `.env.example` was left alone (env files were out of bounds for this work): it does not list the two secrets or the metrics token.
 - The 402 message prints the cap with two decimals, so a cap under a cent reads "$0.00". `cap_usd` in the body is exact.
 - `app/ratelimit/fair_queue.py` and `INFERROUTE_FAIR_QUEUE_ENABLED` exist, but nothing in the request path uses them.
-- `INFERROUTE_DEFAULT_STRATEGY` has no effect in the running gateway: `app/main.py` always builds the IntelligenceAware strategy.
 - **Image holds from the image itself**: a request with an image holds the model's largest per-image figure in the budget and the token quota (item 22). Sizing the hold from the image's own dimensions, when a data URL carries them, would make it exact. It is not done.

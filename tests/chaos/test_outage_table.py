@@ -362,15 +362,29 @@ async def test_postgres_down(harness, monkeypatch, fresh_dsn):
     harness.keys_mode()
     key = await harness.issue("acme")
     monkeypatch.setattr(routes, "_log_usage", REAL_LOG_USAGE)
-    monkeypatch.setattr(usage_writer, "db", Database())  # its DSN is the test settings' closed port
-    started = time.monotonic()
-    served = [await harness.chat(key, max_tokens=50) for _ in range(3)]
-    assert [r.status_code for r in served] == [200] * 3
-    assert time.monotonic() - started < 2.0
-    assert len(usage_writer._outbox.path.read_text().splitlines()) == 3  # each row waits in the outbox
+    monkeypatch.setattr(usage_writer, "USAGE_INSERT_TIMEOUT_S", 3600.0)  # a reply that waited for Postgres would hang
+    monkeypatch.setattr(usage_writer, "db", Database(reconnect_backoff_s=3600.0))
+    connects, answers = [], asyncio.Event()
+
+    async def refuse_later(**_):
+        connects.append(1)
+        await answers.wait()
+        raise ConnectionRefusedError("Postgres is down")
+
+    with monkeypatch.context() as down:
+        down.setattr(asyncpg, "create_pool", refuse_later)
+        async with asyncio.timeout(60):  # only so that a hang fails: nothing here waits for a clock
+            served = [await harness.chat(key, max_tokens=50) for _ in range(3)]
+        assert [r.status_code for r in served] == [200] * 3  # and Postgres has not even said no yet
+        assert usage_writer._outbox.waiting().rows == 3  # each row waits in the outbox, or in the claim of a pass
+        answers.set()
+        await usage_writer._writer.stop()  # its own pass may still run, and one pass runs at a time
+        for _ in range(2):
+            assert await usage_writer.replay_usage_outbox() == 0
+        assert connects == [1]  # one try for all of it: while the backoff lasts, nobody pays for another
+        assert usage_writer._outbox.waiting().rows == 3
 
     back = await migrated(fresh_dsn)  # Postgres is back
-    await usage_writer._writer.stop()  # its own try at the closed port may still run, and one pass runs at a time
     monkeypatch.setattr(usage_writer, "db", back)
     try:
         assert await usage_writer.replay_usage_outbox() == 3

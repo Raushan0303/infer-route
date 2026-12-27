@@ -1,8 +1,10 @@
-"""Mutation testing on the money, tenancy and cache modules: plant one bug at a time and check a test fails (Q-03).
+"""Mutation testing on the code that decides who is billed, refused or served: plant one bug at a time and check
+that a test fails (Q-03).
 
     python ci/mutate.py                    # every mutant of every target; exit 1 below the bar
     python ci/mutate.py --list             # the mutants, without running them
     python ci/mutate.py --only app/budget/hold.py --workers 4 --report mutation.json
+    python ci/mutate.py --shard 2/4        # the second of four parts of about the same size (the nightly jobs)
 
 A mutant is one small change to one target module: a comparison flipped (< to <=, == to !=), + to -,
 and to or, a `not` dropped, an if's condition negated, a number moved by one, True to False, min to
@@ -13,7 +15,8 @@ fails on is killed; one every test passes is a survivor: a bug the suite would l
 
 The bar: at least 90% of the mutants killed, and every survivor listed in tests/mutation/equivalent.json
 with why it is equivalent (it changes nothing a caller or a bill can see). A survivor not listed fails the
-run either way, so new money code without a test that pins it fails the nightly job. Logging and metric
+run either way, so new money code without a test that pins it fails the nightly job. A --shard is held to the
+bar by itself. Logging and metric
 calls are not mutated: what they record is checked by the observability suites, not these. A call is
 quiet only by its receiver (a logger, or a metric the module imports from app.observability.metrics), never
 by its method's name: a `self._local.observe(...)` or a `self._redis.set(...)` is money code and is mutated.
@@ -62,6 +65,21 @@ _TENANCY_GATEWAY = [
 _CACHES = ["tests/cache", "tests/rag/test_document_versions.py", "tests/rag/test_degraded_search.py",
            "tests/gateway/test_tenant_walls.py", "tests/gateway/test_cancelled_attempts.py",
            "tests/gateway/test_tenant_deletion.py"]
+def _gateway(*names: str) -> list[str]:
+    return [f"tests/gateway/test_{name}.py" for name in names]
+
+
+# The usage rows: what each attempt is written as, the file that keeps a row Postgres did not take, and the
+# writer between the two. A row lost, doubled or priced wrong is a bill that is wrong.
+_USAGE_ROWS = _gateway("usage_outbox", "outbox_durability", "outbox_line_versions", "outbox_passes", "outbox_rollout",
+                       "usage_writer", "usage_log", "usage_row_deadline", "write_deadline", "usage_log_postgres",
+                       "attempt_journal", "embedding_attempts", "see_failures", "usage_retention", "charged_amount")
+# Which provider is asked, for how long, how often, and who is refused when one fails.
+_FAILOVER = ["tests/resilience",
+             *_gateway("auto_failover", "fair_share", "billed_signal", "retry_hints_and_attempts", "held_back_calls",
+                       "normalized_errors", "unanswered_attempts", "unusable_replies", "cancelled_attempts",
+                       "stream_lifecycle", "call_deadline"),
+             "tests/routing/test_busy_wave.py", "tests/routing/test_replicas.py", "tests/chaos/test_error_table.py"]
 # Each target module, and the tests that pin it, the closest first (a run stops at its first failure).
 TARGETS: dict[str, list[str]] = {
     "app/budget/estimate.py": ["tests/budget/test_estimate.py", "tests/budget/test_true_bound.py", "tests/budget",
@@ -108,6 +126,46 @@ TARGETS: dict[str, list[str]] = {
     "app/gateway/group_commit.py": ["tests/gateway/test_group_commit_flush.py", "tests/gateway/test_group_commit.py",
                                     "tests/gateway/test_attempt_journal_files.py",
                                     "tests/gateway/test_attempt_journal.py"],
+    "app/gateway/usage_row.py": [*_gateway("usage_row", "usage_row_columns", "outbox_line_versions", "snapshot_pricing",
+                                           "true_charges", "cost_reporting", "attribution", "usage_counters", "spend_reconciles"),
+                                 *_USAGE_ROWS, *_gateway("usage_endpoint", "usage_export_postgres")],
+    "app/gateway/usage_outbox.py": [*_gateway("outbox_depth"), *_USAGE_ROWS, "tests/budget/test_waiting_rows.py",
+                                    "tests/budget/test_rebuild_postgres.py",
+                                    "tests/observability/test_operator_signals.py"],
+    "app/gateway/usage_writer.py": [*_gateway("usage_writer_failures", "usage_writer"), *_USAGE_ROWS, *_gateway("spend_reconciles"),
+                                    "tests/budget/test_rebuild_postgres.py",
+                                    "tests/observability/test_operator_signals.py", "tests/test_lifespan.py"],
+    # Which attempts are written ahead, and who pays for the calls the gateway makes for itself.
+    "app/gateway/billing_context.py": _gateway("billing_context", "gateway_internal_usage", "unanswered_attempts",
+                                               "unusable_replies", "embedding_attempts", "group_commit",
+                                               "embedding_metering", "attempt_journal", "cancelled_attempts",
+                                               "charged_amount", "spend_reconciles", "true_charges", "auto_tiers"),
+    "app/gateway/streaming.py": [*_gateway("stream_wire", "streaming", "stream_lifecycle", "stream_withdrawn_text",
+                                           "thinking_round_trip", "stream_answering_model", "openai_stream_billing",
+                                           "refusal_text_is_held", "text_check", "unreported_usage_quota", "fair_share", "cancelled_attempts",
+                                           "usage_row_deadline", "unanswered_attempts", "billed_signal", "llm_span",
+                                           "call_deadline"),
+                                 "tests/adapters/test_replies_that_cannot_be_written.py",
+                                 "tests/observability/test_given_up_calls.py", "tests/chaos/test_error_table.py"],
+    "app/resilience/failover.py": ["tests/resilience/test_failover_answers.py", "tests/resilience/test_failover.py",
+                                   "tests/resilience/test_failover_kinds.py", *_FAILOVER],
+    "app/resilience/breakers.py": ["tests/resilience/test_breaker_slots_and_waits.py",
+                                   "tests/resilience/test_fair_breakers.py", *_FAILOVER],
+    "app/resilience/circuit_breaker.py": ["tests/resilience/test_circuit_breaker.py",
+                                          "tests/resilience/test_breaker_slots_and_waits.py",
+                                          "tests/resilience/test_shared_breakers.py", *_FAILOVER],
+    # The wire: what a provider is asked, and the tokens, finish and error its answer is read as.
+    "app/adapters/openai.py": ["tests/adapters/test_openai_wire.py", "tests/adapters/test_openai_adapter.py",
+                               "tests/adapters/test_openai_stream.py",
+                               "tests/adapters/test_openai_unusable_replies.py",
+                               *_gateway("openai_stream_billing", "openai_embeddings", "cancelled_attempts"), "tests/adapters",
+                               *_gateway("openai_fields", "normalized_errors", "unusable_embeddings")],
+    "app/adapters/anthropic.py": ["tests/adapters/test_anthropic_wire.py", "tests/adapters/test_anthropic_adapter.py",
+                                  "tests/adapters/test_anthropic_stream.py",
+                                  "tests/adapters/test_translation.py", "tests/adapters/test_anthropic_thinking.py",
+                                  "tests/adapters/test_anthropic_cache_breakpoints.py",
+                                  "tests/adapters/test_anthropic_cache_scope.py", "tests/adapters",
+                                  *_gateway("thinking_round_trip", "cancelled_attempts", "cost_reporting", "true_charges")],
 }
 
 # Functions of a target that nothing in app/ calls: tests use them to set a scope up or read it back, and
@@ -395,6 +453,27 @@ def mutants_of(path: str) -> list[Mutant]:
     return out
 
 
+def shard(paths: list[str], spec: str) -> list[str]:
+    """Part K of N ("K/N") of `paths`, whole modules, the parts about equal in mutants.
+
+    Every module is in exactly one part, whatever is added to TARGETS: the nightly job names only K and N.
+    """
+    try:
+        k, n = (int(part) for part in spec.split("/"))
+    except ValueError:
+        raise SystemExit(f"--shard {spec!r}: give K/N, such as 2/4") from None
+    if not 1 <= k <= n:
+        raise SystemExit(f"--shard {spec!r}: K goes from 1 to N")
+    parts: list[list[str]] = [[] for _ in range(n)]
+    sizes = [0] * n
+    size_of = {path: len(mutants_of(path)) for path in paths}
+    for path in sorted(paths, key=lambda path: (-size_of[path], path)):  # the biggest first, each to the smallest part
+        smallest = sizes.index(min(sizes))
+        parts[smallest].append(path)
+        sizes[smallest] += size_of[path]
+    return parts[k - 1]
+
+
 # --- running ------------------------------------------------------------------------------------------
 
 def _copy_tree(into: Path) -> Path:
@@ -523,6 +602,7 @@ def verdict(results: list[Result], equivalent: dict[str, str]) -> tuple[bool, st
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     parser.add_argument("--only", action="append", help="a target module (repeatable); default: every target")
+    parser.add_argument("--shard", metavar="K/N", help="only part K of N of the target modules")
     parser.add_argument("--list", action="store_true", help="print the mutants and exit")
     parser.add_argument("--workers", type=int, default=max(1, min(8, (os.cpu_count() or 2) - 1)))
     parser.add_argument("--report", type=Path, help="write every result here as JSON")
@@ -535,6 +615,8 @@ def main(argv: list[str] | None = None) -> int:
     unknown = [p for p in paths if p not in TARGETS]
     if unknown:
         parser.error(f"not a target: {', '.join(unknown)} (targets: {', '.join(TARGETS)})")
+    if args.shard:
+        paths = shard(paths, args.shard)
     mutants = [m for path in paths for m in mutants_of(path)]
     if args.again:
         survived = {r["id"] for r in json.loads(args.again.read_text()) if r["outcome"] == "survived"}

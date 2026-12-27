@@ -374,5 +374,301 @@
  {
   "id": "app/budget/rebuild.py::_spent_by_window::constant::'True'->'False'#2",
   "why": "zip(strict=...) only matters when the lengths differ; the query has one column per window."
+ },
+ {
+  "id": "app/gateway/usage_row.py::LineFromNewerBuild.__init__::drop-call::'super().__init__(f\"an outbox line of format {version}; this build reads up to {OUTBOX_LINE_VERSION}\")'->'pass'#1",
+  "why": "Only _replay_pass catches a LineFromNewerBuild; it reads .version and writes its own log line, so nothing prints this message."
+ },
+ {
+  "id": "app/gateway/usage_row.py::UsageRow::constant::'0.0'->'1.0'#1",
+  "why": "The default is never used: both makers of a UsageRow (_log_usage and interrupted_row) pass cost_usd, and so does a line of every outbox format."
+ },
+ {
+  "id": "app/gateway/usage_outbox.py::BatchCutShort.__init__::drop-call::'super().__init__(f\"the first {done} rows of the batch are written\")'->'pass'#1",
+  "why": "The replay that catches a BatchCutShort logs its .done and its cause in words of its own; nothing prints this message."
+ },
+ {
+  "id": "app/gateway/usage_outbox.py::UsageOutbox._append_lines::drop-call::'fcntl.flock(f, fcntl.LOCK_UN)'->'pass'#1",
+  "why": "The `with` closes the file right after, and closing it releases the lock: an append in another process waits a moment longer at most."
+ },
+ {
+  "id": "app/gateway/usage_outbox.py::UsageOutbox._claim::drop-call::'fcntl.flock(f, fcntl.LOCK_UN)'->'pass'#1",
+  "why": "The `with` closes the file right after, and closing it releases the lock: an append in another process waits a moment longer at most."
+ },
+ {
+  "id": "app/gateway/usage_outbox.py::UsageOutbox._replay_lock::drop-call::'lock.close()'->'pass'#1",
+  "why": "This file object holds no lock (it was refused), and it is closed when the method returns, with the last reference to it."
+ },
+ {
+  "id": "app/gateway/usage_outbox.py::UsageOutbox._claim::constant::'False'->'True'#1",
+  "why": "With no rows to claim, True makes _write_claims look for claims once more; there are none, and `claimed` ends the loop."
+ },
+ {
+  "id": "app/gateway/usage_outbox.py::UsageOutbox._claim::constant::'False'->'True'#2",
+  "why": "True makes _write_claims look for claims once more, then `claimed` ends the loop. This process holds the replay lock, so no other replay's claim can be there."
+ },
+ {
+  "id": "app/gateway/usage_outbox.py::_LineCounter::constant::'256'->'257'#1",
+  "why": "How much of a file's start tells it from another one with the same inode: 256 bytes hold the first row's time and most of its fields, and a byte more tells no two apart."
+ },
+ {
+  "id": "app/gateway/usage_outbox.py::_LineCounter._count_one::constant::'1'->'2'#1",
+  "why": "The inode of a file never seen: -2 is no file's inode either, so the count starts afresh as with -1."
+ },
+ {
+  "id": "app/gateway/usage_outbox.py::_LineCounter._count_one::constant::'0'->'1'#1",
+  "why": "The defaults for a file never seen: its inode never matches -1, so both numbers are set to 0 on the next line but one."
+ },
+ {
+  "id": "app/gateway/usage_outbox.py::_LineCounter._count_one::constant::'0'->'1'#2",
+  "why": "The defaults for a file never seen: its inode never matches -1, so both numbers are set to 0 on the next line but one."
+ },
+ {
+  "id": "app/gateway/usage_outbox.py::_LineCounter._count_one::constant::'0'->'1'#3",
+  "why": "Counting from byte 1 skips the first byte of a line, which is never a newline, and the end of what was read comes out the same."
+ },
+ {
+  "id": "app/gateway/usage_outbox.py::_LineCounter._count_one::constant::'0'->'1'#5",
+  "why": "Counting from byte 1 skips the first byte of a line, which is never a newline, and the end of what was read comes out the same."
+ },
+ {
+  "id": "app/gateway/usage_outbox.py::_LineCounter._count_one::constant::'1'->'2'#2",
+  "why": "The size of one read (1 MiB). Another size reads the same bytes and counts the same lines."
+ },
+ {
+  "id": "app/gateway/usage_outbox.py::_LineCounter._count_one::constant::'20'->'21'#1",
+  "why": "The size of one read (1 MiB). Another size reads the same bytes and counts the same lines."
+ },
+ {
+  "id": "app/gateway/usage_outbox.py::_has_rows::constant::'0'->'1'#1",
+  "why": "A file of one byte holds no row: the shortest line, {} and its newline, is three bytes. An empty file and one with a row are told apart as before."
+ },
+ {
+  "id": "app/gateway/usage_outbox.py::_keep_from::constant::'0'->'1'#1",
+  "why": "The offset is where a line starts, so it is 0 or past a whole line, which is longer than one byte: 1 never comes."
+ },
+ {
+  "id": "app/gateway/usage_outbox.py::_keep_from::constant::'1'->'2'#1",
+  "why": "The size of one read while copying (1 MiB). Another size copies the same bytes."
+ },
+ {
+  "id": "app/gateway/usage_outbox.py::_keep_from::constant::'20'->'21'#1",
+  "why": "The size of one read while copying (1 MiB). Another size copies the same bytes."
+ },
+ {
+  "id": "app/gateway/usage_writer.py::<module>::constant::'5.0'->'10.0'#1",
+  "why": "Tuning: how long one write waits for a Postgres that hangs before its rows wait for the next pass. No row is lost or written twice at another value."
+ },
+ {
+  "id": "app/gateway/usage_writer.py::_RowsCutShort.__init__::drop-call::'super().__init__(str(error))'->'pass'#1",
+  "why": "_replay_pass, the only place that catches a _RowsCutShort, reads .done, .added and .error; nothing prints this message."
+ },
+ {
+  "id": "app/gateway/usage_writer.py::_drop_unreadable::constant::'2000'->'2001'#1",
+  "why": "Tuning: how much of an unreadable line the log shows. One character more or less helps nobody put the row in by hand."
+ },
+ {
+  "id": "app/gateway/usage_writer.py::UsageWriter._run::constant::'1000'->'1001'#1",
+  "why": "Milliseconds to seconds, for how long the writer waits for more rows: a wait a thousandth shorter (0.25 ms of 250) writes the same rows."
+ },
+ {
+  "id": "app/gateway/usage_writer.py::_replay_pass::constant::'0'->'1'#2",
+  "why": "The count of the pass is `written`; of `result`, only finished and busy are read."
+ },
+ {
+  "id": "app/gateway/streaming.py::<module>::constant::'64'->'65'#1",
+  "why": "Tuning: how many events are read ahead of a slow client. One more changes nothing a client or a bill can see."
+ },
+ {
+  "id": "app/gateway/streaming.py::<module>::constant::'15.0'->'30.0'#1",
+  "why": "Tuning: how long a closed stream waits for a store that hangs. At another value the same books are written, or given up, later."
+ },
+ {
+  "id": "app/gateway/streaming.py::StreamResult::constant::'False'->'True'#1",
+  "why": "usage_reported is read only beside a finished reply (_reported, _settle_quota, _closing_chunks), and whoever sets the reply sets it too."
+ },
+ {
+  "id": "app/gateway/streaming.py::StreamResult.usage::constant::'0'->'1'#1",
+  "why": "StreamResult.usage without a finished reply reaches only the trace, and _record_trace puts the estimate it was given over it."
+ },
+ {
+  "id": "app/gateway/streaming.py::StreamResult.usage::constant::'0'->'1'#2",
+  "why": "StreamResult.usage without a finished reply reaches only the trace, and _record_trace puts the estimate it was given over it."
+ },
+ {
+  "id": "app/gateway/streaming.py::_content_bytes::constant::'0'->'1'#1",
+  "why": "The one event that gets here is Claude's thinking, which goes out with the finished reply: from then on the bill is from the reported usage, not from the bytes sent."
+ },
+ {
+  "id": "app/gateway/streaming.py::ChatCompletionStream._content_chunk::boolean::'or'->'and'#1",
+  "why": "Every event the reader hands over has a chunk (ChunkFormatter.event): StreamStart and StreamEnd never reach the body. So the two are None together."
+ },
+ {
+  "id": "app/gateway/streaming.py::ChatCompletionStream._stop_reading::constant::'True'->'False'#1",
+  "why": "_stop_reading runs only inside close(), and EventStreamResponse calls that in a shielded scope already."
+ },
+ {
+  "id": "app/gateway/streaming.py::ChatCompletionStream._end::constant::'True'->'False'#1",
+  "why": "_end runs inside close(), which is shielded already, or in a task of its own (_finish), which no cancel scope is around."
+ },
+ {
+  "id": "app/gateway/streaming.py::EventStreamResponse.__call__::constant::'True'->'False'#1",
+  "why": "Every wait inside has a shield of its own (_stop_reading, _end), and the task does not stop between them. This one is a second lock on the same door."
+ },
+ {
+  "id": "app/gateway/streaming.py::EventStreamResponse.__call__::drop-call::'await self.body_iterator.aclose()'->'pass'#1",
+  "why": "The body has nothing to unwind (no finally, and GeneratorExit is no Exception), so it can as well be closed when it is collected with the response."
+ },
+ {
+  "id": "app/resilience/failover.py::NoProviderAvailable.__init__::drop-call::'super().__init__(message)'->'pass'#1",
+  "why": "Python keeps an exception's arguments when it is made (BaseException.__new__), and the message is the one positional argument, so str() of it is the same."
+ },
+ {
+  "id": "app/resilience/breakers.py::<module>::constant::'256'->'257'#1",
+  "why": "Tuning: how many deployments' breakers are kept. One more or less is memory only; the bound itself is tested with a small one."
+ },
+ {
+  "id": "app/resilience/breakers.py::<module>::constant::'4096'->'4097'#1",
+  "why": "Tuning: how many tenants' breakers are kept. One more or less is memory only; the bound itself is tested with a small one."
+ },
+ {
+  "id": "app/resilience/breakers.py::Gate._give_back::boolean::'and'->'or'#1",
+  "why": "The two are set together: a gate has an admission of a breaker only when it has the breaker, and no_verdict comes only after admit() let the call through both."
+ },
+ {
+  "id": "app/resilience/circuit_breaker.py::<module>::constant::'10'->'11'#1",
+  "why": "Tuning: in how many slices the window is counted. The window stays window_s long, and a failure leaves it at most a tenth of that apart."
+ },
+ {
+  "id": "app/resilience/circuit_breaker.py::<module>::constant::'1024'->'1025'#1",
+  "why": "Tuning: how many tenants one slice tells apart. The bound itself is tested; one more tenant past a thousand changes no verdict."
+ },
+ {
+  "id": "app/resilience/circuit_breaker.py::FailureWindow.add::arithmetic::'//'->'/'#1",
+  "why": "int() cuts the quotient of two positive numbers down as // does."
+ },
+ {
+  "id": "app/resilience/circuit_breaker.py::FailureWindow._live::arithmetic::'//'->'/'#1",
+  "why": "int() cuts the quotient of two positive numbers down as // does."
+ },
+ {
+  "id": "app/resilience/circuit_breaker.py::CircuitBreaker.__init__::constant::'0.0'->'1.0'#1",
+  "why": "Read only while the breaker is open or half-open, and every opening sets it first."
+ },
+ {
+  "id": "app/resilience/circuit_breaker.py::CircuitBreaker.__init__::constant::'0'->'1'#2",
+  "why": "Read only while the breaker is half-open, and it is set to 0 on the way there (_trip, _reopen, state)."
+ },
+ {
+  "id": "app/resilience/circuit_breaker.py::CircuitBreaker.__init__::constant::'0'->'1'#3",
+  "why": "Rounds are only compared with one another: starting the count one later moves them all."
+ },
+ {
+  "id": "app/resilience/circuit_breaker.py::CircuitBreaker.__init__::constant::'1'->'2'#1",
+  "why": "Read only for the result of a test call, and there is none before the first opening, which sets it (_trip)."
+ },
+ {
+  "id": "app/resilience/circuit_breaker.py::CircuitBreaker.__init__::constant::'0.0'->'1.0'#2",
+  "why": "Read only while a test call is out, and the first of a round sets it (admit)."
+ },
+ {
+  "id": "app/resilience/circuit_breaker.py::CircuitBreaker.__init__::constant::'0'->'1'#4",
+  "why": "The tester is None, so no tenant is held back whatever the round; a match with round 1 answers 0, as the sum below it does once the cooldown is over."
+ },
+ {
+  "id": "app/resilience/circuit_breaker.py::CircuitBreaker.state::constant::'1'->'2'#1",
+  "why": "Rounds are only compared with one another, and still grow: which round is newer than which stays the same."
+ },
+ {
+  "id": "app/resilience/circuit_breaker.py::CircuitBreaker._head_start_for_others::compare::'>'->'>='#1",
+  "why": "Round 0 is the mark for no last test, and its tester is None, which no tenant's name equals."
+ },
+ {
+  "id": "app/resilience/circuit_breaker.py::CircuitBreaker._reopen::constant::'0'->'1'#1",
+  "why": "Read only while the breaker is half-open, and `state` sets it to 0 on the way there."
+ },
+ {
+  "id": "app/resilience/circuit_breaker.py::CircuitBreaker.record_no_verdict::constant::'0'->'1'#2",
+  "why": "The tester is None, so no tenant is held back whatever the round; a match with round 1 answers 0, as the sum below it does once the cooldown is over."
+ },
+ {
+  "id": "app/resilience/circuit_breaker.py::CircuitBreaker.record_success::constant::'0'->'1'#1",
+  "why": "The breaker is closed here, where it is not read, and it is set to 0 on the way to half-open."
+ },
+ {
+  "id": "app/resilience/circuit_breaker.py::CircuitBreaker._streak_opens::arithmetic::'//'->'/'#1",
+  "why": "Two tenants at the cap open it either way, and one at the cap beside whole failures of others reaches the threshold at a half more exactly when it does without."
+ },
+ {
+  "id": "app/resilience/circuit_breaker.py::CircuitBreaker._trip::constant::'0'->'1'#2",
+  "why": "Read only while the breaker is half-open, and `state` sets it to 0 on the way there."
+ },
+ {
+  "id": "app/resilience/circuit_breaker.py::CircuitBreaker._close::constant::'0'->'1'#1",
+  "why": "The tester is None, so no tenant is held back whatever the round, and a breaker that closed is past round 1 before it is asked again."
+ },
+ {
+  "id": "app/resilience/circuit_breaker.py::CircuitBreaker.reset::constant::'0'->'1'#1",
+  "why": "The breaker is closed here, where it is not read, and it is set to 0 on the way to half-open."
+ },
+ {
+  "id": "app/adapters/openai.py::build_payload::constant::'True'->'False'#4",
+  "why": "Only the list fields are written this way (tools, stop, modalities, ...), and none of them has a field whose name on the wire is another one."
+ },
+ {
+  "id": "app/adapters/openai.py::OpenAIAdapter._timeout::constant::'30'->'31'#1",
+  "why": "Tuning: how long one write of the request may take. At another value a server that stops reading is given up a second later."
+ },
+ {
+  "id": "app/adapters/openai.py::OpenAIAdapter.complete::constant::'1000'->'1001'#1",
+  "why": "Seconds to milliseconds, for a latency that ranks providers and shows on a trace: a thousandth more changes no choice."
+ },
+ {
+  "id": "app/adapters/openai.py::OpenAIAdapter.stream::constant::'1000'->'1001'#1",
+  "why": "Seconds to milliseconds, for a latency that ranks providers and shows on a trace: a thousandth more changes no choice."
+ },
+ {
+  "id": "app/adapters/anthropic.py::<module>::constant::'5.0'->'10.0'#1",
+  "why": "Tuning: how long a stream that will not close is waited for. The wait being bounded is tested with a short one."
+ },
+ {
+  "id": "app/adapters/anthropic.py::AnthropicAdapter._timeout::constant::'30'->'31'#1",
+  "why": "Tuning: how long one write of the request may take. At another value a server that stops reading is given up a second later."
+ },
+ {
+  "id": "app/adapters/anthropic.py::AnthropicAdapter._translated::constant::'1000'->'1001'#1",
+  "why": "Seconds to milliseconds, for a latency that ranks providers and shows on a trace: a thousandth more changes no choice."
+ },
+ {
+  "id": "app/adapters/anthropic.py::AnthropicAdapter._message_stream::drop-call::'_EXCHANGE.reset(token)'->'pass'#1",
+  "why": "Only the request hook of the client that messages are sent with reads it, and each such request sets its own first."
+ },
+ {
+  "id": "app/adapters/anthropic.py::AnthropicAdapter.health_check::constant::'1'->'2'#1",
+  "why": "How many models the free probe asks for. Only whether Anthropic answers is read, never the list."
+ },
+ {
+  "id": "app/adapters/anthropic.py::_reasoning_details::compare::'>'->'>='#1",
+  "why": "The block at last_fallback is a fallback, so a tool_use block is never there."
+ },
+ {
+  "id": "app/adapters/anthropic.py::_reasoning_details::compare::'>'->'>='#2",
+  "why": "The block at last_fallback is a fallback, which the first half of the `or` lets through already."
+ },
+ {
+  "id": "app/adapters/anthropic.py::translate_reply::constant::'1'->'2'#1",
+  "why": "With no fallback, every block's index is past -1 and past -2 alike."
+ },
+ {
+  "id": "app/adapters/anthropic.py::translate_reply::compare::'>'->'>='#1",
+  "why": "The block at last_fallback is a fallback, so a tool_use block is never there."
+ },
+ {
+  "id": "app/adapters/anthropic.py::StreamTranslator.feed::constant::'False'->'True'#1",
+  "why": "The default is never used: every content_block_stop event of the SDK has the field, None when Claude did not send it."
+ },
+ {
+  "id": "app/adapters/anthropic.py::StreamTranslator._open_block::drop-call::'self._tool_at.pop(index, None)'->'pass'#1",
+  "why": "Pieces added to a call left incomplete go nowhere: that call is not in the reply, so its pieces are never read."
  }
 ]

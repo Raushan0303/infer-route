@@ -4,9 +4,12 @@ The nightly job trusts its verdict, so a tool that planted nothing, skipped code
 stale entry of tests/mutation/equivalent.json excuse a new survivor would pass a suite that bites nothing.
 """
 import json
+import re
 import textwrap
+from pathlib import Path
 
 import pytest
+import yaml
 
 from ci import mutate
 
@@ -155,3 +158,29 @@ def test_each_worker_has_a_redis_database_of_its_own_after_the_one_the_url_names
     # Every run used 1, 2, 3...: two at once on one server would delete each other's keys, and call that a kill.
     monkeypatch.setenv("INFERROUTE_TEST_REDIS_URL", url)
     assert [mutate._worker_env(worker)["INFERROUTE_TEST_REDIS_URL"] for worker in (0, 1)] == [first, second]
+
+
+def test_the_shards_deal_out_every_module_once_and_about_evenly(monkeypatch):
+    sizes = {"a": 530, "b": 280, "c": 250, "d": 210, "e": 100, "f": 20, "g": 1}
+    monkeypatch.setattr(mutate, "mutants_of", lambda path: [None] * sizes[path])
+    parts = [mutate.shard(list(sizes), f"{k}/3") for k in (1, 2, 3)]
+    assert sorted(path for part in parts for path in part) == sorted(sizes)
+    totals = [sum(sizes[path] for path in part) for part in parts]
+    assert max(totals) == 530  # nothing was put beside the one that is a part by itself
+    assert mutate.shard(list(sizes), "1/1") == sorted(sizes)
+
+
+@pytest.mark.parametrize("spec", ["0/4", "5/4", "2", "x/4"])
+def test_a_shard_that_does_not_exist_is_refused(spec):
+    # Taken for an empty part it would test nothing, and pass.
+    with pytest.raises(SystemExit, match="--shard"):
+        mutate.shard(["app/budget/reset.py"], spec)
+
+
+def test_the_nightly_jobs_run_every_shard():
+    # A matrix of 1 to 3 beside "/4" would leave a quarter of the modules untested, and be green.
+    workflow = yaml.safe_load((Path(__file__).parent.parent / ".github/workflows/nightly.yml").read_text())
+    [job] = [job for job in workflow["jobs"].values() if any("make mutate" in s.get("run", "") for s in job["steps"])]
+    [command] = [step["run"] for step in job["steps"] if "make mutate" in step.get("run", "")]
+    of = int(re.fullmatch(r"make mutate PYTHON=python SHARD=\$\{\{ matrix\.shard \}\}/(\d+)", command)[1])
+    assert job["strategy"]["matrix"]["shard"] == list(range(1, of + 1))
