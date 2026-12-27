@@ -13,6 +13,18 @@ permissions:
   contents: read
 
 jobs:
+  # Again each night: an advisory comes out when it does, not when somebody pushes.
+  dependency-audit:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.14"
+      - name: Known vulnerabilities in the lock files (pip-audit)
+        run: make audit
+
   nightly:
     runs-on: ubuntu-latest
     timeout-minutes: 120
@@ -55,16 +67,17 @@ jobs:
       INFERROUTE_TEST_POSTGRES_PLAIN_DSN: postgresql://postgres@localhost:5478/postgres
     steps:
       # The whole history: the upgrade test starts the previous release (git archive HEAD~1).
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: "3.14"
           cache: pip
           cache-dependency-path: requirements-dev.lock
       - name: Install the locked dependencies
         run: python -m pip install --require-hashes -r requirements-dev.lock
+      # All of tests/smoke, so a load test added there runs here too.
       - name: Two gateways on shared stores, and an upgrade from the previous release
         run: make test-nightly PYTHON=python
       - name: Mutation testing (90% killed, every survivor in tests/mutation/equivalent.json)

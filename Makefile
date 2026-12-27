@@ -1,5 +1,6 @@
 .PHONY: help venv lock check-lock lint check-alerts test test-services test-ci ci dev infra gateway serve stop clean \
-	test-routing test-cache test-resilience test-ratelimit test-rag test-mcp test-chaos test-nightly mutate golden
+	test-routing test-cache test-resilience test-ratelimit test-rag test-mcp test-chaos test-nightly mutate golden smoke-image \
+	audit secret-scan
 
 # bash, not /bin/sh (dash on Ubuntu has no `source`), and a recipe stops at its first failing command.
 SHELL := bash
@@ -55,12 +56,25 @@ lint: ## actionlint on the workflow, ruff, and mypy against its baseline (ci/myp
 	$(PYTHON) -m ruff check --no-cache .
 	$(PYTHON) ci/mypy_baseline.py
 
+# pip-audit reads the locks as they are: it installs none of what they name. pipx gives it an environment
+# of its own, so its packages are in no lock and no other job.
+PIP_AUDIT ?= pipx run --spec pip-audit==2.9.0 pip-audit
+
+audit: ## Known vulnerabilities in the lock files (needs pipx and the network)
+	for lock in requirements.lock requirements-dev.lock requirements-lint.lock; do \
+		$(PIP_AUDIT) --require-hashes --disable-pip -r "$$lock"; \
+	done
+
+secret-scan: ## Credentials in the tracked files and in the whole history (ci/secret_scan.py)
+	$(PYTHON) ci/secret_scan.py
+	$(PYTHON) ci/secret_scan.py --history
+
 # promtool from a Prometheus release (ci/install_promtool.sh fetches the one CI uses).
 PROMTOOL ?= promtool
 
 check-alerts: ## Check the alert rules and run their unit tests with promtool (ops/prometheus/)
 	$(PROMTOOL) check rules ops/prometheus/alerts.yml
-	$(PROMTOOL) test rules ops/prometheus/alerts.test.yml
+	$(PROMTOOL) test rules ops/prometheus/*.test.yml
 
 test: ## Run the test suite; the Redis, Postgres and meshloop tests skip when theirs is missing
 	$(PYTHON) -m pytest tests/ -q
@@ -83,6 +97,9 @@ test-chaos: ## The chaos suite: every row of README's error and outage tables, o
 test-nightly: ## The nightly tests: two gateway processes on shared stores, and an upgrade from HEAD~1 (tests/smoke)
 	@$(load_test_env); export INFERROUTE_TEST_NIGHTLY=1 INFERROUTE_TEST_REQUIRE_SERVICES=1; \
 	$(PYTHON) -m pytest tests/smoke -q -rs
+
+smoke-image: ## Build the production image and prove it runs, with a fake provider (needs docker; ops/smoke_image.sh)
+	ops/smoke_image.sh
 
 mutate: ## Mutation testing on the money and tenancy modules: 90% killed, every survivor listed (ci/mutate.py)
 	@$(load_test_env); $(PYTHON) ci/mutate.py --report mutation-report.json

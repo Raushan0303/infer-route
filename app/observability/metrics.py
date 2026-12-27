@@ -31,6 +31,11 @@ from app.core.constants import (
     METRIC_COST_UNKNOWN,
 )
 
+# How long a call may take, in seconds: up to request_deadline_s (300) by default, and stream_max_s or
+# request_deadline_max_s (1800) at most. The last bucket was 120, so every slow plan call fell past it and
+# its p95 read as 120 (RUN-O8).
+_CALL_SECONDS = [0.1, 0.5, 1.0, 2.0, 5.0, 10.0, 30.0, 60.0, 120.0, 300.0, 600.0, 1800.0]
+
 request_total = Counter(
     METRIC_REQUEST_TOTAL,
     "Total requests processed",
@@ -41,8 +46,24 @@ request_duration = Histogram(
     METRIC_REQUEST_DURATION,
     "Request duration in seconds",
     ["provider"],
-    buckets=[0.1, 0.5, 1.0, 2.0, 5.0, 10.0, 30.0, 60.0, 120.0],
+    buckets=_CALL_SECONDS,
 )
+
+build_info = Gauge(
+    "inferroute_build_info",
+    "1, labelled with the build this process runs (app/observability/build.py): join a series with it by instance "
+    "to tell the old build from the new one during a deploy",
+    ["version", "commit"],
+)
+
+trace_spans_exported_total = Counter(
+    "inferroute_trace_spans_exported_total",
+    "Spans for the OTLP collector, by outcome: exported, failed (it refused them or did not answer) or dropped (the "
+    "queue was full while it did not). The last two are lost",
+    ["outcome"],
+)
+for _outcome in ("exported", "failed", "dropped"):  # all from the start, so that the first failure is a rise
+    trace_spans_exported_total.labels(outcome=_outcome)
 
 # Every response, failures included, by why it failed (app/observability/access_log.py).
 # Labels are the gateway's own: the route's template, the status, a cause from
@@ -59,7 +80,7 @@ http_request_duration = Histogram(
     "inferroute_http_request_duration_seconds",
     "Time from a request's arrival to its last byte, for every outcome",
     ["route", "cause"],
-    buckets=[0.05, 0.1, 0.5, 1.0, 2.0, 5.0, 10.0, 30.0, 60.0, 120.0],
+    buckets=[0.05, *_CALL_SECONDS],
 )
 
 # One per call to a provider (app/observability/attempts.py): failover shows as
@@ -71,11 +92,19 @@ provider_attempts_total = Counter(
     ["provider", "model_family", "outcome"],
 )
 
+# Whose calls a provider refused as the caller's mistake: one tenant's is its own bug, many tenants' at
+# once is ours (the account's credit, a retired model). ProviderRefusesCallers (ops/prometheus/alerts.yml).
+provider_caller_errors_total = Counter(
+    "inferroute_provider_caller_errors_total",
+    "Calls a provider refused as the caller's mistake (a 400, 404, 413 or 422), by the tenant that made them",
+    ["provider", "tenant_id"],
+)
+
 provider_attempt_duration = Histogram(
     "inferroute_provider_attempt_duration_seconds",
     "Time a provider took to answer one call (a stream: to its first event), failures included",
     ["provider", "outcome"],
-    buckets=[0.1, 0.5, 1.0, 2.0, 5.0, 10.0, 30.0, 60.0, 120.0],
+    buckets=_CALL_SECONDS,
 )
 
 provider_in_flight = Gauge(
@@ -367,7 +396,7 @@ time_to_first_token = Histogram(
     METRIC_TIME_TO_FIRST_TOKEN,
     "Seconds from a streamed request's arrival to its first content chunk",
     ["provider"],
-    buckets=[0.1, 0.25, 0.5, 1.0, 2.0, 5.0, 10.0, 30.0, 60.0],
+    buckets=[0.1, 0.25, 0.5, 1.0, 2.0, 5.0, 10.0, 30.0, 60.0, 120.0, 300.0],
 )
 
 # Billed usage. tenant_id is the opaque tenant id (never a name or a key);

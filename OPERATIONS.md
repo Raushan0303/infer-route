@@ -32,6 +32,20 @@ one uvicorn process as user 10001 and binds `0.0.0.0:8070`. Scale by running mor
 more workers: metrics, breakers and caches are per process, and `WEB_CONCURRENCY` other than 1 is
 refused at start.
 
+**Build and prove it.** `make smoke-image` (`ops/smoke_image.sh`, and CI's `image` job) builds the
+image with its commit in it, starts it with Redis, Postgres and a fake provider, waits for ready, makes
+one call, and stops it with SIGTERM while another is in flight; that call must be answered and both
+must be in `usage_log`. Build a release the same way: `docker build --build-arg BUILD_COMMIT="$(git
+rev-parse HEAD)"`. The commit is then on `inferroute_build_info`, on every trace (`service.version`),
+and in `/v1/health` for the admin token. During a roll-out, split any rate by build:
+`sum by (commit) (rate(inferroute_http_responses_total[5m]) * on (instance) group_left (commit) inferroute_build_info)`.
+
+**One host.** `ops/deploy/compose.yml` is a whole deployment on one machine: the gateway, two Redis
+servers, Postgres, the nightly backup, Prometheus and Alertmanager. Its header says which settings it
+takes. It is the file the smoke test starts. One host is one point of failure, and a deploy there has a
+gap of a drain and a start; two or more instances run the same image under an orchestrator, each with
+an outbox volume of its own.
+
 **Settings.** Pass them in the environment (README, "Configuration", lists every one). Keys mode
 (the default) needs at least `INFERROUTE_TENANT_ID_SECRET` (long and random, set once, never
 changed: see [rotation](#the-tenant-secret-never-rotate-it)), `INFERROUTE_ADMIN_TOKEN` (at least 32
@@ -54,7 +68,8 @@ managed Redis that hides CONFIG and is set so); `INFERROUTE_USAGE_RETENTION_DAYS
 gives requests in flight `INFERROUTE_GRACEFUL_SHUTDOWN_TIMEOUT_S` (30 s), then runs its shutdown.
 Give the container more than the sum: `terminationGracePeriodSeconds: 45` (Kubernetes),
 `stop_grace_period: 45s` (compose), `docker run --stop-timeout 45`. Docker's default of 10 s
-ends the drain with SIGKILL, and the requests in flight lose their usage rows.
+ends the drain with SIGKILL: the callers of the requests in flight get no answer, and each call a
+provider already had is billed at its bound instead of its true cost (Failure modes, SIGKILL).
 
 **Probes** (Kubernetes; other platforms have the same two):
 
@@ -102,7 +117,7 @@ Readiness runs these checks at once, each cut off after `INFERROUTE_READY_CHECK_
 | Check | When | What it does | Down means |
 |---|---|---|---|
 | `postgres` | always | `SELECT 1` on a pooled connection; when none frees within half the timeout (the pool is busy), on a connection of the check's own | usage rows spool to the local outbox; `/v1/usage` and the admin API fail |
-| `redis` | when a budget, quota or rate limit is on | `PING` to the ledger Redis | capped tenants get 503 `limits_unavailable`; rate limits and quotas fail open (or refuse, by plan) |
+| `redis` | when a budget, quota or rate limit is on | `PING` to the ledger Redis | with the default settings, every tenant's model calls get 503 `limits_unavailable`: the token quota cannot be checked, and it refuses unless told to count locally (Failure modes, the ledger Redis) |
 | `key_store` | keys mode | the Postgres store: a lookup in `api_keys`, asked as the `postgres` check is (a missing table is down); the JSON store: a lookup in its file | every keyed request gets 503 `key_registry_unavailable` |
 | `schema` | always | reads `schema_migrations`, asked as the `postgres` check is | this build needs a migration Postgres lacks: it is still being applied, it failed, or migrations are off here (run `python -m app.migrate`) |
 
@@ -127,10 +142,12 @@ To add a check, add one `ReadyCheck` line to `standard_checks()` in `app/gateway
 What readiness cannot tell you: Postgres and Redis are shared, so when one of them is down, every
 instance is unready together, and the load balancer has nowhere to send traffic. That is the
 intended trade (a client gets a fast refusal from the load balancer instead of a request that
-writes its usage row to one instance's disk), but it means a Redis outage that would only have
-refused capped tenants takes every tenant down. If the owner prefers to keep serving uncapped
-tenants through a Redis outage, drop the `redis` check (one line) and rely on
-[LedgerRedisBreakerOpen](#ledgerredisbreakeropen) instead. Provider outages never make an instance
+writes its usage row to one instance's disk). Dropping the `redis` check alone would serve nobody
+through a Redis outage: every tenant has a token quota, and the quota refuses while Redis is away.
+To keep serving tenants with no USD cap, drop the `redis` check (one line) **and** set
+`INFERROUTE_QUOTA_ON_STORE_OUTAGE=local` (or `quota_on_outage: "local"` on the plans that may), so
+each process counts the quota itself; [LedgerRedisBreakerOpen](#ledgerredisbreakeropen) still pages.
+A tenant with a USD cap is refused either way. Provider outages never make an instance
 unready: failover and the breakers handle them, and every instance shares the same providers.
 
 ## Upgrade and rollback
@@ -210,8 +227,12 @@ Default taken 2026-12-26, owner to confirm: a nightly `pg_dump` kept 30 days, pl
 
 **Nightly dump.** `BACKUP_DSN=<database> BACKUP_DIR=<folder> ops/backup/pg_backup.sh` writes
 `inferroute-<UTC time>.dump` (custom format) to `BACKUP_DIR`, renames it into place only once `pg_restore` has read all of it (every table's data, into `/dev/null`; `--list` reads only the table of contents and passes a dump cut off in its data), and then removes dumps
-older than `BACKUP_KEEP_DAYS` (30). Run it from cron or a scheduled job, as a role that can read
-every table, with the password in `PGPASSWORD` or `~/.pgpass`, never in the DSN (`PG_BIN` names
+older than `BACKUP_KEEP_DAYS` (30). `ops/deploy/compose.yml` runs it every night
+(`ops/backup/nightly.sh`, at `BACKUP_HOUR_UTC`, 2, and at once when it starts and the last such hour
+has no backup);
+elsewhere run it from cron or a Kubernetes CronJob, with `BACKUP_METRICS_FILE` in the folder
+node_exporter's textfile collector reads, or [BackupStale](#backupstale) fires. Run it as a role that
+can read every table, with the password in `PGPASSWORD` or `~/.pgpass`, never in the DSN (`PG_BIN` names
 the folder of pg_dump and pg_restore when they are not on PATH). Ship `BACKUP_DIR`
 off the database host (object storage with its own 30-day lifecycle rule): a dump on the same disk
 dies with it. pg_dump must be at least the server's major version.
@@ -262,34 +283,39 @@ are floors, not a restore time objective: time the drill on a copy of production
 | What fails | What callers see | What shows it | What to do |
 |---|---|---|---|
 | Postgres down or unreachable | Behind a load balancer that routes by `/v1/health/ready` (as above), every instance is unready together, so callers get the load balancer's own refusal (often a 502 or 503, which meshloop retries twice) for every route, chat included. Only callers that reach an instance directly keep chat (its usage rows go to the outbox), and see `/v1/usage`, the admin API and RAG documents fail or degrade, and in keys mode with the Postgres key store, 503 `key_registry_unavailable` for a keyed call once its key's cache entry (30 s) runs out | [InferRouteNotReady](#inferroutenotready) (postgres), [UsageOutboxNotDraining](#usageoutboxnotdraining), [KeyStoreUnavailable](#keystoreunavailable) | Bring Postgres back; the outbox replays by itself. If it cannot come back, [restore](#backups-and-restore) |
-| The ledger Redis down | Capped tenants: 503 `limits_unavailable` with Retry-After; rate limits and quotas fail open (or refuse, as each plan chose) | [LedgerRedisBreakerOpen](#ledgerredisbreakeropen), [LimitChecksFailingOpen](#limitchecksfailingopen), [BudgetStoreErrors](#budgetstoreerrors), InferRouteNotReady (redis) | Bring Redis back. Budgets are rebuilt from `usage_log` when Redis lost them. A restart in keys mode while it is down fails (the startup check) |
+| The ledger Redis down, or hung (the same answers, up to about 3 s later until its breaker opens) | Every tenant's model calls: 503 `limits_unavailable` with Retry-After, because the token quota refuses when it cannot be checked (`INFERROUTE_QUOTA_ON_STORE_OUTAGE=closed`, the default; a plan may set `quota_on_outage` to `local`). A tenant with a USD cap is refused whatever its plan says. Rate limits go on, counted in each process | [LedgerRedisBreakerOpen](#ledgerredisbreakeropen), [CallerRequestsFailing](#callerrequestsfailing), [BudgetStoreErrors](#budgetstoreerrors) (capped tenants), InferRouteNotReady (redis) | Bring Redis back. Budgets are rebuilt from `usage_log` when Redis lost them. A restart in keys mode while it is down fails (the startup check) |
 | The cache Redis down | Nothing but latency: every lookup misses | `inferroute_redis_breaker_open{client="cache"}` | Bring it back; caches refill |
 | The key store down (keys mode) | Every keyed call: 503 `key_registry_unavailable` | [KeyStoreUnavailable](#keystoreunavailable), InferRouteNotReady (key_store) | With the Postgres store, this is Postgres: as above |
-| One provider down | Failover to the next provider; a little latency | [ProviderErrorRatioHigh](#providererrorratiohigh), [CircuitBreakerOpen](#circuitbreakeropen) | Check the provider's status page. Nothing to do on the gateway unless it is a key problem (401s): rotate the key |
-| Every provider for a model down | 502 or 503 with Retry-After; meshloop retries twice | ProviderErrorRatioHigh, CircuitBreakerOpen for each | As above; tell the tenants |
+| One provider down | Failover to the next provider; a little latency | [ProviderErrorRatioHigh](#providererrorratiohigh), [ProviderRateLimiting](#providerratelimiting), [ProviderRefusesCallers](#providerrefusescallers), [CircuitBreakerOpen](#circuitbreakeropen) | Check the provider's status page. Nothing to do on the gateway unless it is a key problem (401s): rotate the key |
+| Every provider for a model down | 502 or 503 with Retry-After; meshloop retries twice | [CallerRequestsFailing](#callerrequestsfailing), ProviderErrorRatioHigh and CircuitBreakerOpen for each | As above; tell the tenants |
 | The outbox disk full, or not writable | Calls still served, but their usage rows are lost while Postgres is also away | [UsageRowsDropped](#usagerowsdropped) | Free the volume; find out why Postgres refuses rows |
 | Postgres refusing rows (not away: a bad row) | Nothing | UsageRowsDropped, the log line "Usage row for request ... LOST" or "refused" | The log names the request and the reason; fix the cause, then re-insert from the log if needed |
-| An instance killed with SIGKILL (no drain) | Requests in flight on it are cut off | Their usage rows are missing; holds expire and are charged in full, so caps hold | Give the container its stop grace period (above) |
-| Prometheus cannot scrape | Nothing | [InferRouteDown](#inferroutedown) | Check the instance, then the metrics token |
+| An instance killed with SIGKILL (no drain) | Requests in flight on it are cut off | `inferroute_usage_attempts_interrupted_total`: each call a provider had is billed at its bound, as an `attempt:interrupted` row with `cost_status` `unconfirmed`, from the attempt journal on the outbox volume, once a gateway runs on that volume again | Give the container its stop grace period (above), and start the next one on the same volume |
+| The gateway full | 503 `gateway_overloaded` with Retry-After | [GatewayOverloaded](#gatewayoverloaded), CallerRequestsFailing | Add instances; find what got slow |
+| A bug in the gateway | 500 `internal_error` | CallerRequestsFailing (`cause` `internal`) | Roll back; the log has the traceback |
+| Prometheus cannot scrape | Nothing | [InferRouteDown](#inferroutedown), or [InferRouteAbsent](#inferrouteabsent) when the target is gone from its list | Check the instance, then the metrics token |
+| Prometheus, Alertmanager or their host down | Nothing | The dead man's switch, when the [Watchdog](#watchdog) stops arriving | Bring them back; until then no alert reaches anyone |
+| The nightly backup not running | Nothing | [BackupStale](#backupstale) | Run it by hand, then fix the job |
 | The nightly reconcile not running | Nothing at once; ledger drift goes unnoticed | [BudgetReconcileStale](#budgetreconcilestale) | Check the logs at `INFERROUTE_BUDGET_RECONCILE_HOUR_UTC` |
 | A model with no known price | `cost_usd` null on its replies; a capped tenant is refused it (400 `model_price_unknown`) | [CostUnknown](#costunknown) | Add its price to `app/routing/pricing.py` |
 | Spend far above normal | Nothing (caps hold where set) | [SpendPerHourHigh](#spendperhourhigh) | Find the tenant on the dashboard's spend panel; cap it or revoke its key |
 
 ## Alerts
 
-The rules are `ops/prometheus/alerts.yml`, with promtool unit tests in
-`ops/prometheus/alerts.test.yml` (`promtool test rules ops/prometheus/alerts.test.yml`; CI's lint
-job runs them). `tests/observability/test_alert_rules.py` checks that every metric, label and
-label value a rule or a dashboard panel names is one the code exports, and that each alert has a
+The rules are `ops/prometheus/alerts.yml`, with promtool unit tests beside it: `alerts.test.yml` (what
+each alert is for), `alerts.limits.test.yml` (each number, just over and just under) and
+`alerts.days.test.yml` (the cases that last many hours). `make check-alerts` runs them, and so does CI's
+lint job. `tests/observability/test_alert_rules.py` checks that every metric, label and label value a rule
+or a dashboard panel names is one the code exports, and that each alert has a
 section below. `prometheus.yml` loads the rules and sends alerts to Alertmanager
-(`ops/alertmanager/alertmanager.yml`), whose receivers are placeholders for the owner to fill in
-(a Slack or PagerDuty integration, or a webhook): until then, alerts show in Alertmanager and
-Prometheus and reach nobody. The dashboard is `ops/grafana/dashboards/inferroute.json`,
+(`ops/alertmanager/alertmanager.yml`), whose three receivers (`on-call`, `tickets` and `watchdog`, the
+dead man's switch) are placeholders for the owner to fill in: until then, alerts show in Alertmanager
+and Prometheus and reach nobody. The dashboard is `ops/grafana/dashboards/inferroute.json`,
 provisioned with its data source by docker-compose.
 
-`severity: page` means money or the bill is being lost, or no request can be served: someone acts
-now. `severity: ticket` is for working hours. Thresholds are defaults taken 2026-12-26 for the
-owner to confirm.
+`severity: page` means money or the bill is being lost, or callers' requests fail: someone acts
+now. `severity: ticket` is for working hours. `severity: none` is the watchdog's. Thresholds are
+defaults taken 2026-12-26 for the owner to confirm.
 
 The alerts that fire on any rise of a counter also count a series Prometheus has not seen before
 at its whole value (the header of `alerts.yml` explains): a labelled counter is made by its first
@@ -306,6 +332,123 @@ curl -s -H "Authorization: Bearer $INFERROUTE_ADMIN_TOKEN" http://<instance>:807
 <your log tool> 'logger="inferroute.access" AND status>=500' | group by cause, provider
 ```
 
+### CallerRequestsFailing
+
+Callers' requests are failing, whatever the cause: this is the page for an outage no other alert
+names. It counts every response that is not the caller's own doing: a 5xx, a stream that broke
+after its 200, and a 429 a provider's rate limit caused. A caller's mistake (a bad key or body, a
+spent quota or budget, its own rate limit, leaving early) is left out of both sides of the ratio,
+as are health checks and `/metrics`.
+
+The objective is 99.5% of each route's requests served (default taken 2026-12-26, owner to confirm). It pages
+for a route when a month's allowance burns 14.4 times too fast over an hour and still over the last 5 minutes
+(7.2% failing), or 6 times over six hours and the last 30 minutes (3%), with at least 10 failures in
+the window. **CallerRequestsFailingSlowly** is the ticket for a leak too small to page: 1.5% over a
+day and the last 2 hours.
+
+1. Which failure: `sum by (cause, provider, status_code, route) (rate(inferroute_http_responses_total[5m]))`,
+   or the access log's `cause`. `internal` is a bug in the gateway: the log has the traceback, and
+   the last deploy is the first suspect ([rollback](#upgrade-and-rollback)). `provider_*` and
+   `no_provider`: see [ProviderErrorRatioHigh](#providererrorratiohigh) and
+   [CircuitBreakerOpen](#circuitbreakeropen). `limits_unavailable`: [LedgerRedisBreakerOpen](#ledgerredisbreakeropen).
+   `unavailable`: [GatewayOverloaded](#gatewayoverloaded).
+2. One instance or all: the same query `by (instance)`. One: replace it.
+3. One tenant or all: `tenant_id` in the access log. A caller that sends a very short
+   `X-Request-Timeout` gives itself 504s, which count here (`deadline`, `provider_timeout`).
+
+The ratio is each route's own, so chat being down pages however many embeddings go well beside it.
+
+What it cannot see:
+
+- calls that end as the caller's doing. A gateway that hangs until clients leave is
+  [CallersGivingUp](#callersgivingup); one that refuses everybody is
+  [CallersMostlyRefused](#callersmostlyrefused);
+- one tenant or one model failing while the rest of the route goes well: the metric names neither. A
+  provider's failures have their own alert ([ProviderErrorRatioHigh](#providererrorratiohigh)), and
+  the access log has the tenant;
+- fewer than 10 failures of a route in six hours, and requests that never reach the gateway.
+
+### CallersGivingUp
+
+For 5 minutes, more than half of the calls the gateway took on this route ended because the client
+left first, with at least 20 of them in 10 minutes. Nothing failed as far as the gateway knows, which
+is what a hang looks like from inside: callers wait, their own timeout ends, and they go. It counts a
+client that left before the reply, and one that left a stream or a finished reply before its last byte
+(`cause` `client_closed`, whatever the status).
+
+Two more alerts catch a hang that is less than half of the route:
+
+- **CallersGivingUpOnInstance** pages for the same share of one instance's calls. One bad instance of two is
+  exactly half of the route, and of ten a tenth. Replace that instance; the others are fine if they did not
+  page. Alertmanager holds it back while CallersGivingUp fires for the route, so first ask which instances:
+  `sum by (instance) (rate(inferroute_http_responses_total{cause="client_closed"}[10m]))`.
+- **SomeCallersGivingUp** is a ticket for over 15% of a route's calls in half an hour, at least 20 of them.
+  Look for one slow provider, model or tenant (step 2, and `tenant_id` in the access log). People who stop an
+  answer they no longer want count too: raise the 15% if yours do that often.
+
+1. `inferroute_gateway_calls_in_flight` near its limit: calls go in and do not come out.
+2. `inferroute_provider_attempt_duration_seconds` by provider. One that got slow is the cause: its
+   breaker does not open for a slow answer, so take it out of the routing or lower its timeout.
+3. No provider is slow: the wait is in the gateway. Look at Redis and Postgres
+   ([InferRouteNotReady](#inferroutenotready)) and at the instance's CPU, then
+   [roll back](#upgrade-and-rollback) the last deploy.
+4. One client with a very short timeout can do this alone on a quiet deployment: `client` and
+   `tenant_id` in the access log.
+
+They cannot see a hang that fewer than 20 clients give up on (in 10 minutes for the pages, in 30 for the
+ticket), nor one spread over the instances that costs 15% of the route's calls or less.
+[LatencyP95High](#latencyp95high) sees some of those, where clients wait longer than 2 minutes.
+
+### CallersMostlyRefused
+
+For 5 minutes, more than half of a route's calls were refused for one `cause`, with at least 20 in 10
+minutes. Each refusal is a caller's mistake, and one client in a loop does this alone, so this is a
+ticket. When every tenant gets it, the gateway is wrong and callers are down: treat it as a page.
+Tell them apart with the access log: how many `tenant_id` (or `client`, for a 401) have the cause.
+
+| `cause` | When it is everybody |
+|---|---|
+| `authentication` | The keys are gone or read from the wrong place: `INFERROUTE_POSTGRES_DSN`, a restore from an old backup |
+| `permission`, `invalid_request` | The last release refuses what the one before took: [roll back](#upgrade-and-rollback) |
+| `quota`, `budget`, `rate_limited` | A limit counts wrong, or a default changed: compare a tenant's `/v1/usage` with its plan |
+
+**CallersMostlyRefusedByInstance** is the same ticket for one instance: started with the wrong keys, or left
+on an old release. Compare it with the others by `instance`, then replace it. It is held back while
+CallersMostlyRefused fires for the route and cause.
+
+They cannot see two causes that each refuse less than half, or fewer than 20 refusals in 10 minutes.
+
+### InferRouteAbsent
+
+Prometheus has had no InferRoute target for 5 minutes, up or down: the service was renamed, its
+target list is empty, or the deploy is scaled to nothing. No other InferRoute alert can fire
+meanwhile. Check Prometheus's service discovery page and `prometheus.yml`'s `inferroute` job. When
+only some instances leave, this stays quiet.
+
+### Watchdog
+
+Always firing, on purpose. Alertmanager sends it every minute to a dead man's switch (the `watchdog`
+receiver, a placeholder until the owner fills it in), which alarms when it stops: then Prometheus,
+Alertmanager or the way out of the host is broken, and no other alert would arrive. If you are paged
+by the switch, check Prometheus's `/alerts`, then Alertmanager's page, then the network out.
+
+### GatewayOverloaded
+
+Calls got a 503 `gateway_overloaded` with `Retry-After`: this process was full. `cause` says of what:
+`calls_in_flight` (`INFERROUTE_GATEWAY_MAX_IN_FLIGHT`, 512), `attempts_in_flight`
+(`INFERROUTE_RETRY_BUDGET_MAX_CONCURRENT`, 512) or `connection_pool` (a provider's 100 connections).
+Look at `inferroute_gateway_calls_in_flight`, and at whether a provider got slow (LatencyP95High):
+slow calls fill the places. Add instances; raise a limit only with memory to spare.
+
+### LatencyP95High
+
+One call in 20 on this route has taken 2 minutes or more, for 15 minutes (calls that failed are left out;
+those the client gave up on are in). Compare
+`inferroute_provider_attempt_duration_seconds` by provider: when it rose too, the provider is slow
+(or callers ask for longer replies: compare output tokens per call). When it did not, the time goes
+in the gateway: Redis or Postgres slow, or the instance out of CPU. Long plan calls are normal for
+some deployments: tune the 120 s to yours.
+
 ### InferRouteDown
 
 Prometheus has not scraped an instance for 2 minutes. The process is gone, is not listening, or
@@ -316,7 +459,8 @@ back every other alert from that instance while this one fires.
 
 ### InferRouteNotReady
 
-A readiness check has failed for 2 minutes, so the load balancer sends this instance nothing. The
+A dependency has failed its check for 2 minutes. `/v1/health/ready` says whether the instance still
+takes traffic without it; when it answers 503, the load balancer sends the instance nothing. The
 `dependency` label says which: `postgres`, `redis` (the ledger Redis) or `key_store`. Ask
 `/v1/health/ready` with the admin token for the error type; the log has a "Not ready: ... is down"
 line with the full error. Usually the dependency is down for every instance (then fix the
@@ -339,6 +483,22 @@ most of it from callers, at the cost of latency and a second attempt. Check the 
 page and `inferroute_provider_attempts_total` by outcome on the dashboard. A run of `unanswered`
 means timeouts: the provider is slow or the network is. A key problem shows as 401 or 403 in the
 access log's provider errors: [rotate the provider key](#provider-api-keys).
+
+### ProviderRateLimiting
+
+A provider answers more than 10% of calls with a 429 for 10 minutes. `"auto"` calls fail over; a
+named model's callers get the 429. The account's own limit is reached: ask the provider for more,
+or set `INFERROUTE_UPSTREAM_REQUESTS_PER_MINUTE` so each tenant gets its share of what there is.
+Which tenant sends the most: `inferroute_request_total` by `tenant_id`.
+
+### ProviderRefusesCallers
+
+A provider refuses more than 20% of calls as invalid (400, 404, 413, 422), from three tenants or
+more at once, or more than 90% whoever sends them. One client with a bug does not do that, so look
+on our side: the provider account's credit (some providers word it as a 400: read the attempt
+lines' `detail` in the log), a model the provider retired, or a request a new release builds wrong.
+These failures do not open a breaker and do not fail over for a named model. When only one tenant is
+behind it (`inferroute_provider_caller_errors_total` by `tenant_id`), tell that tenant.
 
 ### CircuitBreakerOpen
 
@@ -385,9 +545,10 @@ Tune the threshold to the deployment's normal hourly spend.
 ### LimitChecksFailingOpen
 
 Rate-limit or token-quota checks are letting requests through uncounted, because Redis could not be
-asked. Tenants can exceed their limits while this fires. Fix the ledger Redis (see
-LedgerRedisBreakerOpen). A plan that must never run unmetered can choose to refuse instead
-(`rate_limit_on_outage` and `quota_on_outage` per plan, package 7).
+asked. No request path does this since package 7: a check Redis cannot answer is counted in the
+process or refused (`inferroute_limit_checks_without_store_total` says which). So this firing means a
+code path went back to it: tenants can exceed their limits meanwhile. Fix the ledger Redis (see
+LedgerRedisBreakerOpen), then find the caller in the "fail-open" log line.
 
 ### BudgetStoreErrors
 
@@ -400,8 +561,10 @@ until the nightly reconcile raises it to `usage_log`. Fix the ledger Redis.
 ### LedgerRedisBreakerOpen
 
 The ledger Redis failed several commands in a row, so the gateway stopped asking it for a few
-seconds at a time. Budgets refuse capped tenants, rate limits and quotas fail open (or refuse, by
-plan). Check the Redis server: memory, `maxclients`, the network. If it lost its data on a
+seconds at a time. With the default settings every tenant's model calls now get 503
+`limits_unavailable`: the token quota cannot be checked, and refuses. Tenants whose plan says
+`quota_on_outage: "local"` and that have no USD cap are still served; rate limits count in each
+process. Check the Redis server: memory, `maxclients`, the network. If it lost its data on a
 restart, budgets are rebuilt from `usage_log` on first use; quotas and rate buckets start from
 zero.
 
@@ -422,6 +585,18 @@ Before any reconcile has finished, the clock starts when the first instance bega
 Look for the reconcile's log lines around `INFERROUTE_BUDGET_RECONCILE_HOUR_UTC` on each instance:
 Postgres or Redis was down at that hour, or the query timed out. With
 `INFERROUTE_BUDGET_RECONCILE_ENABLED` off everywhere the gauge is 0 and the alert stays quiet.
+
+### BackupStale
+
+No Postgres backup has succeeded for over 26 hours, or Prometheus sees no backup metric at all.
+Everything the gateway cannot lose is in Postgres, so this is the one ticket to clear the same day.
+Look at the backup job's log (`docker compose ... logs backup`, or your cron's): "the backup failed"
+is followed by pg_dump's reason (a password, a full disk, a pg_dump older than the server). Run
+`ops/backup/pg_backup.sh` by hand once it is fixed; the alert ends when its metric is scraped. When
+dumps are there and the alert still fires, the way to Prometheus is broken: `BACKUP_METRICS_FILE`,
+node_exporter's textfile collector, the scrape (a "warning: the backup is good, but ..." line in the
+job's log names the file it could not write). If the Postgres host makes the backups itself and
+you do not run this job, silence the alert for good and watch the host's own.
 
 ## Rotating keys, tokens and secrets
 

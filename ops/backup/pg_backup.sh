@@ -3,7 +3,8 @@
 #
 #   BACKUP_DSN=postgresql://backup@db:5432/inferroute BACKUP_DIR=/backups ops/backup/pg_backup.sh
 #
-# Run it once a night from cron or a scheduled job, as a role that can read every table. Put the
+# Run it once a night, as a role that can read every table: ops/deploy/compose.yml runs it from
+# ops/backup/nightly.sh, and any cron or scheduled job can run it instead. Put the
 # password in PGPASSWORD or a ~/.pgpass file (PGPASSFILE), never in the DSN: a DSN on a command
 # line shows in `ps`. Copy BACKUP_DIR off the database host (object storage with its own
 # retention); a dump on the same disk as the database dies with it.
@@ -13,8 +14,14 @@
 #   every table's data included (into /dev/null), so a dump cut short (a full disk, a lost
 #   connection) never looks like a backup. `pg_restore --list` would not do: it reads only the
 #   table of contents at the front, and passes a dump cut off halfway through its data.
+# - Once the dump is in place, its time and size are written to BACKUP_METRICS_FILE (when set), in
+#   Prometheus's text format, for node_exporter's textfile collector: the alert BackupStale reads
+#   them. A run that fails leaves the last success standing, so its age grows until the alert fires.
 # - Dumps older than BACKUP_KEEP_DAYS (30) are removed after a new one is in place; nothing else
 #   in BACKUP_DIR is touched.
+# - Once the dump is in place the backup has succeeded, and the script exits 0 whatever follows. An old
+#   dump or a metric that cannot be written is a warning: a failure would have the caller dump the
+#   whole database again, and again. BackupStale still tells of a metric that stopped moving.
 # - PG_BIN names the folder of pg_dump and pg_restore when they are not on PATH. pg_dump must be at
 #   least the server's major version.
 #
@@ -42,8 +49,32 @@ trap 'rm -f "$partial"' EXIT
 "$PG_DUMP" --format=custom --no-owner --file "$partial" "$BACKUP_DSN"
 "$PG_RESTORE" --file=/dev/null "$partial"  # readable to its end, or this backup failed
 mv "$partial" "$final"
-echo "backup written: $final ($(wc -c < "$final" | tr -d ' ') bytes)"
+bytes="$(wc -c < "$final" | tr -d ' ')"
+echo "backup written: $final ($bytes bytes)"
 
-# -mtime +N: last changed more than N whole days ago. Only this script's own names are removed.
-find "$BACKUP_DIR" -maxdepth 1 -type f -name 'inferroute-*.dump' -mtime +"$((keep_days - 1))" -print -delete \
-    | sed 's/^/removed, past the retention: /'
+# Each step is chained with &&: `set -e` is off in a function whose failure is handled.
+remove_old_dumps() {
+    # -mtime +N: last changed more than N whole days ago. Only this script's own names are removed.
+    find "$BACKUP_DIR" -maxdepth 1 -type f -name 'inferroute-*.dump' -mtime +"$((keep_days - 1))" -print -delete \
+        | sed 's/^/removed, past the retention: /'
+}
+
+record_success() {
+    # Renamed into place, so a scrape never reads half of it. World-readable: it says when, not what.
+    mkdir -p "$(dirname "$BACKUP_METRICS_FILE")" \
+        && cat > "$BACKUP_METRICS_FILE.partial" <<EOF \
+        && chmod 644 "$BACKUP_METRICS_FILE.partial" \
+        && mv "$BACKUP_METRICS_FILE.partial" "$BACKUP_METRICS_FILE"
+# HELP inferroute_backup_last_success_timestamp_seconds When the last backup was written and read back (unix seconds).
+# TYPE inferroute_backup_last_success_timestamp_seconds gauge
+inferroute_backup_last_success_timestamp_seconds $(date -u +%s)
+# HELP inferroute_backup_last_size_bytes The size of the last backup.
+# TYPE inferroute_backup_last_size_bytes gauge
+inferroute_backup_last_size_bytes $bytes
+EOF
+}
+
+remove_old_dumps || echo "warning: could not remove the dumps past the retention: the disk will fill up" >&2
+if [ -n "${BACKUP_METRICS_FILE:-}" ]; then
+    record_success || echo "warning: the backup is good, but $BACKUP_METRICS_FILE could not be written: BackupStale will fire" >&2
+fi

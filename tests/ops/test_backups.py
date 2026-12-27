@@ -376,3 +376,168 @@ async def test_the_carry_holds_gateway_inserts_back_while_it_moves_a_sequence_th
             await conn.close()
         if carrying is not None:
             await asyncio.gather(carrying, return_exceptions=True)
+
+
+# -- the metric BackupStale reads, and the nightly schedule (RUN-P5) -----------------------------
+
+
+def _metric(path: Path, name: str) -> float:
+    [line] = [one for one in path.read_text().splitlines() if one.startswith(name + " ")]
+    return float(line.split()[1])
+
+
+def test_a_good_backup_records_its_time_and_size_and_a_failed_one_leaves_them_as_they_were(tmp_path):
+    good = _fake_tools(tmp_path / "good", pg_dump=_WRITE_HALF_A_DUMP, pg_restore="exit 0")
+    bad = _fake_tools(tmp_path / "bad", pg_dump=f"{_WRITE_HALF_A_DUMP}; exit 1", pg_restore="exit 0")
+    metrics = tmp_path / "metrics" / "backup.prom"
+    env = {"PATH": os.environ.get("PATH", ""), "BACKUP_DSN": "postgresql://x@db/x",
+           "BACKUP_DIR": str(tmp_path / "backups"), "BACKUP_METRICS_FILE": str(metrics)}
+    before = int(time.time())
+    first = subprocess.run(["bash", str(BACKUP)], env={**env, "PG_BIN": good}, capture_output=True, text=True,
+                           timeout=60)
+    assert first.returncode == 0, first.stderr
+    assert before <= _metric(metrics, "inferroute_backup_last_success_timestamp_seconds") <= time.time()
+    assert _metric(metrics, "inferroute_backup_last_size_bytes") == len("PGDMP half")
+    assert metrics.stat().st_mode & 0o777 == 0o644 and [one.name for one in metrics.parent.iterdir()] == ["backup.prom"]
+
+    said = metrics.read_text()
+    second = subprocess.run(["bash", str(BACKUP)], env={**env, "PG_BIN": bad}, capture_output=True, timeout=60)
+    assert second.returncode != 0 and metrics.read_text() == said
+
+
+def _unwritable(tmp_path: Path) -> str:
+    """A metrics file nobody can write, root included: its folder's place is taken by a file."""
+    (tmp_path / "taken").write_text("")
+    return str(tmp_path / "taken" / "backup.prom")
+
+
+def test_a_metric_that_cannot_be_written_fails_no_backup_and_old_dumps_still_go(tmp_path):
+    """It ended the script before the retention, as a failure: nightly.sh then dumped again every 15 minutes."""
+    tools = _fake_tools(tmp_path / "bin", pg_dump=_WRITE_HALF_A_DUMP, pg_restore="exit 0")
+    backups = tmp_path / "backups"
+    backups.mkdir()
+    old = backups / "inferroute-20260101T000000Z.dump"
+    old.write_text("x")
+    os.utime(old, (time.time() - 40 * DAY_S,) * 2)
+    result = subprocess.run(["bash", str(BACKUP)], capture_output=True, text=True, timeout=60,
+                            env={"PATH": os.environ.get("PATH", ""), "BACKUP_DSN": "postgresql://x@db/x",
+                                 "BACKUP_DIR": str(backups), "PG_BIN": tools,
+                                 "BACKUP_METRICS_FILE": _unwritable(tmp_path)})
+    assert result.returncode == 0 and "BackupStale" in result.stderr, result.stderr
+    assert not old.exists() and len(list(backups.glob("inferroute-*.dump"))) == 1
+
+
+def test_old_dumps_that_cannot_be_removed_fail_no_backup_either(tmp_path):
+    tools = _fake_tools(tmp_path / "bin", pg_dump=_WRITE_HALF_A_DUMP, pg_restore="exit 0")
+    (tmp_path / "bin" / "find").write_text("#!/bin/sh\nexit 1\n")
+    (tmp_path / "bin" / "find").chmod(0o755)
+    metrics = tmp_path / "backup.prom"
+    result = subprocess.run(["bash", str(BACKUP)], capture_output=True, text=True, timeout=60,
+                            env={"PATH": f"{tools}:{os.environ.get('PATH', '')}", "BACKUP_DSN": "postgresql://x@db/x",
+                                 "BACKUP_DIR": str(tmp_path / "backups"), "PG_BIN": tools,
+                                 "BACKUP_METRICS_FILE": str(metrics)})
+    assert result.returncode == 0 and "could not remove" in result.stderr
+    assert _metric(metrics, "inferroute_backup_last_success_timestamp_seconds") > 0
+
+
+NIGHTLY = REPO / "ops" / "backup" / "nightly.sh"
+
+
+class _Nightly:
+    """nightly.sh with a `sleep` that records how long it was asked to wait, and returns `sleeps` times."""
+
+    def __init__(self, folder: Path, *, pg_dump: str, sleeps: int, now: str | None = None):
+        self.backups, self.log = folder / "backups", folder / "slept"
+        self.backups.mkdir()
+        tools = _fake_tools(folder / "bin", pg_dump=pg_dump, pg_restore="exit 0")
+        self.log.write_text("")
+        sleep = Path(tools) / "sleep"
+        sleep.write_text(f'#!/usr/bin/env bash\necho "$1" >> "{self.log}"\n'
+                         f'[ "$(wc -l < "{self.log}")" -le {sleeps} ] || exec {shutil.which("sleep")} 60\n')
+        sleep.chmod(0o755)
+        if now is not None:  # `date -u +%s` as the schedule asks it; every other use of date is the real one
+            date = Path(tools) / "date"
+            date.write_text(f'#!/usr/bin/env bash\n[ "$*" = "-u +%s" ] && echo {now} || exec {shutil.which("date")} "$@"\n')
+            date.chmod(0o755)
+        self.env = {"PATH": f"{tools}:{os.environ.get('PATH', '')}", "BACKUP_DSN": "postgresql://x@db/x",
+                    "BACKUP_DIR": str(self.backups), "PG_BIN": tools}
+
+    def run_until_it_waits(self, waits: int, **env: str) -> tuple[list[int], str]:
+        """The seconds of its first `waits` waits, and what it printed; it is then stopped as a container is."""
+        process = subprocess.Popen(["bash", str(NIGHTLY)], env={**self.env, **env}, stdout=subprocess.PIPE,
+                                   stderr=subprocess.STDOUT, text=True)
+        deadline = time.monotonic() + 60
+        while len(self.log.read_text().split()) < waits and time.monotonic() < deadline:
+            assert process.poll() is None, process.communicate()[0]
+            time.sleep(0.05)
+        process.terminate()
+        output, _ = process.communicate(timeout=30)
+        assert process.returncode == 0, f"SIGTERM must end it, or a deploy waits for SIGKILL: {output}"
+        return [int(seconds) for seconds in self.log.read_text().split()][:waits], output
+
+    def dumps(self) -> int:
+        return len(list(self.backups.glob("inferroute-*.dump")))
+
+
+def test_with_no_backup_it_makes_one_at_once_then_waits_for_the_hour(tmp_path):
+    ten_past_one = 86400 * 100 + 70 * 60  # 01:10 UTC
+    nightly = _Nightly(tmp_path, pg_dump=_WRITE_HALF_A_DUMP, sleeps=0, now=str(ten_past_one))
+    waits, _ = nightly.run_until_it_waits(1)
+    assert nightly.dumps() == 1 and waits == [50 * 60]
+
+
+@pytest.mark.parametrize("clock, hour, wait", [("02:00:00", 2, 24 * 3600), ("01:59:59", 2, 1), ("23:00:00", 0, 3600),
+                                               ("02:00:01", 2, 24 * 3600 - 1)])
+def test_a_fresh_backup_is_not_repeated_and_the_wait_ends_at_the_hour(tmp_path, clock, hour, wait):
+    hours, minutes, seconds = (int(part) for part in clock.split(":"))
+    nightly = _Nightly(tmp_path, pg_dump="exit 1", sleeps=0,
+                       now=str(86400 * 100 + hours * 3600 + minutes * 60 + seconds))
+    (nightly.backups / "inferroute-20261226T020000Z.dump").write_text("x")
+    waits, _ = nightly.run_until_it_waits(1, BACKUP_HOUR_UTC=str(hour))
+    assert waits == [wait] and nightly.dumps() == 1
+
+
+@pytest.mark.parametrize("clock, last_dump, made", [
+    ("02:10", "1 02:30", 1),  # 23 h 40 min old, but the host was off at 02:00: the next would be 47.5 h after it
+    ("02:10", "0 02:00", 0),  # tonight's
+    ("01:00", "1 20:00", 0),  # a first deploy last evening: 02:00 is still to come
+    ("01:00", "1 01:30", 1),  # off at 02:00 yesterday, and ever since
+    ("23:59", "0 02:00", 0),
+])
+def test_a_start_makes_the_backup_that_the_last_hour_missed(tmp_path, clock, last_dump, made):
+    midnight = 86400 * 100
+    days_ago, at = last_dump.split()
+
+    def seconds(clock: str) -> int:
+        hours, minutes = clock.split(":")
+        return int(hours) * 3600 + int(minutes) * 60
+
+    nightly = _Nightly(tmp_path, pg_dump=_WRITE_HALF_A_DUMP, sleeps=0, now=str(midnight + seconds(clock)))
+    stamp = time.strftime("%Y%m%dT%H%M%SZ", time.gmtime(midnight - int(days_ago) * DAY_S + seconds(at)))
+    (nightly.backups / f"inferroute-{stamp}.dump").write_text("x")
+    (nightly.backups / "inferroute-by-hand.dump").write_text("not one of the job's own")
+    nightly.run_until_it_waits(1)
+    assert nightly.dumps() - 2 == made
+
+
+def test_a_metric_that_cannot_be_written_does_not_make_it_dump_all_day(tmp_path):
+    nightly = _Nightly(tmp_path, pg_dump=_WRITE_HALF_A_DUMP, sleeps=0)
+    waits, output = nightly.run_until_it_waits(1, BACKUP_RETRY_S="7", BACKUP_METRICS_FILE=_unwritable(tmp_path))
+    assert waits != [7] and nightly.dumps() == 1 and "the backup failed" not in output
+
+
+def test_a_failed_backup_is_tried_again_until_one_succeeds(tmp_path):
+    failures = tmp_path / "failures"
+    fail_twice = (f'echo x >> "{failures}"; [ "$(wc -l < "{failures}")" -gt 2 ] || '
+                  f'{{ echo "disk full" >&2; exit 1; }}; {_WRITE_HALF_A_DUMP}')
+    nightly = _Nightly(tmp_path, pg_dump=fail_twice, sleeps=2)
+    waits, output = nightly.run_until_it_waits(3, BACKUP_RETRY_S="7")
+    assert waits[:2] == [7, 7] and waits[2] > 0 and nightly.dumps() == 1
+    assert output.count("the backup failed") == 2 and "disk full" in output
+
+
+def test_an_hour_that_is_not_one_is_refused(tmp_path):
+    result = subprocess.run(["bash", str(NIGHTLY)], capture_output=True, text=True, timeout=30,
+                            env={"PATH": os.environ.get("PATH", ""), "BACKUP_DIR": str(tmp_path),
+                                 "BACKUP_HOUR_UTC": "24"})
+    assert result.returncode == 2 and "BACKUP_HOUR_UTC" in result.stderr

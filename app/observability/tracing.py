@@ -9,7 +9,6 @@ from typing import Any
 
 from opentelemetry import context as otel_context, trace, propagate
 from opentelemetry.sdk.trace import TracerProvider
-from opentelemetry.sdk.trace.export import BatchSpanProcessor
 from opentelemetry.sdk.trace.id_generator import IdGenerator, RandomIdGenerator
 from opentelemetry.sdk.resources import Resource
 from opentelemetry.trace import SpanKind, Status, StatusCode
@@ -17,10 +16,14 @@ from opentelemetry.trace.propagation.tracecontext import TraceContextTextMapProp
 
 from app.core.config import settings
 from app.observability import genai
-from app.observability.trace_context import parse_traceparent
+from app.observability.build import service_version
+from app.observability.logs import current_request_state
+from app.observability.trace_context import SAMPLED, is_sampled, parse_traceparent
+from app.observability.trace_export import CountedBatches, KeepSampledOrFailed
 from app.observability.tracing_backend import (
     TracingBackend,
     LLMTraceSpan,
+    NoopBackend,
     backend_key,
     create_tracing_backend,
     is_failure,
@@ -60,7 +63,7 @@ class _GatewayTraceIds(IdGenerator):
 
 class TracingContext:
     """Manages trace spans with W3C traceparent propagation, OTLP export to Jaeger,
-    and pluggable LLM-specific backend (Langfuse/LangSmith)."""
+    and pluggable LLM-specific backend (Langfuse)."""
 
     def __init__(self, backend: TracingBackend = None):
         self._active_spans: dict[str, LLMTraceSpan] = {}
@@ -70,7 +73,7 @@ class TracingContext:
         # Must be done BEFORE Langfuse initializes (it sets its own provider)
         resource = Resource.create({
             "service.name": "infer-route",
-            "service.version": "0.1.0",
+            "service.version": service_version(),
         })
         provider = TracerProvider(resource=resource, id_generator=_GatewayTraceIds())
 
@@ -84,7 +87,7 @@ class TracingContext:
             otlp_exporter = OTLPSpanExporter(
                 endpoint=settings.otlp_exporter_endpoint,
             )
-            provider.add_span_processor(BatchSpanProcessor(otlp_exporter))
+            provider.add_span_processor(KeepSampledOrFailed(CountedBatches(otlp_exporter), settings.trace_sample_ratio))
             logger.info("OTLP exporter configured: %s", settings.otlp_exporter_endpoint)
         except _ExportDisabled:
             logger.info("OTLP export disabled (otlp_exporter_endpoint is empty)")
@@ -102,8 +105,9 @@ class TracingContext:
         self._tracer = trace.get_tracer("infer-route")
         self._propagator = TraceContextTextMapPropagator()
 
-        # Now initialize the LLM backend (Langfuse/LangSmith)
+        # Now initialize the LLM backend (Langfuse)
         self._backend = backend or create_tracing_backend()
+        self._no_backend = NoopBackend()  # for a request whose caller marked its trace "not sampled"
 
     @staticmethod
     def extract_traceparent(headers: dict) -> dict | None:
@@ -136,8 +140,10 @@ class TracingContext:
         observation_type: str = "span",
     ) -> LLMTraceSpan:
         """observation_type: "generation" for a model call, so Langfuse records its model, usage and cost."""
-        # Create the LLM backend span (Langfuse/LangSmith)
-        span = self._backend.start_span(
+        flags = _caller_flags(trace_id)
+        # Create the LLM backend span (Langfuse). It is not told of a trace the caller asked not to keep;
+        # what it is told later about a span it does not know, it ignores.
+        span = (self._backend if is_sampled(flags) else self._no_backend).start_span(
             name=name,
             trace_id=trace_id,
             parent_id=parent_id,
@@ -154,7 +160,7 @@ class TracingContext:
                 # If parent_id is all zeros or empty, treat as root span with the given trace_id
                 valid_parent = parent_id and parent_id != "0" * 16 and all(c in "0123456789abcdef" for c in parent_id)
                 if valid_parent:
-                    carrier = {"traceparent": f"00-{trace_id}-{parent_id}-01"}
+                    carrier = {"traceparent": f"00-{trace_id}-{parent_id}-{flags}"}
                     ctx = self._propagator.extract(carrier)
                     otel_span = self._tracer.start_span(name, context=ctx, kind=SpanKind.SERVER)
                 else:
@@ -279,6 +285,19 @@ class TracingContext:
     def clear(self):
         self._active_spans.clear()
         self._otel_spans.clear()
+
+
+def _caller_flags(trace_id: str | None) -> str:
+    """The trace-flags the caller of the request being served sent with `trace_id`; sampled when it sent none.
+
+    Always "01" before, so a caller's "not sampled" was ignored. A trace the
+    gateway started itself is recorded whatever its flag upstream says, since
+    it is exported if it fails (app/observability/trace_export.py).
+    """
+    trace_context = (current_request_state() or {}).get("trace")
+    if trace_context is None or not trace_context.parent_id or trace_context.trace_id != trace_id:
+        return SAMPLED
+    return trace_context.flags
 
 
 # Message text: on the span only for a tenant that opted in (routes.py _traces_content).

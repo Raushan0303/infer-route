@@ -3,7 +3,8 @@ global:
   evaluation_interval: 15s
 
 # InferRoute's alert rules and their promtool tests: ops/prometheus/. What each
-# alert means and what to do: OPERATIONS.md, "Alerts".
+# alert means and what to do: OPERATIONS.md, "Alerts". This is the development stack, with no backup
+# job, so BackupStale fires here; ops/deploy/prometheus.yml is a deployment's.
 rule_files:
   - /etc/prometheus/rules/*.yml
 

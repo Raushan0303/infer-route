@@ -1,0 +1,556 @@
+# promtool's unit tests of alerts.yml's numbers: a share, a floor and a wait just over each, and just under.
+# alerts.test.yml has what each alert is for. Here a number moved by a quarter fails, one way or the other.
+# The routes and providers are made up, and named for what they do: "/left-53" is one that 53% of its
+# callers leave. Only the alerts a case is about are read, by name.
+rule_files:
+  - alerts.yml
+
+evaluation_interval: 1m
+# Every group, in the file's order (see alerts.test.yml).
+group_eval_order:
+  - inferroute-failure-ratios
+  - inferroute-availability
+  - inferroute-providers
+  - inferroute-billing
+  - inferroute-limits
+  - inferroute-backups
+
+tests:
+  - name: clients that leave
+    interval: 1m
+    input_series:
+      - series: 'inferroute_http_responses_total{route="/left-53", status_code="499", cause="client_closed", provider="none", job="inferroute", instance="gw-1:8070"}'
+        values: '0+53x60'
+      - series: 'inferroute_http_responses_total{route="/left-53", status_code="200", cause="none", provider="openai", job="inferroute", instance="gw-1:8070"}'
+        values: '0+47x60'
+      - series: 'inferroute_http_responses_total{route="/left-47", status_code="499", cause="client_closed", provider="none", job="inferroute", instance="gw-1:8070"}'
+        values: '0+47x60'
+      - series: 'inferroute_http_responses_total{route="/left-47", status_code="200", cause="none", provider="openai", job="inferroute", instance="gw-1:8070"}'
+        values: '0+53x60'
+      - series: 'inferroute_http_responses_total{route="/left-17", status_code="499", cause="client_closed", provider="none", job="inferroute", instance="gw-1:8070"}'
+        values: '0+17x60'
+      - series: 'inferroute_http_responses_total{route="/left-17", status_code="200", cause="none", provider="openai", job="inferroute", instance="gw-1:8070"}'
+        values: '0+83x60'
+      - series: 'inferroute_http_responses_total{route="/left-14", status_code="499", cause="client_closed", provider="none", job="inferroute", instance="gw-1:8070"}'
+        values: '0+14x60'
+      - series: 'inferroute_http_responses_total{route="/left-14", status_code="200", cause="none", provider="openai", job="inferroute", instance="gw-1:8070"}'
+        values: '0+86x60'
+      # Everybody leaves, but few there are.
+      - series: 'inferroute_http_responses_total{route="/left-21-in-10m", status_code="499", cause="client_closed", provider="none", job="inferroute", instance="gw-1:8070"}'
+        values: '0+2.1x60'
+      - series: 'inferroute_http_responses_total{route="/left-19-in-10m", status_code="499", cause="client_closed", provider="none", job="inferroute", instance="gw-1:8070"}'
+        values: '0+1.9x60'
+      - series: 'inferroute_http_responses_total{route="/left-21-in-30m", status_code="499", cause="client_closed", provider="none", job="inferroute", instance="gw-1:8070"}'
+        values: '0+0.7x60'
+      - series: 'inferroute_http_responses_total{route="/left-19-in-30m", status_code="499", cause="client_closed", provider="none", job="inferroute", instance="gw-1:8070"}'
+        values: '0+0.63x60'
+    promql_expr_test:
+      - expr: 'count by (alertname, route) (ALERTS{alertstate="firing", alertname=~"CallersGivingUp|CallersGivingUpOnInstance|SomeCallersGivingUp", route="/left-53"})'
+        eval_time: 5m
+        exp_samples: []
+      - expr: 'count by (alertname, route) (ALERTS{alertstate="firing", alertname=~"CallersGivingUp|CallersGivingUpOnInstance|SomeCallersGivingUp", route="/left-53"})'
+        eval_time: 7m
+        exp_samples:
+          - {labels: '{alertname="CallersGivingUp", route="/left-53"}', value: 1}
+          - {labels: '{alertname="CallersGivingUpOnInstance", route="/left-53"}', value: 1}
+      - expr: 'count by (alertname, route) (ALERTS{alertstate="firing", alertname=~"CallersGivingUp|CallersGivingUpOnInstance|SomeCallersGivingUp", route="/left-53"})'
+        eval_time: 15m
+        exp_samples:
+          - {labels: '{alertname="CallersGivingUp", route="/left-53"}', value: 1}
+          - {labels: '{alertname="CallersGivingUpOnInstance", route="/left-53"}', value: 1}
+      - expr: 'count by (alertname, route) (ALERTS{alertstate="firing", alertname=~"CallersGivingUp|CallersGivingUpOnInstance|SomeCallersGivingUp", route="/left-53"})'
+        eval_time: 17m
+        exp_samples:
+          - {labels: '{alertname="CallersGivingUp", route="/left-53"}', value: 1}
+          - {labels: '{alertname="CallersGivingUpOnInstance", route="/left-53"}', value: 1}
+          - {labels: '{alertname="SomeCallersGivingUp", route="/left-53"}', value: 1}
+      - expr: 'count by (alertname, route) (ALERTS{alertstate="firing", alertname=~"CallersGivingUp|CallersGivingUpOnInstance|SomeCallersGivingUp"})'
+        eval_time: 60m
+        exp_samples:
+          - {labels: '{alertname="CallersGivingUp", route="/left-21-in-10m"}', value: 1}
+          - {labels: '{alertname="CallersGivingUp", route="/left-53"}', value: 1}
+          - {labels: '{alertname="CallersGivingUpOnInstance", route="/left-21-in-10m"}', value: 1}
+          - {labels: '{alertname="CallersGivingUpOnInstance", route="/left-53"}', value: 1}
+          - {labels: '{alertname="SomeCallersGivingUp", route="/left-17"}', value: 1}
+          - {labels: '{alertname="SomeCallersGivingUp", route="/left-19-in-10m"}', value: 1}
+          - {labels: '{alertname="SomeCallersGivingUp", route="/left-21-in-10m"}', value: 1}
+          - {labels: '{alertname="SomeCallersGivingUp", route="/left-21-in-30m"}', value: 1}
+          - {labels: '{alertname="SomeCallersGivingUp", route="/left-47"}', value: 1}
+          - {labels: '{alertname="SomeCallersGivingUp", route="/left-53"}', value: 1}
+
+  - name: calls that are refused
+    interval: 1m
+    input_series:
+      - series: 'inferroute_http_responses_total{route="/refused-53", status_code="400", cause="invalid_request", provider="none", job="inferroute", instance="gw-1:8070"}'
+        values: '0+53x60'
+      - series: 'inferroute_http_responses_total{route="/refused-53", status_code="200", cause="none", provider="openai", job="inferroute", instance="gw-1:8070"}'
+        values: '0+47x60'
+      - series: 'inferroute_http_responses_total{route="/refused-47", status_code="400", cause="invalid_request", provider="none", job="inferroute", instance="gw-1:8070"}'
+        values: '0+47x60'
+      - series: 'inferroute_http_responses_total{route="/refused-47", status_code="200", cause="none", provider="openai", job="inferroute", instance="gw-1:8070"}'
+        values: '0+53x60'
+      - series: 'inferroute_http_responses_total{route="/refused-21-in-10m", status_code="401", cause="authentication", provider="none", job="inferroute", instance="gw-1:8070"}'
+        values: '0+2.1x60'
+      - series: 'inferroute_http_responses_total{route="/refused-19-in-10m", status_code="401", cause="authentication", provider="none", job="inferroute", instance="gw-1:8070"}'
+        values: '0+1.9x60'
+    promql_expr_test:
+      - expr: 'count by (alertname, route) (ALERTS{alertstate="firing", alertname=~"CallersMostlyRefused|CallersMostlyRefusedByInstance", route="/refused-53"})'
+        eval_time: 5m
+        exp_samples: []
+      - expr: 'count by (alertname, route) (ALERTS{alertstate="firing", alertname=~"CallersMostlyRefused|CallersMostlyRefusedByInstance", route="/refused-53"})'
+        eval_time: 7m
+        exp_samples:
+          - {labels: '{alertname="CallersMostlyRefused", route="/refused-53"}', value: 1}
+          - {labels: '{alertname="CallersMostlyRefusedByInstance", route="/refused-53"}', value: 1}
+      - expr: 'count by (alertname, route) (ALERTS{alertstate="firing", alertname=~"CallersMostlyRefused|CallersMostlyRefusedByInstance"})'
+        eval_time: 60m
+        exp_samples:
+          - {labels: '{alertname="CallersMostlyRefused", route="/refused-21-in-10m"}', value: 1}
+          - {labels: '{alertname="CallersMostlyRefused", route="/refused-53"}', value: 1}
+          - {labels: '{alertname="CallersMostlyRefusedByInstance", route="/refused-21-in-10m"}', value: 1}
+          - {labels: '{alertname="CallersMostlyRefusedByInstance", route="/refused-53"}', value: 1}
+
+  - name: failures that burn the budget 14.4 times too fast, over an hour
+    interval: 1m
+    input_series:
+      # Six healthy hours, then the share in the name fails.
+      - series: 'inferroute_http_responses_total{route="/8", status_code="500", cause="internal", provider="none", job="inferroute", instance="gw-1:8070"}'
+        values: '0+0x360 0+8x100'
+      - series: 'inferroute_http_responses_total{route="/8", status_code="200", cause="none", provider="openai", job="inferroute", instance="gw-1:8070"}'
+        values: '0+100x360 36000+92x100'
+      - series: 'inferroute_http_responses_total{route="/6.5", status_code="500", cause="internal", provider="none", job="inferroute", instance="gw-1:8070"}'
+        values: '0+0x360 0+6.5x100'
+      - series: 'inferroute_http_responses_total{route="/6.5", status_code="200", cause="none", provider="openai", job="inferroute", instance="gw-1:8070"}'
+        values: '0+100x360 36000+93.5x100'
+      - series: 'inferroute_http_responses_total{route="/half", status_code="500", cause="internal", provider="none", job="inferroute", instance="gw-1:8070"}'
+        values: '0+0x360 0+50x100'
+      - series: 'inferroute_http_responses_total{route="/half", status_code="200", cause="none", provider="openai", job="inferroute", instance="gw-1:8070"}'
+        values: '0+100x360 36000+50x100'
+      # The hour is far over, and the last 5 minutes are just under.
+      - series: 'inferroute_http_responses_total{route="/half-then-6.5", status_code="500", cause="internal", provider="none", job="inferroute", instance="gw-1:8070"}'
+        values: '0+0x360 0+50x15 750+6.5x85'
+      - series: 'inferroute_http_responses_total{route="/half-then-6.5", status_code="200", cause="none", provider="openai", job="inferroute", instance="gw-1:8070"}'
+        values: '0+100x360 36000+50x15 36750+93.5x85'
+    promql_expr_test:
+      - expr: 'count by (alertname, route) (ALERTS{alertstate="firing", alertname=~"CallerRequestsFailing"})'
+        eval_time: 6h11m
+        exp_samples: []
+      - expr: 'count by (alertname, route) (ALERTS{alertstate="firing", alertname=~"CallerRequestsFailing"})'
+        eval_time: 6h12m  # their hour passed 7.2% two minutes ago
+        exp_samples:
+          - {labels: '{alertname="CallerRequestsFailing", route="/half"}', value: 1}
+          - {labels: '{alertname="CallerRequestsFailing", route="/half-then-6.5"}', value: 1}
+      - expr: 'count by (alertname, route) (ALERTS{alertstate="firing", alertname=~"CallerRequestsFailing"})'
+        eval_time: 6h28m
+        exp_samples:
+          - {labels: '{alertname="CallerRequestsFailing", route="/half"}', value: 1}
+      - expr: 'count by (alertname, route) (ALERTS{alertstate="firing", alertname=~"CallerRequestsFailing"})'
+        eval_time: 7h2m
+        exp_samples:
+          - {labels: '{alertname="CallerRequestsFailing", route="/8"}', value: 1}
+          - {labels: '{alertname="CallerRequestsFailing", route="/half"}', value: 1}
+
+  - name: too few failures to say anything of, then enough
+    interval: 1m
+    input_series:
+      # Five busy healthy hours, then one call in five fails, of one a minute: 10 in 50 minutes.
+      - series: 'inferroute_http_responses_total{route="/few-in-1h", status_code="500", cause="internal", provider="none", job="inferroute", instance="gw-1:8070"}'
+        values: '0x300 0+0.2x70'
+      - series: 'inferroute_http_responses_total{route="/few-in-1h", status_code="200", cause="none", provider="openai", job="inferroute", instance="gw-1:8070"}'
+        values: '0+3x300 900+0.8x70'
+      # Every call fails, nine an hour: 10 in 67 minutes.
+      - series: 'inferroute_http_responses_total{route="/few-in-6h", status_code="500", cause="internal", provider="none", job="inferroute", instance="gw-1:8070"}'
+        values: '0+0.15x370'
+    promql_expr_test:
+      - expr: 'count by (alertname, route) (ALERTS{alertstate="firing", alertname=~"CallerRequestsFailing"})'
+        eval_time: 1h4m
+        exp_samples: []
+      - expr: 'count by (alertname, route) (ALERTS{alertstate="firing", alertname=~"CallerRequestsFailing"})'
+        eval_time: 1h12m
+        exp_samples:
+          - {labels: '{alertname="CallerRequestsFailing", route="/few-in-6h"}', value: 1}
+      - expr: 'count by (alertname, route) (ALERTS{alertstate="firing", alertname=~"CallerRequestsFailing"})'
+        eval_time: 5h48m
+        exp_samples:
+          - {labels: '{alertname="CallerRequestsFailing", route="/few-in-6h"}', value: 1}
+      - expr: 'count by (alertname, route) (ALERTS{alertstate="firing", alertname=~"CallerRequestsFailing"})'
+        eval_time: 5h57m
+        exp_samples:
+          - {labels: '{alertname="CallerRequestsFailing", route="/few-in-1h"}', value: 1}
+          - {labels: '{alertname="CallerRequestsFailing", route="/few-in-6h"}', value: 1}
+
+  - name: slow calls
+    interval: 1m
+    input_series:
+      # The 95th percentile is 132 seconds, and 110. This rule knows the two routes by name.
+      - series: 'inferroute_http_request_duration_seconds_bucket{route="/v1/chat/completions", cause="none", le="60.0", job="inferroute", instance="gw-1:8070"}'
+        values: '0+0x60'
+      - series: 'inferroute_http_request_duration_seconds_bucket{route="/v1/chat/completions", cause="none", le="120.0", job="inferroute", instance="gw-1:8070"}'
+        values: '0+946.4x60'
+      - series: 'inferroute_http_request_duration_seconds_bucket{route="/v1/chat/completions", cause="none", le="300.0", job="inferroute", instance="gw-1:8070"}'
+        values: '0+1000x60'
+      - series: 'inferroute_http_request_duration_seconds_bucket{route="/v1/chat/completions", cause="none", le="+Inf", job="inferroute", instance="gw-1:8070"}'
+        values: '0+1000x60'
+      - series: 'inferroute_http_request_duration_seconds_count{route="/v1/chat/completions", cause="none", job="inferroute", instance="gw-1:8070"}'
+        values: '0+1000x60'
+      - series: 'inferroute_http_request_duration_seconds_bucket{route="/v1/embeddings", cause="none", le="60.0", job="inferroute", instance="gw-1:8070"}'
+        values: '0+700x60'
+      - series: 'inferroute_http_request_duration_seconds_bucket{route="/v1/embeddings", cause="none", le="120.0", job="inferroute", instance="gw-1:8070"}'
+        values: '0+1000x60'
+      - series: 'inferroute_http_request_duration_seconds_bucket{route="/v1/embeddings", cause="none", le="300.0", job="inferroute", instance="gw-1:8070"}'
+        values: '0+1000x60'
+      - series: 'inferroute_http_request_duration_seconds_bucket{route="/v1/embeddings", cause="none", le="+Inf", job="inferroute", instance="gw-1:8070"}'
+        values: '0+1000x60'
+      - series: 'inferroute_http_request_duration_seconds_count{route="/v1/embeddings", cause="none", job="inferroute", instance="gw-1:8070"}'
+        values: '0+1000x60'
+    promql_expr_test:
+      - expr: 'count by (alertname, route) (ALERTS{alertstate="firing", alertname=~"LatencyP95High"})'
+        eval_time: 15m
+        exp_samples: []
+      - expr: 'count by (alertname, route) (ALERTS{alertstate="firing", alertname=~"LatencyP95High"})'
+        eval_time: 17m
+        exp_samples:
+          - {labels: '{alertname="LatencyP95High", route="/v1/chat/completions"}', value: 1}
+      - expr: 'count by (alertname, route) (ALERTS{alertstate="firing", alertname=~"LatencyP95High"})'
+        eval_time: 60m
+        exp_samples:
+          - {labels: '{alertname="LatencyP95High", route="/v1/chat/completions"}', value: 1}
+
+  - name: few slow calls
+    interval: 1m
+    input_series:
+      # Each takes minutes: 21 in 15 minutes, and 19.
+      - series: 'inferroute_http_request_duration_seconds_bucket{route="/v1/embeddings", cause="none", le="120.0", job="inferroute", instance="gw-1:8070"}'
+        values: '0+0x60'
+      - series: 'inferroute_http_request_duration_seconds_bucket{route="/v1/embeddings", cause="none", le="300.0", job="inferroute", instance="gw-1:8070"}'
+        values: '0+1.4x60'
+      - series: 'inferroute_http_request_duration_seconds_bucket{route="/v1/embeddings", cause="none", le="+Inf", job="inferroute", instance="gw-1:8070"}'
+        values: '0+1.4x60'
+      - series: 'inferroute_http_request_duration_seconds_count{route="/v1/embeddings", cause="none", job="inferroute", instance="gw-1:8070"}'
+        values: '0+1.4x60'
+      - series: 'inferroute_http_request_duration_seconds_bucket{route="/v1/chat/completions", cause="none", le="120.0", job="inferroute", instance="gw-1:8070"}'
+        values: '0+0x60'
+      - series: 'inferroute_http_request_duration_seconds_bucket{route="/v1/chat/completions", cause="none", le="300.0", job="inferroute", instance="gw-1:8070"}'
+        values: '0+1.267x60'
+      - series: 'inferroute_http_request_duration_seconds_bucket{route="/v1/chat/completions", cause="none", le="+Inf", job="inferroute", instance="gw-1:8070"}'
+        values: '0+1.267x60'
+      - series: 'inferroute_http_request_duration_seconds_count{route="/v1/chat/completions", cause="none", job="inferroute", instance="gw-1:8070"}'
+        values: '0+1.267x60'
+    promql_expr_test:
+      - expr: 'count by (alertname, route) (ALERTS{alertstate="firing", alertname=~"LatencyP95High"})'
+        eval_time: 60m
+        exp_samples:
+          - {labels: '{alertname="LatencyP95High", route="/v1/embeddings"}', value: 1}
+
+  - name: a provider's failures of each kind
+    interval: 1m
+    input_series:
+      - series: 'inferroute_provider_attempts_total{provider="12-of-100", model_family="other", outcome="provider_error", job="inferroute", instance="gw-1:8070"}'
+        values: '0+4x60'
+      - series: 'inferroute_provider_attempts_total{provider="12-of-100", model_family="other", outcome="unanswered", job="inferroute", instance="gw-1:8070"}'
+        values: '0+4x60'
+      - series: 'inferroute_provider_attempts_total{provider="12-of-100", model_family="other", outcome="unusable_reply", job="inferroute", instance="gw-1:8070"}'
+        values: '0+4x60'
+      - series: 'inferroute_provider_attempts_total{provider="12-of-100", model_family="other", outcome="success", job="inferroute", instance="gw-1:8070"}'
+        values: '0+88x60'
+      - series: 'inferroute_provider_attempts_total{provider="9-of-100", model_family="other", outcome="provider_error", job="inferroute", instance="gw-1:8070"}'
+        values: '0+9x60'
+      - series: 'inferroute_provider_attempts_total{provider="9-of-100", model_family="other", outcome="success", job="inferroute", instance="gw-1:8070"}'
+        values: '0+91x60'
+      # Every attempt fails.
+      - series: 'inferroute_provider_attempts_total{provider="21-in-5m", model_family="other", outcome="provider_error", job="inferroute", instance="gw-1:8070"}'
+        values: '0+4.2x60'
+      - series: 'inferroute_provider_attempts_total{provider="19-in-5m", model_family="other", outcome="provider_error", job="inferroute", instance="gw-1:8070"}'
+        values: '0+3.8x60'
+    promql_expr_test:
+      - expr: 'count by (alertname, provider) (ALERTS{alertstate="firing", alertname=~"ProviderErrorRatioHigh", provider="12-of-100"})'
+        eval_time: 10m
+        exp_samples: []
+      - expr: 'count by (alertname, provider) (ALERTS{alertstate="firing", alertname=~"ProviderErrorRatioHigh", provider="12-of-100"})'
+        eval_time: 12m
+        exp_samples:
+          - {labels: '{alertname="ProviderErrorRatioHigh", provider="12-of-100"}', value: 1}
+      - expr: 'count by (alertname, provider) (ALERTS{alertstate="firing", alertname=~"ProviderErrorRatioHigh"})'
+        eval_time: 60m
+        exp_samples:
+          - {labels: '{alertname="ProviderErrorRatioHigh", provider="12-of-100"}', value: 1}
+          - {labels: '{alertname="ProviderErrorRatioHigh", provider="21-in-5m"}', value: 1}
+
+  - name: a provider's rate limit
+    interval: 1m
+    input_series:
+      - series: 'inferroute_provider_attempts_total{provider="12-of-100", model_family="other", outcome="rate_limited", job="inferroute", instance="gw-1:8070"}'
+        values: '0+12x60'
+      - series: 'inferroute_provider_attempts_total{provider="12-of-100", model_family="other", outcome="success", job="inferroute", instance="gw-1:8070"}'
+        values: '0+88x60'
+      - series: 'inferroute_provider_attempts_total{provider="9-of-100", model_family="other", outcome="rate_limited", job="inferroute", instance="gw-1:8070"}'
+        values: '0+9x60'
+      - series: 'inferroute_provider_attempts_total{provider="9-of-100", model_family="other", outcome="success", job="inferroute", instance="gw-1:8070"}'
+        values: '0+91x60'
+      # Every attempt is limited.
+      - series: 'inferroute_provider_attempts_total{provider="21-in-5m", model_family="other", outcome="rate_limited", job="inferroute", instance="gw-1:8070"}'
+        values: '0+4.2x60'
+      - series: 'inferroute_provider_attempts_total{provider="19-in-5m", model_family="other", outcome="rate_limited", job="inferroute", instance="gw-1:8070"}'
+        values: '0+3.8x60'
+    promql_expr_test:
+      - expr: 'count by (alertname, provider) (ALERTS{alertstate="firing", alertname=~"ProviderRateLimiting", provider="12-of-100"})'
+        eval_time: 10m
+        exp_samples: []
+      - expr: 'count by (alertname, provider) (ALERTS{alertstate="firing", alertname=~"ProviderRateLimiting", provider="12-of-100"})'
+        eval_time: 12m
+        exp_samples:
+          - {labels: '{alertname="ProviderRateLimiting", provider="12-of-100"}', value: 1}
+      - expr: 'count by (alertname, provider) (ALERTS{alertstate="firing", alertname=~"ProviderRateLimiting"})'
+        eval_time: 60m
+        exp_samples:
+          - {labels: '{alertname="ProviderRateLimiting", provider="12-of-100"}', value: 1}
+          - {labels: '{alertname="ProviderRateLimiting", provider="21-in-5m"}', value: 1}
+
+  - name: calls a provider refuses as invalid
+    interval: 1m
+    input_series:
+      - series: 'inferroute_provider_attempts_total{provider="23-of-100-from-3", model_family="other", outcome="caller_error", job="inferroute", instance="gw-1:8070"}'
+        values: '0+23x60'
+      - series: 'inferroute_provider_attempts_total{provider="23-of-100-from-3", model_family="other", outcome="success", job="inferroute", instance="gw-1:8070"}'
+        values: '0+77x60'
+      - series: 'inferroute_provider_caller_errors_total{provider="23-of-100-from-3", tenant_id="t_1", job="inferroute", instance="gw-1:8070"}'
+        values: '0+8x60'
+      - series: 'inferroute_provider_caller_errors_total{provider="23-of-100-from-3", tenant_id="t_2", job="inferroute", instance="gw-1:8070"}'
+        values: '0+8x60'
+      - series: 'inferroute_provider_caller_errors_total{provider="23-of-100-from-3", tenant_id="t_3", job="inferroute", instance="gw-1:8070"}'
+        values: '0+7x60'
+      - series: 'inferroute_provider_attempts_total{provider="18-of-100-from-3", model_family="other", outcome="caller_error", job="inferroute", instance="gw-1:8070"}'
+        values: '0+18x60'
+      - series: 'inferroute_provider_attempts_total{provider="18-of-100-from-3", model_family="other", outcome="success", job="inferroute", instance="gw-1:8070"}'
+        values: '0+82x60'
+      - series: 'inferroute_provider_caller_errors_total{provider="18-of-100-from-3", tenant_id="t_1", job="inferroute", instance="gw-1:8070"}'
+        values: '0+6x60'
+      - series: 'inferroute_provider_caller_errors_total{provider="18-of-100-from-3", tenant_id="t_2", job="inferroute", instance="gw-1:8070"}'
+        values: '0+6x60'
+      - series: 'inferroute_provider_caller_errors_total{provider="18-of-100-from-3", tenant_id="t_3", job="inferroute", instance="gw-1:8070"}'
+        values: '0+6x60'
+      - series: 'inferroute_provider_attempts_total{provider="50-of-100-from-2", model_family="other", outcome="caller_error", job="inferroute", instance="gw-1:8070"}'
+        values: '0+50x60'
+      - series: 'inferroute_provider_attempts_total{provider="50-of-100-from-2", model_family="other", outcome="success", job="inferroute", instance="gw-1:8070"}'
+        values: '0+50x60'
+      - series: 'inferroute_provider_caller_errors_total{provider="50-of-100-from-2", tenant_id="t_1", job="inferroute", instance="gw-1:8070"}'
+        values: '0+25x60'
+      - series: 'inferroute_provider_caller_errors_total{provider="50-of-100-from-2", tenant_id="t_2", job="inferroute", instance="gw-1:8070"}'
+        values: '0+25x60'
+      - series: 'inferroute_provider_attempts_total{provider="93-of-100-from-1", model_family="other", outcome="caller_error", job="inferroute", instance="gw-1:8070"}'
+        values: '0+93x60'
+      - series: 'inferroute_provider_attempts_total{provider="93-of-100-from-1", model_family="other", outcome="success", job="inferroute", instance="gw-1:8070"}'
+        values: '0+7x60'
+      - series: 'inferroute_provider_caller_errors_total{provider="93-of-100-from-1", tenant_id="t_1", job="inferroute", instance="gw-1:8070"}'
+        values: '0+93x60'
+      - series: 'inferroute_provider_attempts_total{provider="88-of-100-from-1", model_family="other", outcome="caller_error", job="inferroute", instance="gw-1:8070"}'
+        values: '0+88x60'
+      - series: 'inferroute_provider_attempts_total{provider="88-of-100-from-1", model_family="other", outcome="success", job="inferroute", instance="gw-1:8070"}'
+        values: '0+12x60'
+      - series: 'inferroute_provider_caller_errors_total{provider="88-of-100-from-1", tenant_id="t_1", job="inferroute", instance="gw-1:8070"}'
+        values: '0+88x60'
+      # Every call is refused.
+      - series: 'inferroute_provider_attempts_total{provider="21-in-15m", model_family="other", outcome="caller_error", job="inferroute", instance="gw-1:8070"}'
+        values: '0+1.4x60'
+      - series: 'inferroute_provider_caller_errors_total{provider="21-in-15m", tenant_id="t_1", job="inferroute", instance="gw-1:8070"}'
+        values: '0+1.4x60'
+      - series: 'inferroute_provider_attempts_total{provider="19-in-15m", model_family="other", outcome="caller_error", job="inferroute", instance="gw-1:8070"}'
+        values: '0+1.267x60'
+      - series: 'inferroute_provider_caller_errors_total{provider="19-in-15m", tenant_id="t_1", job="inferroute", instance="gw-1:8070"}'
+        values: '0+1.267x60'
+    promql_expr_test:
+      - expr: 'count by (alertname, provider) (ALERTS{alertstate="firing", alertname=~"ProviderRefusesCallers", provider="23-of-100-from-3"})'
+        eval_time: 10m
+        exp_samples: []
+      - expr: 'count by (alertname, provider) (ALERTS{alertstate="firing", alertname=~"ProviderRefusesCallers", provider="23-of-100-from-3"})'
+        eval_time: 12m
+        exp_samples:
+          - {labels: '{alertname="ProviderRefusesCallers", provider="23-of-100-from-3"}', value: 1}
+      - expr: 'count by (alertname, provider) (ALERTS{alertstate="firing", alertname=~"ProviderRefusesCallers"})'
+        eval_time: 60m
+        exp_samples:
+          - {labels: '{alertname="ProviderRefusesCallers", provider="21-in-15m"}', value: 1}
+          - {labels: '{alertname="ProviderRefusesCallers", provider="23-of-100-from-3"}', value: 1}
+          - {labels: '{alertname="ProviderRefusesCallers", provider="93-of-100-from-1"}', value: 1}
+
+  - name: each alert on any rise of a counter fires for its own window, and no longer
+    interval: 1m
+    input_series:
+      - series: 'python_info{job="inferroute", instance="gw-1:8070"}'
+        values: '1x200'
+      # One at 60 minutes, and a budget that could not be settled at 80.
+      - series: 'inferroute_http_responses_total{route="/v1/chat/completions", status_code="503", cause="key_store_unavailable", provider="none", job="inferroute", instance="gw-1:8070"}'
+        values: '0x59 1x140'
+      - series: 'inferroute_gateway_overloaded_total{cause="calls_in_flight", job="inferroute", instance="gw-1:8070"}'
+        values: '0x59 1x140'
+      - series: 'inferroute_usage_rows_dropped_total{job="inferroute", instance="gw-1:8070"}'
+        values: '0x59 1x140'
+      - series: 'inferroute_cost_unknown_total{tenant_id="t_1", model="gpt-9", job="inferroute", instance="gw-1:8070"}'
+        values: '0x59 1x140'
+      - series: 'inferroute_limit_checks_failed_open_total{limit="rate", job="inferroute", instance="gw-1:8070"}'
+        values: '0x59 1x140'
+      - series: 'inferroute_limit_checks_without_store_total{limit="budget", outcome="refused", job="inferroute", instance="gw-1:8070"}'
+        values: '0x59 1x140'
+      - series: 'inferroute_budget_settle_failures_total{job="inferroute", instance="gw-1:8070"}'
+        values: '0x79 1x120'
+    promql_expr_test:
+      - expr: 'count by (alertname) (ALERTS{alertstate="firing", alertname=~"BudgetStoreErrors|CostUnknown|GatewayOverloaded|KeyStoreUnavailable|LimitChecksFailingOpen|UsageRowsDropped"})'
+        eval_time: 59m
+        exp_samples: []
+      - expr: 'count by (alertname) (ALERTS{alertstate="firing", alertname=~"BudgetStoreErrors|CostUnknown|GatewayOverloaded|KeyStoreUnavailable|LimitChecksFailingOpen|UsageRowsDropped"})'
+        eval_time: 63m
+        exp_samples:
+          - {labels: '{alertname="BudgetStoreErrors"}', value: 1}
+          - {labels: '{alertname="CostUnknown"}', value: 1}
+          - {labels: '{alertname="GatewayOverloaded"}', value: 1}
+          - {labels: '{alertname="KeyStoreUnavailable"}', value: 1}
+          - {labels: '{alertname="LimitChecksFailingOpen"}', value: 1}
+          - {labels: '{alertname="UsageRowsDropped"}', value: 1}
+      - expr: 'count by (alertname) (ALERTS{alertstate="firing", alertname=~"BudgetStoreErrors|CostUnknown|GatewayOverloaded|KeyStoreUnavailable|LimitChecksFailingOpen|UsageRowsDropped"})'
+        eval_time: 68m
+        exp_samples:
+          - {labels: '{alertname="CostUnknown"}', value: 1}
+          - {labels: '{alertname="GatewayOverloaded"}', value: 1}
+          - {labels: '{alertname="UsageRowsDropped"}', value: 1}
+      - expr: 'count by (alertname) (ALERTS{alertstate="firing", alertname=~"BudgetStoreErrors|CostUnknown|GatewayOverloaded|KeyStoreUnavailable|LimitChecksFailingOpen|UsageRowsDropped"})'
+        eval_time: 71m
+        exp_samples:
+          - {labels: '{alertname="CostUnknown"}', value: 1}
+      - expr: 'count by (alertname) (ALERTS{alertstate="firing", alertname=~"BudgetStoreErrors|CostUnknown|GatewayOverloaded|KeyStoreUnavailable|LimitChecksFailingOpen|UsageRowsDropped"})'
+        eval_time: 83m
+        exp_samples:
+          - {labels: '{alertname="BudgetStoreErrors"}', value: 1}
+          - {labels: '{alertname="CostUnknown"}', value: 1}
+      - expr: 'count by (alertname) (ALERTS{alertstate="firing", alertname=~"BudgetStoreErrors|CostUnknown|GatewayOverloaded|KeyStoreUnavailable|LimitChecksFailingOpen|UsageRowsDropped"})'
+        eval_time: 89m
+        exp_samples:
+          - {labels: '{alertname="CostUnknown"}', value: 1}
+      - expr: 'count by (alertname) (ALERTS{alertstate="firing", alertname=~"BudgetStoreErrors|CostUnknown|GatewayOverloaded|KeyStoreUnavailable|LimitChecksFailingOpen|UsageRowsDropped"})'
+        eval_time: 118m
+        exp_samples:
+          - {labels: '{alertname="CostUnknown"}', value: 1}
+      - expr: 'count by (alertname) (ALERTS{alertstate="firing", alertname=~"BudgetStoreErrors|CostUnknown|GatewayOverloaded|KeyStoreUnavailable|LimitChecksFailingOpen|UsageRowsDropped"})'
+        eval_time: 121m
+        exp_samples: []
+
+  - name: a total that does not rise fires none of them
+    interval: 1m
+    input_series:
+      - series: 'python_info{job="inferroute", instance="gw-1:8070"}'
+        values: '1x200'
+      - series: 'inferroute_http_responses_total{route="/v1/chat/completions", status_code="503", cause="key_store_unavailable", provider="none", job="inferroute", instance="gw-1:8070"}'
+        values: '7x200'
+      - series: 'inferroute_gateway_overloaded_total{cause="calls_in_flight", job="inferroute", instance="gw-1:8070"}'
+        values: '7x200'
+      - series: 'inferroute_usage_rows_dropped_total{job="inferroute", instance="gw-1:8070"}'
+        values: '7x200'
+      - series: 'inferroute_cost_unknown_total{tenant_id="t_1", model="gpt-9", job="inferroute", instance="gw-1:8070"}'
+        values: '7x200'
+      - series: 'inferroute_limit_checks_failed_open_total{limit="rate", job="inferroute", instance="gw-1:8070"}'
+        values: '7x200'
+      - series: 'inferroute_limit_checks_without_store_total{limit="budget", outcome="refused", job="inferroute", instance="gw-1:8070"}'
+        values: '7x200'
+      - series: 'inferroute_budget_settle_failures_total{job="inferroute", instance="gw-1:8070"}'
+        values: '7x200'
+    promql_expr_test:
+      - expr: 'count by (alertname) (ALERTS{alertstate="firing", alertname=~"BudgetStoreErrors|CostUnknown|GatewayOverloaded|KeyStoreUnavailable|LimitChecksFailingOpen|UsageRowsDropped"})'
+        eval_time: 150m
+        exp_samples: []
+
+  - name: nor does an old total after Prometheus was away for an hour and a half
+    interval: 1m
+    input_series:
+      - series: 'python_info{job="inferroute", instance="gw-1:8070"}'
+        values: '1x4 _x90 1x100'
+      - series: 'inferroute_http_responses_total{route="/v1/chat/completions", status_code="503", cause="key_store_unavailable", provider="none", job="inferroute", instance="gw-1:8070"}'
+        values: '7x4 _x90 7x100'
+      - series: 'inferroute_gateway_overloaded_total{cause="calls_in_flight", job="inferroute", instance="gw-1:8070"}'
+        values: '7x4 _x90 7x100'
+      - series: 'inferroute_usage_rows_dropped_total{job="inferroute", instance="gw-1:8070"}'
+        values: '7x4 _x90 7x100'
+      - series: 'inferroute_cost_unknown_total{tenant_id="t_1", model="gpt-9", job="inferroute", instance="gw-1:8070"}'
+        values: '7x4 _x90 7x100'
+      - series: 'inferroute_limit_checks_failed_open_total{limit="rate", job="inferroute", instance="gw-1:8070"}'
+        values: '7x4 _x90 7x100'
+      - series: 'inferroute_limit_checks_without_store_total{limit="budget", outcome="refused", job="inferroute", instance="gw-1:8070"}'
+        values: '7x4 _x90 7x100'
+      - series: 'inferroute_budget_settle_failures_total{job="inferroute", instance="gw-1:8070"}'
+        values: '7x4 _x90 7x100'
+    promql_expr_test:
+      - expr: 'count by (alertname) (ALERTS{alertstate="firing", alertname=~"BudgetStoreErrors|CostUnknown|GatewayOverloaded|KeyStoreUnavailable|LimitChecksFailingOpen|UsageRowsDropped"})'
+        eval_time: 97m
+        exp_samples: []
+      - expr: 'count by (alertname) (ALERTS{alertstate="firing", alertname=~"BudgetStoreErrors|CostUnknown|GatewayOverloaded|KeyStoreUnavailable|LimitChecksFailingOpen|UsageRowsDropped"})'
+        eval_time: 104m
+        exp_samples: []
+      - expr: 'count by (alertname) (ALERTS{alertstate="firing", alertname=~"BudgetStoreErrors|CostUnknown|GatewayOverloaded|KeyStoreUnavailable|LimitChecksFailingOpen|UsageRowsDropped"})'
+        eval_time: 150m
+        exp_samples: []
+
+  - name: a dependency, a provider's breaker and the ledger's breaker, minute by minute
+    interval: 1m
+    input_series:
+      - series: 'inferroute_dependency_up{dependency="postgres", job="inferroute", instance="gw-1:8070"}'
+        values: '1 0x9'
+      - series: 'inferroute_circuit_breaker_state{provider="openai", job="inferroute", instance="gw-1:8070"}'
+        values: '0 1x9'
+      - series: 'inferroute_redis_breaker_open{client="ledger", job="inferroute", instance="gw-1:8070"}'
+        values: '0 1x9'
+    promql_expr_test:
+      - expr: 'count by (alertname, dependency) (ALERTS{alertstate="firing", alertname=~"InferRouteNotReady"})'
+        eval_time: 2m
+        exp_samples: []
+      - expr: 'count by (alertname, dependency) (ALERTS{alertstate="firing", alertname=~"InferRouteNotReady"})'
+        eval_time: 3m
+        exp_samples:
+          - {labels: '{alertname="InferRouteNotReady", dependency="postgres"}', value: 1}
+      - expr: 'count by (alertname, provider) (ALERTS{alertstate="firing", alertname=~"CircuitBreakerOpen"})'
+        eval_time: 2m
+        exp_samples: []
+      - expr: 'count by (alertname, provider) (ALERTS{alertstate="firing", alertname=~"CircuitBreakerOpen"})'
+        eval_time: 3m
+        exp_samples:
+          - {labels: '{alertname="CircuitBreakerOpen", provider="openai"}', value: 1}
+      - expr: 'count by (alertname, client) (ALERTS{alertstate="firing", alertname=~"LedgerRedisBreakerOpen"})'
+        eval_time: 1m
+        exp_samples: []
+      - expr: 'count by (alertname, client) (ALERTS{alertstate="firing", alertname=~"LedgerRedisBreakerOpen"})'
+        eval_time: 2m
+        exp_samples:
+          - {labels: '{alertname="LedgerRedisBreakerOpen", client="ledger"}', value: 1}
+
+  - name: spend at $45 an hour, then $55, and a ledger $0.90 below the log, then $1.10
+    interval: 1m
+    input_series:
+      - series: 'inferroute_cost_usd_total{tenant_id="t_1", model="gpt-4o", job="inferroute", instance="gw-1:8070"}'
+        values: '0+0.75x120 90+0.916667x120'
+      - series: 'inferroute_budget_ledger_drift_usd{direction="ledger_below_log", job="inferroute", instance="gw-1:8070"}'
+        values: '0.9x120 1.1x120'
+    promql_expr_test:
+      - expr: 'count by (alertname) (ALERTS{alertstate="firing", alertname=~"SpendPerHourHigh"})'
+        eval_time: 2h
+        exp_samples: []
+      - expr: 'count by (alertname) (ALERTS{alertstate="firing", alertname=~"SpendPerHourHigh"})'
+        eval_time: 2h36m
+        exp_samples:
+          - {labels: '{alertname="SpendPerHourHigh"}', value: 1}
+      - expr: 'count by (alertname) (ALERTS{alertstate="firing", alertname=~"BudgetLedgerDrift"})'
+        eval_time: 2h
+        exp_samples: []
+      - expr: 'count by (alertname) (ALERTS{alertstate="firing", alertname=~"BudgetLedgerDrift"})'
+        eval_time: 2h5m
+        exp_samples:
+          - {labels: '{alertname="BudgetLedgerDrift"}', value: 1}
+
+  - name: the oldest row in an outbox
+    interval: 1m
+    input_series:
+      - series: 'inferroute_usage_outbox_oldest_row_age_seconds{instance="330-seconds"}'
+        values: '330x30'
+      - series: 'inferroute_usage_outbox_oldest_row_age_seconds{instance="290-seconds"}'
+        values: '290x30'
+    promql_expr_test:
+      - expr: 'count by (alertname, instance) (ALERTS{alertstate="firing", alertname=~"UsageOutboxNotDraining"})'
+        eval_time: 30m
+        exp_samples:
+          - {labels: '{alertname="UsageOutboxNotDraining", instance="330-seconds"}', value: 1}

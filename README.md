@@ -16,7 +16,7 @@
 
 1. **InferRoute owns pricing; the caller owns its run's budget.** A price table (`app/routing/pricing.py`) holds each model's USD rates per 1M tokens for input, output, cache reads and cache writes (they differ: GPT-4o charges 4x more for output than input). InferRoute computes `cost_usd` per call from the provider's real token counts, at the rates of the model that actually answered, and returns it in the response, or `null` when it has no price (never a guess). Callers (like AgentMesh and its meshloop agents) never keep a pricing table that goes stale when a provider changes rates. A tenant's own USD cap is enforced by InferRoute too ([Budgets](#budgets-402)).
 2. **The router is application-agnostic by rule.** If a piece of code needs to know what an "agent" or a "workflow" is, it doesn't belong in InferRoute — it would work identically for a Temporal-orchestrated agent, a raw `curl` script, or a Jupyter notebook. This is what keeps the gateway reusable across projects.
-3. **LLM-level tracing is a pluggable backend, not a Jaeger side-effect.** Distributed tracing (OpenTelemetry → Jaeger) shows the request path across services; Langfuse shows the LLM call itself — tokens, cost, routing decision, and the prompt and completion for tenants the deployer opts in (`TRACE_CONTENT_TENANTS`) — as a first-class `TracingBackend` that can swap to LangSmith without touching call sites.
+3. **LLM-level tracing is a pluggable backend, not a Jaeger side-effect.** Distributed tracing (OpenTelemetry → Jaeger) shows the request path across services; Langfuse shows the LLM call itself — tokens, cost, routing decision, and the prompt and completion for tenants the deployer opts in (`TRACE_CONTENT_TENANTS`) — as a first-class `TracingBackend`, so another tool can take its place without touching call sites.
 
 ---
 
@@ -104,7 +104,7 @@ docker build -t inferroute .
 docker run --stop-timeout 45 -p 8070:8070 --env-file <your settings> -v inferroute-data:/var/lib/inferroute inferroute
 ```
 
-The image is `python:3.14.6-slim-trixie` (pass `--build-arg PYTHON_IMAGE=...@sha256:...` to pin its digest too). It installs `requirements.lock` alone with `--require-hashes` and wheels only (no test or lint tools), copies in `app/` and nothing else (`.dockerignore` keeps `.env`, key stores and virtualenvs out of the build), runs as user 10001, binds `0.0.0.0:8070` (so auth_mode `open` refuses to start in it), keeps its keys in Postgres (`INFERROUTE_KEY_STORE=postgres`: the JSON key store is refused off loopback), and keeps the usage outbox in `/var/lib/inferroute`, which that user owns: mount a volume there. Its `HEALTHCHECK` runs `python -m app.serve --health`, which asks `/v1/health/live`. Deploying, sizing, upgrades, backups, alerts and what to do when something breaks: [OPERATIONS.md](OPERATIONS.md). The settings it needs are those of keys mode (`INFERROUTE_TENANT_ID_SECRET`, `INFERROUTE_ADMIN_TOKEN`, the stores and provider keys), passed in the environment.
+The image is `python:3.14.6-slim-trixie` (pass `--build-arg PYTHON_IMAGE=...@sha256:...` to pin its digest too). It installs `requirements.lock` alone with `--require-hashes` and wheels only (no test or lint tools), copies in `app/` and nothing else (`.dockerignore` keeps `.env`, key stores and virtualenvs out of the build), runs as user 10001, binds `0.0.0.0:8070` (so auth_mode `open` refuses to start in it), keeps its keys in Postgres (`INFERROUTE_KEY_STORE=postgres`: the JSON key store is refused off loopback), and keeps the usage outbox in `/var/lib/inferroute`, which that user owns: mount a volume there. Its `HEALTHCHECK` runs `python -m app.serve --health`, which asks `/v1/health/live`. `--build-arg BUILD_COMMIT=$(git rev-parse HEAD)` names the commit on `inferroute_build_info` and the traces. `make smoke-image` builds the image and proves it starts, answers a call and drains (CI's `image` job), and `ops/deploy/compose.yml` runs it on one host with its stores, a nightly backup and the alerts. Deploying, sizing, upgrades, backups, alerts and what to do when something breaks: [OPERATIONS.md](OPERATIONS.md). The settings it needs are those of keys mode (`INFERROUTE_TENANT_ID_SECRET`, `INFERROUTE_ADMIN_TOKEN`, the stores and provider keys), passed in the environment.
 
 ### Send a request
 
@@ -149,6 +149,9 @@ make test-chaos TEST_ENV=path/to/test-services.env
 # the previous commit against today's schema, and mutation testing on the money and tenancy code (90% killed):
 make test-nightly TEST_ENV=path/to/test-services.env
 make mutate TEST_ENV=path/to/test-services.env
+# Credentials in the tracked files or the history, and known holes in the lock files (pipx and the network):
+make secret-scan
+make audit
 # After a change to the wire made on purpose: record the golden replies meshloop's tests replay again
 make golden
 
@@ -439,7 +442,7 @@ infer-route/
 │   ├── observability/                   # ── Observability ──
 │   │   ├── tracing.py                   #   W3C traceparent propagation + TracingContext
 │   │   ├── trace_context.py             #   The trace every request joins (X-Trace-Id)
-│   │   ├── tracing_backend.py           #   Pluggable backend (Jaeger, Langfuse, LangSmith)
+│   │   ├── tracing_backend.py           #   Pluggable LLM backend (Langfuse)
 │   │   ├── usage_metrics.py             #   Billed tokens and cost as Prometheus counters
 │   │   └── metrics.py                   #   Prometheus metrics (request_total, duration, cache hits)
 │   │
@@ -469,7 +472,7 @@ infer-route/
 ├── Dockerfile                           # The production image (python -m app.serve, non-root, hashed lock)
 ├── docker-compose.yml                   # Redis + Postgres + Prometheus + Alertmanager + Grafana (development)
 ├── OPERATIONS.md                        # Deploy, sizing, upgrade, rollback, backups, failure modes, alerts, rotation
-├── ops/                                 # Alert rules and their tests, Alertmanager, the Grafana dashboard, backups
+├── ops/                                 # Alert rules and their tests, Alertmanager, the Grafana dashboard, backups, a one-host deployment, the image's smoke test
 ├── server.py                            # The development server (reloads on file changes)
 ├── Makefile                             # make infra, make gateway, make test, etc.
 └── requirements.txt
@@ -1097,7 +1100,7 @@ Every setting is an environment variable with the `INFERROUTE_` prefix (or a lin
 | Fair share | `GATEWAY_MAX_IN_FLIGHT` (`512` calls in flight per process), `MAX_CHAT_MESSAGES` (`4096`), `MAX_CHAT_TOOLS` (`1024`), `MAX_CHAT_CONTENT_PARTS`, `MAX_CHAT_TOOL_CALLS`, `MAX_CHAT_REASONING_DETAILS` (`4096` each, over all messages), `UPSTREAM_REQUESTS_PER_MINUTE` (empty; `anthropic=4000,openai=5000`: each provider account's request limit as this process may use it). A tenant's in-flight limit is its plan's `max_in_flight` (`--max-in-flight`) |
 | Stores | `REDIS_URL` (`redis://localhost:6379/0`), `REDIS_MAX_CONNECTIONS` (`100` per client) and `REDIS_POOL_TIMEOUT_S` (`5`: how long a caller past them waits for a free connection; after that the check is one Redis could not answer, as below), `REDIS_CONNECT_TIMEOUT_S` (`0.5`), `REDIS_SOCKET_TIMEOUT_S` (`1.0`), `REDIS_BREAKER_FAILURES` (`3`) and `REDIS_BREAKER_COOLDOWN_S` (`5`): the gateway stops asking a Redis server that failed that many times in a row, from any of its clients, for that long (`inferroute_redis_breaker_open`, one series per client); a check Redis could not answer is counted in `inferroute_limit_checks_without_store_total`. `POSTGRES_DSN` |
 | Off by default | `EXPERIMENTS_ENABLED` (an A/B test moves traffic to another model), `SHADOW_TRAFFIC_ENABLED` (every shadow call is billed), `MCP_ENABLED` (with it on, `MCP_DEFAULT_TOOLS`, empty, is what a plan that names no tools may call) |
-| Tracing | `TRACING_ENABLED` (`true`), `OTLP_EXPORTER_ENDPOINT` (empty turns OTLP export off), `TRACE_CONTENT_TENANTS` (empty: no prompt or answer text on any trace; tenant names, comma-separated, or `*`), `LANGFUSE_*`, `LANGSMITH_*` |
+| Tracing | `TRACING_ENABLED` (`true`), `TRACING_SERVICE` (`langfuse`), `OTLP_EXPORTER_ENDPOINT` (empty turns OTLP export off), `TRACE_CONTENT_TENANTS` (empty: no prompt or answer text on any trace; tenant names, comma-separated, or `*`), `TRACE_SAMPLE_RATIO` (`1`: the share of the traces the gateway starts that are exported; one with a failure always is, and a caller's own trace follows its `traceparent`'s sampled flag), `LANGFUSE_*` |
 
 ---
 

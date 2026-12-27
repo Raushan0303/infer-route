@@ -69,6 +69,7 @@ from app.rag.rag_service import RAGService
 from app.mcp.registry import MCPRegistry
 from app.mcp.gateway import MCPGateway
 from app.observability.access_log import AccessLogMiddleware
+from app.observability.build import VERSION
 from app.observability.logs import configure_logging, start_outside_request
 from app.observability.outbox_gauge import register_outbox_gauge
 from app.observability.tracing import TracingContext
@@ -594,7 +595,7 @@ async def lifespan(app: FastAPI):
         app.state.mcp_registry = None
         app.state.mcp_gateway = None
 
-    # Tracing — pluggable backend (Langfuse default, LangSmith optional)
+    # Tracing: OpenTelemetry, and Langfuse as the LLM backend
     if settings.tracing_enabled:
         tracing_ctx = TracingContext()
         app.state.tracing_ctx = tracing_ctx
@@ -665,7 +666,7 @@ async def _shutdown(steps: list[tuple[str, Callable[[], object] | Any]], *,
 app = FastAPI(
     title="InferRoute",
     description="Production-grade LLM inference control plane",
-    version="0.1.0",
+    version=VERSION,
     lifespan=lifespan,
     # tracing_middleware records each request's span, with its LLM fields, in
     # the trace X-Trace-Id names. FastAPI's own spans (on whenever a tracer

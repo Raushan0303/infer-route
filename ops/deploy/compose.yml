@@ -1,0 +1,158 @@
+# InferRoute in production, on one host: the gateway from its image, its two Redis servers, its
+# Postgres, the nightly backup, and Prometheus with Alertmanager. ops/smoke_image.sh starts the
+# gateway from this file, so what CI proves is this file and not a copy of it. (docker-compose.yml
+# at the top of the repo is for development: it runs the stores, not the gateway.)
+#
+#   docker compose --env-file <deploy settings> -f ops/deploy/compose.yml up -d
+#
+# <deploy settings> is a file of NAME=value lines, kept out of git, readable by its owner only:
+#   GATEWAY_IMAGE         the image to run, by tag or digest, never :latest
+#   GATEWAY_ENV_FILE      the path of the gateway's own settings (next paragraph)
+#   POSTGRES_PASSWORD     letters and digits only (openssl rand -hex 32): each is also part of a URL
+#   REDIS_PASSWORD        the same
+#   METRICS_TOKEN_FILE    the path of a file holding INFERROUTE_METRICS_TOKEN's value, for Prometheus:
+#                         its user in the container, 65534, must be able to read it
+#   GATEWAY_PORT          optional: the loopback port the gateway is published on (8070)
+#   BACKUP_HOUR_UTC       optional: the hour the backup runs (2)
+# None of them starts with INFERROUTE_: the gateway refuses to start beside a name it does not know.
+#
+# GATEWAY_ENV_FILE holds the INFERROUTE_ settings and secrets (README, "Configuration"): at least
+# INFERROUTE_TENANT_ID_SECRET, INFERROUTE_ADMIN_TOKEN, INFERROUTE_METRICS_TOKEN and a provider's key.
+# Where the stores are is set below and needs no line there. Traces go to a collector on localhost by
+# default, which a container does not have: set INFERROUTE_OTLP_EXPORTER_ENDPOINT to yours, or empty.
+#
+# What this file is not (OPERATIONS.md, "Deploy and sizing"): one host is one point of failure, and
+# one gateway means a deploy has a gap of the drain plus the start. For two or more instances, run
+# the same image under an orchestrator, each with an outbox volume of its own, on managed stores.
+# Put a TLS proxy on this host in front of the published port.
+name: inferroute
+
+x-logging: &logging
+  driver: json-file
+  options: {max-size: "50m", max-file: "5"}
+
+services:
+  gateway:
+    image: ${GATEWAY_IMAGE:?set GATEWAY_IMAGE to the tag or digest to run}
+    env_file: ["${GATEWAY_ENV_FILE:?set GATEWAY_ENV_FILE to the file of INFERROUTE_ settings}"]
+    environment:
+      INFERROUTE_AUTH_MODE: keys
+      INFERROUTE_POSTGRES_DSN: postgresql://postgres:${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD}@postgres:5432/inferroute
+      INFERROUTE_REDIS_URL: redis://:${REDIS_PASSWORD:?set REDIS_PASSWORD}@cache:6379/0
+      INFERROUTE_LEDGER_REDIS_URL: redis://:${REDIS_PASSWORD:?set REDIS_PASSWORD}@ledger:6379/0
+    ports:
+      - "127.0.0.1:${GATEWAY_PORT-8070}:8070"
+    volumes:
+      - outbox:/var/lib/inferroute  # billing rows Postgres has not taken yet: never delete it
+    depends_on:
+      postgres: {condition: service_healthy}
+      ledger: {condition: service_healthy}
+      cache: {condition: service_healthy}
+    # Longer than the drain (5 s) and the requests in flight (30 s) together: OPERATIONS.md.
+    stop_grace_period: 45s
+    restart: unless-stopped
+    read_only: true
+    tmpfs: [/tmp]
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    cpus: 1
+    mem_limit: 1g
+    logging: *logging
+
+  # USD budgets, token quotas and rate buckets. Keys mode refuses to start on a ledger Redis that is
+  # not append-only or that may evict (app/budget/startup.py).
+  ledger:
+    image: redis:7-alpine
+    environment:
+      REDIS_PASSWORD: ${REDIS_PASSWORD:?set REDIS_PASSWORD}
+    command: ["sh", "-c", 'exec redis-server --requirepass "$$REDIS_PASSWORD" --appendonly yes --maxmemory-policy noeviction']
+    volumes: ["ledger:/data"]
+    healthcheck: &redis_health
+      test: ["CMD-SHELL", 'REDISCLI_AUTH="$$REDIS_PASSWORD" redis-cli ping | grep -q PONG']
+      interval: 5s
+      timeout: 3s
+      retries: 20
+    restart: unless-stopped
+    logging: *logging
+
+  # The caches: evicting is what a full cache should do, and losing it all costs only latency.
+  cache:
+    image: redis:7-alpine
+    environment:
+      REDIS_PASSWORD: ${REDIS_PASSWORD:?set REDIS_PASSWORD}
+    command: ["sh", "-c", 'exec redis-server --requirepass "$$REDIS_PASSWORD" --save "" --maxmemory 512mb --maxmemory-policy allkeys-lru']
+    healthcheck: *redis_health
+    restart: unless-stopped
+    logging: *logging
+
+  postgres:
+    image: pgvector/pgvector:pg16
+    environment:
+      # Read when the volume is first created: an existing one keeps its old password.
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD}
+      POSTGRES_DB: inferroute
+    volumes: ["postgres:/var/lib/postgresql/data"]
+    healthcheck:
+      # Over TCP: while the image first makes the database, its server answers on the socket only.
+      test: ["CMD", "pg_isready", "-h", "127.0.0.1", "-U", "postgres", "-d", "inferroute"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+    stop_grace_period: 60s
+    restart: unless-stopped
+    logging: *logging
+
+  # The nightly pg_dump, kept 30 days in the `backups` volume. A copy on this host dies with it: ship
+  # the volume elsewhere (OPERATIONS.md, "Backups and restore").
+  backup:
+    image: pgvector/pgvector:pg16  # the server's own image: its pg_dump is the server's version
+    entrypoint: ["/backup/nightly.sh"]
+    environment:
+      PGPASSWORD: ${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD}
+      BACKUP_DSN: postgresql://postgres@postgres:5432/inferroute
+      BACKUP_DIR: /backups
+      BACKUP_HOUR_UTC: ${BACKUP_HOUR_UTC:-2}
+      BACKUP_METRICS_FILE: /metrics/backup.prom
+    volumes:
+      - ../backup:/backup:ro
+      - backups:/backups
+      - backup_metrics:/metrics
+    depends_on:
+      postgres: {condition: service_healthy}
+    restart: unless-stopped
+    logging: *logging
+
+  # Serves the time of the last good backup to Prometheus, and nothing about this host.
+  backup-metrics:
+    image: prom/node-exporter:v1.8.2
+    command: ["--collector.disable-defaults", "--collector.textfile", "--collector.textfile.directory=/metrics"]
+    volumes: ["backup_metrics:/metrics:ro"]
+    restart: unless-stopped
+    logging: *logging
+
+  prometheus:
+    image: prom/prometheus:v3.5.0  # the version CI tests the rules with (ci/install_promtool.sh)
+    ports: ["127.0.0.1:9090:9090"]
+    volumes:
+      - ./prometheus.yml:/etc/prometheus/prometheus.yml:ro
+      - ../prometheus/alerts.yml:/etc/prometheus/rules/inferroute.yml:ro
+      - ${METRICS_TOKEN_FILE:?set METRICS_TOKEN_FILE}:/etc/prometheus/secrets/metrics_token:ro
+      - prometheus:/prometheus
+    restart: unless-stopped
+    logging: *logging
+
+  # Its receivers are placeholders: until the owner fills them in, no alert reaches a person.
+  alertmanager:
+    image: prom/alertmanager:v0.28.1
+    ports: ["127.0.0.1:9093:9093"]
+    volumes: ["../alertmanager/alertmanager.yml:/etc/alertmanager/alertmanager.yml:ro"]
+    restart: unless-stopped
+    logging: *logging
+
+volumes:
+  outbox:
+  ledger:
+  postgres:
+  backups:
+  backup_metrics:
+  prometheus:

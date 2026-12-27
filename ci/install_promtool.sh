@@ -3,7 +3,7 @@
 #
 #   ci/install_promtool.sh <folder>    # promtool lands in <folder>/promtool
 #
-# The alert rules' unit tests (ops/prometheus/alerts.test.yml) run with it, in CI's lint job and,
+# The alert rules' unit tests (ops/prometheus/*.test.yml) run with it, in CI's lint job and,
 # through tests/observability/test_alert_rules.py, in the test job.
 set -euo pipefail
 

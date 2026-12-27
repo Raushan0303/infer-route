@@ -1,0 +1,119 @@
+"""ops/deploy/compose.yml, the deployment the smoke test starts: held to what OPERATIONS.md asks of one.
+
+ops/smoke_image.sh proves the gateway half of it runs. These are the mistakes a run would not show: a
+port open to the network, a grace period shorter than the drain, a ledger that may evict, a password
+with a default, an image that moves under a restart.
+"""
+import re
+from pathlib import Path
+
+import pytest
+import yaml
+
+from app.budget.startup import REQUIRED
+from app.core.config import Settings, unknown_setting_names
+
+REPO = Path(__file__).resolve().parents[2]
+DEPLOY = REPO / "ops" / "deploy" / "compose.yml"
+SERVICES = yaml.safe_load(DEPLOY.read_text())["services"]
+SMOKE_SERVICES = yaml.safe_load((REPO / "ops" / "smoke" / "compose.yml").read_text())["services"]
+_VARIABLE = re.compile(r"(?<!\$)\$\{(\w+)([^}]*)\}")
+
+
+def _variables() -> dict[str, set[str]]:
+    """Each ${NAME...} the file reads, with what follows the name (":?message", a default, or nothing)."""
+    settings = "\n".join(line for line in DEPLOY.read_text().splitlines() if not line.lstrip().startswith("#"))
+    found: dict[str, set[str]] = {}
+    for name, rest in _VARIABLE.findall(settings):
+        found.setdefault(name, set()).add(rest)
+    return found
+
+
+@pytest.mark.parametrize("name", sorted(SERVICES))
+def test_every_service_is_on_loopback_or_not_published_and_comes_back_after_a_reboot(name):
+    service = SERVICES[name]
+    for port in service.get("ports", []):
+        assert port.startswith("127.0.0.1:"), f"{name} publishes {port} beyond this host"
+    assert service["restart"] == "unless-stopped"
+    assert service["logging"]["options"]["max-size"], "a log with no bound fills the host's disk, the outbox's too"
+
+
+def test_no_image_moves_under_a_restart():
+    for name, service in SERVICES.items():
+        assert ":" in service["image"] and not service["image"].endswith(":latest"), f"{name}: {service['image']}"
+
+
+def test_every_password_and_the_image_must_be_given():
+    optional = {"GATEWAY_PORT", "BACKUP_HOUR_UTC"}
+    for name, forms in _variables().items():
+        for rest in forms:
+            assert name in optional or rest.startswith(":?"), f"${{{name}{rest}}} starts with it unset"
+
+
+def test_the_header_names_every_variable_and_none_the_gateway_would_refuse():
+    header = DEPLOY.read_text().partition("\nname:")[0]
+    for name in _variables():
+        assert name in header, f"the header does not say what {name} is"
+        assert not name.startswith("INFERROUTE_"), "it would reach the gateway's environment, and stop its start"
+
+
+@pytest.mark.parametrize("services", [SERVICES, SMOKE_SERVICES], ids=["deploy", "smoke"])
+def test_every_gateway_setting_it_gives_exists(services):
+    given = services["gateway"]["environment"]
+    assert given and unknown_setting_names(given) == []
+
+
+def test_the_gateway_has_time_to_drain_and_its_outbox_outlives_it():
+    gateway = SERVICES["gateway"]
+    defaults = {name: field.default for name, field in Settings.model_fields.items()}
+    grace = int(gateway["stop_grace_period"].removesuffix("s"))
+    assert grace > defaults["shutdown_drain_s"] + defaults["graceful_shutdown_timeout_s"]
+    dockerfile = (REPO / "Dockerfile").read_text()
+    [outbox] = re.findall(r"INFERROUTE_USAGE_OUTBOX_PATH=(\S+)", dockerfile)
+    assert gateway["volumes"] == [f"outbox:{Path(outbox).parent}"]
+    assert gateway["read_only"] is True and gateway["cap_drop"] == ["ALL"]
+
+
+def test_the_ledger_redis_is_one_the_gateway_agrees_to_start_on():
+    command = SERVICES["ledger"]["command"][-1]
+    for setting, value in REQUIRED.items():
+        assert f"--{setting} {value}" in command
+    assert SERVICES["gateway"]["environment"]["INFERROUTE_LEDGER_REDIS_URL"].endswith("@ledger:6379/0")
+    assert "allkeys-lru" in SERVICES["cache"]["command"][-1]
+
+
+def _config(path: str) -> dict:
+    return yaml.safe_load((REPO / path).read_text())
+
+
+def test_prometheus_scrapes_the_services_by_the_names_and_the_job_the_rules_use():
+    jobs = {job["job_name"]: job for job in _config("ops/deploy/prometheus.yml")["scrape_configs"]}
+    rules = (REPO / "ops/prometheus/alerts.yml").read_text()
+    assert set(re.findall(r'job="([^"]+)"', rules)) <= set(jobs)
+    for job in jobs.values():
+        for target in job["static_configs"][0]["targets"]:
+            assert target.partition(":")[0] in SERVICES
+    token = jobs["inferroute"]["authorization"]["credentials_file"]
+    mounts = SERVICES["prometheus"]["volumes"]
+    assert any(token in mount for mount in mounts)
+    assert "../prometheus/alerts.yml:/etc/prometheus/rules/inferroute.yml:ro" in mounts
+
+
+def test_the_backup_runs_every_night_and_its_metric_reaches_prometheus():
+    backup, exporter = SERVICES["backup"], SERVICES["backup-metrics"]
+    assert backup["image"] == SERVICES["postgres"]["image"], "pg_dump must be at least the server's version"
+    environment = backup["environment"]
+    assert ":" not in environment["BACKUP_DSN"].split("@")[0].removeprefix("postgresql://"), "no password in the DSN"
+    metrics_folder = str(Path(environment["BACKUP_METRICS_FILE"]).parent)
+    assert f"backup_metrics:{metrics_folder}" in backup["volumes"]
+    assert f"backup_metrics:{metrics_folder}:ro" in exporter["volumes"]
+    assert f"--collector.textfile.directory={metrics_folder}" in exporter["command"]
+    assert environment["BACKUP_METRICS_FILE"].endswith(".prom"), "the textfile collector reads no other name"
+
+
+def test_every_file_it_mounts_from_the_repo_is_there():
+    mounts = [mount for service in SERVICES.values() for mount in service.get("volumes", []) if mount.startswith(".")]
+    assert mounts
+    for mount in mounts:
+        assert (DEPLOY.parent / mount.partition(":")[0]).exists(), mount
+    assert (REPO / "ops/backup/nightly.sh").stat().st_mode & 0o111, "the backup service runs it as its entrypoint"

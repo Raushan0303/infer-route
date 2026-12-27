@@ -16,12 +16,15 @@ import re
 import secrets
 from dataclasses import dataclass
 
+from app.core.config import settings
+
 # Lowercase hex only: the spec defines the fields as HEXDIGLC.
 _TRACEPARENT = re.compile(r"([0-9a-f]{2})-([0-9a-f]{32})-([0-9a-f]{16})-([0-9a-f]{2})(-.*)?")
 _ZERO_TRACE_ID = "0" * 32
 _ZERO_SPAN_ID = "0" * 16
 _INVALID_VERSION = "ff"
 SAMPLED, NOT_SAMPLED = "01", "00"
+_RATIO_BITS = (1 << 64) - 1
 
 
 @dataclass(frozen=True)
@@ -47,6 +50,21 @@ def parse_traceparent(value: str | None) -> Traceparent | None:
     return Traceparent(version, trace_id, parent_id, flags)
 
 
+def is_sampled(flags: str) -> bool:
+    """Whether trace-flags ("01", "03") have the sampled bit set."""
+    return bool(int(flags, 16) & 1)
+
+
+def in_sampled_share(trace_id: int, ratio: float) -> bool:
+    """Whether a trace is in the share `ratio` of all traces: OpenTelemetry's rule (the id's low 64 bits).
+
+    Worked out from the id, so the flag sent upstream when the request
+    arrives and the export when it ends (app/observability/trace_export.py)
+    agree with nothing passed between them.
+    """
+    return trace_id & _RATIO_BITS < round(ratio * (_RATIO_BITS + 1))
+
+
 def new_trace_id() -> str:
     return secrets.token_hex(16)
 
@@ -68,10 +86,16 @@ class TraceContext:
     @classmethod
     def from_headers(cls, traceparent: str | None, tracestate: str | None = None, *,
                      sampled: bool = True) -> "TraceContext":
-        """The caller's trace, continued; or a new one, sampled when the gateway records traces."""
+        """The caller's trace, continued, with the caller's sampled flag; or a new one.
+
+        A new one is sampled when the gateway records traces and the trace is
+        in the share INFERROUTE_TRACE_SAMPLE_RATIO exports.
+        """
         parsed = parse_traceparent(traceparent)
         if parsed is None:
-            return cls(trace_id=new_trace_id(), span_id=new_span_id(), flags=SAMPLED if sampled else NOT_SAMPLED)
+            trace_id = new_trace_id()
+            sampled = sampled and in_sampled_share(int(trace_id, 16), settings.trace_sample_ratio)
+            return cls(trace_id=trace_id, span_id=new_span_id(), flags=SAMPLED if sampled else NOT_SAMPLED)
         return cls(trace_id=parsed.trace_id, span_id=new_span_id(), parent_id=parsed.parent_id,
                    flags=parsed.flags, tracestate=(tracestate or "").strip())
 

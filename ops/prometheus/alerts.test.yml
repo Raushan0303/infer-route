@@ -1,10 +1,20 @@
 # promtool's unit tests for alerts.yml: `promtool test rules ops/prometheus/alerts.test.yml`.
 # tests/observability/test_alert_rules.py runs them when promtool is on PATH (or INFERROUTE_TEST_PROMTOOL
 # names it). Each alert gets a case where it fires and one where it must not.
+# Cases that last a day are in alerts.days.test.yml, and the edges of each number in alerts.limits.test.yml.
 rule_files:
   - alerts.yml
 
 evaluation_interval: 1m
+# Every group, in the file's order: promtool takes one that is not named here in no fixed order, and an
+# alert may then read a recorded ratio a round old.
+group_eval_order:
+  - inferroute-failure-ratios
+  - inferroute-availability
+  - inferroute-providers
+  - inferroute-billing
+  - inferroute-limits
+  - inferroute-backups
 
 tests:
   - name: the scrape is down
@@ -41,7 +51,7 @@ tests:
           - exp_labels: {severity: page, dependency: postgres, instance: "gw-1:8070", job: inferroute}
             exp_annotations:
               summary: "postgres is down for InferRoute at gw-1:8070"
-              description: "Readiness has failed for 2 minutes: the load balancer sends this instance no traffic."
+              description: "Its check has failed for 2 minutes. While /v1/health/ready answers 503, the load balancer sends this instance no traffic."
               runbook: "OPERATIONS.md#inferroutenotready"
 
   - name: the key store refuses requests
@@ -289,52 +299,6 @@ tests:
               description: "The reconcile raised the ledger to the log; find out why spend went missing."
               runbook: "OPERATIONS.md#budgetledgerdrift"
 
-  # The reconcile alert is the cluster's: one instance a night takes the lock, and every instance
-  # exports the last success recorded in the ledger Redis, which a new process reads at start.
-  - name: a healthy cluster of two, where gw-2 never took the lock and has not read Redis
-    interval: 1h
-    input_series:
-      # gw-1 reconciled at 24h (unix time 86400); gw-2 still exports a fresh process's 0.
-      - series: 'inferroute_budget_reconcile_last_success_timestamp_seconds{job="inferroute", instance="gw-1:8070"}'
-        values: '3600x23 86400x10'
-      - series: 'inferroute_budget_reconcile_last_success_timestamp_seconds{job="inferroute", instance="gw-2:8070"}'
-        values: '0x34'
-    alert_rule_test:
-      - eval_time: 30h
-        alertname: BudgetReconcileStale
-        exp_alerts: []
-
-  - name: the reconcile is off
-    interval: 1h
-    input_series:
-      - series: 'inferroute_budget_reconcile_last_success_timestamp_seconds{job="inferroute", instance="gw-1:8070"}'
-        values: '0x40'
-    alert_rule_test:
-      - eval_time: 40h
-        alertname: BudgetReconcileStale
-        exp_alerts: []
-
-  - name: the reconcile has not finished on any instance for over a day
-    interval: 1h
-    input_series:
-      # Both instances read the same last success (unix time 3600) from Redis; nothing finished since.
-      - series: 'inferroute_budget_reconcile_last_success_timestamp_seconds{job="inferroute", instance="gw-1:8070"}'
-        values: '3600x30'
-      - series: 'inferroute_budget_reconcile_last_success_timestamp_seconds{job="inferroute", instance="gw-2:8070"}'
-        values: '3600x30'
-    alert_rule_test:
-      - eval_time: 26h
-        alertname: BudgetReconcileStale
-        exp_alerts: []
-      - eval_time: 28h
-        alertname: BudgetReconcileStale
-        exp_alerts:
-          - exp_labels: {severity: ticket, job: inferroute}
-            exp_annotations:
-              summary: "The nightly budget reconcile has not finished on any instance for over a day"
-              description: "Ledger drift is not being caught."
-              runbook: "OPERATIONS.md#budgetreconcilestale"
-
   # A counter series that Prometheus first scrapes at a nonzero value (made by its first inc(), or by
   # a process that counted before its first scrape) and that stays there: increase() alone sees no rise.
   - name: quota checks fail open on a series Prometheus has not seen before
@@ -441,3 +405,678 @@ tests:
       - eval_time: 20m
         alertname: KeyStoreUnavailable
         exp_alerts: []
+
+  # The callers' failure ratio (RUN-O1): the hours of total failure in which no rule used to fire.
+  - name: every chat is a 500 for an hour
+    interval: 1m
+    input_series:
+      - series: 'up{job="inferroute", instance="gw-1:8070"}'
+        values: '1x120'
+      - series: 'python_info{job="inferroute", instance="gw-1:8070"}'
+        values: '1x120'
+      - series: 'inferroute_http_responses_total{route="/v1/chat/completions", status_code="500", cause="internal", provider="none", job="inferroute", instance="gw-1:8070"}'
+        values: '0+600x120'
+      # A load balancer's checks go on being answered: they must not water the ratio down.
+      - series: 'inferroute_http_responses_total{route="/v1/health/ready", status_code="200", cause="none", provider="none", job="inferroute", instance="gw-1:8070"}'
+        values: '0+6000x120'
+      # Nor must a client that loops on a bad key.
+      - series: 'inferroute_http_responses_total{route="/v1/chat/completions", status_code="401", cause="authentication", provider="none", job="inferroute", instance="gw-1:8070"}'
+        values: '0+60000x120'
+    alert_rule_test:
+      - eval_time: 5m
+        alertname: CallerRequestsFailing
+        exp_alerts: &all_fail
+          - exp_labels: {severity: page, route: "/v1/chat/completions"}
+            exp_annotations:
+              summary: "100% of calls to /v1/chat/completions fail"
+              description: "The gateway or a provider failed them, not the callers: 5xx, broken streams, and 429s a provider caused."
+              runbook: "OPERATIONS.md#callerrequestsfailing"
+      - eval_time: 60m
+        alertname: CallerRequestsFailing
+        exp_alerts: *all_fail
+
+  - name: an hour of 503s with no provider, streams cut under their 200, and 429s the provider caused
+    interval: 1m
+    input_series:
+      - series: 'inferroute_http_responses_total{route="/v1/chat/completions", status_code="503", cause="no_provider", provider="none"}'
+        values: '0+100x60 6000x400'
+      - series: 'inferroute_http_responses_total{route="/v1/chat/completions", status_code="200", cause="provider_error", provider="anthropic"}'
+        values: '0+100x60 6000x400'
+      - series: 'inferroute_http_responses_total{route="/v1/chat/completions", status_code="429", cause="provider_rate_limited", provider="anthropic"}'
+        values: '0+100x60 6000x400'
+      - series: 'inferroute_http_responses_total{route="/v1/chat/completions", status_code="200", cause="none", provider="anthropic"}'
+        values: '0+100x460'
+    alert_rule_test:
+      - eval_time: 60m
+        alertname: CallerRequestsFailing
+        exp_alerts:
+          - exp_labels: {severity: page, route: "/v1/chat/completions"}
+            exp_annotations:
+              summary: "75% of calls to /v1/chat/completions fail"
+              description: "The gateway or a provider failed them, not the callers: 5xx, broken streams, and 429s a provider caused."
+              runbook: "OPERATIONS.md#callerrequestsfailing"
+      # Over: the short windows let go within the half hour, though the long ones still hold the outage.
+      - eval_time: 95m
+        alertname: CallerRequestsFailing
+        exp_alerts: []
+
+  - name: four percent of requests fail for hours
+    interval: 5m
+    input_series:
+      - series: 'inferroute_http_responses_total{route="/v1/chat/completions", status_code="502", cause="provider_error", provider="openai"}'
+        values: '0+4x100'
+      - series: 'inferroute_http_responses_total{route="/v1/chat/completions", status_code="200", cause="none", provider="openai"}'
+        values: '0+96x100'
+    alert_rule_test:
+      - eval_time: 6h
+        alertname: CallerRequestsFailing
+        exp_alerts:
+          - exp_labels: {severity: page, route: "/v1/chat/completions"}
+            exp_annotations:
+              summary: "4% of calls to /v1/chat/completions fail"
+              description: "The gateway or a provider failed them, not the callers: 5xx, broken streams, and 429s a provider caused."
+              runbook: "OPERATIONS.md#callerrequestsfailing"
+
+  # The fast half of the rule (14.4 times, over an hour). An outage with no healthy hours before it does
+  # not need that half: the six-hour window then holds nothing else, and sees the same ratio.
+  - name: six healthy hours, then every chat fails
+    interval: 1m
+    input_series:
+      - series: 'inferroute_http_responses_total{route="/v1/chat/completions", status_code="200", cause="none", provider="openai"}'
+        values: '0+60x360 21600x30'
+      - series: 'inferroute_http_responses_total{route="/v1/chat/completions", status_code="500", cause="internal", provider="none"}'
+        values: '0x360 0+60x30'
+    alert_rule_test:
+      - eval_time: 6h3m
+        alertname: CallerRequestsFailing
+        exp_alerts: []
+      - eval_time: 6h10m
+        alertname: CallerRequestsFailing
+        exp_alerts:
+          - exp_labels: {severity: page, route: "/v1/chat/completions"}
+            exp_annotations:
+              summary: "15.3% of calls to /v1/chat/completions fail"
+              description: "The gateway or a provider failed them, not the callers: 5xx, broken streams, and 429s a provider caused."
+              runbook: "OPERATIONS.md#callerrequestsfailing"
+
+  # Per route: over every route together this outage is 6% of requests, and took three hours to page.
+  - name: every chat fails beside fifteen times as many good embeddings
+    interval: 1m
+    input_series:
+      - series: 'inferroute_http_responses_total{route="/v1/chat/completions", status_code="200", cause="none", provider="openai"}'
+        values: '0+60x360 21600x30'
+      - series: 'inferroute_http_responses_total{route="/v1/chat/completions", status_code="500", cause="internal", provider="none"}'
+        values: '0x360 0+60x30'
+      - series: 'inferroute_http_responses_total{route="/v1/embeddings", status_code="200", cause="none", provider="openai"}'
+        values: '0+900x390'
+    alert_rule_test:
+      - eval_time: 6h10m
+        alertname: CallerRequestsFailing
+        exp_alerts:
+          - exp_labels: {severity: page, route: "/v1/chat/completions"}
+            exp_annotations:
+              summary: "15.3% of calls to /v1/chat/completions fail"
+              description: "The gateway or a provider failed them, not the callers: 5xx, broken streams, and 429s a provider caused."
+              runbook: "OPERATIONS.md#callerrequestsfailing"
+
+  # An hour in which the gateway fails nothing, because every call ends as the caller's doing.
+  - name: the gateway hangs and every client gives up, beside one looping on a bad key
+    interval: 1m
+    input_series:
+      - series: 'inferroute_http_responses_total{route="/v1/chat/completions", status_code="499", cause="client_closed", provider="none"}'
+        values: '0+30x60'
+      - series: 'inferroute_http_responses_total{route="/v1/chat/completions", status_code="200", cause="client_closed", provider="anthropic"}'
+        values: '0+30x60'
+      - series: 'inferroute_http_responses_total{route="/v1/chat/completions", status_code="200", cause="none", provider="anthropic"}'
+        values: '0+15x60'
+      - series: 'inferroute_http_responses_total{route="/v1/chat/completions", status_code="401", cause="authentication", provider="none"}'
+        values: '0+90x60'
+      # Embeddings: two of five clients leave.
+      - series: 'inferroute_http_responses_total{route="/v1/embeddings", status_code="499", cause="client_closed", provider="none"}'
+        values: '0+40x60'
+      - series: 'inferroute_http_responses_total{route="/v1/embeddings", status_code="200", cause="none", provider="openai"}'
+        values: '0+60x60'
+      # A route with too few calls to say anything of.
+      - series: 'inferroute_http_responses_total{route="/v1/usage", status_code="499", cause="client_closed", provider="none"}'
+        values: '0+1x60'
+    alert_rule_test:
+      - eval_time: 4m
+        alertname: CallersGivingUp
+        exp_alerts: []
+      - eval_time: 60m
+        alertname: CallersGivingUp
+        exp_alerts:
+          - exp_labels: {severity: page, route: "/v1/chat/completions"}
+            exp_annotations:
+              summary: "Clients gave up on 80% of their calls to /v1/chat/completions"
+              description: "They left before the reply was whole: the gateway or a provider hangs, or got slower than the clients wait."
+              runbook: "OPERATIONS.md#callersgivingup"
+
+  # Exactly half of the route: the page for the whole route needs more, and stayed silent for hours.
+  - name: one of two instances hangs every chat and refuses every embedding, and the other is healthy
+    interval: 1m
+    input_series:
+      - series: 'inferroute_http_responses_total{route="/v1/chat/completions", status_code="200", cause="none", provider="openai", job="inferroute", instance="gw-1:8070"}'
+        values: '0+30x60'
+      - series: 'inferroute_http_responses_total{route="/v1/chat/completions", status_code="499", cause="client_closed", provider="none", job="inferroute", instance="gw-2:8070"}'
+        values: '0+30x60'
+      - series: 'inferroute_http_responses_total{route="/v1/embeddings", status_code="200", cause="none", provider="openai", job="inferroute", instance="gw-1:8070"}'
+        values: '0+30x60'
+      - series: 'inferroute_http_responses_total{route="/v1/embeddings", status_code="401", cause="authentication", provider="none", job="inferroute", instance="gw-2:8070"}'
+        values: '0+30x60'
+      # Too few calls on the instance to say anything of: 19 in ten minutes.
+      - series: 'inferroute_http_responses_total{route="/v1/usage", status_code="499", cause="client_closed", provider="none", job="inferroute", instance="gw-2:8070"}'
+        values: '0+1.9x60'
+      - series: 'inferroute_http_responses_total{route="/v1/rag/query", status_code="401", cause="authentication", provider="none", job="inferroute", instance="gw-2:8070"}'
+        values: '0+1.9x60'
+    alert_rule_test:
+      - eval_time: 4m
+        alertname: CallersGivingUpOnInstance
+        exp_alerts: []
+      - eval_time: 4m
+        alertname: CallersMostlyRefusedByInstance
+        exp_alerts: []
+      - eval_time: 60m
+        alertname: CallersGivingUp
+        exp_alerts: []
+      - eval_time: 60m
+        alertname: CallersMostlyRefused
+        exp_alerts: []
+      - eval_time: 60m
+        alertname: CallersGivingUpOnInstance
+        exp_alerts:
+          - exp_labels: {severity: page, instance: "gw-2:8070", route: "/v1/chat/completions"}
+            exp_annotations:
+              summary: "Clients gave up on 100% of their calls to /v1/chat/completions at gw-2:8070"
+              description: "This instance hangs, or got slower than the clients wait. The others may be fine: replace it."
+              runbook: "OPERATIONS.md#callersgivingup"
+      - eval_time: 60m
+        alertname: CallersMostlyRefusedByInstance
+        exp_alerts:
+          - exp_labels: {severity: ticket, instance: "gw-2:8070", route: "/v1/embeddings", cause: authentication}
+            exp_annotations:
+              summary: "gw-2:8070 refuses 100% of calls to /v1/embeddings (authentication)"
+              description: "One client in a loop on this instance, or the instance itself: compare it with the others."
+              runbook: "OPERATIONS.md#callersmostlyrefused"
+
+  - name: on both instances some calls hang, a share that is no instance's or route's half
+    interval: 1m
+    input_series:
+      - series: 'inferroute_http_responses_total{route="/v1/chat/completions", status_code="200", cause="none", provider="openai", job="inferroute", instance="gw-1:8070"}'
+        values: '0+55x60'
+      - series: 'inferroute_http_responses_total{route="/v1/chat/completions", status_code="499", cause="client_closed", provider="none", job="inferroute", instance="gw-1:8070"}'
+        values: '0+45x60'
+      - series: 'inferroute_http_responses_total{route="/v1/chat/completions", status_code="200", cause="none", provider="openai", job="inferroute", instance="gw-2:8070"}'
+        values: '0+55x60'
+      - series: 'inferroute_http_responses_total{route="/v1/chat/completions", status_code="499", cause="client_closed", provider="none", job="inferroute", instance="gw-2:8070"}'
+        values: '0+45x60'
+      # As many as a healthy hour may have.
+      - series: 'inferroute_http_responses_total{route="/v1/embeddings", status_code="200", cause="none", provider="openai", job="inferroute", instance="gw-1:8070"}'
+        values: '0+86x60'
+      - series: 'inferroute_http_responses_total{route="/v1/embeddings", status_code="499", cause="client_closed", provider="none", job="inferroute", instance="gw-1:8070"}'
+        values: '0+14x60'
+      # Out of the divisor: with these refusals in it, 45% would read as 8%.
+      - series: 'inferroute_http_responses_total{route="/v1/chat/completions", status_code="401", cause="authentication", provider="none", job="inferroute", instance="gw-1:8070"}'
+        values: '0+900x60'
+      # Every client leaves, but only 18 in half an hour.
+      - series: 'inferroute_http_responses_total{route="/v1/usage", status_code="499", cause="client_closed", provider="none", job="inferroute", instance="gw-1:8070"}'
+        values: '0+0.6x60'
+    alert_rule_test:
+      - eval_time: 12m
+        alertname: SomeCallersGivingUp
+        exp_alerts: []
+      - eval_time: 60m
+        alertname: CallersGivingUp
+        exp_alerts: []
+      - eval_time: 60m
+        alertname: CallersGivingUpOnInstance
+        exp_alerts: []
+      - eval_time: 60m
+        alertname: SomeCallersGivingUp
+        exp_alerts:
+          - exp_labels: {severity: ticket, route: "/v1/chat/completions"}
+            exp_annotations:
+              summary: "Clients gave up on 45% of their calls to /v1/chat/completions in half an hour"
+              description: "Too few to page, but more than change their mind: look for one slow provider, model or tenant."
+              runbook: "OPERATIONS.md#callersgivingup"
+
+  # Nobody's requests: a load balancer that finds the gateway unready, a scraper with a wrong token, a
+  # scanner that walks over paths the gateway does not have. Each here fails, is given up and is refused.
+  - name: every health check, scrape and unknown path goes wrong, and no caller is hurt
+    interval: 1m
+    input_series:
+      - series: 'inferroute_http_responses_total{route="/v1/health", status_code="500", cause="internal", provider="none", job="inferroute", instance="gw-1:8070"}'
+        values: '0+50x60'
+      - series: 'inferroute_http_responses_total{route="/v1/health", status_code="499", cause="client_closed", provider="none", job="inferroute", instance="gw-1:8070"}'
+        values: '0+100x60'
+      - series: 'inferroute_http_responses_total{route="/v1/health", status_code="404", cause="invalid_request", provider="none", job="inferroute", instance="gw-1:8070"}'
+        values: '0+200x60'
+      - series: 'inferroute_http_responses_total{route="/v1/health/live", status_code="500", cause="internal", provider="none", job="inferroute", instance="gw-1:8070"}'
+        values: '0+50x60'
+      - series: 'inferroute_http_responses_total{route="/v1/health/live", status_code="499", cause="client_closed", provider="none", job="inferroute", instance="gw-1:8070"}'
+        values: '0+100x60'
+      - series: 'inferroute_http_responses_total{route="/v1/health/live", status_code="404", cause="invalid_request", provider="none", job="inferroute", instance="gw-1:8070"}'
+        values: '0+200x60'
+      - series: 'inferroute_http_responses_total{route="/v1/health/ready", status_code="500", cause="internal", provider="none", job="inferroute", instance="gw-1:8070"}'
+        values: '0+50x60'
+      - series: 'inferroute_http_responses_total{route="/v1/health/ready", status_code="499", cause="client_closed", provider="none", job="inferroute", instance="gw-1:8070"}'
+        values: '0+100x60'
+      - series: 'inferroute_http_responses_total{route="/v1/health/ready", status_code="404", cause="invalid_request", provider="none", job="inferroute", instance="gw-1:8070"}'
+        values: '0+200x60'
+      - series: 'inferroute_http_responses_total{route="/metrics", status_code="500", cause="internal", provider="none", job="inferroute", instance="gw-1:8070"}'
+        values: '0+50x60'
+      - series: 'inferroute_http_responses_total{route="/metrics", status_code="499", cause="client_closed", provider="none", job="inferroute", instance="gw-1:8070"}'
+        values: '0+100x60'
+      - series: 'inferroute_http_responses_total{route="/metrics", status_code="404", cause="invalid_request", provider="none", job="inferroute", instance="gw-1:8070"}'
+        values: '0+200x60'
+      - series: 'inferroute_http_responses_total{route="unmatched", status_code="500", cause="internal", provider="none", job="inferroute", instance="gw-1:8070"}'
+        values: '0+50x60'
+      - series: 'inferroute_http_responses_total{route="unmatched", status_code="499", cause="client_closed", provider="none", job="inferroute", instance="gw-1:8070"}'
+        values: '0+100x60'
+      - series: 'inferroute_http_responses_total{route="unmatched", status_code="404", cause="invalid_request", provider="none", job="inferroute", instance="gw-1:8070"}'
+        values: '0+200x60'
+      - series: 'up{job="inferroute", instance="gw-1:8070"}'
+        values: '1x60'
+      - series: 'inferroute_backup_last_success_timestamp_seconds{job="inferroute-backup", instance="backup-metrics:9100"}'
+        values: '0x60'
+    promql_expr_test:
+      - expr: 'ALERTS{alertname!="Watchdog"}'
+        eval_time: 60m
+        exp_samples: []
+
+  - name: every tenant's key gets a 401, and most embeddings are refused as bad requests
+    interval: 1m
+    input_series:
+      - series: 'inferroute_http_responses_total{route="/v1/chat/completions", status_code="401", cause="authentication", provider="none"}'
+        values: '0+60x60'
+      - series: 'inferroute_http_responses_total{route="/v1/embeddings", status_code="400", cause="invalid_request", provider="none"}'
+        values: '0+60x60'
+      - series: 'inferroute_http_responses_total{route="/v1/embeddings", status_code="200", cause="none", provider="openai"}'
+        values: '0+20x60'
+      # A third of the calls to one route are over a tenant's rate limit: the limit works.
+      - series: 'inferroute_http_responses_total{route="/v1/rag/query", status_code="429", cause="rate_limited", provider="none"}'
+        values: '0+20x60'
+      - series: 'inferroute_http_responses_total{route="/v1/rag/query", status_code="200", cause="none", provider="openai"}'
+        values: '0+40x60'
+      # Every call to this one is refused too, but there are only ten in ten minutes.
+      - series: 'inferroute_http_responses_total{route="/v1/usage", status_code="401", cause="authentication", provider="none"}'
+        values: '0+1x60'
+    alert_rule_test:
+      - eval_time: 4m
+        alertname: CallersMostlyRefused
+        exp_alerts: []
+      - eval_time: 60m
+        alertname: CallersMostlyRefused
+        exp_alerts:
+          - exp_labels: {severity: ticket, route: "/v1/chat/completions", cause: authentication}
+            exp_annotations:
+              summary: "The gateway refuses 100% of calls to /v1/chat/completions (authentication)"
+              description: "One client in a loop, or every tenant at once: then the fault is ours."
+              runbook: "OPERATIONS.md#callersmostlyrefused"
+          - exp_labels: {severity: ticket, route: "/v1/embeddings", cause: invalid_request}
+            exp_annotations:
+              summary: "The gateway refuses 75% of calls to /v1/embeddings (invalid_request)"
+              description: "One client in a loop, or every tenant at once: then the fault is ours."
+              runbook: "OPERATIONS.md#callersmostlyrefused"
+
+  - name: a quiet night, four failures out of five calls
+    interval: 1m
+    input_series:
+      - series: 'inferroute_http_responses_total{route="/v1/chat/completions", status_code="502", cause="provider_error", provider="openai"}'
+        values: '0x9 1x9 2x9 3x9 4x30'
+      - series: 'inferroute_http_responses_total{route="/v1/chat/completions", status_code="200", cause="none", provider="openai"}'
+        values: '0x20 1x50'
+    alert_rule_test:
+      - eval_time: 42m
+        alertname: CallerRequestsFailing
+        exp_alerts: []
+
+  - name: a healthy hour, with the few failures and refusals every hour has
+    interval: 1m
+    input_series:
+      - series: 'up{job="inferroute", instance="gw-1:8070"}'
+        values: '1x120'
+      - series: 'python_info{job="inferroute", instance="gw-1:8070"}'
+        values: '1x120'
+      - series: 'inferroute_http_responses_total{route="/v1/chat/completions", status_code="200", cause="none", provider="anthropic", job="inferroute", instance="gw-1:8070"}'
+        values: '0+598x120'
+      - series: 'inferroute_http_responses_total{route="/v1/chat/completions", status_code="502", cause="provider_error", provider="anthropic", job="inferroute", instance="gw-1:8070"}'
+        values: '0+2x120'
+      # The callers' own: a bad key, a scope it lacks, a spent quota, a bad body, a tenant over its rate
+      # limit, one out of budget, and a client that left (one call in seven).
+      - series: 'inferroute_http_responses_total{route="/v1/chat/completions", status_code="401", cause="authentication", provider="none", job="inferroute", instance="gw-1:8070"}'
+        values: '0+300x120'
+      - series: 'inferroute_http_responses_total{route="/v1/chat/completions", status_code="403", cause="permission", provider="none", job="inferroute", instance="gw-1:8070"}'
+        values: '0+300x120'
+      - series: 'inferroute_http_responses_total{route="/v1/chat/completions", status_code="429", cause="quota", provider="none", job="inferroute", instance="gw-1:8070"}'
+        values: '0+300x120'
+      - series: 'inferroute_http_responses_total{route="/v1/chat/completions", status_code="400", cause="invalid_request", provider="none", job="inferroute", instance="gw-1:8070"}'
+        values: '0+300x120'
+      - series: 'inferroute_http_responses_total{route="/v1/chat/completions", status_code="429", cause="rate_limited", provider="none", job="inferroute", instance="gw-1:8070"}'
+        values: '0+300x120'
+      - series: 'inferroute_http_responses_total{route="/v1/chat/completions", status_code="402", cause="budget", provider="none", job="inferroute", instance="gw-1:8070"}'
+        values: '0+300x120'
+      - series: 'inferroute_http_responses_total{route="/v1/chat/completions", status_code="499", cause="client_closed", provider="none", job="inferroute", instance="gw-1:8070"}'
+        values: '0+100x120'
+      # One instance starting: its ready checks are 503s, and no caller got one.
+      - series: 'inferroute_http_responses_total{route="/v1/health/ready", status_code="503", cause="unavailable", provider="none", job="inferroute", instance="gw-1:8070"}'
+        values: '0+600x120'
+      - series: 'inferroute_provider_attempts_total{provider="anthropic", model_family="claude", outcome="success", job="inferroute", instance="gw-1:8070"}'
+        values: '0+598x120'
+      - series: 'inferroute_provider_attempts_total{provider="anthropic", model_family="claude", outcome="provider_error", job="inferroute", instance="gw-1:8070"}'
+        values: '0+2x120'
+      - series: 'inferroute_provider_attempts_total{provider="anthropic", model_family="claude", outcome="rate_limited", job="inferroute", instance="gw-1:8070"}'
+        values: '0+10x120'
+      - series: 'inferroute_provider_attempts_total{provider="anthropic", model_family="claude", outcome="caller_error", job="inferroute", instance="gw-1:8070"}'
+        values: '0+20x120'
+      - series: 'inferroute_provider_caller_errors_total{provider="anthropic", tenant_id="t_1", job="inferroute", instance="gw-1:8070"}'
+        values: '0+10x120'
+      - series: 'inferroute_provider_caller_errors_total{provider="anthropic", tenant_id="t_2", job="inferroute", instance="gw-1:8070"}'
+        values: '0+5x120'
+      - series: 'inferroute_provider_caller_errors_total{provider="anthropic", tenant_id="t_3", job="inferroute", instance="gw-1:8070"}'
+        values: '0+5x120'
+      - series: 'inferroute_gateway_overloaded_total{cause="calls_in_flight", job="inferroute", instance="gw-1:8070"}'
+        values: '0x120'
+      # Every call done within 60 s.
+      - series: 'inferroute_http_request_duration_seconds_bucket{route="/v1/chat/completions", cause="none", le="60.0", job="inferroute", instance="gw-1:8070"}'
+        values: '0+598x120'
+      - series: 'inferroute_http_request_duration_seconds_bucket{route="/v1/chat/completions", cause="none", le="120.0", job="inferroute", instance="gw-1:8070"}'
+        values: '0+598x120'
+      - series: 'inferroute_http_request_duration_seconds_bucket{route="/v1/chat/completions", cause="none", le="+Inf", job="inferroute", instance="gw-1:8070"}'
+        values: '0+598x120'
+      - series: 'inferroute_http_request_duration_seconds_count{route="/v1/chat/completions", cause="none", job="inferroute", instance="gw-1:8070"}'
+        values: '0+598x120'
+      - series: 'inferroute_backup_last_success_timestamp_seconds{job="inferroute-backup", instance="backup-metrics:9100"}'
+        values: '0x120'
+    # Not one alert, by name: a rule added later is held to this hour too.
+    promql_expr_test:
+      - expr: 'ALERTS{alertname!="Watchdog"}'
+        eval_time: 60m
+        exp_samples: []
+
+  - name: the watchdog always fires, with nothing scraped at all, and no target pages
+    interval: 1m
+    input_series: []
+    alert_rule_test:
+      - eval_time: 0m
+        alertname: Watchdog
+        exp_alerts: &watchdog
+          - exp_labels: {severity: none}
+            exp_annotations:
+              summary: "The alerting pipeline works (this alert always fires)"
+              description: "When it stops arriving, no other alert would arrive either."
+              runbook: "OPERATIONS.md#watchdog"
+      - eval_time: 60m
+        alertname: Watchdog
+        exp_alerts: *watchdog
+      - eval_time: 4m
+        alertname: InferRouteAbsent
+        exp_alerts: []
+      - eval_time: 6m
+        alertname: InferRouteAbsent
+        exp_alerts:
+          - exp_labels: {severity: page, job: inferroute}
+            exp_annotations:
+              summary: "Prometheus has no InferRoute target at all"
+              description: "No instance is in Prometheus's target list, so no other InferRoute alert can fire."
+              runbook: "OPERATIONS.md#inferrouteabsent"
+
+  - name: a target that is down is not absent
+    interval: 1m
+    input_series:
+      - series: 'up{job="inferroute", instance="gw-1:8070"}'
+        values: '0x30'
+    alert_rule_test:
+      - eval_time: 20m
+        alertname: InferRouteAbsent
+        exp_alerts: []
+
+  - name: the gateway is full
+    interval: 1m
+    input_series:
+      - series: 'python_info{job="inferroute", instance="gw-1:8070"}'
+        values: '1x40'
+      # Made by its first refusal, and still at 7 when the burst is over.
+      - series: 'inferroute_gateway_overloaded_total{cause="connection_pool", job="inferroute", instance="gw-1:8070"}'
+        values: '_x12 7x28'
+    alert_rule_test:
+      - eval_time: 14m
+        alertname: GatewayOverloaded
+        exp_alerts:
+          - exp_labels: {severity: ticket, cause: connection_pool}
+            exp_annotations:
+              summary: "The gateway refused calls because it was full (connection_pool)"
+              description: "7 calls got 503 gateway_overloaded in 10 minutes."
+              runbook: "OPERATIONS.md#gatewayoverloaded"
+      - eval_time: 30m
+        alertname: GatewayOverloaded
+        exp_alerts: []
+
+  - name: one chat in ten takes between two and five minutes, half of those until its client gives up
+    interval: 1m
+    input_series:
+      - series: 'inferroute_http_request_duration_seconds_bucket{route="/v1/chat/completions", cause="none", le="60.0"}'
+        values: '0+18x60'
+      - series: 'inferroute_http_request_duration_seconds_bucket{route="/v1/chat/completions", cause="none", le="120.0"}'
+        values: '0+18x60'
+      - series: 'inferroute_http_request_duration_seconds_bucket{route="/v1/chat/completions", cause="none", le="300.0"}'
+        values: '0+19x60'
+      - series: 'inferroute_http_request_duration_seconds_bucket{route="/v1/chat/completions", cause="none", le="+Inf"}'
+        values: '0+19x60'
+      - series: 'inferroute_http_request_duration_seconds_count{route="/v1/chat/completions", cause="none"}'
+        values: '0+19x60'
+      - series: 'inferroute_http_request_duration_seconds_bucket{route="/v1/chat/completions", cause="client_closed", le="60.0"}'
+        values: '0x60'
+      - series: 'inferroute_http_request_duration_seconds_bucket{route="/v1/chat/completions", cause="client_closed", le="120.0"}'
+        values: '0x60'
+      - series: 'inferroute_http_request_duration_seconds_bucket{route="/v1/chat/completions", cause="client_closed", le="300.0"}'
+        values: '0+1x60'
+      - series: 'inferroute_http_request_duration_seconds_bucket{route="/v1/chat/completions", cause="client_closed", le="+Inf"}'
+        values: '0+1x60'
+      - series: 'inferroute_http_request_duration_seconds_count{route="/v1/chat/completions", cause="client_closed"}'
+        values: '0+1x60'
+      # Embeddings: slower, but only 19 calls in the 15 minutes.
+      - series: 'inferroute_http_request_duration_seconds_bucket{route="/v1/embeddings", cause="none", le="120.0"}'
+        values: '0x60'
+      - series: 'inferroute_http_request_duration_seconds_bucket{route="/v1/embeddings", cause="none", le="300.0"}'
+        values: '0+1.25x60'
+      - series: 'inferroute_http_request_duration_seconds_bucket{route="/v1/embeddings", cause="none", le="+Inf"}'
+        values: '0+1.25x60'
+      - series: 'inferroute_http_request_duration_seconds_count{route="/v1/embeddings", cause="none"}'
+        values: '0+1.25x60'
+    alert_rule_test:
+      - eval_time: 10m
+        alertname: LatencyP95High
+        exp_alerts: []
+      - eval_time: 40m
+        alertname: LatencyP95High
+        exp_alerts:
+          - exp_labels: {severity: ticket, route: "/v1/chat/completions"}
+            exp_annotations:
+              summary: "One /v1/chat/completions call in 20 takes 3m 29s or longer"
+              description: "The 95th percentile of calls that did not fail has been above 2 minutes for 15 minutes."
+              runbook: "OPERATIONS.md#latencyp95high"
+
+  # RUN-O2: neither outcome is in ProviderErrorRatioHigh.
+  - name: an hour in which a provider rate-limits every call, and another one in twenty
+    interval: 1m
+    input_series:
+      - series: 'inferroute_provider_attempts_total{provider="anthropic", model_family="claude", outcome="rate_limited"}'
+        values: '0+60x60'
+      - series: 'inferroute_provider_attempts_total{provider="openai", model_family="gpt", outcome="rate_limited"}'
+        values: '0+5x60'
+      - series: 'inferroute_provider_attempts_total{provider="openai", model_family="gpt", outcome="success"}'
+        values: '0+95x60'
+    alert_rule_test:
+      - eval_time: 60m
+        alertname: ProviderRateLimiting
+        exp_alerts:
+          - exp_labels: {severity: ticket, provider: anthropic}
+            exp_annotations:
+              summary: "anthropic rate-limits 100% of its calls"
+              description: "The provider account's limit is reached: calls fail over, or their callers get a 429."
+              runbook: "OPERATIONS.md#providerratelimiting"
+
+  - name: a provider refuses half its calls, from three tenants at once
+    interval: 1m
+    input_series:
+      - series: 'inferroute_provider_attempts_total{provider="anthropic", model_family="claude", outcome="caller_error"}'
+        values: '0+30x60'
+      - series: 'inferroute_provider_attempts_total{provider="anthropic", model_family="claude", outcome="success"}'
+        values: '0+30x60'
+      - series: 'inferroute_provider_caller_errors_total{provider="anthropic", tenant_id="t_1"}'
+        values: '0+10x60'
+      - series: 'inferroute_provider_caller_errors_total{provider="anthropic", tenant_id="t_2"}'
+        values: '0+10x60'
+      - series: 'inferroute_provider_caller_errors_total{provider="anthropic", tenant_id="t_3"}'
+        values: '0+10x60'
+      # openai: the same share, all from one tenant: its own bug.
+      - series: 'inferroute_provider_attempts_total{provider="openai", model_family="gpt", outcome="caller_error"}'
+        values: '0+30x60'
+      - series: 'inferroute_provider_attempts_total{provider="openai", model_family="gpt", outcome="success"}'
+        values: '0+30x60'
+      - series: 'inferroute_provider_caller_errors_total{provider="openai", tenant_id="t_1"}'
+        values: '0+30x60'
+      # groq: every call refused, and one tenant is all the traffic it has (an account out of credit).
+      - series: 'inferroute_provider_attempts_total{provider="groq", model_family="llama", outcome="caller_error"}'
+        values: '0+30x60'
+      - series: 'inferroute_provider_caller_errors_total{provider="groq", tenant_id="t_1"}'
+        values: '0+30x60'
+    alert_rule_test:
+      - eval_time: 40m
+        alertname: ProviderRefusesCallers
+        exp_alerts:
+          - exp_labels: {severity: ticket, provider: anthropic}
+            exp_annotations:
+              summary: "anthropic refuses 50% of its calls as invalid"
+              description: "Several tenants, or nearly every call: look for a cause on our side, such as the account's credit or a retired model."
+              runbook: "OPERATIONS.md#providerrefusescallers"
+          - exp_labels: {severity: ticket, provider: groq}
+            exp_annotations:
+              summary: "groq refuses 100% of its calls as invalid"
+              description: "Several tenants, or nearly every call: look for a cause on our side, such as the account's credit or a retired model."
+              runbook: "OPERATIONS.md#providerrefusescallers"
+
+  # A counter made by its first inc() and never raised again shows increase() nothing.
+  - name: a provider refuses a quarter of its calls, each from a tenant that calls once
+    interval: 1m
+    input_series:
+      - series: 'python_info{job="inferroute", instance="gw-1:8070"}'
+        values: '1x60'
+      - series: 'inferroute_provider_attempts_total{provider="anthropic", model_family="claude", outcome="success", job="inferroute", instance="gw-1:8070"}'
+        values: '0+6x60'
+      - series: 'inferroute_provider_attempts_total{provider="anthropic", model_family="claude", outcome="caller_error", job="inferroute", instance="gw-1:8070"}'
+        values: '0+2x60'
+      - series: 'inferroute_provider_caller_errors_total{provider="anthropic", tenant_id="t_1", job="inferroute", instance="gw-1:8070"}'
+        values: '_x5 1x55'
+      - series: 'inferroute_provider_caller_errors_total{provider="anthropic", tenant_id="t_2", job="inferroute", instance="gw-1:8070"}'
+        values: '_x10 1x50'
+      - series: 'inferroute_provider_caller_errors_total{provider="anthropic", tenant_id="t_3", job="inferroute", instance="gw-1:8070"}'
+        values: '_x15 1x45'
+      - series: 'inferroute_provider_caller_errors_total{provider="anthropic", tenant_id="t_4", job="inferroute", instance="gw-1:8070"}'
+        values: '_x20 1x40'
+      - series: 'inferroute_provider_caller_errors_total{provider="anthropic", tenant_id="t_5", job="inferroute", instance="gw-1:8070"}'
+        values: '_x25 1x35'
+      - series: 'inferroute_provider_caller_errors_total{provider="anthropic", tenant_id="t_6", job="inferroute", instance="gw-1:8070"}'
+        values: '_x30 1x30'
+      - series: 'inferroute_provider_caller_errors_total{provider="anthropic", tenant_id="t_7", job="inferroute", instance="gw-1:8070"}'
+        values: '_x35 1x25'
+      - series: 'inferroute_provider_caller_errors_total{provider="anthropic", tenant_id="t_8", job="inferroute", instance="gw-1:8070"}'
+        values: '_x40 1x20'
+      - series: 'inferroute_provider_caller_errors_total{provider="anthropic", tenant_id="t_9", job="inferroute", instance="gw-1:8070"}'
+        values: '_x45 1x15'
+      - series: 'inferroute_provider_caller_errors_total{provider="anthropic", tenant_id="t_10", job="inferroute", instance="gw-1:8070"}'
+        values: '_x50 1x10'
+      - series: 'inferroute_provider_caller_errors_total{provider="anthropic", tenant_id="t_11", job="inferroute", instance="gw-1:8070"}'
+        values: '_x55 1x5'
+    alert_rule_test:
+      - eval_time: 50m
+        alertname: ProviderRefusesCallers
+        exp_alerts:
+          - exp_labels: {severity: ticket, provider: anthropic}
+            exp_annotations:
+              summary: "anthropic refuses 25% of its calls as invalid"
+              description: "Several tenants, or nearly every call: look for a cause on our side, such as the account's credit or a retired model."
+              runbook: "OPERATIONS.md#providerrefusescallers"
+
+  - name: one tenant's loop is a quarter of the calls, and three others were refused hours ago
+    interval: 1m
+    input_series:
+      - series: 'python_info{job="inferroute", instance="gw-1:8070"}'
+        values: '1x240'
+      - series: 'inferroute_provider_attempts_total{provider="anthropic", model_family="claude", outcome="success", job="inferroute", instance="gw-1:8070"}'
+        values: '0+30x240'
+      - series: 'inferroute_provider_attempts_total{provider="anthropic", model_family="claude", outcome="caller_error", job="inferroute", instance="gw-1:8070"}'
+        values: '0+10x240'
+      - series: 'inferroute_provider_caller_errors_total{provider="anthropic", tenant_id="t_1", job="inferroute", instance="gw-1:8070"}'
+        values: '0+10x240'
+      - series: 'inferroute_provider_caller_errors_total{provider="anthropic", tenant_id="t_2", job="inferroute", instance="gw-1:8070"}'
+        values: '_x20 5x220'
+      - series: 'inferroute_provider_caller_errors_total{provider="anthropic", tenant_id="t_3", job="inferroute", instance="gw-1:8070"}'
+        values: '_x30 5x210'
+      - series: 'inferroute_provider_caller_errors_total{provider="anthropic", tenant_id="t_4", job="inferroute", instance="gw-1:8070"}'
+        values: '_x40 5x200'
+    alert_rule_test:
+      - eval_time: 200m
+        alertname: ProviderRefusesCallers
+        exp_alerts: []
+
+  - name: after Prometheus was away, tenants refused long ago are not refused now
+    interval: 1m
+    input_series:
+      # Away from 5m to 25m. One tenant's bug makes a quarter of the calls; two others had an error once.
+      - series: 'python_info{job="inferroute", instance="gw-1:8070"}'
+        values: '1x4 _x20 1x20'
+      - series: 'inferroute_provider_attempts_total{provider="anthropic", model_family="claude", outcome="success", job="inferroute", instance="gw-1:8070"}'
+        values: '0+30x4 _x20 750+30x20'
+      - series: 'inferroute_provider_attempts_total{provider="anthropic", model_family="claude", outcome="caller_error", job="inferroute", instance="gw-1:8070"}'
+        values: '0+10x4 _x20 250+10x20'
+      - series: 'inferroute_provider_caller_errors_total{provider="anthropic", tenant_id="t_1", job="inferroute", instance="gw-1:8070"}'
+        values: '0+10x4 _x20 250+10x20'
+      - series: 'inferroute_provider_caller_errors_total{provider="anthropic", tenant_id="t_2", job="inferroute", instance="gw-1:8070"}'
+        values: '1x4 _x20 1x20'
+      - series: 'inferroute_provider_caller_errors_total{provider="anthropic", tenant_id="t_3", job="inferroute", instance="gw-1:8070"}'
+        values: '1x4 _x20 1x20'
+    alert_rule_test:
+      - eval_time: 39m
+        alertname: ProviderRefusesCallers
+        exp_alerts: []
+
+  # Timestamps before 0 are backups made before the case starts: days of it would cost promtool seconds.
+  - name: the nightly backup is missed, then works again
+    interval: 10m
+    input_series:
+      # The last good one is 24 hours old at the start, so 26 hours old at 2 h; the next is made at 5 h.
+      - series: 'inferroute_backup_last_success_timestamp_seconds{job="inferroute-backup", instance="backup-metrics:9100"}'
+        values: '-86400x29 18000x18'
+    alert_rule_test:
+      - eval_time: 1h50m
+        alertname: BackupStale
+        exp_alerts: []
+      - eval_time: 2h50m  # past 26 hours, but not yet for an hour
+        alertname: BackupStale
+        exp_alerts: []
+      - eval_time: 4h
+        alertname: BackupStale
+        exp_alerts: &backup_stale
+          - exp_labels: {severity: ticket}
+            exp_annotations:
+              summary: "Postgres has had no good backup for over 26 hours, or none is reported"
+              description: "The bill of record is in Postgres. The nightly backup failed, did not run, or its metric is not scraped."
+              runbook: "OPERATIONS.md#backupstale"
+      - eval_time: 5h10m
+        alertname: BackupStale
+        exp_alerts: []
+
+  - name: no backup was ever set up
+    interval: 1m
+    input_series:
+      - series: 'up{job="inferroute", instance="gw-1:8070"}'
+        values: '1x180'
+    alert_rule_test:
+      - eval_time: 30m
+        alertname: BackupStale
+        exp_alerts: []
+      - eval_time: 90m
+        alertname: BackupStale
+        exp_alerts: *backup_stale

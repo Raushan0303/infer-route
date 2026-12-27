@@ -23,8 +23,8 @@ jobs:
   lint:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: "3.14"
           cache: pip
@@ -92,8 +92,8 @@ jobs:
       INFERROUTE_TEST_POSTGRES_DSN: postgresql://postgres@localhost:5477/postgres
       INFERROUTE_TEST_POSTGRES_PLAIN_DSN: postgresql://postgres@localhost:5478/postgres
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: ${{ matrix.python-version }}
           cache: pip
@@ -118,6 +118,40 @@ jobs:
       - name: Tests, with every service and meshloop required
         run: make test-ci PYTHON=python
 
+  # Known holes in the locked packages, and credentials in the files or in anything a commit ever added.
+  # Both run on their own: a new advisory about an old lock must not hide whether the tests pass.
+  dependency-audit:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.14"
+      - name: Known vulnerabilities in the lock files (pip-audit)
+        run: make audit
+
+  secret-scan:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0  # a key a later commit removed is still in the history
+      - name: Credentials in the tracked files, then in the history
+        run: make secret-scan PYTHON=python3
+
+  # The image itself: built, started from ops/deploy/compose.yml beside its real stores and a fake
+  # provider, called once, and stopped with SIGTERM while a call is in flight. The other jobs read the
+  # Dockerfile or run the code outside it. No secret is used: the script makes its own.
+  image:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Build the image, start it, call it once, stop it with SIGTERM
+        run: make smoke-image
+
   # A migration may only add (expand, then contract: app/core/database.py), so the previous release
   # must keep working on the schema this release migrates to.
   previous-release:
@@ -139,12 +173,12 @@ jobs:
       INFERROUTE_TEST_PREVIOUS_RELEASE: previous-release
       INFERROUTE_TEST_REQUIRE_SERVICES: "1"
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ env.PREVIOUS_RELEASE }}
           path: previous-release
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: "3.14"
           cache: pip

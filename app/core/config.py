@@ -35,6 +35,9 @@ class Settings(BaseSettings):
     # leave every tenant uncapped in silence. "warn" logs it and starts.
     # (A .env file's unknown names are refused by pydantic-settings itself.)
     unknown_settings: Literal["refuse", "warn"] = "refuse"
+    # The commit this build was made from, set by the image (Dockerfile, BUILD_COMMIT); empty in a
+    # checkout. On inferroute_build_info, the traces and the operator's health (app/observability/build.py).
+    build_commit: str = Field(default="", pattern=r"^[0-9A-Za-z._-]{0,64}$")
     # Shutdown under the production entrypoint (app/serve.py). On SIGTERM,
     # health answers 503 and requests are still served for shutdown_drain_s,
     # so a load balancer moves away before the listener closes; then requests
@@ -85,6 +88,16 @@ class Settings(BaseSettings):
     # purged (app/gateway/usage_retention.py), a deleted tenant's rows too.
     # 0 = keep every row; otherwise at least MIN_USAGE_RETENTION_DAYS.
     usage_retention_days: int = Field(default=400, ge=0)
+
+    @field_validator("tracing_service", mode="before")
+    @classmethod
+    def _langsmith_is_gone(cls, service: object) -> object:
+        # Refused, not ignored: whoever chose it believes that traces are being kept, and none ever was.
+        if service == "langsmith":
+            raise ValueError("the LangSmith backend never sent anything to LangSmith and was removed: remove "
+                             "INFERROUTE_TRACING_SERVICE (langfuse is the only one), and for no tracing at all "
+                             "set INFERROUTE_TRACING_ENABLED=false as well")
+        return service
 
     @field_validator("request_deadline_max_s")
     @classmethod
@@ -504,8 +517,13 @@ class Settings(BaseSettings):
     log_level: Literal["DEBUG", "INFO", "WARNING", "ERROR"] = "INFO"
 
     tracing_enabled: bool = True
-    tracing_service: Literal["langfuse", "langsmith"] = "langfuse"
+    tracing_service: Literal["langfuse"] = "langfuse"
     otlp_exporter_endpoint: str = "http://localhost:4318/v1/traces"  # empty = no OTLP export
+    # The share of the traces this gateway starts that go to the OTLP collector; one with a failed span
+    # always goes (app/observability/trace_export.py). A caller's own trace follows the caller's
+    # sampled flag instead. 1 = every trace, 0 = the failed ones only. Langfuse keeps every call of
+    # both kinds (it has a sample rate of its own), except those a caller marked "not sampled".
+    trace_sample_ratio: float = Field(default=1.0, ge=0, le=1)
     # Tenants (registry names, comma-separated) whose prompt and answer text
     # go onto their traces, OpenTelemetry and Langfuse alike; "*" = every
     # caller, open mode included. Empty = none: a trace store has its own
@@ -518,17 +536,18 @@ class Settings(BaseSettings):
     langfuse_secret_key: str = ""
     langfuse_host: str = "http://localhost:3000"
 
-    # LangSmith settings (alternative backend)
+    # Retired: the LangSmith backend sent nothing (RETIRED_SETTINGS).
     langsmith_api_key: str = ""
-    langsmith_project: str = "infer-route"
-    langsmith_endpoint: str = "https://api.smith.langchain.com"
-
+    langsmith_project: str = ""
+    langsmith_endpoint: str = ""
 
 
 # Settings no code reads any more: an env file that still sets one starts,
 # with a warning that it has no effect.
 RETIRED_SETTINGS = {
     "fair_queue_enabled": "the fair queue was replaced by per-tenant in-flight limits (package 5)",
+    **dict.fromkeys(("langsmith_api_key", "langsmith_project", "langsmith_endpoint"),
+                    "the LangSmith backend never sent anything to LangSmith, and is gone"),
     "eval_sample_rate": "nothing samples requests for evaluation",
     "mcp_health_check_interval": "MCP replicas are marked by their calls' failures, not by a probe",
 }

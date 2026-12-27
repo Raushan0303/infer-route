@@ -23,26 +23,40 @@ import yaml
 from prometheus_client import REGISTRY
 
 import app.main  # noqa: F401 - registers every metric the gateway exports, the outbox gauge included
+from app.observability.access_log import CALLER_CAUSES, _routes_of, error_cause
 
 REPO = Path(__file__).resolve().parents[2]
 RULES = REPO / "ops" / "prometheus" / "alerts.yml"
-RULE_TESTS = REPO / "ops" / "prometheus" / "alerts.test.yml"
+RULE_TESTS = sorted((REPO / "ops" / "prometheus").glob("*.test.yml"))
+ALERTMANAGER = REPO / "ops" / "alertmanager" / "alertmanager.yml"
 DASHBOARD = REPO / "ops" / "grafana" / "dashboards" / "inferroute.json"
 OPERATIONS = REPO / "OPERATIONS.md"
 
 # Series Prometheus makes itself, and labels it adds to every scraped series.
 PROMETHEUS_SERIES = {"up"}
+# Series the backup job writes, not the gateway (ops/backup/pg_backup.sh, through node_exporter).
+BACKUP_SERIES = set(re.findall(r"^(inferroute_backup_\w+) ", (REPO / "ops/backup/pg_backup.sh").read_text(), re.M))
+OTHERS_SERIES = PROMETHEUS_SERIES | BACKUP_SERIES
 TARGET_LABELS = {"instance", "job", "le"}
-SEVERITIES = {"page", "ticket"}
+SEVERITIES = {"page", "ticket", "none"}  # none: the watchdog, which always fires
 
 _METRIC = re.compile(r"\b(inferroute_[a-z0-9_]+|up|python_info)\b(\{[^}]*\})?")
 _MATCHER = re.compile(r'(\w+)\s*(=~|!~|!=|=)\s*"([^"]*)"')
 _GROUPING = re.compile(r"\b(?:by|without)\s*\(([^)]*)\)")
 
 
-def _alerts() -> list[dict]:
+def _rules() -> list[dict]:
+    """Every rule: the alerts, and the recorded ratios some of them read."""
     groups = yaml.safe_load(RULES.read_text())["groups"]
     return [rule for group in groups for rule in group["rules"]]
+
+
+def _alerts() -> list[dict]:
+    return [rule for rule in _rules() if "alert" in rule]
+
+
+def _recorded() -> set[str]:
+    return {rule["record"] for rule in _rules() if "record" in rule}
 
 
 def _panel_exprs() -> list[tuple[str, str]]:
@@ -50,8 +64,12 @@ def _panel_exprs() -> list[tuple[str, str]]:
     return [(panel["title"], target["expr"]) for panel in dashboard["panels"] for target in panel.get("targets", [])]
 
 
+def _rule_exprs() -> list[tuple[str, str]]:
+    return [(rule.get("alert") or rule["record"], rule["expr"]) for rule in _rules()]
+
+
 def _every_expr() -> list[tuple[str, str]]:
-    return [(rule["alert"], rule["expr"]) for rule in _alerts()] + _panel_exprs()
+    return _rule_exprs() + _panel_exprs()
 
 
 @cache
@@ -81,12 +99,17 @@ def _named(expr: str) -> list[tuple[str, dict[str, str]]]:
 @pytest.mark.parametrize("where, expr", _every_expr(), ids=lambda value: value[:60])
 def test_every_metric_named_is_one_the_gateway_exports(where, expr):
     for name, _ in _named(expr):
-        assert name in PROMETHEUS_SERIES or name in exported(), f"{where}: {name} is not exported by the gateway"
+        assert name in OTHERS_SERIES or name in exported(), f"{where}: {name} is not exported by the gateway"
+
+
+@pytest.mark.parametrize("where, expr", _every_expr(), ids=lambda value: value[:60])
+def test_every_recorded_series_read_is_one_a_rule_records(where, expr):
+    assert set(re.findall(r"\binferroute:[a-z0-9_:]+", expr)) <= _recorded(), where
 
 
 @pytest.mark.parametrize("where, expr", _every_expr(), ids=lambda value: value[:60])
 def test_every_label_matched_or_grouped_by_is_on_the_metric(where, expr):
-    series = [(name, matched) for name, matched in _named(expr) if name not in PROMETHEUS_SERIES]
+    series = [(name, matched) for name, matched in _named(expr) if name not in OTHERS_SERIES]
     labels_of_any = set().union(*(exported()[name] for name, _ in series)) | TARGET_LABELS if series else TARGET_LABELS
     for name, matched in series:
         for label in matched:
@@ -105,6 +128,60 @@ def test_every_label_value_matched_is_one_the_code_writes(where, expr):
                 continue
             for value in pattern.split("|"):
                 assert f'"{value}"' in _code_strings(), f"{where}: {name}{{{label}}} is never {value!r} in app/"
+
+
+def test_the_failure_ratio_leaves_out_the_callers_causes_and_no_other():
+    """CallerRequestsFailing counts a request as failed unless its cause is the caller's (CALLER_CAUSES)."""
+    selectors = [matched for rule in _rules() if "record" in rule for _, matched in _named(rule["expr"])]
+    assert selectors
+    for matched in selectors:
+        assert set(matched["cause"].split("|")) - {"none"} == CALLER_CAUSES
+
+
+def test_health_checks_scrapes_and_unknown_paths_are_in_no_share_of_the_callers_requests():
+    """A route left out of one of the lists only shows when that route goes wrong."""
+    answers = [route.path for route in _routes_of(app.main.app) if getattr(route, "path", None)]
+    nobodys = {path for path in answers if path.startswith("/v1/health") or path == "/metrics"} | {"unmatched"}
+    assert len(nobodys) == 5
+    selectors = [(where, matched) for where, expr in _rule_exprs() for name, matched in _named(expr)
+                 if name == "inferroute_http_responses_total" and matched.get("cause") != "key_store_unavailable"]
+    assert len(selectors) > 20
+    for where, matched in selectors:
+        assert set(matched["route"].split("|")) == nobodys, where
+
+
+def _causes_in(alert: str) -> list[set[str]]:
+    [rule] = [rule for rule in _alerts() if rule["alert"] == alert]
+    return [set(matched["cause"].split("|")) for _, matched in _named(rule["expr"]) if "cause" in matched]
+
+
+def test_every_cause_the_failure_ratio_leaves_out_has_an_alert_of_its_own():
+    """An hour in which every call ended as a caller's cause fired nothing: a hang, or a 401 for every tenant."""
+    for alert in ("CallersGivingUp", "CallersGivingUpOnInstance", "SomeCallersGivingUp"):
+        gone, not_refused, counted = _causes_in(alert)
+        assert gone == counted == {"client_closed"} and not_refused == CALLER_CAUSES - gone, alert
+    for alert in ("CallersMostlyRefused", "CallersMostlyRefusedByInstance"):
+        assert _causes_in(alert) == [CALLER_CAUSES - {"client_closed"}] * 2, alert
+
+
+def test_the_promtool_cases_take_the_rule_groups_in_the_files_order():
+    """promtool takes a group no list names in no fixed order: a case then passes on one run and fails on the next."""
+    groups = [group["name"] for group in yaml.safe_load(RULES.read_text())["groups"]]
+    for path in RULE_TESTS:
+        assert yaml.safe_load(path.read_text())["group_eval_order"] == groups, path.name
+
+
+@pytest.mark.parametrize("status", [500, 502, 503, 504, 507, 529])
+@pytest.mark.parametrize("code", [None, "upstream_error", "gateway_overloaded", "limits_unavailable",
+                                  "key_registry_unavailable", "a_code_nobody_listed"])
+def test_a_5xx_is_never_the_callers_doing(status, code):
+    for provider_tried in (True, False):
+        assert error_cause(status, code, provider_tried=provider_tried) not in CALLER_CAUSES | {"none"}
+
+
+def test_a_429_is_a_failure_only_when_a_provider_caused_it():
+    assert error_cause(429, None, provider_tried=True) not in CALLER_CAUSES
+    assert error_cause(429, None, provider_tried=False) in CALLER_CAUSES
 
 
 def _headings() -> set[str]:
@@ -128,9 +205,56 @@ def test_every_alert_says_how_bad_it_is_and_where_its_runbook_is(rule):
 
 
 def test_every_alert_has_a_promtool_case():
-    tested = {case["alertname"] for test in yaml.safe_load(RULE_TESTS.read_text())["tests"]
+    tested = {case["alertname"] for path in RULE_TESTS for test in yaml.safe_load(path.read_text())["tests"]
               for case in test.get("alert_rule_test", [])}
     assert {rule["alert"] for rule in _alerts()} - tested == set()
+
+
+def _receiver_of(labels: dict[str, str]) -> dict:
+    """The receiver Alertmanager's routes give an alert with these labels (equality matchers, one level)."""
+    config = yaml.safe_load(ALERTMANAGER.read_text())
+    root = config["route"]
+    chosen = root["receiver"]
+    for route in root["routes"]:
+        if all(labels.get(name) == value for matcher in route["matchers"]
+               for name, _, value in _MATCHER.findall(matcher)):
+            chosen = route["receiver"]
+            break
+    [receiver] = [one for one in config["receivers"] if one["name"] == chosen]
+    return receiver
+
+
+def test_each_severity_goes_to_a_receiver_of_its_own_and_the_watchdog_never_to_a_person():
+    names = {rule["alert"]: _receiver_of({"alertname": rule["alert"], **rule["labels"]})["name"] for rule in _alerts()}
+    assert names["Watchdog"] == "watchdog" and names["CallerRequestsFailing"] == "on-call"
+    assert names["CallersGivingUp"] == names["CallersGivingUpOnInstance"] == "on-call"
+    assert names["LatencyP95High"] == names["CallersMostlyRefused"] == names["SomeCallersGivingUp"] == "tickets"
+    assert [alert for alert, name in names.items() if name == "watchdog"] == ["Watchdog"]
+
+
+def _silenced_by(source: str) -> list[tuple[set[str], list[str]]]:
+    """(the alerts, the labels that must be equal) for each inhibit rule this alert is the source of."""
+    alert_named = re.compile(r'alertname=~?"([^"]+)"')
+    return [({name for matcher in rule["target_matchers"] for name in alert_named.fullmatch(matcher)[1].split("|")},
+             rule["equal"])
+            for rule in yaml.safe_load(ALERTMANAGER.read_text())["inhibit_rules"]
+            if rule["source_matchers"] == [f'alertname="{source}"']]
+
+
+def test_a_hang_of_the_whole_route_pages_once_and_silences_no_other_route():
+    assert _silenced_by("CallersGivingUp") == [({"CallersGivingUpOnInstance", "SomeCallersGivingUp"}, ["route"])]
+    assert _silenced_by("CallersMostlyRefused") == [({"CallersMostlyRefusedByInstance"}, ["route", "cause"])]
+    named = {rule["alert"] for rule in _alerts()}
+    for source in ("CallersGivingUp", "CallersMostlyRefused"):
+        assert {source}.union(*(targets for targets, _ in _silenced_by(source))) <= named
+
+
+def test_the_watchdog_beats_often_and_never_reads_as_resolved():
+    [route] = [one for one in yaml.safe_load(ALERTMANAGER.read_text())["route"]["routes"]
+               if one["receiver"] == "watchdog"]
+    # Alertmanager looks at a group again only each group_interval, so a longer one would stretch the repeat.
+    assert route["group_interval"] == route["repeat_interval"] == "1m"
+    assert _receiver_of({"severity": "none"})["webhook_configs"][0]["send_resolved"] is False
 
 
 def test_the_dashboard_reads_the_provisioned_data_source():
@@ -170,11 +294,11 @@ def _promtool() -> str:
     return found
 
 
-def test_promtool_finds_the_rules_valid_and_every_unit_test_passes():
-    promtool = _promtool()
-    for command in (["check", "rules", str(RULES)], ["test", "rules", str(RULE_TESTS)]):
-        result = subprocess.run([promtool, *command], capture_output=True, text=True, timeout=120)
-        assert result.returncode == 0, result.stdout + result.stderr
+@pytest.mark.parametrize("command", [["check", "rules", RULES], *(["test", "rules", path] for path in RULE_TESTS)],
+                         ids=lambda command: command[-1].name)
+def test_promtool_finds_the_rules_valid_and_every_unit_test_passes(command):
+    result = subprocess.run([_promtool(), *map(str, command)], capture_output=True, text=True, timeout=120)
+    assert result.returncode == 0, result.stdout + result.stderr
 
 
 def test_promtool_parses_every_dashboard_query(tmp_path):

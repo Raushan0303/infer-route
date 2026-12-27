@@ -11,6 +11,13 @@ route:
   group_interval: 5m
   repeat_interval: 1h
   routes:
+    # The watchdog fires always. It goes to a dead man's switch, never to a person: a service that
+    # alarms when the beat stops (Dead Man's Snitch, healthchecks.io, PagerDuty's heartbeat).
+    - matchers: ['severity="none"']
+      receiver: watchdog
+      group_wait: 0s
+      group_interval: 1m
+      repeat_interval: 1m
     - matchers: ['severity="ticket"']
       receiver: tickets
       repeat_interval: 12h
@@ -24,6 +31,12 @@ receivers:
     webhook_configs:
       - url: http://alert-receiver.invalid/inferroute/page
         send_resolved: true
+  # OWNER: the dead man's switch's own URL, set to alarm after about 5 minutes without a beat. It
+  # must be outside this host: it is what says that Prometheus, Alertmanager or the host is gone.
+  - name: watchdog
+    webhook_configs:
+      - url: http://alert-receiver.invalid/inferroute/watchdog
+        send_resolved: false
   - name: tickets
     webhook_configs:
       - url: http://alert-receiver.invalid/inferroute/ticket
@@ -34,3 +47,10 @@ inhibit_rules:
   - source_matchers: ['alertname="InferRouteDown"']
     target_matchers: ['alertname!="InferRouteDown"']
     equal: [instance]
+  # The page for a whole route already says what these two say of an instance or of a smaller share.
+  - source_matchers: ['alertname="CallersGivingUp"']
+    target_matchers: ['alertname=~"CallersGivingUpOnInstance|SomeCallersGivingUp"']
+    equal: [route]
+  - source_matchers: ['alertname="CallersMostlyRefused"']
+    target_matchers: ['alertname="CallersMostlyRefusedByInstance"']
+    equal: [route, cause]
