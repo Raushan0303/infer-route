@@ -465,7 +465,9 @@ by the switch, check Prometheus's `/alerts`, then Alertmanager's page, then the 
 
 Calls got a 503 `gateway_overloaded` with `Retry-After`: this process was full. `cause` says of what:
 `calls_in_flight` (`INFERROUTE_GATEWAY_MAX_IN_FLIGHT`, 512), `attempts_in_flight`
-(`INFERROUTE_RETRY_BUDGET_MAX_CONCURRENT`, 512) or `connection_pool` (a provider's 100 connections).
+(`INFERROUTE_RETRY_BUDGET_MAX_CONCURRENT`, 512), `connection_pool` (a provider's connections:
+`INFERROUTE_UPSTREAM_MAX_CONNECTIONS`) or `body_bytes` (request bodies held at once:
+`INFERROUTE_MAX_BODY_BYTES_IN_FLIGHT`, 256 MiB).
 Look at `inferroute_gateway_calls_in_flight`, and at whether a provider got slow (LatencyP95High):
 slow calls fill the places. Add instances; raise a limit only with memory to spare.
 

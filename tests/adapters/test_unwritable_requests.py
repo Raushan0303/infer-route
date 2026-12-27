@@ -12,6 +12,7 @@ import pytest
 
 from app.adapters import anthropic as anthropic_adapter
 from app.adapters.errors import FailureKind, ProviderError
+from app.core.config import settings
 from app.gateway.errors import from_routing_failure
 from app.gateway.models import MAX_OUTPUT_CAP, InferRouteRequest
 from tests.adapters.anthropic_fake import FakeAnthropic, message, text
@@ -66,7 +67,10 @@ UNWRITABLE_ARGUMENTS = [
     *((_body(SONNET[0], _tool(), number), "tools[0].function.parameters") for number in ("NaN", "1e999")),
     *((_body(SONNET[0], _replayed(arguments)), ARGUMENTS) for arguments in UNWRITABLE_ARGUMENTS),
 ], ids=["tool NaN", "tool 1e999", "NaN", "-Infinity", "1e999", "surrogate", "surrogate key", "digits", "depth"])
-async def test_one_tenants_unwritable_requests_leave_claude_up_for_the_others(harness, body, param, stream):  # noqa: F811
+async def test_one_tenants_unwritable_requests_leave_claude_up_for_the_others(  # noqa: F811
+        harness, monkeypatch, body, param, stream):
+    for limit in ("max_json_depth", "max_json_values"):  # as shipped, the edge refuses the "depth" case by its own limits
+        monkeypatch.setattr(settings, limit, 10**6)
     fake = FakeAnthropic(message(text("ok")))
     harness.providers(anthropic=(*SONNET, _claude(fake)))
     harness.keys_mode()

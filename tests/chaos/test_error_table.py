@@ -18,6 +18,7 @@ from collections import Counter
 import pytest
 
 from app.adapters.anthropic import AnthropicAdapter
+from app.adapters.schema_check import SchemaChecker, SchemaCheckFailed, SchemaCheckUnavailable
 from app.auth.keys import Limits
 from app.auth.registry import KeyRegistry
 from app.budget.ledger import BudgetLedger
@@ -36,6 +37,7 @@ from tests.chaos.faults import (
     completion,
     expect,
     held,
+    http,
     openai_upstream,
     provider_error,
     proves,
@@ -286,6 +288,22 @@ async def test_400_more_items_than_a_request_may_hold(harness, monkeypatch, sett
     assert not adapter.requests
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("setting, limit, parameters, code", [
+    ("max_json_values", 40, {f"k{i}": i for i in range(40)}, "too_much_json"),
+    ("max_json_depth", 8, {"a": {"b": {"c": {"d": {"e": {}}}}}}, "json_too_deep"),
+    ("max_chat_schema_bytes", 500, {"description": "x" * 500}, "schemas_too_large"),
+])
+@proves(400, ("too_much_json", "json_too_deep", "schemas_too_large"))
+async def test_400_more_json_than_a_request_may_hold(harness, monkeypatch, setting, limit, parameters, code):
+    adapter = harness.sonnet()
+    key = await tenant(harness)
+    monkeypatch.setattr(settings, setting, limit)
+    tool = {"type": "function", "function": {"name": "lookup", "parameters": parameters}}
+    expect(await harness.chat(key, tools=[tool]), 400, code)
+    assert not adapter.requests
+
+
 # --- 408, 413 ---------------------------------------------------------------------------------------
 
 @pytest.mark.asyncio
@@ -474,19 +492,33 @@ async def test_500_a_component_the_gateway_depends_on_failed(harness):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("code", ["upstream_error", "schema_validation_failed", "schema_enforcement_failed"])
-@proves(502, ("upstream_error", "schema_validation_failed", "schema_enforcement_failed"))
-async def test_502_every_provider_failed_or_the_reply_broke_the_schema(harness, code):
+@pytest.mark.parametrize("code", ["upstream_error", "schema_validation_failed", "schema_enforcement_failed",
+                                  "schema_check_failed", "unusable_reply"])
+@proves(502, ("upstream_error", "schema_validation_failed", "schema_enforcement_failed", "schema_check_failed",
+              "unusable_reply"))
+async def test_502_every_provider_failed_or_the_reply_broke_the_schema(harness, code, monkeypatch):
     if code == "upstream_error":
         async with openai_upstream(provider_error(500, "boom", error_type="server_error")) as (_, first), \
                 openai_upstream(provider_error(500, "boom", error_type="server_error")) as (_, second):
             harness.providers(openai=(GPT, GPT_PATTERNS, first), openai_eu=(GPT, GPT_PATTERNS, second))
             expect(await harness.chat(await tenant(harness), model=GPT), 502, code)
         return
+    if code == "unusable_reply":
+        empty = http(200, {"id": "c", "object": "chat.completion", "model": GPT, "choices": [],
+                           "usage": {"prompt_tokens": 60, "completion_tokens": 12, "total_tokens": 72}})
+        async with openai_upstream(empty) as (_, first), openai_upstream(completion()) as (unused, second):
+            harness.providers(openai=(GPT, GPT_PATTERNS, first), openai_eu=(GPT, GPT_PATTERNS, second))
+            expect(await harness.chat(await tenant(harness), model=GPT), 502, code)
+            assert unused.requests == []  # billed once, never sent elsewhere
+        return
+    if code == "schema_check_failed":
+        async def out_of_time(self, replies, caller):
+            raise SchemaCheckFailed("the check ran past its limit")
+        monkeypatch.setattr(SchemaChecker, "violation", out_of_time)
     billed = {"input_tokens": 2000, "output_tokens": 900}
-    answer = (message(text(json.dumps({"answer": "far longer than ten characters"})), usage=billed)
-              if code == "schema_validation_failed" else
-              message(text('{"answer": "Canb'), usage=billed, stop_reason="schema_enforcement_failed"))
+    answer = (message(text('{"answer": "Canb'), usage=billed, stop_reason="schema_enforcement_failed")
+              if code == "schema_enforcement_failed" else
+              message(text(json.dumps({"answer": "far longer than ten characters"})), usage=billed))
     first, second = FakeAnthropic(answer), FakeAnthropic(answer)
     harness.providers(anthropic=(CLAUDE, ("claude-*",), claude_adapter(first)),
                       anthropic_eu=(CLAUDE, ("claude-*",), claude_adapter(second, "anthropic_eu")))
@@ -543,6 +575,19 @@ async def test_503_nothing_could_be_tried(harness, monkeypatch, cause):
         expect(await harness.chat(await tenant(harness, Limits(monthly_usd=5.0))), 503, cause, "seconds")
         assert not adapter.requests
         await down.aclose()
+
+
+@pytest.mark.asyncio
+@proves(503, "schema_check_unavailable")
+async def test_503_strict_schemas_cannot_be_checked(harness, monkeypatch):
+    async def no_process(self, schemas, caller):
+        raise SchemaCheckUnavailable("no process")
+    monkeypatch.setattr(SchemaChecker, "schema_problem", no_process)
+    fake = FakeAnthropic(message(text('{"answer": "ok"}')))
+    harness.providers(anthropic=(CLAUDE, ("claude-*",), claude_adapter(fake)))
+    r = await harness.chat(await tenant(harness), model=CLAUDE, response_format=STRICT)
+    expect(r, 503, "schema_check_unavailable", 1)
+    assert fake.requests == []
 
 
 @pytest.mark.asyncio

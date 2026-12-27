@@ -180,8 +180,9 @@ def standard_checks(config, *, db, limits_redis, key_registry) -> list[ReadyChec
     - schema: every migration this build needs is applied. Until then its
       queries name columns Postgres lacks: usage rows fail and wait.
     - redis: the ledger Redis, which holds USD budgets, token quotas and rate
-      buckets, when any of them is on. A capped tenant's call is refused
-      without it, and the rate limit and the quota fail open.
+      buckets, when any of them is on. Without it a capped tenant's call is
+      refused, a token quota refuses too (quota_on_store_outage), and a rate
+      limit is counted in this process.
     - key_store: in keys mode, where every call's key is looked up. The
       Postgres store is asked as the postgres check is (its own query, so a
       missing api_keys table is down), not through the store's own path,

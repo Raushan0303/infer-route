@@ -52,6 +52,7 @@ RELEASED_MIGRATIONS = {
     5: "57ba97e9140583697c59780c4e4a17519c0248d7321073a4db09b5628e3b26e3",
     6: "389620fab8b22acec565cd1525bbed4dd8cc8f510194c97d723d57e14463caba",
     7: "68989a6db0de9d487a4dfec566571d5b0088be82bf2509901c89e5ab6c3bd355",
+    8: "df14313fa7b6e25f7d613afd721c51a4003a74775eea52186a94f8e4bf3479bb",
 }
 
 
@@ -112,8 +113,8 @@ def test_a_start_with_nothing_to_add_asks_for_no_lock_on_a_table():
     statements = [line for script in (SCHEMA_SQL, RAG_MIGRATIONS_SQL) for line in script.splitlines()
                   if ("ADD COLUMN" in line or "INDEX IF NOT EXISTS" in line) and not line.startswith("--")]
     # 9 indexes (the audit log's is the ninth), api_keys' expires_at and scopes, the MCP grant beside
-    # api_keys' and tenant_limits' limits, and rag_documents' embedding_model.
-    assert len(statements) == len(NEW_USAGE_COLUMNS) + len(NEW_FEEDBACK_COLUMNS) + 9 + 4 + 1
+    # api_keys' and tenant_limits' limits, the plan's semantic cache, and rag_documents' embedding_model.
+    assert len(statements) == len(NEW_USAGE_COLUMNS) + len(NEW_FEEDBACK_COLUMNS) + 9 + 5 + 1
     for line in statements:
         assert line.startswith("DO $$ BEGIN IF ") and line.endswith(" END IF; END $$;"), line
         assert ("NOT EXISTS (SELECT FROM pg_attribute" in line) != ("to_regclass(" in line), line

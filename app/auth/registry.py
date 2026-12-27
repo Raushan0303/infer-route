@@ -60,6 +60,9 @@ class KeyRegistry:
         expires_at: an ISO-8601 time (or datetime) with a zone, in the future;
         None = never. scopes: KEY_SCOPES the key may use; None = all of them.
         """
+        if limits is not None and limits.semantic_cache is not None:
+            # A key's limits may be set by a provisioning token, which must not turn a tenant's cache on.
+            raise ValueError("semantic_cache is set on a tenant's plan, not on a key")
         api_key = new_api_key()
         now = self._clock()
         record = KeyRecord(

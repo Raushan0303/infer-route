@@ -1053,6 +1053,8 @@ curl -X POST http://localhost:8070/v1/admin/keys \
 
 **Limits** sit on a tenant's plan (shared by all its keys) or on one key: `requests_per_minute`, `daily_tokens`, `monthly_tokens`, `daily_usd`, `monthly_usd`, and what the rate limit and the token quota do while Redis is away: `rate_limit_on_outage` and `quota_on_outage`, `"local"` or `"closed"` (Budgets, below), and `mcp_tools`, the MCP tools it may call (names or globs; on a key it can only narrow the plan's; stored beside the other limits, so versions that predate it still read the key store). A limit the plan leaves unset takes the gateway's default: 1M tokens a day and 10M a month (`INFERROUTE_QUOTA_*`), no USD cap unless `INFERROUTE_BUDGET_DEFAULT_*_USD` sets one, and a request bucket of 100 that refills at 10 per second. A key's own limits apply on top of its tenant's.
 
+**The semantic cache** is switched on in the same place, on a plan only: `semantic_cache`, `true` or `false` (unset: off). `PUT /v1/admin/tenants/acme` with `{"limits": {"monthly_usd": 500, "semantic_cache": true}}`, or `python -m app.admin tenants set acme --monthly-usd 500 --semantic-cache`. Both replace the whole plan, so a later change that leaves it out turns it off again. `tenants set` has no flag for `mcp_tools` and unsets it: use the `PUT` for a plan that has some.
+
 ### Budgets (402)
 
 A tenant or key with a USD cap cannot spend past it, however many calls are in flight:

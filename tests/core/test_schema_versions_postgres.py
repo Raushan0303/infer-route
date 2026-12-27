@@ -133,7 +133,7 @@ async def test_schema_status_says_what_is_missing_and_whether_the_schema_is_curr
         status = await schema_status(db)
         assert not status.current and status.error is None
         assert status.missing == ("1 core tables", "2 bill of record", "3 MCP registrations", "6 MCP grants",
-                                  "7 charged amount")
+                                  "7 charged amount", "8 plan semantic cache")
         assert status.rag_missing == ("4 RAG documents", "5 RAG embedding model")
         assert await schema_is_current(db) is False
         await db.migrate()

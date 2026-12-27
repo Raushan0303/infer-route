@@ -5,6 +5,7 @@ import logging
 from app.gateway.models import InferRouteRequest, InferRouteResponse
 from app.core.config import settings
 from app.core.constants import CACHE_KEY_PREFIX_EXACT
+from app.core.per_object import once_per_object
 from app.auth.tenant_data import delete_keys_matching
 
 logger = logging.getLogger("inferroute")
@@ -62,6 +63,7 @@ def canonical_json(request: InferRouteRequest) -> str:
     return json.dumps(canonical_fields(request), sort_keys=True, separators=(",", ":"))
 
 
+@once_per_object  # the lookup, the coalescer and the store ask for the same request
 def request_hash(request: InferRouteRequest) -> str:
     return hashlib.sha256(canonical_json(request).encode()).hexdigest()
 

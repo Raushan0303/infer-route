@@ -99,7 +99,7 @@ async def test_a_tenant_out_of_tokens_cannot_embed(harness, embeddings):
     ({"input": ["a"] * 2049}, "input"),
     ({"input": "x" * (32 * 1024 + 1)}, "input"),
     ({"input": ["ok", "x" * (32 * 1024 + 1)]}, "input[1]"),
-    ({"input": [1, 2, 3]}, "input"),
+    ({"input": {"text": "x"}}, "input"),
     ({"input": ""}, "input"),
 ])
 async def test_embedding_input_beyond_the_limits_is_refused_before_any_call(harness, embeddings, body, param):

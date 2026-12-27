@@ -15,6 +15,7 @@ from starlette.types import ASGIApp, Receive, Scope, Send
 
 from app.auth.authenticator import Principal
 from app.core.config import settings
+from app.gateway.body import BODY_HOLD_STATE_KEY, BodyHold
 from app.gateway.errors import GatewayError
 from app.observability.metrics import (
     gateway_calls_in_flight,
@@ -76,15 +77,21 @@ class InFlightLimitMiddleware:
             await _refusal(principal, full, scopes)(scope, receive, send)
             return
         gateway_calls_in_flight.inc()
-        place = CallPlace(lambda: self._leave(scopes))
+        place = CallPlace(lambda: self._leave(scopes, scope["state"].get(BODY_HOLD_STATE_KEY)))
         scope["state"][PLACE_STATE_KEY] = place
         try:
             await self.app(scope, receive, send)
         finally:
             # Also on a cancel (the client went away): a place never given
-            # back would shrink the tenant's limit until a restart.
+            # back would shrink the tenant's limit until a restart. The body's bytes stay counted as long
+            # as the place does: a stream finishing after its client left still holds the request.
+            body: BodyHold | None = scope["state"].get(BODY_HOLD_STATE_KEY)
+            if body is not None:
+                body.hold()
             place.release()
 
-    def _leave(self, scopes: list[tuple[str, int]]) -> None:
+    def _leave(self, scopes: list[tuple[str, int]], body: BodyHold | None) -> None:
+        if body is not None:
+            body.release()
         self.in_flight.leave(scopes)
         gateway_calls_in_flight.dec()

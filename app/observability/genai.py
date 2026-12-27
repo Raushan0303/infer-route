@@ -17,6 +17,7 @@ much of it was cached.
 from typing import Any
 
 CHAT = "chat"
+EMBEDDINGS = "embeddings"
 OPERATION_NAME = "gen_ai.operation.name"
 PROVIDER_NAME = "gen_ai.provider.name"
 REQUEST_MODEL = "gen_ai.request.model"
@@ -55,10 +56,10 @@ def provider_name(provider_id: str) -> str:
     return _VENDOR.get(provider_id, provider_id)
 
 
-def call_attributes(provider_id: str, model: str | None) -> dict[str, Any]:
+def call_attributes(provider_id: str, model: str | None, operation: str = CHAT) -> dict[str, Any]:
     """What is known when a call starts: the operation, the provider and the model asked for."""
     attributes: dict[str, Any] = {
-        OPERATION_NAME: CHAT, PROVIDER_NAME: provider_name(provider_id), PROVIDER_ID: provider_id,
+        OPERATION_NAME: operation, PROVIDER_NAME: provider_name(provider_id), PROVIDER_ID: provider_id,
     }
     if model:
         attributes[REQUEST_MODEL] = model

@@ -253,8 +253,7 @@ def _ends_its_attempt(outbox: UsageOutbox, seen: list):
 # ----------------------------------------------------------------------
 
 def _outcome(outcome: str) -> tuple[str, dict]:
-    # "other": the observer knows the families of chat models only (app/observability/attempts.py model_family).
-    return ("inferroute_provider_attempts_total", {"provider": "openai", "model_family": "other", "outcome": outcome})
+    return ("inferroute_provider_attempts_total", {"provider": "openai", "model_family": MODEL, "outcome": outcome})
 
 
 @pytest.mark.asyncio
@@ -289,6 +288,7 @@ async def test_an_embedding_call_has_its_own_span_with_what_it_used(harness, exp
     await harness.request("POST", "/v1/embeddings", json=ROUTES["/v1/embeddings"])
     [call] = [span for span in exported.get_finished_spans() if span.attributes.get("gen_ai.request.model") == MODEL
               and span.kind.name == "CLIENT"]
+    assert (call.name, call.attributes["gen_ai.operation.name"]) == (f"embeddings {MODEL}", "embeddings")
     assert call.attributes["gen_ai.provider.name"] == "openai"
     assert call.attributes["gen_ai.usage.input_tokens"] == 3
     [request] = [span for span in exported.get_finished_spans() if span.kind.name == "SERVER"]

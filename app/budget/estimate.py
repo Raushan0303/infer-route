@@ -42,6 +42,7 @@ import re
 from dataclasses import dataclass
 from typing import Any
 
+from app.core.per_object import once_per_object
 from app.gateway.models import ImagePart, InferRouteMessage, InferRouteRequest, ResponseFormat, Tool
 from app.routing.model_catalog import context_window, max_image_tokens
 from app.routing.model_pinning import ModelTarget, parse_model, serving_providers
@@ -166,6 +167,7 @@ class InputBound:
         return min(tokens, window) if window else tokens
 
 
+@once_per_object  # the quota, the budget and each attempt ask for the same request
 def measure_input(request: InferRouteRequest, *, bytes_per_token: float, tokens_per_image: int) -> InputBound:
     # Every field but the messages, the tools and the format, which are counted one by one below.
     size = _json_bytes(request.model_dump(mode="json", by_alias=True, exclude_none=True,

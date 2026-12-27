@@ -119,18 +119,19 @@ async def test_invalid_requests_are_openai_style_400s(body, param, code):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("body", [
-    b"{nope",
+@pytest.mark.parametrize("body,code", [
+    (b"{nope", "invalid_json"),
     # json.loads refuses each with a ValueError or a RecursionError, which were a 500
-    b'{"model":"m","messages":[],"max_tokens":' + b"9" * 5000 + b"}",
-    b'{"model":"m","messages":[],"x":' + b"[" * 200_000 + b"]" * 200_000 + b"}",
+    (b'{"model":"m","messages":[],"max_tokens":' + b"9" * 5000 + b"}", "invalid_json"),
+    # refused before it is parsed (app/gateway/body.py)
+    (b'{"model":"m","messages":[],"x":' + b"[" * 50_000 + b"]" * 50_000 + b"}", "json_too_deep"),
 ], ids=["not-json", "integer-past-4300-digits", "nested-past-the-parser"])
-async def test_body_that_is_not_json_is_a_400(body):
+async def test_body_that_cannot_be_parsed_is_a_400(body, code):
     install({"anthropic": (*CLAUDE, FakeAdapter())})
     transport = httpx.ASGITransport(app=app)
     async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
         r = await client.post("/v1/chat/completions", content=body, headers={"content-type": "application/json"})
-    assert r.status_code == 400 and r.json()["error"]["code"] == "invalid_json"
+    assert r.status_code == 400 and r.json()["error"]["code"] == code
 
 
 @pytest.mark.asyncio

@@ -16,6 +16,7 @@ import httpx2
 import openai
 import pytest
 
+from app.core.config import settings
 from app.gateway.tenancy import ANONYMOUS, upstream_id_for
 from app.main import app
 from app.rag.embeddings import RAGEmbeddingService
@@ -209,6 +210,47 @@ async def test_the_openai_sdk_reads_the_vectors_and_the_usage(harness, upstream,
     assert result.model == "text-embedding-3-small"
     floats = await sdk.embeddings.create(model="text-embedding-3-small", input="a", encoding_format="float")
     assert floats.data[0].embedding == VECTOR
+
+
+# ----------------------------------------------------------------------
+# Token arrays: OpenAI's other two shapes of `input`
+# ----------------------------------------------------------------------
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("given, sent", [
+    ([15339, 1917], [[15339, 1917]]),
+    ([[15339, 1917], [0]], [[15339, 1917], [0]]),
+])
+async def test_token_arrays_are_embedded_one_vector_each(harness, upstream, given, sent):
+    fake = upstream()
+    r = await _embed(harness, input=given)
+    assert r.status_code == 200, r.text
+    assert fake.bodies[0]["input"] == sent
+    assert [d["embedding"] for d in r.json()["data"]] == [VECTOR] * len(sent)
+
+
+@pytest.mark.asyncio
+async def test_a_token_array_is_charged_its_own_count_when_the_provider_gives_none(harness, upstream):
+    upstream(FakeOpenAIEmbeddings(prompt_tokens=None))
+    r = await _embed(harness, input=[[15339, 1917, 100000], [7]])
+    assert r.json()["usage"] == {"prompt_tokens": 4, "total_tokens": 4}
+    assert r.json()["x_routing"]["cost_status"] == "estimated"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("given, param", [
+    ([1, -2], "input"), ([1, True], "input"), ([1.5], "input"), ([1, "a"], "input"), ([1, [2]], "input"),
+    ([[1], []], "input[1]"), ([[1], "a"], "input[1]"), ([[1], [None]], "input[1]"), ([{}], "input"),
+    ([1] * 5, "input"), ([[1], [1] * 5], "input[1]"), ([[1]] * 4, "input"),
+])
+async def test_a_bad_token_array_is_a_400_that_names_it_before_any_call(harness, upstream, monkeypatch, given, param):
+    monkeypatch.setattr(settings, "embedding_max_input_bytes", 4)
+    monkeypatch.setattr(settings, "embedding_max_inputs", 3)
+    fake = upstream()
+    r = await _embed(harness, input=given)
+    assert r.status_code == 400, r.text
+    assert (r.json()["error"]["code"], r.json()["error"]["param"]) == ("invalid_value", param)
+    assert fake.bodies == [] and harness.usage_rows == []
 
 
 # ----------------------------------------------------------------------

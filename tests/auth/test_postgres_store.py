@@ -117,7 +117,7 @@ async def test_list_keys_filters_by_tenant():
 @pytest.mark.asyncio
 async def test_tenant_policies_upsert():
     conn = FakeConnection(rows=[{"tenant": "acme", "limits": {"requests_per_minute": 60}, "updated_at": CREATED,
-                                 "mcp_tools": None}])
+                                 "mcp_tools": None, "semantic_cache": None}])
     store = PostgresKeyStore(FakeDatabase(conn))
     await store.set_tenant(TenantPolicy(tenant="acme", limits=Limits(requests_per_minute=60), updated_at=CREATED),
                            AUDIT)

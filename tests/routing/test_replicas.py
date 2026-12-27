@@ -135,7 +135,8 @@ def _dead_handler(request: httpx.Request):
 
 def _replica(name, handler) -> Replica:
     adapter = VLLMAdapter(base_url=f"http://{name}/v1", provider_id="vllm")
-    adapter._client = httpx.AsyncClient(base_url=f"http://{name}/v1", transport=httpx.MockTransport(handler))
+    client = httpx.AsyncClient(base_url=f"http://{name}/v1", transport=httpx.MockTransport(handler))
+    adapter._client = adapter._probe_client = client  # calls and probes have a pool each
     return Replica(replica_id=name, adapter=adapter)
 
 

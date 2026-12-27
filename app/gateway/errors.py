@@ -388,8 +388,10 @@ def _from_unanswered(e: ProviderError) -> GatewayError:
     # an older client works as before; the code and X-InferRoute-Billed say
     # the call may be billed, and meshloop does not retry it on its own.
     code = UPSTREAM_TIMEOUT_MAYBE_BILLED if e.status == 504 else UPSTREAM_DISCONNECTED_MAYBE_BILLED
+    # provider_answered: the reply came, and the gateway itself failed on it (app/routing/routing_service.py).
+    what = "'s reply could not be used" if e.provider_answered else " did not answer"
     return GatewayError(
-        e.status, f"{e.provider_id} did not answer: {_safe(e.message)}. The request had reached it, and it may "
+        e.status, f"{e.provider_id}{what}: {_safe(e.message)}. The request had reached it, and it may "
                   "still run it and bill it, so it was not sent to another provider. Asking again may be "
                   "billed again.",
         error_type="server_error", code=code, extra={"provider": e.provider_id}, billed="maybe",

@@ -7,6 +7,7 @@ from app.core.config import Settings, settings
 from app.main import app
 from app.observability.build import VERSION, build_details, service_version
 from tests.dockerfile import instructions
+from tests.gateway.app_harness import ADMIN_TOKEN
 
 COMMIT = "35e04e5b9d1c4f6a8e2d7c3b5a9f1e0d6c8b4a72"
 
@@ -47,3 +48,12 @@ def test_the_image_passes_its_build_argument_to_that_setting():
 def test_a_commit_that_is_not_one_word_is_refused(commit):
     with pytest.raises(ValidationError):
         Settings(_env_file=None, build_commit=commit)
+
+
+@pytest.mark.asyncio
+async def test_the_operator_s_health_says_which_build_runs_and_nobody_else_is_told(harness):
+    harness.keys_mode()
+    harness.sonnet()
+    operator = await harness.request("GET", "/v1/health", key=ADMIN_TOKEN)
+    assert operator.json()["build"] == build_details()
+    assert "build" not in (await harness.request("GET", "/v1/health")).json()

@@ -440,6 +440,14 @@ ALTER TABLE usage_log ADD COLUMN IF NOT EXISTS charged_usd NUMERIC(20, 10);
 """)
 
 
+# Migration 8: whether a plan turns the semantic cache on (PERF-04).
+PLAN_SEMANTIC_CACHE_SQL = _when_missing("""
+-- Beside "limits", for the same reason as mcp_tools: a version that predates
+-- it refuses a limit it does not know, and ignores a column. NULL = off.
+ALTER TABLE tenant_limits ADD COLUMN IF NOT EXISTS semantic_cache BOOLEAN;
+""")
+
+
 @dataclass(frozen=True)
 class Migration:
     version: int
@@ -460,6 +468,7 @@ MIGRATIONS: tuple[Migration, ...] = (
     Migration(5, "RAG embedding model", rag_embedding_model_sql, needs_pgvector=True),
     Migration(6, "MCP grants", MCP_GRANTS_SQL),
     Migration(7, "charged amount", CHARGED_USD_SQL),
+    Migration(8, "plan semantic cache", PLAN_SEMANTIC_CACHE_SQL),
 )
 
 # Each migration's transaction takes this lock first: instances starting

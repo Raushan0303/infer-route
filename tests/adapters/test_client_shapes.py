@@ -7,6 +7,7 @@ from pydantic import ValidationError
 
 from app.adapters.openai import OpenAIAdapter, build_payload
 from app.adapters.vllm import VLLMAdapter
+from app.core.config import settings
 from app.gateway.models import InferRouteRequest
 from tests.gateway.app_harness import FakeAdapter, reply
 from tests.gateway.conftest import harness  # noqa: F401 - the fixture
@@ -64,7 +65,8 @@ def nested(depth: int) -> dict:
     ("messages", lambda deep: {"messages": [{"role": "user", "content": "hi"}, {
         "role": "assistant", "content": "x", "annotations": [deep]}, {"role": "user", "content": "hi"}]}),
 ])
-async def test_json_nested_too_deep_to_write_again_is_the_callers_400(harness, field, place):  # noqa: F811
+async def test_json_nested_too_deep_to_write_again_is_the_callers_400(harness, monkeypatch, field, place):  # noqa: F811
+    monkeypatch.setattr(settings, "max_json_depth", 1000)  # as shipped (100), such a body is refused before it is parsed
     harness.providers(openai=("gpt-4.1", ("gpt-*",), FakeAdapter(reply(model="gpt-4.1"))))
     harness.keys_mode()
     key = await harness.issue("acme")

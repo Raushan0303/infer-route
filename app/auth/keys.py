@@ -178,12 +178,14 @@ _USD_LIMITS = ("daily_usd", "monthly_usd")
 _OUTAGE_CHOICES = ("rate_limit_on_outage", "quota_on_outage")
 # Lists of names or globs. An empty list is a value of its own: "none".
 _PATTERN_LIMITS = ("mcp_tools",)
+# On or off. A plan's only: a key is refused one (KeyRegistry.issue).
+_SWITCHES = ("semantic_cache",)
 # Stored next to "limits", never in it: the key file's "mcp_tools" entry, and
 # a column of its own in Postgres. 720cead and earlier refuse a stored limit
 # they do not know, so one plan's grant inside "limits" made every key in a
 # key file unreadable to them (and that tenant's keys 500s on Postgres), in a
 # fleet part-way through an upgrade or after a rollback (SK18-1).
-STORED_APART = _PATTERN_LIMITS
+STORED_APART = _PATTERN_LIMITS + _SWITCHES
 
 
 @dataclass(frozen=True)
@@ -204,6 +206,9 @@ class Limits:
     # On a plan: what the tenant is granted; None there means INFERROUTE_MCP_DEFAULT_TOOLS.
     # On a key: a further filter, so a key never reaches a tool its plan does not grant.
     mcp_tools: tuple[str, ...] | None = None
+    # A plan may turn on the semantic cache (app/cache/semantic_cache.py): an answer to
+    # a similar question is then served to another. None is off.
+    semantic_cache: bool | None = None
 
     @classmethod
     def from_dict(cls, data: dict | None) -> "Limits":
@@ -218,6 +223,8 @@ class Limits:
                 continue
             if name in _PATTERN_LIMITS:
                 values[name] = _pattern_limit(name, value)
+            elif name in _SWITCHES:
+                values[name] = _switch(name, value)
             elif name in _OUTAGE_CHOICES:
                 values[name] = _outage_choice(name, value)
             else:
@@ -239,11 +246,13 @@ class Limits:
         return None if self.mcp_tools is None else list(self.mcp_tools)
 
     @classmethod
-    def from_stored(cls, data: dict | None, mcp_tools) -> "Limits":
-        """The limits a store holds: its "limits" and, next to them, the MCP grant (None: not set)."""
+    def from_stored(cls, data: dict | None, mcp_tools, semantic_cache=None) -> "Limits":
+        """The limits a store holds: its "limits" and, next to them, those STORED_APART (None: not set)."""
         merged = dict(data or {})
         if mcp_tools is not None:
             merged["mcp_tools"] = mcp_tools
+        if semantic_cache is not None:
+            merged["semantic_cache"] = semantic_cache
         return cls.from_dict(merged)
 
     def over(self, defaults: "Limits") -> "Limits":
@@ -268,6 +277,12 @@ def _pattern_limit(name: str, value) -> tuple[str, ...]:
     if not isinstance(value, (list, tuple)):
         raise ValueError(f"{name} is a list of tool names or globs")
     return check_model_patterns(value, what="tool", field_name=name)
+
+
+def _switch(name: str, value) -> bool:
+    if not isinstance(value, bool):
+        raise ValueError(f"{name} must be true or false")
+    return value
 
 
 def _outage_choice(name: str, value) -> str:
@@ -413,11 +428,14 @@ class TenantPolicy:
         data = {**self.to_dict(), "limits": self.limits.stored_dict()}
         if self.limits.mcp_tools is not None:
             data["mcp_tools"] = self.limits.stored_mcp_tools
+        if self.limits.semantic_cache is not None:
+            data["semantic_cache"] = self.limits.semantic_cache
         return data
 
     @classmethod
     def from_dict(cls, data: dict) -> "TenantPolicy":
-        return cls(tenant=data["tenant"], limits=Limits.from_stored(data.get("limits"), data.get("mcp_tools")),
+        limits = Limits.from_stored(data.get("limits"), data.get("mcp_tools"), data.get("semantic_cache"))
+        return cls(tenant=data["tenant"], limits=limits,
                    updated_at=_parse_time(data["updated_at"]))
 
 

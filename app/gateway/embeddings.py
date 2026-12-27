@@ -22,6 +22,7 @@ chat attempt is. /v1/embeddings, RAG and a chat's retrieval all embed through it
 """
 import asyncio
 import base64
+import math
 import struct
 from collections.abc import Iterator
 from contextlib import contextmanager
@@ -32,6 +33,7 @@ from typing import Literal, Protocol
 from app.auth.authenticator import Principal
 from app.gateway.errors import GatewayError
 from app.gateway.models import InferRouteUsage
+from app.observability import genai
 from app.observability.attempts import observed
 from app.rag.embeddings import EmbeddingCall
 from app.resilience.billable_attempts import report_cancelled_attempt
@@ -43,8 +45,10 @@ EMBEDDING_PROVIDER = "openai"
 EncodingFormat = Literal["float", "base64"]
 _ENCODING_FORMATS: tuple[EncodingFormat, ...] = ("float", "base64")
 
-# The request fields OpenAI's embeddings API takes. Token-array inputs are
-# not among the inputs taken here (_embedding_inputs in routes.py).
+# One thing to embed: a text, or a text the caller has already cut into token ids.
+EmbeddingInput = str | list[int]
+
+# The request fields OpenAI's embeddings API takes.
 _FIELDS = frozenset({"input", "model", "dimensions", "encoding_format", "user"})
 
 
@@ -94,6 +98,42 @@ def read_embedding_request(body: dict, *, configured_model: str) -> EmbeddingReq
         encoding_format=_encoding_format(body.get("encoding_format")),
         user=_user(body.get("user")),
     )
+
+
+def token_inputs(value: object, *, max_inputs: int, max_tokens: int) -> list[EmbeddingInput] | None:
+    """`input` as a list of token arrays when it is one (or several), or the 400 that says what is wrong.
+
+    None when it is not tokens at all, but text: the route reads that, with
+    the limits RAG's texts have. LangChain, among others, cuts a text into
+    tokens itself and sends only the ids.
+    """
+    if not isinstance(value, list) or not value or isinstance(value[0], str):
+        return None
+    one_array = not isinstance(value[0], list)
+    arrays = [value] if one_array else value
+    if len(arrays) > max_inputs:
+        raise GatewayError(400, f"input has {len(arrays)} items; at most {max_inputs} are taken per request",
+                           code="invalid_value", param="input")
+    for index, tokens in enumerate(arrays):
+        where = "input" if one_array else f"input[{index}]"
+        if not isinstance(tokens, list) or not tokens or not all(_is_token(t) for t in tokens):
+            raise GatewayError(400, f"{where} must be text or a non-empty list of token ids (whole numbers from 0), "
+                                    "and one request holds one kind or the other", code="invalid_value", param=where)
+        if len(tokens) > max_tokens:
+            raise GatewayError(400, f"{where} has more than {max_tokens} tokens", code="invalid_value", param=where)
+    return arrays
+
+
+def _is_token(value: object) -> bool:
+    # bool is an int in Python, and True would go out as a token.
+    return isinstance(value, int) and not isinstance(value, bool) and value >= 0
+
+
+def input_tokens_bound(given: EmbeddingInput, *, bytes_per_token: float) -> int:
+    """The most tokens the provider can bill for `given`: an array is its own exact count."""
+    if isinstance(given, str):
+        return math.ceil(len(given.encode()) / bytes_per_token)
+    return len(given)
 
 
 def check_embedding_model_allowed(principal: Principal, model: str, *, configured_model: str) -> None:
@@ -262,7 +302,8 @@ class ObservedEmbeddings:
                 raise
             return _Embedded(vectors, tokens, asked)
 
-        answered = await observed(call, model_for=lambda _provider: asked)(_Provider(EMBEDDING_PROVIDER))
+        answered = await observed(call, model_for=lambda _provider: asked,
+                                  operation=genai.EMBEDDINGS)(_Provider(EMBEDDING_PROVIDER))
         collected = _answered.get()
         if collected is not None:
             collected.append(EmbeddingCall(answered.tokens))

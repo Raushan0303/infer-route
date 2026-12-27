@@ -14,7 +14,10 @@ The order makes a failure safe to retry, and DELETE is idempotent:
    nothing changed, since "deleted" must mean the documents are gone.
 2. This process's memory (the authenticator's cached lookups, RAG documents,
    feedback, routing configs). Other instances hold their own copies until
-   their caches expire (key lookups: key_cache_ttl_s) or they restart. Until
+   their caches expire (key lookups: key_cache_ttl_s) or they restart. (One
+   that cannot reach Postgres goes on serving the keys it knows for up to
+   key_cache_stale_s, 10 minutes, but only for calls that store none of this:
+   middleware.py STALE_KEY_PATHS. Restart it to end them now.) Until
    then an instance with a key cached still serves it, and what it writes
    meanwhile (RAG upserts, feedback; routing configs the admin writes) lands
    after the deletion, as can a write it admitted just before its lookup
@@ -53,12 +56,15 @@ COMMIT_MARGIN_S = 5.0
 def repeat_deletion_after_s() -> float:
     """When a repeated DELETE removes every write another instance let in from a key it had cached.
 
-    An instance serves a cached lookup for at most key_cache_ttl_s after the
-    deletion (the entry's age counts from before its lookup began), and each
-    write it lets in ends within tenant_write_deadline_s of its key check
-    (app/gateway/write_deadline.py). Not covered: a reply a chat or a RAG
-    query caches in Redis afterwards, which no key can read (the name is
-    retired) and which expires with its cache's TTL.
+    An instance lets a write in on a cached lookup for at most
+    key_cache_ttl_s after the deletion (the entry's age counts from before
+    its lookup began), and each write it lets in ends within
+    tenant_write_deadline_s of its key check (app/gateway/write_deadline.py).
+    That holds without Postgres too: an instance cut off from it serves a key
+    it knew for up to key_cache_stale_s, but only for calls that write none
+    of the data deleted here. Not covered: a reply a chat or a RAG query
+    caches in Redis afterwards, which no key can read (the name is retired)
+    and which expires with its cache's TTL.
     """
     return settings.key_cache_ttl_s + settings.tenant_write_deadline_s + COMMIT_MARGIN_S
 

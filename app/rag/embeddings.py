@@ -1,4 +1,5 @@
 import logging
+from collections.abc import Sequence
 from dataclasses import dataclass
 
 import httpx
@@ -58,15 +59,16 @@ class RAGEmbeddingService:
     def model(self) -> str:
         return self._model
 
-    async def embed_with_usage(self, texts: list[str], *, model: str | None = None, dimensions: int | None = None,
+    async def embed_with_usage(self, texts: Sequence[str | list[int]], *, model: str | None = None, dimensions: int | None = None,
                                user: str | None = None) -> tuple[list[list[float]], int | None]:
         """The embeddings, in input order, and the tokens the provider billed (None when it does not say).
 
+        Each of `texts` is a text, or its token ids (/v1/embeddings takes both).
         `model` defaults to the RAG model: RAG's stored vectors are all of it.
         A failure is a ProviderError, so the caller gets the status it stands
         for: a 429 with its Retry-After, the caller's own 400, a 502 for an outage.
         """
-        body: dict = {"input": texts, "model": model or self._model}
+        body: dict = {"input": list(texts), "model": model or self._model}
         if dimensions is not None:
             body["dimensions"] = dimensions
         if user is not None:

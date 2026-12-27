@@ -160,12 +160,24 @@
   "why": "CPython closes the file when its last reference goes, a line later: the lock and the descriptor go with it."
  },
  {
+  "id": "app/gateway/attempt_journal.py::AttemptJournal._write::compare::'>='->'>'#1",
+  "why": "Tuning: a journal of exactly the threshold's size is rewritten one line later."
+ },
+ {
   "id": "app/gateway/attempt_journal.py::AttemptJournal.close::drop-call::'self._file.close()'->'pass'#1",
   "why": "CPython closes the file when its last reference goes, a line later: the lock and the descriptor go with it."
  },
  {
   "id": "app/gateway/attempt_journal.py::OrphanJournal.remove::drop-call::'self.release()'->'pass'#1",
   "why": "The file has no name any more, so nobody can find its lock; the handle closes with the journal object."
+ },
+ {
+  "id": "app/gateway/attempt_journal.py::_locked_in_place::constant::'True'->'False'#2",
+  "why": "missing_ok matters only if the staged file went before the rename failed, and nobody else knows its name."
+ },
+ {
+  "id": "app/gateway/attempt_journal.py::_locked_in_place::drop-call::'file.close()'->'pass'#1",
+  "why": "CPython closes the file when its last reference goes, a line later: the lock and the descriptor go with it."
  },
  {
   "id": "app/gateway/attempt_journal.py::take_orphans::compare::'is not'->'is'#1",
@@ -178,6 +190,14 @@
  {
   "id": "app/gateway/attempt_journal.py::take_orphans::drop-call::'handle.close()'->'pass'#2",
   "why": "CPython closes the file when its last reference goes, a line later: the lock and the descriptor go with it."
+ },
+ {
+  "id": "app/gateway/group_commit.py::GroupCommit.flush::drop-call::'waiting.exception()'->'pass'#1",
+  "why": "The line after it waits behind the thread, which stops only when nothing is left to write."
+ },
+ {
+  "id": "app/gateway/group_commit.py::GroupCommit.submit::constant::'True'->'False'#1",
+  "why": "The flag saves handing the one thread a pass that finds nothing: a pass too many writes nothing twice."
  },
  {
   "id": "app/ratelimit/quota.py::QuotaResult::constant::'False'->'True'#1",

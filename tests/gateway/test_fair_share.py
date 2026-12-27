@@ -360,9 +360,10 @@ async def test_more_content_parts_than_the_cap_is_a_400(harness, monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_the_shipped_message_cap_refuses_fifty_thousand_messages(harness):
+async def test_one_message_past_the_shipped_cap_is_refused(harness):
     harness.sonnet()
-    body = {"model": "claude-sonnet-5-5", "messages": [{"role": "user", "content": "x"}] * 50_001}
+    messages = [{"role": "user", "content": "x"}] * (settings.max_chat_messages + 1)
+    body = {"model": "claude-sonnet-5-5", "messages": messages}
     refused = await harness.request("POST", "/v1/chat/completions", json=body)
     assert refused.status_code == 400 and refused.json()["error"]["code"] == "too_many_messages"
 
@@ -411,9 +412,10 @@ async def test_a_body_at_every_cap_is_served(harness, monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_the_shipped_tool_cap_refuses_a_hundred_thousand_tools_at_once(harness):
+async def test_one_tool_past_the_shipped_cap_is_refused(harness):
     harness.sonnet()
-    body = {"model": "claude-sonnet-5-5", "messages": [{"role": "user", "content": "x"}], "tools": [_TOOL] * 100_000}
+    body = {"model": "claude-sonnet-5-5", "messages": [{"role": "user", "content": "x"}],
+            "tools": [_TOOL] * (settings.max_chat_tools + 1)}
     refused = await harness.request("POST", "/v1/chat/completions", json=body)
     assert refused.status_code == 400 and refused.json()["error"]["code"] == "too_many_tools"
 

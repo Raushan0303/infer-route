@@ -86,9 +86,12 @@ def build_parser() -> argparse.ArgumentParser:
 
     tenants = groups.add_parser("tenants", help="tenant plans: limits all of a tenant's keys share")
     tenant_commands = tenants.add_subparsers(dest="command", required=True)
-    plan = tenant_commands.add_parser("set", help="replace a tenant's limits (a limit not given is unset)")
+    plan = tenant_commands.add_parser("set", help="replace a tenant's limits (a limit not given is unset, "
+                                                  "--semantic-cache and mcp_tools included)")
     plan.add_argument("tenant")
     _add_limit_flags(plan)
+    plan.add_argument("--semantic-cache", action="store_true", default=None,
+                      help="also answer a question with the stored answer to a similar one (default: off)")
     tenant_commands.add_parser("list", help="list tenant plans")
 
     ledgers = groups.add_parser("ledger", help="the spend and token counters the limits are checked against")
@@ -104,7 +107,8 @@ def build_parser() -> argparse.ArgumentParser:
 
 
 def _limits(args: argparse.Namespace) -> Limits:
-    return Limits.from_dict({name: getattr(args, name) for _, name, _ in _LIMIT_FLAGS})
+    limits = {name: getattr(args, name) for _, name, _ in _LIMIT_FLAGS}
+    return Limits.from_dict(limits | {"semantic_cache": getattr(args, "semantic_cache", None)})  # a plan's only
 
 
 def _models(value: str | None) -> list[str]:
@@ -156,7 +160,8 @@ async def run(args: argparse.Namespace, registry: KeyRegistry, out: TextIO, err:
         _print(out, record.to_dict())
         # Another process cannot reach the gateways' caches: they notice when
         # their cached lookup expires.
-        err.write(f"Running gateways refuse this key within {key_cache_ttl_s:g}s.\n")
+        err.write(f"Running gateways refuse this key within {key_cache_ttl_s:g}s; one that cannot reach the key store, "
+                  "within its INFERROUTE_KEY_CACHE_STALE_S (10 minutes unless set): restart it to end the key now.\n")
     elif command == ("keys", "import-json"):
         _print(out, await _import_json(registry, Path(args.path)))
     elif command == ("tenants", "set"):

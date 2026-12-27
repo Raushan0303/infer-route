@@ -65,20 +65,24 @@ def attempt_outcome(error: BaseException | None) -> str:
 def model_family(model: str | None) -> str:
     """The catalog's name for `model` (a dated snapshot as its family), or "other": never a caller's string."""
     from app.routing.model_catalog import MODEL_SPECS
-    from app.routing.pricing import MODEL_PRICES, family_of
+    from app.routing.pricing import EMBEDDING_PRICES, MODEL_PRICES, family_of
 
     family = family_of(model or "")
-    return family if family in MODEL_PRICES or family in MODEL_SPECS else "other"
+    known = family in MODEL_PRICES or family in MODEL_SPECS or family in EMBEDDING_PRICES
+    return family if known else "other"
 
 
 def observed(action: Callable[[Any], Awaitable[Any]], *,
-             model_for: Callable[[Any], str]) -> Callable[[Any], Awaitable[Any]]:
-    """`action`, recorded per provider. `model_for(provider)` is the model the call asks that provider for."""
+             model_for: Callable[[Any], str], operation: str = genai.CHAT) -> Callable[[Any], Awaitable[Any]]:
+    """`action`, recorded per provider. `model_for(provider)` is the model the call asks that provider for.
+
+    `operation`: what the call is, as its span names it (genai.CHAT, genai.EMBEDDINGS).
+    """
 
     async def attempt(provider) -> Any:
         provider_id, model = provider.provider_id, model_for(provider)
         note(provider=provider_id, model=model)  # the access line names the last provider tried
-        span = _start_span(provider_id, model)
+        span = _start_span(provider_id, model, operation)
         started = time.monotonic()
         try:
             result = await action(provider)
@@ -91,14 +95,14 @@ def observed(action: Callable[[Any], Awaitable[Any]], *,
     return attempt
 
 
-def _start_span(provider_id: str, model: str):
+def _start_span(provider_id: str, model: str, operation: str):
     """A CLIENT span under the request's span, or None when the request is not being traced."""
     parent = trace.get_current_span()
     if not parent.is_recording():
         return None
     return trace.get_tracer("infer-route").start_span(
-        f"{genai.CHAT} {model}", kind=SpanKind.CLIENT,
-        attributes={**genai.call_attributes(provider_id, model)},
+        f"{operation} {model}", kind=SpanKind.CLIENT,
+        attributes={**genai.call_attributes(provider_id, model, operation)},
     )
 
 

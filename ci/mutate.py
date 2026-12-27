@@ -98,7 +98,10 @@ TARGETS: dict[str, list[str]] = {
     # The write-ahead lines that bill a call whose process died during it.
     "app/gateway/attempt_journal.py": ["tests/gateway/test_attempt_journal_sync.py",
                                        "tests/gateway/test_attempt_journal_files.py",
-                                       "tests/gateway/test_attempt_journal.py"],
+                                       "tests/gateway/test_attempt_journal.py", "tests/gateway/test_group_commit.py"],
+    "app/gateway/group_commit.py": ["tests/gateway/test_group_commit_flush.py", "tests/gateway/test_group_commit.py",
+                                    "tests/gateway/test_attempt_journal_files.py",
+                                    "tests/gateway/test_attempt_journal.py"],
 }
 
 # Functions of a target that nothing in app/ calls: tests use them to set a scope up or read it back, and

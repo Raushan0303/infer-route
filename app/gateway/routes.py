@@ -4,7 +4,7 @@ import math
 import re
 import time
 import logging
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Sequence
 from contextvars import ContextVar
 from dataclasses import dataclass
 from datetime import datetime, timezone
@@ -51,11 +51,14 @@ from app.gateway.bodies import (
     tool_arguments,
 )
 from app.gateway.embeddings import (
+    EmbeddingInput,
     EMBEDDING_PROVIDER,
     answered_embeddings,
     check_embedding_model_allowed,
     embeddings_reply,
+    input_tokens_bound,
     read_embedding_request,
+    token_inputs,
 )
 from app.gateway.errors import (
     GatewayError,
@@ -78,6 +81,7 @@ from app.gateway.models import (
     message_text,
 )
 from app.gateway.openai_format import chat_completion, routing_block
+from app.gateway.body import read_chat_body, read_json_object
 from app.gateway.request_caps import check_chat_counts
 from app.gateway.streaming import ChatCompletionStream, EventStreamResponse, StreamResult
 from app.gateway.tenancy import upstream_id_for
@@ -94,6 +98,7 @@ from app.gateway.usage_outbox import BatchCutShort, ReplayResult, UsageOutbox, W
 from app.gateway.usage_row import OUTBOX_LINE_VERSION, LineFromNewerBuild, UsageRow, outbox_file
 from app.mcp.grants import tool_granted
 from app.observability.access_log import error_cause, note, noted
+from app.observability.build import build_details
 from app.observability.logs import start_outside_request
 from app.gateway.write_deadline import WriteDeadline
 from app.observability.metrics import (
@@ -250,7 +255,13 @@ class QuotaHolds:
         self._holds = holds
 
     async def settle(self, usage: InferRouteUsage) -> None:
-        """Count what a served reply used. Never raises: the reply goes back regardless."""
+        """Count what a served reply used. Never raises: the reply goes back regardless.
+
+        A reply whose usage nobody can read counts every held token, as money does: its zeros are not counts.
+        """
+        if not usage.reported:
+            await self.settle_held()
+            return
         await self._each(lambda hold: hold.settle(usage.input_tokens + usage.output_tokens))
 
     async def settle_held(self) -> None:
@@ -1249,12 +1260,7 @@ def _call_cost(request: Request, response: InferRouteResponse) -> CallCost:
 
 
 async def _parse_chat_request(request: Request) -> InferRouteRequest:
-    try:
-        body = await request.json()
-    except (ValueError, RecursionError):  # as in _json_body: each is the caller's body, so a 400, not a 500
-        raise GatewayError(400, "The request body is not valid JSON", code="invalid_json") from None
-    if not isinstance(body, dict):
-        raise GatewayError(400, "The request body must be a JSON object", code="invalid_json")
+    body = await read_chat_body(request)  # within its JSON limits, and parsed off the loop when it is large
     check_chat_counts(body)  # before any walk over the body: what it costs grows with the counts
     # metadata has its own check, whose 400 says everything metadata may not hold.
     _refuse_lone_surrogates(body, skip=("metadata",))
@@ -1820,7 +1826,8 @@ async def _chat_completions(request: Request, response_headers: Response):
                     response, source = await _serve(
                         request, tenant_id, internal_request, transform=_covered(rag_transform, hold),
                         extra_headers=extra_headers, preferred_provider=preferred_provider,
-                        policy=CachePolicy.from_header(request.headers.get("cache-control")),
+                        policy=CachePolicy.from_header(request.headers.get("cache-control"),
+                                                       semantic=bool(principal.tenant_limits.semantic_cache)),
                         inputs=RouteInputs(complexity=complexity, config=config),
                     )
             # Only an upstream call is billed. Cache hits ("exact", "semantic")
@@ -2187,7 +2194,7 @@ class _EmbeddingCharge:
     cost: CallCost
 
 
-async def _charged_embedding(request: Request, principal: Principal, model: str, texts: list[str], *,
+async def _charged_embedding(request: Request, principal: Principal, model: str, texts: Sequence[EmbeddingInput], *,
                              purpose: str, embed, for_chat: bool = False) -> tuple[Any, _EmbeddingCharge | None]:
     """Run `embed()` (embedding on the gateway's own key) metered like a chat call; its result and charge.
 
@@ -2205,7 +2212,7 @@ async def _charged_embedding(request: Request, principal: Principal, model: str,
     `for_chat`: the call is a chat's retrieval, which X-InferRoute-Billed
     does not speak of.
     """
-    tokens_bound = sum(math.ceil(len(t.encode()) / settings.budget_bytes_per_token) for t in texts)
+    tokens_bound = sum(input_tokens_bound(t, bytes_per_token=settings.budget_bytes_per_token) for t in texts)
     quota = await _reserve_quota(request, principal, tokens_bound)
     billing = current_billing() or _billing_context(request, principal, model, {})
     bound_usd = embedding_cost(model, tokens_bound).usd
@@ -2253,7 +2260,7 @@ async def _charged_embedding(request: Request, principal: Principal, model: str,
     return result, _EmbeddingCharge(usage.input_tokens, charged)
 
 
-async def _embed_texts(embedding_service, texts: list[str], **options) -> tuple[list[list[float]], EmbeddingCall]:
+async def _embed_texts(embedding_service, texts: Sequence[EmbeddingInput], **options) -> tuple[list[list[float]], EmbeddingCall]:
     """`texts` embedded in one call (with the embeddings API's `options`), and that call, as _metered_embedding() takes them."""
     try:
         embeddings, tokens = await embedding_service.embed_with_usage(texts, **options)
@@ -2343,16 +2350,7 @@ async def _metered_rag_query(request: Request, principal: Principal, rag_service
 
 
 async def _json_body(request: Request) -> dict:
-    try:
-        body = await request.json()
-    # ValueError covers JSONDecodeError, UnicodeDecodeError and an integer
-    # past Python's 4,300-digit limit; RecursionError, nesting deeper than
-    # the parser's stack. Each is the caller's body, so a 400, not a 500.
-    except (ValueError, RecursionError):
-        raise GatewayError(400, "The request body is not valid JSON", code="invalid_json") from None
-    if not isinstance(body, dict):
-        raise GatewayError(400, "The request body must be a JSON object", code="invalid_json")
-    return body
+    return await read_json_object(request)
 
 
 @router.post("/v1/embeddings")
@@ -2363,7 +2361,10 @@ async def create_embeddings(request: Request):
     configured_model = settings.rag_embedding_model if rag_embedding is None else rag_embedding.model
     asked = read_embedding_request(body, configured_model=configured_model)
     check_embedding_model_allowed(principal, asked.model, configured_model=configured_model)
-    texts = _embedding_inputs(body.get("input"), "input")
+    # A token is at least a byte, so the size limit of a text bounds an array's tokens too.
+    texts = (token_inputs(body.get("input"), max_inputs=settings.embedding_max_inputs,
+                          max_tokens=settings.embedding_max_input_bytes)
+             or _embedding_inputs(body.get("input"), "input"))
     if rag_embedding is None:
         raise GatewayError(503, "The embeddings service is not available on this gateway", error_type="server_error",
                            code="embeddings_unavailable")
@@ -2631,6 +2632,7 @@ async def health(request: Request, response: Response):
     return {
         "status": status,
         "service": "inferroute",
+        "build": build_details(),
         "checks": checks,
         "providers": providers,
         "cache": cache_status,

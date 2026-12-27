@@ -10,6 +10,7 @@ import json
 
 import pytest
 
+from app.core.config import settings
 from app.gateway import routes
 from app.mcp.gateway import MCPGateway
 from app.mcp.registry import MCPRegistry
@@ -201,8 +202,13 @@ def _this_python_parses(body: bytes) -> bool:
 @pytest.mark.parametrize("levels, code, param", [(90_000, "invalid_value", "documents[0].metadata"),
                                                  (200_000, "invalid_json", None)])
 async def test_rag_upsert_refuses_metadata_nested_past_what_json_dumps_can_write_with_a_400(
-        harness, levels, code, param):
-    """90,000 levels parse but json.dumps raised RecursionError on them; 200,000 do not even parse."""
+        harness, monkeypatch, levels, code, param):
+    """90,000 levels parse but json.dumps raised RecursionError on them; 200,000 do not even parse.
+
+    Only with the JSON limits raised that far: as shipped, both are refused before they are parsed.
+    """
+    monkeypatch.setattr(settings, "max_json_depth", 250_000)
+    monkeypatch.setattr(settings, "max_json_values_embeddings", 500_000)
     body = _upsert_body_with_metadata_nested(levels)
     if code == "invalid_value" and not _this_python_parses(body):
         # Python 3.14's json parses 90,000 levels; 3.11's stops near 1,000 with RecursionError,
