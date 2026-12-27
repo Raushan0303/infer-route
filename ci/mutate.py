@@ -1,4 +1,4 @@
-"""Mutation testing on the money and tenancy modules: plant one bug at a time and check a test fails (Q-03).
+"""Mutation testing on the money, tenancy and cache modules: plant one bug at a time and check a test fails (Q-03).
 
     python ci/mutate.py                    # every mutant of every target; exit 1 below the bar
     python ci/mutate.py --list             # the mutants, without running them
@@ -58,6 +58,8 @@ _TENANCY_GATEWAY = [
     "tests/gateway/test_admin_api.py", "tests/gateway/test_admin_plane.py", "tests/gateway/test_tenant_deletion.py",
     "tests/gateway/test_usage_endpoint.py",
 ]
+_CACHES = ["tests/cache", "tests/rag/test_document_versions.py", "tests/gateway/test_tenant_walls.py",
+           "tests/gateway/test_cancelled_attempts.py", "tests/gateway/test_tenant_deletion.py"]
 # Each target module, and the tests that pin it, the closest first (a run stops at its first failure).
 TARGETS: dict[str, list[str]] = {
     "app/budget/estimate.py": ["tests/budget/test_estimate.py", "tests/budget/test_true_bound.py", "tests/budget",
@@ -85,6 +87,18 @@ TARGETS: dict[str, list[str]] = {
     # A key's expiry and revocation, the model allowlist match, and a plan's limits over the defaults.
     "app/auth/keys.py": ["tests/auth/test_keys.py", "tests/auth", *_TENANCY_GATEWAY,
                          "tests/gateway/test_tenant_limits.py", "tests/gateway/test_budget_routes.py"],
+    # The caches: a wrong key, partition or lifetime serves somebody the answer to another question.
+    "app/cache/exact_cache.py": _CACHES,
+    "app/cache/semantic_cache.py": _CACHES,
+    "app/cache/pipeline.py": _CACHES,
+    "app/cache/policy.py": _CACHES,
+    "app/cache/coalescer.py": _CACHES,
+    "app/cache/embedding.py": [*_CACHES, "tests/gateway/test_gateway_internal_usage.py"],
+    "app/rag/versions.py": ["tests/rag/test_document_versions.py", *_CACHES],
+    # The write-ahead lines that bill a call whose process died during it.
+    "app/gateway/attempt_journal.py": ["tests/gateway/test_attempt_journal_sync.py",
+                                       "tests/gateway/test_attempt_journal_files.py",
+                                       "tests/gateway/test_attempt_journal.py"],
 }
 
 # Functions of a target that nothing in app/ calls: tests use them to set a scope up or read it back, and

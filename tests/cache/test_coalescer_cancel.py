@@ -7,6 +7,7 @@ none of them was billed for the leader's, and its own request still wants
 an answer.
 """
 import asyncio
+import gc
 
 import pytest
 
@@ -95,3 +96,29 @@ async def test_a_leader_cancelled_after_its_result_came_leaves_the_result_to_its
     assert await asyncio.wait_for(late, 2) == ("the answer", False)
     assert calls == ["call"]
     assert coalescer.in_flight_count == 0
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("cancelled", [False, True])
+async def test_a_leader_that_ends_alone_leaves_no_never_retrieved_error_in_the_log(cancelled):
+    """Nobody waits on the shared result of most calls: asyncio would log each failed one as an unhandled error."""
+    reported = []
+    asyncio.get_running_loop().set_exception_handler(lambda loop, context: reported.append(context["message"]))
+    started = asyncio.Event()
+
+    async def call():
+        started.set()
+        if cancelled:
+            await asyncio.Event().wait()
+        raise RuntimeError("upstream failed")
+
+    leader = asyncio.ensure_future(RequestCoalescer().join("k", call))
+    await started.wait()
+    if cancelled:
+        leader.cancel()
+    with pytest.raises(asyncio.CancelledError if cancelled else RuntimeError):
+        await leader
+    del leader
+    await asyncio.sleep(0)  # the loop lets go of a cancelled task one pass later
+    gc.collect()  # asyncio reports when the future is thrown away
+    assert reported == []

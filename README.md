@@ -5,12 +5,11 @@
 ![Python](https://img.shields.io/badge/Python-3.11+-blue.svg)
 ![FastAPI](https://img.shields.io/badge/FastAPI-async-009688.svg)
 ![Redis](https://img.shields.io/badge/Redis-stack-red.svg)
-![Tests](https://img.shields.io/badge/tests-912-brightgreen.svg)
 ![License](https://img.shields.io/badge/license-MIT-blue.svg)
 
 [Live Architecture Walkthrough →](https://uiagent-sigma.vercel.app/architecture) · [AgentMesh (sister project)](https://github.com/Raushan0303/agent-mesh)
 
-> Status: Weeks 1-13 complete. A 3-tier hybrid classifier (heuristic → Redis-cached LLM classification) routes `"auto"` prompts by complexity to a cheap, standard or premium provider (by default gpt-4o-mini, Llama-3.3-70B on Groq, Claude Sonnet 5.5); on a 60-prompt labeled mix, with GPT-4o as the premium tier, that is an estimated 66.8% cheaper than sending everything to GPT-4o at list prices (`benchmarks/routing_cost.py`). That estimate ignores quality; the measured eval (`benchmarks/routing_quality.py`, n=500, Claude Haiku 5.5 vs Sonnet 5.5) found the heuristic router sent 98.6% of GSM8K/MMLU questions to the strong model and saved nothing, while the cheap model alone was within 0.4 points at 7.6% of the cost (docs/PLAN.md §2.1); "medium" prompts now go to the cheap tier (`INFERROUTE_ROUTING_MEDIUM_TIER`), and the paid rerun is pending. A two-tier cache (exact-match + semantic cosine similarity with XFetch probabilistic TTL) plus request coalescing: exact hits measured at 0.3 ms p50 against Redis; semantic hits are an O(n) scan (≈4 ms at 10 entries, 33 ms at 100) plus the embedding call (`benchmarks/cache_latency.py`). Per-tenant Redis token buckets: in a noisy-neighbor benchmark, a quiet tenant's 429 rate went from 96% to 0% after fixing the middleware order (`benchmarks/tenant_spillover.py`). Every response carries `cost_usd`, priced per model from a table of input, output, cache-read and cache-write rates, and `null` when no price is known. It is built for agents to run through in production: per-tenant `ir_` keys, USD budgets enforced before a provider is called, exact model pinning, OpenAI-format streaming, and attribution metadata in `/v1/usage` (a [meshloop](#use-it-from-meshloop) contract suite runs real agents through the real app). API keys never leave the auth layer: metrics, traces, logs and the usage table carry an opaque HMAC-derived tenant ID, and providers receive only W3C trace headers. v1.1 (in progress): replica load balancing and prefix-aware routing across vLLM replicas; see [docs/PLAN.md](docs/PLAN.md).
+> Status: Weeks 1-13 complete. A 3-tier hybrid classifier (heuristic → Redis-cached LLM classification) routes `"auto"` prompts by complexity to a cheap, standard or premium provider (by default gpt-4o-mini, Llama-3.3-70B on Groq, Claude Sonnet 5.5); on a 60-prompt labeled mix, with GPT-4o as the premium tier, that is an estimated 66.8% cheaper than sending everything to GPT-4o at list prices (`benchmarks/routing_cost.py`). That estimate ignores quality; the measured eval (`benchmarks/routing_quality.py`, n=500, Claude Haiku 5.5 vs Sonnet 5.5) found the heuristic router sent 98.6% of GSM8K/MMLU questions to the strong model and saved nothing, while the cheap model alone was within 0.4 points at 7.6% of the cost (docs/PLAN.md §2.1); "medium" prompts now go to the cheap tier (`INFERROUTE_ROUTING_MEDIUM_TIER`), and the paid rerun is pending. A two-tier cache (exact-match + semantic cosine similarity, off unless a tenant's plan opts in) plus request coalescing: exact hits measured at 0.3 ms p50 against Redis in October 2026 (`benchmarks/cache_latency.py`; old figure, to be measured again). Per-tenant Redis token buckets: in a noisy-neighbor benchmark, a quiet tenant's 429 rate went from 96% to 0% after fixing the middleware order (`benchmarks/tenant_spillover.py`). Every response carries `cost_usd`, priced per model from a table of input, output, cache-read and cache-write rates, and `null` when no price is known. It is built for agents to run through in production: per-tenant `ir_` keys, USD budgets enforced before a provider is called, exact model pinning, OpenAI-format streaming, and attribution metadata in `/v1/usage` (a [meshloop](#use-it-from-meshloop) contract suite runs real agents through the real app). API keys never leave the auth layer: metrics, traces, logs and the usage table carry an opaque HMAC-derived tenant ID, and providers receive only W3C trace headers. v1.1 (in progress): replica load balancing and prefix-aware routing across vLLM replicas.
 
 ### Three design decisions worth knowing before reading the code
 
@@ -135,8 +134,9 @@ For a quick local try without keys, start the gateway with `INFERROUTE_AUTH_MODE
 ### Run tests
 
 ```bash
-# Full suite (1893 tests; 85 need Redis or a throwaway Postgres, named by
-# INFERROUTE_TEST_*, and skip without them; tests/contract needs meshloop installed and skips without it)
+# Full suite (the tests that need Redis or a throwaway Postgres, named by INFERROUTE_TEST_*, skip without them;
+# tests/contract runs the meshloop commit CI pins: `make meshloop` installs it, and an older one stops the suite
+# with one message)
 make test
 # or: .venv/bin/python -m pytest tests/ -v
 # With the services (TEST_ENV names an env file that sets the INFERROUTE_TEST_* variables), a missing one fails:
@@ -146,19 +146,22 @@ make ci TEST_ENV=path/to/test-services.env
 # Every row of the error and outage tables below, each thing broken on purpose (tests/chaos; in make test too):
 make test-chaos TEST_ENV=path/to/test-services.env
 # What CI runs each night (.github/workflows/nightly.yml): two gateway processes on one Redis and one Postgres,
-# the previous commit against today's schema, and mutation testing on the money and tenancy code (90% killed):
+# the previous commit against today's schema, the load tests, and mutation testing on the money, tenancy and
+# cache code (90% killed):
 make test-nightly TEST_ENV=path/to/test-services.env
+# The load tests alone: a full connection pool, a disk that stops, CPU per call against benchmarks/results/cpu_per_call.json
+make test-load TEST_ENV=path/to/test-services.env
 make mutate TEST_ENV=path/to/test-services.env
 # After a change to the wire made on purpose: record the golden replies meshloop's tests replay again
 make golden
 
 # By category
-make test-routing     # 99 routing tests
-make test-cache       # 62 cache tests
-make test-resilience  # 29 circuit breaker + failover tests
-make test-ratelimit   # 21 rate limiting tests
-make test-rag         # 16 RAG tests
-make test-mcp         # 13 MCP gateway tests
+make test-routing     # routing tests
+make test-cache       # cache tests
+make test-resilience  # circuit breaker + failover tests
+make test-ratelimit   # rate limiting tests
+make test-rag         # RAG tests
+make test-mcp         # MCP gateway tests
 ```
 
 ### View in Grafana / Prometheus
@@ -191,7 +194,7 @@ FastAPI Gateway ─────────────────── app/ga
     ▼
 Cache Pipeline ──────────────────── app/cache/pipeline.py
     ├── Exact-match cache (Redis string)     → <1ms for identical queries
-    ├── Semantic cache (Redis + embeddings)  → O(n) scan + embedding call
+    ├── Semantic cache (Redis + embeddings)  → off unless the tenant's plan opts in
     └── Request coalescer                    → dedup concurrent identical calls
     │
     │ [cache miss → continue]
@@ -270,7 +273,7 @@ graph TB
 
     subgraph Cache["Cache Pipeline"]
         Exact["Exact Cache<br/>Redis string<br/>&lt;1ms"]
-        Semantic["Semantic Cache<br/>Redis + embeddings<br/>O(n) scan"]
+        Semantic["Semantic Cache<br/>Redis + embeddings<br/>plan opt-in"]
         Coalesce["Request Coalescer<br/>dedup concurrent"]
     end
 
@@ -398,7 +401,7 @@ infer-route/
 │   ├── cache/                           # ── Two-Tier Cache ──
 │   │   ├── pipeline.py                  #   Cache pipeline: exact → semantic → coalesce
 │   │   ├── exact_cache.py               #   Exact-match cache (Redis string, O(1))
-│   │   ├── semantic_cache.py            #   Semantic cache (embedding cosine similarity, XFetch TTL)
+│   │   ├── semantic_cache.py            #   Semantic cache (embedding cosine similarity; plan opt-in)
 │   │   ├── coalescer.py                 #   Request coalescer (dedup concurrent identical calls)
 │   │   ├── policy.py                    #   Cache-Control: no-store / no-cache per request
 │   │   └── embedding.py                 #   Embedding service for semantic cache
@@ -453,23 +456,23 @@ infer-route/
 │       ├── constants.py                 #   Redis key prefixes, circuit breaker states
 │       └── database.py                  #   asyncpg pool + usage_log persistence
 │
-├── tests/                               # 1893 tests across all modules
-│   ├── gateway/                         #   310 tests — routes, wire contract, streaming, errors, usage, admin
-│   ├── adapters/                        #   213 tests — OpenAI and Anthropic translation, streaming, errors
-│   ├── routing/                         #   99 tests — pinning, pricing, catalog, strategies, replicas, health
-│   ├── auth/                            #   99 tests — keys, JSON and Postgres stores, authenticator, throttle, CLI
-│   ├── cache/                           #   62 tests — exact, semantic, coalescer, pipeline, agent safety
-│   ├── budget/                          #   56 tests — estimate, ledger, hold
-│   ├── evals/                           #   30 tests — feedback, side-by-side, routing quality
-│   ├── observability/                   #   25 tests — tracing, W3C propagation, Langfuse, the no-network guard
-│   ├── contract/                        #   24 tests — real meshloop agents through the real app
-│   ├── ratelimit/                       #   21 tests — token bucket, quotas checked before the call, fair queue module
-│   ├── resilience/                      #   29 tests — circuit breaker, failover, retry budget
-│   ├── experiments/                     #   17 tests — A/B router, shadow, drift
-│   ├── mcp/                             #   13 tests — gateway, registry
-│   ├── rag/                             #   29 tests — store, retriever, service
-│   ├── core/                            #   25 tests — database backoff, migration, schema
-│   └── test_lifespan.py                 #   10 tests — app/main.py wiring with provider keys, shutdown
+├── tests/                               # Tests, by module
+│   ├── gateway/                         #   routes, wire contract, streaming, errors, usage, admin
+│   ├── adapters/                        #   OpenAI and Anthropic translation, streaming, errors
+│   ├── routing/                         #   pinning, pricing, catalog, strategies, replicas, health
+│   ├── auth/                            #   keys, JSON and Postgres stores, authenticator, throttle, CLI
+│   ├── cache/                           #   exact, semantic, coalescer, pipeline, agent safety
+│   ├── budget/                          #   estimate, ledger, hold
+│   ├── evals/                           #   feedback, side-by-side, routing quality
+│   ├── observability/                   #   tracing, W3C propagation, Langfuse, the no-network guard
+│   ├── contract/                        #   real meshloop agents through the real app
+│   ├── ratelimit/                       #   token bucket, quotas checked before the call, fair queue module
+│   ├── resilience/                      #   circuit breaker, failover, retry budget
+│   ├── experiments/                     #   A/B router, shadow, drift
+│   ├── mcp/                             #   gateway, registry
+│   ├── rag/                             #   store, retriever, service
+│   ├── core/                            #   database backoff, migration, schema
+│   └── test_lifespan.py                 #   app/main.py wiring with provider keys, shutdown
 │
 ├── Dockerfile                           # The production image (python -m app.serve, non-root, hashed lock)
 ├── docker-compose.yml                   # Redis + Postgres + Prometheus + Alertmanager + Grafana (development)
@@ -537,17 +540,21 @@ The complexity classifier has two tiers:
 | Cache | What it catches | Latency | Hit rate |
 |---|---|---|---|
 | **Exact-match** | Identical requests | <1ms | not measured |
-| **Semantic** | Similar queries (cosine similarity ≥ 0.95) | O(n) scan: 4 / 33 / 327 ms p50 at 10 / 100 / 1000 entries, + embedding call | not measured |
+| **Semantic** (off by default) | A last question that means the same (cosine similarity ≥ 0.95), everything before it identical | a scan of at most 200 entries, + embedding call; to be measured again | not measured |
 
 The exact cache is a simple Redis string lookup — O(1), sub-millisecond. It catches the case where two users ask the exact same question.
 
-The semantic cache uses embedding cosine similarity. "What's the weather?" and "What's the weather like?" hit the same cache entry. This catches queries that are semantically identical but textually different.
+The semantic cache compares meaning: "What's the weather?" can be answered with the reply to "What's the weather like?". Similar is a guess, so it is off, and a tenant has it only when its plan opts in. Only the last user turn is embedded. The rest must match exactly: the messages before it and their roles, the settings that change an answer, the namespace, the RAG documents and the embedding model. A question longer than 2,000 characters skips it. A partition keeps its newest 200 answers. How often a real embedding model puts two different questions above 0.95 (two that differ in one number, say) has not been measured: that is the risk a plan accepts by opting in.
 
-**XFetch probabilistic TTL:** The semantic cache uses XFetch — instead of a hard TTL, each entry has a probabilistic freshness check. On a cache hit, there's a small probability of revalidating with the upstream. This prevents stale entries from serving outdated answers while avoiding the thundering herd of simultaneous expirations.
+**A repeated request gets the stored reply at any temperature.** A request identical to an earlier one of the same tenant is answered from the cache for `INFERROUTE_CACHE_TTL_SECONDS` (an hour, give or take 10%), at `temperature: 1` too. To get a new answer each time (samples, retries of a bad reply), send `Cache-Control: no-cache`, or `no-store` to also keep the reply out of the cache. A stream is never served from the cache.
+
+**New documents, new answers.** Each tenant and namespace has a version, replaced on every `/v1/rag/upsert`. It is in the keys of the RAG cache and of every chat with that `namespace`, so an answer made from the old documents is not served once the upsert has replied. When Redis cannot be read, such a chat skips the caches. Old answers can still be served in two cases, until they expire (after about an hour, or 30 minutes for `/v1/rag/query`) or until the next upsert to that namespace: Redis could not be told of the upsert, so another instance may still use them; or the gateway was killed after storing the documents and before replying.
+
+**Several instances, new documents.** The keyword index is each instance's own, filled at its start and by the upserts it takes. A document that another instance took is found by its meaning (dense search in Postgres) and not by its keywords until the restart. So a new document that only its exact words would find, a part number say, can be missing from an answer, and that answer is shared through the cache. When instances cannot find the same documents at all (Postgres did not take a document, `persisted: false`, or there is no embedding service), each uses only its own cached answers for that namespace.
 
 **Request coalescing:** If two users ask the same question at the same time (cache miss for both), only one upstream call is made. The second request awaits the first's result via `asyncio.Future`. This cuts duplicate concurrent calls to zero.
 
-**Scope and opt-out:** every cache entry is keyed by tenant, so one tenant never gets another's answer. Requests with tools, tool turns, a JSON schema or images skip the semantic cache (similar text is not a similar request there) and use only the exact one. A cached reply costs nothing and says so: `cost_usd` is `0.0` and `x_routing.cache_status` is `"exact"`, `"semantic"` or `"coalesced"`. A request sent with `Cache-Control: no-store` neither reads, shares nor writes the cache; `no-cache` gets a fresh answer that may then be cached.
+**Scope and opt-out:** every cache entry is keyed by tenant, so one tenant never gets another's answer. An answer is also reused only under the routing config (`X-Config-Id`) it was made under, as that config is now, and only within one A/B variant's provider. Requests with tools, tool turns, a JSON schema or images skip the semantic cache (similar text is not a similar request there) and use only the exact one. A cached reply costs nothing and says so: `cost_usd` is `0.0` and `x_routing.cache_status` is `"exact"`, `"semantic"` or `"coalesced"`. A request sent with `Cache-Control: no-store` neither reads, shares nor writes the cache; `no-cache` gets a fresh answer that may then be cached.
 
 ### 3. Why dynamic scoring instead of static round-robin?
 
@@ -623,19 +630,19 @@ When a server-side fallback answered, each attempt is billed at its own model's 
 
 ## Measured results
 
-Every number below has a script; results are saved under `benchmarks/results/`.
+Every number below has a script; results are saved under `benchmarks/results/`. **The latency figures (both caches, gateway overhead) are old:** they were measured before the work of December 2026 and are to be measured again on a quiet machine.
 
 | What | Result | Reproduce |
 |---|---|---|
 | Noisy-neighbor rate limiting | quiet tenant 429s: 96% → 0% after the middleware-order fix | `python -m benchmarks.tenant_spillover --label after` (Redis on :6390) |
-| Exact cache hit | 0.30 ms p50, 1.1 ms p99 (local Redis) | `python -m benchmarks.cache_latency` |
-| Semantic cache hit (excl. embedding call) | 3.9 / 33 / 327 ms p50 at 10 / 100 / 1000 entries | `python -m benchmarks.cache_latency` |
+| Exact cache hit (old) | 0.30 ms p50, 1.1 ms p99 (local Redis) | `python -m benchmarks.cache_latency` |
+| Semantic cache hit, excl. embedding call (old: another storage format, no cap on entries) | 3.9 / 33 / 327 ms p50 at 10 / 100 / 1000 entries | `python -m benchmarks.cache_latency` |
 | Complexity routing cost (estimate) | 66.8% cheaper than all-GPT-4o; 5.5× all-gpt-4o-mini | `python -m benchmarks.routing_cost` |
 | A/B provider swaps | logged per swap with the stats behind it | `GET /v1/experiments/swaps` |
 | Replica failover (kill test) | one of 3 replicas refusing connections: 200/200 requests served, every policy | `pytest tests/routing/test_replicas.py` |
 | Prefix-aware routing | **simulated only**: KV-cache hit rate 43.5% (round-robin) → 67.1% (prefix-aware), p50 TTFT 211 → 80 ms. Real vLLM numbers pending a GPU run | `python -m benchmarks.prefix_routing --simulate` / `--urls ...` |
-| Routing quality (accuracy + cost) | n=500 (GSM8K+MMLU): Haiku 5.5 95.2% vs Sonnet 5.5 95.6% (paired diff not significant) at 7.6% of the cost. The heuristic router sent 98.6% to Sonnet and **saved 0%**: "medium" prompts went to the standard tier, then premium, and the Claude pair has no standard tier. "medium" now goes to `INFERROUTE_ROUTING_MEDIUM_TIER` (cheap); the rerun that measures it is `benchmarks/rerun_routing_quality.sh` (paid, about $1.5, capped at $2.50), not yet run. See docs/PLAN.md §2.1. | `python -m benchmarks.routing_quality` |
-| Gateway overhead | +7 ms p50 (6.7–9.5 ms at concurrency 1–8, median of 3 runs) against a 50 ms stub, cache/rate limit/quota off, laptop. p99 not reliable on a laptop. | `python -m benchmarks.gateway_overhead` |
+| Routing quality (accuracy + cost) | n=500 (GSM8K+MMLU): Haiku 5.5 95.2% vs Sonnet 5.5 95.6% (paired diff not significant) at 7.6% of the cost. The heuristic router sent 98.6% to Sonnet and **saved 0%**: "medium" prompts went to the standard tier, then premium, and the Claude pair has no standard tier. "medium" now goes to `INFERROUTE_ROUTING_MEDIUM_TIER` (cheap); the rerun that measures it is `benchmarks/rerun_routing_quality.sh` (paid, about $1.5, capped at $2.50), not yet run. | `python -m benchmarks.routing_quality` |
+| Gateway overhead (old) | +7 ms p50 (6.7–9.5 ms at concurrency 1–8, median of 3 runs) against a 50 ms stub, cache/rate limit/quota off, laptop. p99 not reliable on a laptop. | `python -m benchmarks.gateway_overhead` |
 
 ### Replica routing (new in v1.1)
 
@@ -779,6 +786,8 @@ Out of scope for now, each refused with a 400 and never ignored:
 - Token arrays as `/v1/embeddings` input: send text.
 
 Also not here: OpenAI's Responses API (`/v1/responses` is a 404), and the `reasoning_content` a self-hosted server or Groq puts in a reply, which is not returned to the caller.
+
+**Repeated requests:** a non-streaming request identical to one this tenant sent, with the same `X-Config-Id` config, within the cache's lifetime (`INFERROUTE_CACHE_TTL_SECONDS`, an hour) gets the stored reply, at any `temperature`, for free (`x_routing.cache_status: "exact"`). Send `Cache-Control: no-cache` for a new answer, or `no-store` to also store nothing.
 
 Request headers InferRoute reads: `Authorization`; `Cache-Control` (`no-store`: no cached reply, no sharing of an identical call in flight, nothing stored; `no-cache`: a fresh answer, which may then be cached); `X-InferRoute-Metadata`; `X-Config-Id`; `traceparent` and `tracestate` (W3C trace context, the only headers passed on to providers).
 
@@ -1130,7 +1139,7 @@ Every setting is an environment variable with the `INFERROUTE_` prefix (or a lin
 | Claude requests | `ANTHROPIC_PROMPT_CACHING` (`true`), `ANTHROPIC_CACHE_PER_TENANT` (`false`: tenants share cache entries), `ANTHROPIC_REFUSAL_FALLBACKS` (`true`: server-side fallbacks on the models that offer them), `ANTHROPIC_DEFAULT_MAX_TOKENS` (`16000`) |
 | USD budgets | `BUDGET_ENABLED` (`true`), `BUDGET_DEFAULT_MONTHLY_USD` and `BUDGET_DEFAULT_DAILY_USD` (none), `BUDGET_RESERVATION_TTL_S` (`900`), `BUDGET_STORE_TIMEOUT_S` (`2.0`), `BUDGET_BYTES_PER_TOKEN` (`1.0`, and no more), `BUDGET_TOKENS_PER_IMAGE` (`5000`), `BUDGET_ASSUMED_OUTPUT_TOKENS` (`16384`), `LEDGER_REDIS_URL` (empty: `REDIS_URL`), `LEDGER_REDIS_SKIP_CONFIG_CHECK` (`false`), `BUDGET_RECONCILE_ENABLED` (`true`) at `BUDGET_RECONCILE_HOUR_UTC` (`3`) |
 | Rate limits and quotas | `RATE_LIMIT_ENABLED` (`true`), `RATE_LIMIT_CAPACITY` (`100`), `RATE_LIMIT_REFILL_RATE` (`10.0` per second), `QUOTA_ENABLED` (`true`), `QUOTA_DAILY_TOKEN_LIMIT` (`1000000`), `QUOTA_MONTHLY_TOKEN_LIMIT` (`10000000`), `RATE_LIMIT_ON_STORE_OUTAGE` (`local`) and `QUOTA_ON_STORE_OUTAGE` (`closed`) for plans that choose neither |
-| Cache | `CACHE_ENABLED` (`true`), `CACHE_TTL_SECONDS` (`3600`), `CACHE_SIMILARITY_THRESHOLD` (`0.95`), `CACHE_EMBEDDING_MODEL` (`text-embedding-3-small`). The semantic cache embeds with OpenAI when `OPENAI_API_KEY` is set, or with `CACHE_EMBEDDING_BASE_URL` (and its own `CACHE_EMBEDDING_API_KEY`); with neither it is off and the exact cache stays on. An embedding waits at most `CACHE_EMBEDDING_TIMEOUT_S` (`2.0`), and the write after a reply runs in the background |
+| Cache | `CACHE_ENABLED` (`true`), `CACHE_TTL_SECONDS` (`3600`), `CACHE_SIMILARITY_THRESHOLD` (`0.95`), `CACHE_EMBEDDING_MODEL` (`text-embedding-3-small`). The semantic cache serves only tenants whose plan opts in; `CACHE_SEMANTIC_MAX_CHARS` (`2000`) is the longest question it takes, and `CACHE_SEMANTIC_MAX_ENTRIES` (`200`) the answers it keeps per partition. It embeds with OpenAI when `OPENAI_API_KEY` is set, or with `CACHE_EMBEDDING_BASE_URL` (and its own `CACHE_EMBEDDING_API_KEY`); with neither it is off and the exact cache stays on. An embedding waits at most `CACHE_EMBEDDING_TIMEOUT_S` (`2.0`), and the write after a reply runs in the background |
 | Usage and RAG | `USAGE_OUTBOX_PATH` (`.inferroute/usage_outbox.jsonl`), `RAG_MAX_CONTEXT_BYTES` (64 KiB), `EMBEDDING_MAX_INPUTS` (`2048`), `EMBEDDING_MAX_INPUT_BYTES` (32 KiB), `RAG_MEMORY_MAX_DOCUMENTS_PER_TENANT` (`2000`) and `RAG_MEMORY_MAX_BYTES_PER_TENANT` (64 MiB) in each process's memory (per tenant: in open mode, which serves this machine only, each bearer string is a tenant of its own, so they bound a process only in keys mode), `FEEDBACK_MEMORY_MAX_ENTRIES` (`1000`), `FEEDBACK_MAX_COMMENT_CHARS` (`2000`) |
 | Timeouts and deadlines | `REQUEST_DEADLINE_S` (`300`: one call, every failover attempt included; a caller may ask for another with `X-Request-Timeout`) up to `REQUEST_DEADLINE_MAX_S` (`1800`), `STREAM_MAX_S` (`1800`), `STREAM_KEEPALIVE_S` (`15`; `0` sends none), `FINISH_AFTER_CLIENT_LEAVES` (`true`), `FINISHING_STREAMS_GRACE_S` (`10`: at shutdown, for streams finishing after their clients left), `UPSTREAM_CONNECT_TIMEOUT_S` (`10`), `UPSTREAM_READ_TIMEOUT_S` (`120`: the longest wait for the next byte of an answer), `UPSTREAM_READ_TIMEOUTS` (empty; `openai=300,openai/o3*=900`: per provider, or per provider and model glob, the first matching glob first), `UPSTREAM_RETRY_AFTER_MAX_S` (`60`: the longest a provider's `Retry-After` keeps calls from it), `CLASSIFIER_TIMEOUT_S` (`2`: the `"auto"` classifier, past which the heuristic's guess is used), `STRICT_SCHEMA_CHECK_LIMIT_S` (`2`: one check of a strict JSON schema, or of a Claude reply against it) |
 | Resilience | `CIRCUIT_BREAKER_FAILURE_THRESHOLD` (`5` in a row), `CIRCUIT_BREAKER_FAILURE_RATE` (`0.5`) of at least `CIRCUIT_BREAKER_MINIMUM_CALLS` (`10`) in `CIRCUIT_BREAKER_WINDOW_S` (`60`), `CIRCUIT_BREAKER_COOLDOWN_SECONDS` (`15`, doubling on each opening again up to `CIRCUIT_BREAKER_MAX_COOLDOWN_SECONDS`, `300`), `HEALTH_CHECK_INTERVAL_S` (`10`), `HEALTH_CHECK_FAILURE_THRESHOLD` (`3`), `RETRY_BUDGET_MAX_CONCURRENT` (`512` attempts in flight) |
@@ -1196,38 +1205,27 @@ Pin a model for agents: with `"auto"`, each turn is routed on its own and may la
 
 ## Test Results
 
-### Full suite: 1893 tests
+| Category | What they cover |
+|---|---|
+| **gateway** | The chat wire contract (with the OpenAI SDK as client), streaming and its accounting, errors and statuses, auto failover, budgets and quotas on the route (concurrent quota holds, RAG context), embeddings metering (a retrieval the RAG cache answers is free), keys mode, admin API, the operator-only surfaces (`/metrics`, health details, MCP endpoints), open mode's local-callers rule, body size limits, internal errors that name nothing, `/v1/models`, `/v1/usage`, the usage log and its outbox (each row written once), attempts a provider never answered (charged and logged, not failed over), replies that must not be used (charged once, not failed over), a stream whose provider withdraws text it sent, CORS, trace correlation, tenant isolation, raw API key never exported |
+| **adapters** | OpenAI and Anthropic translation both ways, streaming, error classification, prompt caching, server-side fallbacks, no sampling params on current Claude models, system-message placement, forced tool choice, strict schemas (rewritten and checked), cut-off tool calls, `max_completion_tokens`, free health check; against a real local server, a kept connection the server closed unread (sent again, and counted), one it held and then dropped (not sent again: it may have run, also when the gateway's event loop was busy as the request went out) and an answer that is not HTTP; which closes count as unread, from the time they came |
+| **auth** | Key format and hashing, JSON and Postgres key stores, the authenticator, the failed-auth throttle, the settings the gateway refuses to start with, the admin CLI |
+| **routing** | Model pinning, pricing (regional premium, the dated-snapshot table), model catalog (image allowances), strategies, cost computation, health checker; replica policies, bounded load, ring stability, replica kill test |
+| **cache** | Exact cache hit/miss, semantic cache cosine similarity (Python 3.11 too), the embedding timeout and background write, coalescer dedup, pipeline integration, what an agent must never be served from the cache |
+| **budget** | The cost bound (images per model), an unanswered attempt's charge, the Redis ledger under concurrency, reserve / settle / release, expired holds charged in full |
+| **evals** | Feedback storage, side-by-side comparison, routing-quality answer extraction, Wilson and paired-bootstrap intervals, MMLU sampling spread |
+| **resilience** | Circuit breaker CLOSED→OPEN→HALF_OPEN, failover chain and failure kinds, retry budget |
+| **observability** | W3C traceparent propagation, span creation, LLM trace attributes, Langfuse backend, the no-network guard, the gateway's own databases kept off developers' ports |
+| **contract** | Real meshloop agents through the real app: tool runs, cache tokens and cost, pinning, how runs stop, errors and retries, a resumed run, the response cache, attribution; and a check that CI has meshloop |
+| **ratelimit** | Token bucket atomicity, quotas checked before the call and scoped per key, fair queue module |
+| **core** | Postgres reconnect backoff, the migration (no table rewrite, indexes built concurrently in the background, pgvector optional, retried off the request path, a start with nothing to add asks for no table lock), the schema |
+| **experiments** | A/B router hash distribution and end-to-end routing, shadow traffic, drift detection |
+| **mcp** | Tool registration, invocation, circuit breaker per tool replica |
+| **rag** | Vector store CRUD, documents keyed per tenant and namespace on a real Postgres (upserts that go in under the old key and the new; two batches of the same ids in opposite orders both go in), hybrid retrieval (BM25 + dense + RRF), RAG service caching and the embedding call each query made |
+| **lifespan** | `app/main.py` with provider keys set: each provider's catalog, aliases and options, where pinned models route, and a shutdown that runs every step |
+| **tooling** | The development compose file's rules, CI's tools (the mypy baseline, the lock check, ruff's settings), the flag that turns skips into failures, and the test Redis fixture |
 
-| Category | Tests | What they cover |
-|---|---|---|
-| **gateway** | 730 | The chat wire contract (with the OpenAI SDK as client), streaming and its accounting, errors and statuses, auto failover, budgets and quotas on the route (concurrent quota holds, RAG context), embeddings metering (a retrieval the RAG cache answers is free), keys mode, admin API, the operator-only surfaces (`/metrics`, health details, MCP endpoints), open mode's local-callers rule, body size limits, internal errors that name nothing, `/v1/models`, `/v1/usage`, the usage log and its outbox (each row written once), attempts a provider never answered (charged and logged, not failed over), replies that must not be used (charged once, not failed over), a stream whose provider withdraws text it sent, CORS, trace correlation, tenant isolation, raw API key never exported |
-| **adapters** | 254 | OpenAI and Anthropic translation both ways, streaming, error classification, prompt caching, server-side fallbacks, no sampling params on current Claude models, system-message placement, forced tool choice, strict schemas (rewritten and checked), cut-off tool calls, `max_completion_tokens`, free health check; against a real local server, a kept connection the server closed unread (sent again, and counted), one it held and then dropped (not sent again: it may have run, also when the gateway's event loop was busy as the request went out) and an answer that is not HTTP; which closes count as unread, from the time they came |
-| **auth** | 101 | Key format and hashing, JSON and Postgres key stores, the authenticator, the failed-auth throttle, the settings the gateway refuses to start with, the admin CLI |
-| **routing** | 153 | Model pinning, pricing (regional premium, the dated-snapshot table), model catalog (image allowances), strategies, cost computation, health checker; replica policies, bounded load, ring stability, replica kill test |
-| **cache** | 66 | Exact cache hit/miss, semantic cache cosine similarity (Python 3.11 too), the embedding timeout and background write, coalescer dedup, pipeline integration, what an agent must never be served from the cache |
-| **budget** | 292 | The cost bound (images per model), an unanswered attempt's charge, the Redis ledger under concurrency, reserve / settle / release, expired holds charged in full |
-| **evals** | 30 | Feedback storage, side-by-side comparison, routing-quality answer extraction, Wilson and paired-bootstrap intervals, MMLU sampling spread |
-| **resilience** | 36 | Circuit breaker CLOSED→OPEN→HALF_OPEN, failover chain and failure kinds, retry budget |
-| **observability** | 28 | W3C traceparent propagation, span creation, LLM trace attributes, Langfuse backend, the no-network guard, the gateway's own databases kept off developers' ports |
-| **contract** | 24 | Real meshloop agents through the real app: tool runs, cache tokens and cost, pinning, how runs stop, errors and retries, a resumed run, the response cache, attribution; and a check that CI has meshloop |
-| **ratelimit** | 43 | Token bucket atomicity, quotas checked before the call and scoped per key, fair queue module |
-| **core** | 29 | Postgres reconnect backoff, the migration (no table rewrite, indexes built concurrently in the background, pgvector optional, retried off the request path, a start with nothing to add asks for no table lock), the schema |
-| **experiments** | 17 | A/B router hash distribution and end-to-end routing, shadow traffic, drift detection |
-| **mcp** | 14 | Tool registration, invocation, circuit breaker per tool replica |
-| **rag** | 39 | Vector store CRUD, documents keyed per tenant and namespace on a real Postgres (upserts that go in under the old key and the new; two batches of the same ids in opposite orders both go in), hybrid retrieval (BM25 + dense + RRF), RAG service caching and the embedding call each query made |
-| **lifespan** | 13 | `app/main.py` with provider keys set: each provider's catalog, aliases and options, where pinned models route, and a shutdown that runs every step |
-| **tooling** | 24 | The development compose file's rules, CI's tools (the mypy baseline, the lock check, ruff's settings), the flag that turns skips into failures, and the test Redis fixture |
-
-The tests that need Redis at `INFERROUTE_TEST_REDIS_URL` skip without it (there is no default: name a throwaway database). Those that need a throwaway Postgres server skip without one: `INFERROUTE_TEST_POSTGRES_DSN` (with pgvector) and `INFERROUTE_TEST_POSTGRES_PLAIN_DSN` (without), see `tests/postgres_server.py`. `tests/contract` needs meshloop installed and skips without it, except where `INFERROUTE_REQUIRE_MESHLOOP=1`: CI sets it and installs meshloop at a pinned commit (`.github/workflows/ci.yml`). No test reaches the network: `tests/conftest.py` lets only loopback connect. It also points the gateway's own `INFERROUTE_POSTGRES_DSN` and `INFERROUTE_REDIS_URL` at a closed port, so a test run never writes to a developer's own databases. `tests/test_entrypoint.py` starts the gateway as a child process, outside that guard, so it builds the child's environment from nothing: no provider key, and every store and endpoint at a closed loopback port. The money suites (budget ledger, holds, quotas, the token bucket) run each Lua test twice: on fakeredis, and on the real Redis `INFERROUTE_TEST_REDIS_URL` names (tests/redis_server.py), whose budget, quota and rate-limit keys they delete; point it at a throwaway database. CI runs the whole suite on Python 3.11–3.14 with Redis and both Postgres servers, and with `INFERROUTE_TEST_REQUIRE_SERVICES=1`, so a test that skips fails; `make ci` runs the same steps on this machine.
-
-```bash
-$ make test
-============== 1807 passed, 85 skipped, 1 xfailed ==============
-# with Redis and both Postgres servers: 1891 passed, 1 skipped, 1 xfailed
-# (the skip: the Redis restart test also needs INFERROUTE_TEST_REDIS_FLUSHABLE=1)
-```
-
-The xfail is the meshloop gap described in [Use it from meshloop](#use-it-from-meshloop).
+The tests that need Redis at `INFERROUTE_TEST_REDIS_URL` skip without it (there is no default: name a throwaway database). Those that need a throwaway Postgres server skip without one: `INFERROUTE_TEST_POSTGRES_DSN` (with pgvector) and `INFERROUTE_TEST_POSTGRES_PLAIN_DSN` (without), see `tests/postgres_server.py`. `tests/contract` runs against the meshloop commit pinned in `.github/workflows/ci.yml`, which `make venv` and `make meshloop` install. With no meshloop it skips, except where `INFERROUTE_REQUIRE_MESHLOOP=1` (CI sets it). With an older one, one test fails and says what to run, and the rest skip. No test reaches the network: `tests/conftest.py` lets only loopback connect. It also points the gateway's own `INFERROUTE_POSTGRES_DSN` and `INFERROUTE_REDIS_URL` at a closed port, so a test run never writes to a developer's own databases. `tests/test_entrypoint.py` starts the gateway as a child process, outside that guard, so it builds the child's environment from nothing: no provider key, and every store and endpoint at a closed loopback port. The money suites (budget ledger, holds, quotas, the token bucket) run each Lua test twice: on fakeredis, and on the real Redis `INFERROUTE_TEST_REDIS_URL` names (tests/redis_server.py), whose budget, quota and rate-limit keys they delete; point it at a throwaway database. CI runs the whole suite on Python 3.11–3.14 with Redis and both Postgres servers, and with `INFERROUTE_TEST_REQUIRE_SERVICES=1`, so a test that skips fails; `make ci` runs the same steps on this machine.
 
 ---
 
@@ -1237,7 +1235,7 @@ The xfail is the meshloop gap described in [Use it from meshloop](#use-it-from-m
 
 **Exact cache** — Redis string lookup keyed by the tenant and a hash of every request field that can change the answer (model, messages, tools, output format, sampling). O(1), sub-millisecond. Catches identical repeated queries.
 
-**Semantic cache** — Redis + embedding cosine similarity. Catches queries that are semantically identical but textually different ("What's the weather?" vs "What's the weather like?"). Uses XFetch probabilistic TTL for freshness.
+**Semantic cache** — Redis + embedding cosine similarity. Serves the answer to one question for another that means the same ("What's the weather?" vs "What's the weather like?"). Off unless a tenant's plan opts in, because similar is a guess.
 
 **Request coalescing** — If two clients send the same query at the same time (both cache misses), only one upstream call is made. The second client awaits the first's result. Cuts duplicate concurrent calls to zero.
 
@@ -1255,8 +1253,6 @@ The xfail is the meshloop gap described in [Use it from meshloop](#use-it-from-m
 
 **Dynamic scoring** — Real-time provider scoring based on latency (EWMA), load (in-flight count), cost (per 1M tokens), and manual weight, for requests that name a tenant routing config. The highest-scoring provider is tried first.
 
-**XFetch** — A probabilistic cache freshness algorithm. Instead of a hard TTL, each cache hit has a small probability of revalidating with the upstream. Prevents thundering herd on mass expiration while keeping entries fresh.
-
 **MCP (Model Context Protocol)** — A protocol for connecting AI models to external tools. InferRoute's MCP gateway is an MCP client (official `mcp` SDK, Streamable HTTP): it discovers tools with `tools/list` and invokes them with `tools/call`, adding per-replica circuit breakers and failover.
 
 ---
@@ -1266,7 +1262,7 @@ The xfail is the meshloop gap described in [Use it from meshloop](#use-it-from-m
 | Component | Technology | Why |
 |---|---|---|
 | HTTP API | FastAPI + Uvicorn | Async, Pydantic-native, OpenAI-compatible |
-| Cache | Redis (redis-stack) | Sub-ms exact cache, vector search for semantic cache |
+| Cache | Redis (redis-stack) | Sub-ms exact cache; the semantic cache's vectors are scored in the gateway |
 | Database | PostgreSQL 15 + pgvector | Usage logging, RAG vector store |
 | Rate limiting | Redis Lua scripts | Atomic token bucket under concurrent access |
 | Metrics | Prometheus + Grafana | Request rate, latency, cache hits, circuit breaker state |
@@ -1275,7 +1271,7 @@ The xfail is the meshloop gap described in [Use it from meshloop](#use-it-from-m
 | Schema | Pydantic v2 | Request/response validation, settings management |
 | DB driver | asyncpg | Fast async PostgreSQL access |
 | Provider SDK | anthropic (official) | Claude Messages API: streaming, prompt caching, server-side fallbacks |
-| Testing | pytest + pytest-asyncio | 1893 tests across all modules; fake providers, no network |
+| Testing | pytest + pytest-asyncio | Fake providers, no network |
 
 ---
 

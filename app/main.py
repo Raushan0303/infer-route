@@ -69,6 +69,7 @@ from app.rag.embeddings import RAGEmbeddingService
 from app.rag.store import OtherEmbeddingModels, VectorStore
 from app.rag.retriever import HybridRetriever
 from app.rag.rag_service import RAGService
+from app.rag.versions import DocumentVersions
 from app.mcp.registry import MCPRegistry
 from app.mcp.gateway import MCPGateway
 from app.observability.access_log import AccessLogMiddleware
@@ -137,6 +138,7 @@ def _list_prices(model: str) -> tuple[float, float]:
 def _semantic_cache_embeddings() -> EmbeddingService | None:
     """The semantic cache's embedding endpoint, or None for no semantic cache.
 
+    It is called only for a tenant whose plan sets semantic_cache.
     With neither an OpenAI key nor INFERROUTE_CACHE_EMBEDDING_BASE_URL there
     is nothing to embed with: a call to api.openai.com without a key fails
     every time, after a round trip (or, where egress is blocked, a connect
@@ -496,6 +498,7 @@ async def lifespan(app: FastAPI):
         reconcile.start()
 
     # Cache pipeline
+    document_versions = DocumentVersions(redis_client)  # one: an upsert outdates the RAG and the reply caches
     if settings.cache_enabled:
         embedding_service = _semantic_cache_embeddings()
         exact_cache = ExactMatchCache(redis_client)
@@ -507,6 +510,7 @@ async def lifespan(app: FastAPI):
             semantic_cache=semantic_cache,
             coalescer=coalescer,
             routing_service=routing_service,
+            document_versions=document_versions,
         )
         app.state.redis = redis_client
         app.state.embedding_service = embedding_service
@@ -600,7 +604,7 @@ async def lifespan(app: FastAPI):
         loaders.append(start_outside_request(_load_from_postgres(
             "RAG documents for keyword search", vector_store.warm, db.reconnect_backoff_s)))
         retriever = HybridRetriever(vector_store, rag_embedding)
-        rag_service = RAGService(vector_store, retriever, redis_client)
+        rag_service = RAGService(vector_store, retriever, redis_client, document_versions)
         app.state.rag_embedding = rag_embedding
         app.state.rag_service = rag_service
     else:

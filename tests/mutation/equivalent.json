@@ -104,6 +104,82 @@
   "why": "The reconcile lock is named for its UTC date (budget:reconcile:YYYYMMDD), so a later night takes a new key whatever the old one's lifetime; the TTL only has to outlast the night that set it, and two days and two seconds does too. A tuning value, not a rule a caller or a bill sees (found once ci/mutate.py stopped skipping Redis's set())"
  },
  {
+  "id": "app/cache/exact_cache.py::apply_ttl_jitter::arithmetic::'+'->'-'#1",
+  "why": "The jitter is drawn from -delta to delta, evenly: taking it away gives the same spread of lifetimes as adding it."
+ },
+ {
+  "id": "app/cache/pipeline.py::<module>::negate-if::'TYPE_CHECKING'->'not (TYPE_CHECKING)'#1",
+  "why": "Imports for type checkers only: their annotations are strings, and importing them at run time changes nothing."
+ },
+ {
+  "id": "app/cache/pipeline.py::CachePipeline.drain::constant::'True'->'False'#1",
+  "why": "SemanticCache.set() catches every Exception itself, so a write in flight has none for gather() to return or raise."
+ },
+ {
+  "id": "app/cache/semantic_cache.py::<module>::constant::'60'->'61'#1",
+  "why": "Tuning: an index must outlive its newest entry (a test holds it to about a minute); one second more changes nothing."
+ },
+ {
+  "id": "app/cache/semantic_cache.py::SemanticCache._stored_vectors::constant::'True'->'False'#1",
+  "why": "zip's strict check: MGET answers with exactly one value per key, so the two lists are always of one length."
+ },
+ {
+  "id": "app/cache/semantic_cache.py::semantic_partition::constant::'32'->'33'#1",
+  "why": "The length of the hash kept: 128 bits already never collide, and nothing reads the length."
+ },
+ {
+  "id": "app/cache/semantic_cache.py::semantic_partition::constant::'True'->'False'#1",
+  "why": "Only a logit_bias comes in the caller's own order (every other field in the model's), and unsorted the worst is a miss for one written in another order."
+ },
+ {
+  "id": "app/rag/versions.py::<module>::constant::'7'->'8'#1",
+  "why": "Tuning: how long a version is kept. Losing one is a cache miss, never an old answer; a test holds it above every lifetime cached under it."
+ },
+ {
+  "id": "app/rag/versions.py::<module>::constant::'24'->'25'#1",
+  "why": "Tuning, as the 7 days it multiplies: a version lost sooner or kept longer costs a cache miss at most."
+ },
+ {
+  "id": "app/rag/versions.py::<module>::constant::'3600'->'3601'#1",
+  "why": "Tuning, as the 7 days it multiplies: a version lost sooner or kept longer costs a cache miss at most."
+ },
+ {
+  "id": "app/gateway/attempt_journal.py::<module>::constant::'256'->'257'#1",
+  "why": "Tuning: the size at which the journal is first rewritten. A test holds a busy journal small; one KiB more changes nothing."
+ },
+ {
+  "id": "app/gateway/attempt_journal.py::<module>::constant::'1024'->'1025'#1",
+  "why": "Tuning, as the 256 it multiplies: the journal is rewritten a little later, and stays small."
+ },
+ {
+  "id": "app/gateway/attempt_journal.py::AttemptJournal._compact::boolean::'and'->'or'#1",
+  "why": "An assert for the type checker: both are set by the time anything is compacted."
+ },
+ {
+  "id": "app/gateway/attempt_journal.py::AttemptJournal._compact::drop-call::'old.close()'->'pass'#1",
+  "why": "CPython closes the file when its last reference goes, a line later: the lock and the descriptor go with it."
+ },
+ {
+  "id": "app/gateway/attempt_journal.py::AttemptJournal.close::drop-call::'self._file.close()'->'pass'#1",
+  "why": "CPython closes the file when its last reference goes, a line later: the lock and the descriptor go with it."
+ },
+ {
+  "id": "app/gateway/attempt_journal.py::OrphanJournal.remove::drop-call::'self.release()'->'pass'#1",
+  "why": "The file has no name any more, so nobody can find its lock; the handle closes with the journal object."
+ },
+ {
+  "id": "app/gateway/attempt_journal.py::take_orphans::compare::'is not'->'is'#1",
+  "why": "Skipping the process's own journal by name saves a try: its lock, held on another handle, refuses it as well."
+ },
+ {
+  "id": "app/gateway/attempt_journal.py::take_orphans::drop-call::'handle.close()'->'pass'#1",
+  "why": "CPython closes the file when its last reference goes, a line later: the lock and the descriptor go with it."
+ },
+ {
+  "id": "app/gateway/attempt_journal.py::take_orphans::drop-call::'handle.close()'->'pass'#2",
+  "why": "CPython closes the file when its last reference goes, a line later: the lock and the descriptor go with it."
+ },
+ {
   "id": "app/ratelimit/quota.py::QuotaResult::constant::'False'->'True'#1",
   "why": "Every refusal sets exceeds_limit itself (_refusal); the default is left only on a held call's result, whose exceeds_limit nothing reads."
  },

@@ -36,6 +36,11 @@ import pytest_asyncio
 
 pytest.importorskip("meshloop")  # the agent SDK lives in its own repo; CI may not have it
 
+from tests.contract import meshloop_pin  # noqa: E402
+
+if meshloop_pin.problem():  # test_meshloop_installed.py fails with what to do about it, once
+    pytest.skip("the installed meshloop is older than these tests", allow_module_level=True)
+
 from meshloop import (  # noqa: E402
     Agent,
     Hooks,

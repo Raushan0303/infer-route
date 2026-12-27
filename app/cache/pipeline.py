@@ -1,13 +1,14 @@
 import asyncio
+import hashlib
 import logging
 from typing import TYPE_CHECKING
 
 from app.adapters.errors import ProviderError
 from app.gateway.models import InferRouteRequest, InferRouteResponse
 from app.cache.exact_cache import ExactMatchCache, request_hash
-from app.cache.semantic_cache import SemanticCache
+from app.cache.semantic_cache import QuestionEmbedding, SemanticCache, semantic_eligible
 from app.cache.coalescer import RequestCoalescer
-from app.cache.policy import CachePolicy
+from app.cache.policy import NOTHING_CACHED, CachePolicy
 from app.observability.metrics import (
     cache_hit_total,
     cache_miss_total,
@@ -16,9 +17,24 @@ from app.observability.metrics import (
 from app.resilience.billable_attempts import report_billable_attempt
 
 if TYPE_CHECKING:
+    from app.rag.versions import DocumentVersions
+    from app.routing.config_registry import RoutingConfig
     from app.routing.routing_service import RouteInputs
 
 logger = logging.getLogger("inferroute")
+
+
+def route_choice(preferred_provider: str | None, config: "RoutingConfig | None") -> str:
+    """What chooses the model or its provider besides the request itself, for the cache keys. "": nothing does.
+
+    The tenant's routing config (X-Config-Id), hashed whole, so an edited one
+    starts afresh; else the provider of the caller's A/B variant (a config
+    overrides it). Without this, "auto" under one config was answered with
+    the model another config had chosen (CACHE-SK2).
+    """
+    if config is not None:
+        return f"config:{hashlib.sha256(config.to_json().encode()).hexdigest()}"
+    return f"provider:{preferred_provider}" if preferred_provider else ""
 
 
 class CachePipeline:
@@ -29,13 +45,15 @@ class CachePipeline:
         semantic_cache: SemanticCache | None,
         coalescer: RequestCoalescer,
         routing_service,
+        document_versions: "DocumentVersions | None" = None,  # None: no RAG documents behind the answers
     ):
         self._exact = exact_cache
         self._semantic = semantic_cache  # None: no embedding endpoint configured
         self._coalescer = coalescer
         self._routing = routing_service
-        # Semantic writes in flight. Each embeds the prompt, a network call,
-        # so it runs after the reply has gone rather than in front of it.
+        self._documents = document_versions
+        # Semantic writes in flight. Each may embed the question, a network
+        # call, so it runs after the reply has gone rather than in front of it.
         self._semantic_writes: set[asyncio.Task] = set()
 
     async def drain(self) -> None:
@@ -53,15 +71,50 @@ class CachePipeline:
             deleted += await self._semantic.forget_tenant(tenant_id)
         return deleted
 
-    def _store_semantic(self, tenant_id: str, request: InferRouteRequest, response: InferRouteResponse) -> None:
-        if self._semantic is None:
+    def _question(self, request: InferRouteRequest, policy: CachePolicy) -> QuestionEmbedding | None:
+        """The question the semantic cache compares; None when it has no part in this request."""
+        if self._semantic is None or not policy.semantic or not semantic_eligible(request):
+            return None
+        return self._semantic.embedding_of(request)
+
+    async def _keyed(self, tenant_id: str, request: InferRouteRequest, policy: CachePolicy,
+                     route: str) -> tuple[InferRouteRequest, CachePolicy]:
+        """`request` as the caches key it, and what it may use of them.
+
+        Its namespace also carries what an answer depends on and the request
+        does not say: "faq@<documents' version>|<route_choice>" (no namespace
+        has an "@" or a "|"). So an answer from before an upsert, or from
+        another routing config, is never found. With neither, the request is
+        keyed as it is.
+
+        The version is read before the call: an answer made while the
+        documents change is kept under the old one. When it cannot be read,
+        nothing cached can be trusted, or stored.
+        """
+        if not (policy.read or policy.write):
+            return request, policy
+        depends_on = ""
+        if self._documents is not None and request.namespace:
+            version = await self._documents.current(tenant_id, request.namespace)
+            if version is None:
+                return request, NOTHING_CACHED
+            depends_on = f"@{version}"
+        if route:
+            depends_on += f"|{route}"
+        if not depends_on:
+            return request, policy
+        return request.model_copy(update={"namespace": f"{request.namespace or ''}{depends_on}"}), policy
+
+    def _store_semantic(self, tenant_id: str, request: InferRouteRequest, response: InferRouteResponse,
+                        question: QuestionEmbedding | None) -> None:
+        if self._semantic is None or question is None:
             return
-        task = asyncio.get_running_loop().create_task(self._semantic.set(tenant_id, request, response))
+        task = asyncio.get_running_loop().create_task(self._semantic.set(tenant_id, request, response, question))
         self._semantic_writes.add(task)
         task.add_done_callback(self._semantic_writes.discard)
 
     async def _keep(self, tenant_id: str, request: InferRouteRequest, response: InferRouteResponse,
-                    policy: CachePolicy) -> None:
+                    policy: CachePolicy, question: QuestionEmbedding | None) -> None:
         """Cache a reply that has just come from the provider. A cancel landing here does not lose its bill.
 
         The provider has billed the reply, and the cancelled caller will never
@@ -81,7 +134,7 @@ class CachePipeline:
                 response.provider, "the request was cancelled after its reply arrived",
                 code="cancelled_after_reply", billed=response))
             raise
-        self._store_semantic(tenant_id, request, response)
+        self._store_semantic(tenant_id, request, response, question)
 
     async def process(
         self,
@@ -93,16 +146,20 @@ class CachePipeline:
         policy: CachePolicy = CachePolicy(),
         inputs: "RouteInputs | None" = None,  # what the route worked out once, passed on to routing as it is
     ) -> tuple[InferRouteResponse, str]:
+        route = route_choice(preferred_provider, inputs.config if inputs is not None else None)
+        keyed, policy = await self._keyed(tenant_id, request, policy, route)  # for the caches; `request` goes upstream
+        question = self._question(keyed, policy)
         if policy.read:
             # 1. Try exact-match cache
-            cached = await self._exact.get(tenant_id, request)
+            cached = await self._exact.get(tenant_id, keyed)
             if cached is not None:
                 cache_hit_total.labels(cache_type="exact").inc()
                 logger.debug("Exact cache hit for tenant=%s", tenant_id)
                 return cached, "exact"
 
             # 2. Try semantic cache
-            cached = await self._semantic.get(tenant_id, request) if self._semantic is not None else None
+            if self._semantic is not None and question is not None:
+                cached = await self._semantic.get(tenant_id, keyed, question)
             if cached is not None:
                 cache_hit_total.labels(cache_type="semantic").inc()
                 logger.debug("Semantic cache hit for tenant=%s", tenant_id)
@@ -120,7 +177,7 @@ class CachePipeline:
             )
 
         async def keep(response: InferRouteResponse) -> None:
-            await self._keep(tenant_id, request, response, policy)
+            await self._keep(tenant_id, keyed, response, policy, question)
 
         if not policy.read:
             # A caller that refuses cached answers does not share another
@@ -131,9 +188,7 @@ class CachePipeline:
             return response, "upstream"
 
         # 3. Coalesce + call upstream
-        # Requests pinned to different providers (A/B variants) must not share
-        # one upstream call.
-        coalesce_key = f"{tenant_id}:{preferred_provider or ''}:{request_hash(request)}"
+        coalesce_key = f"{tenant_id}:{request_hash(keyed)}"
         response, is_leader = await self._coalescer.join(coalesce_key, call_upstream, then=keep)
         if not is_leader:
             coalesced_requests_total.inc()

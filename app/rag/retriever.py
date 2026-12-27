@@ -22,6 +22,11 @@ class HybridRetriever:
         self._embedding_service = embedding_service
         self._rrf_k = 60  # RRF constant
 
+    @property
+    def keyword_only(self) -> bool:
+        """No embedding service, so no dense search: only the keyword index, this process's own, is searched."""
+        return self._embedding_service is None
+
     async def retrieve(
         self,
         tenant_id: str,
