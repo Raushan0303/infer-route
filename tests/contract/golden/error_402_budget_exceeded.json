@@ -24,7 +24,7 @@
     },
     "body": {
       "error": {
-        "message": "Budget exceeded: this request can cost up to $0.044082, and the tenant's monthly budget of $0.00 has $0.001000 left ($0.000000 spent, $0.000000 held by calls in flight). It resets at <time>.",
+        "message": "Budget exceeded: this request can cost up to $0.045378, and the tenant's monthly budget of $0.00 has $0.001000 left ($0.000000 spent, $0.000000 held by calls in flight). It resets at <time>.",
         "type": "insufficient_quota",
         "param": null,
         "code": "budget_exceeded",
@@ -33,10 +33,10 @@
         "cap_usd": 0.001,
         "spent_usd": 0.0,
         "reserved_usd": 0.0,
-        "requested_usd": 0.0440825,
+        "requested_usd": 0.04537775,
         "resets_at": "<time>"
       },
-      "detail": "Budget exceeded: this request can cost up to $0.044082, and the tenant's monthly budget of $0.00 has $0.001000 left ($0.000000 spent, $0.000000 held by calls in flight). It resets at <time>."
+      "detail": "Budget exceeded: this request can cost up to $0.045378, and the tenant's monthly budget of $0.00 has $0.001000 left ($0.000000 spent, $0.000000 held by calls in flight). It resets at <time>."
     }
   }
 }

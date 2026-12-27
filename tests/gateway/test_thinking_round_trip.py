@@ -128,7 +128,8 @@ def test_thinking_sent_back_counts_toward_the_budget_bound():
               "format": "anthropic-claude-v1"}
     bare = input_token_bound(_turns(), bytes_per_token=4.0, tokens_per_image=0)
     carried = input_token_bound(_turns(("reasoning_details", [detail])), bytes_per_token=4.0, tokens_per_image=0)
-    assert carried - bare == 2_000
+    # 8,000 bytes at 4 a token, and the few that wrap them in JSON.
+    assert 2_000 <= carried - bare <= 2_050
 
 
 @pytest.mark.asyncio

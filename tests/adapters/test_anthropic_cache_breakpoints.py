@@ -267,4 +267,5 @@ def test_a_request_that_may_write_one_hour_entries_is_held_at_that_rate():
     assert hour.usd == pytest.approx(attempt_usd(price, hour.input_tokens, 10, one_hour_cache_writes=True))
     assert hour.usd > five.usd * 1.5  # 2x input against 1.25x
     placed = _request(_user(_part("x" * 10_000, ONE_HOUR)), max_tokens=10)
-    assert call_bound(placed, [claude], **bound).usd == pytest.approx(hour.usd)
+    marked = call_bound(placed, [claude], **bound)  # a few tokens more than `hour`: the mark is sent too
+    assert marked.usd == pytest.approx(attempt_usd(price, marked.input_tokens, 10, one_hour_cache_writes=True))

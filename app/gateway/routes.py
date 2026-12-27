@@ -27,7 +27,7 @@ from app.budget.estimate import (
 )
 from app.budget.hold import BoundSettings, BudgetHold, open_hold, open_spend_hold
 from app.budget.ledger import BudgetScope, BudgetStoreUnavailable, budget_scopes
-from app.budget.rebuild import REBUILD_QUERY_TIMEOUT_S, spent_in_log
+from app.budget.rebuild import REBUILD_QUERY_TIMEOUT_S, WaitingRows, spent_in_log
 from app.cache.policy import CachePolicy
 from app.gateway.access import (
     admin_named_tenant_id,
@@ -301,6 +301,9 @@ async def _reserve_quota(request: Request, principal: Principal, tokens: int, *,
             if not served:
                 return QuotaHolds([])
             raise limits_unavailable(e) from None
+        except BaseException:  # cancelled while the key's hold was taken: the tenant's would stay counted
+            await QuotaHolds(held).release()
+            raise
         if hold is not None:
             held.append(hold)
         if not result.allowed:
@@ -821,6 +824,10 @@ async def flush_usage() -> int:
     return await replay_usage_outbox()
 
 
+# One for the process: every ledger that is rebuilt waits for the same rows.
+_waiting_rows = WaitingRows(lambda: _outbox.pending(), lambda: _replay_pass())
+
+
 async def spent_on_record(scope: BudgetScope) -> int:
     """A scope's spend in usage_log, once the rows this instance's outbox holds are in it: what a lost ledger is rebuilt from.
 
@@ -832,14 +839,7 @@ async def spent_on_record(scope: BudgetScope) -> int:
     last batch window are not seen here; the nightly reconcile adds them.
     """
     async with asyncio.timeout(REBUILD_QUERY_TIMEOUT_S):
-        while _outbox.pending():
-            result = await _replay_pass()
-            if result.busy:
-                await asyncio.sleep(0.02)  # another pass is writing them
-            elif result.finished:
-                break  # what came in since is of calls after this one began
-            else:
-                raise RuntimeError("usage rows in the outbox could not be written")
+        await _waiting_rows.written()
     return await spent_in_log(scope)
 
 

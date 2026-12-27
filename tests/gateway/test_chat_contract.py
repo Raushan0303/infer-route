@@ -7,6 +7,7 @@ or null. Fake adapters stand in for providers; nothing leaves the process.
 """
 import time
 
+import fakeredis
 import httpx
 import pytest
 
@@ -14,7 +15,7 @@ from app.adapters.errors import FailureKind, ProviderError
 from app.gateway import routes
 from app.gateway.models import FunctionCall, InferRouteResponse, InferRouteUsage, ToolCall
 from app.main import app
-from app.ratelimit.quota import QuotaHold, QuotaResult
+from app.ratelimit.quota import QuotaEnforcer, QuotaHold, QuotaPeriod, QuotaResult
 from app.resilience.circuit_breaker import CircuitBreaker
 from app.routing.provider_registry import ProviderRegistry
 from app.routing.routing_service import RoutingService
@@ -328,11 +329,10 @@ async def test_ab_experiments_and_complexity_tiers_only_apply_to_auto():
 # ----------------------------------------------------------------------
 
 class FakeQuota:
-    """The QuotaEnforcer interface the routes use: reserve() holds tokens, the hold's settle adjusts them."""
+    """The QuotaEnforcer interface the routes use: reserve() holds tokens, the hold settles them to the used ones."""
 
-    def __init__(self, allowed=True, consume_error=None):
+    def __init__(self, allowed=True):
         self.allowed = allowed
-        self.consume_error = consume_error
         self.count = 0  # tokens counted, holds included
 
     async def reserve(self, tenant_id, tokens, **limits):
@@ -341,12 +341,10 @@ class FakeQuota:
         if not self.allowed:
             return result, None
         self.count += tokens
-        return result, QuotaHold(self, tenant_id, tokens)
+        return result, QuotaHold(self, tenant_id, tokens, QuotaPeriod("day", "month", (0, 0)), member="hold")
 
-    async def adjust(self, tenant_id, delta, *, period=None):
-        if self.consume_error:
-            raise self.consume_error
-        self.count += delta
+    async def settle(self, hold, used_tokens):
+        self.count += used_tokens - hold.tokens
 
 
 @pytest.mark.asyncio
@@ -360,12 +358,18 @@ async def test_exhausted_quota_stops_before_any_provider_is_called():
 
 
 @pytest.mark.asyncio
-async def test_a_billed_reply_is_returned_and_logged_even_if_counting_it_fails(usage_rows):
-    quota = FakeQuota(consume_error=RuntimeError("redis down"))
+async def test_a_billed_reply_is_returned_and_logged_even_if_counting_it_fails(usage_rows, monkeypatch):
+    async def fail(keys, args):
+        raise RuntimeError("redis down")
+
+    quota = QuotaEnforcer(fakeredis.FakeAsyncRedis(decode_responses=True))
+    monkeypatch.setattr(quota, "_settle", fail)
     install({"anthropic": (*CLAUDE, FakeAdapter())}, quota=quota)
     r = await post(chat())
     assert r.status_code == 200
     assert len(usage_rows) == 1
+    assert len(quota.late_closes) == 1  # counted once Redis answers
+    await quota.late_closes.stop()
 
 
 @pytest.mark.asyncio

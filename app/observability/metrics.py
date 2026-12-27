@@ -186,9 +186,9 @@ for _limit, _outcome in (("rate", "counted_locally"), ("rate", "refused"), ("quo
 
 budget_settle_failures_total = Counter(
     "inferroute_budget_settle_failures_total",
-    "Calls whose cost could not be settled in the budget ledger because Redis could not be asked: a capped "
-    "tenant's hold is then charged in full when it expires, an uncapped tenant's spend is missing from the "
-    "ledger until the nightly reconcile (usage_log has the call either way)",
+    "Calls whose cost could not be settled in the budget ledger at once because Redis could not be asked: a "
+    "capped tenant's hold is settled once Redis answers (charged in full if this process stops first), an uncapped "
+    "tenant's spend is missing from the ledger until the nightly reconcile (usage_log has the call either way)",
 )
 
 redis_breaker_open = Gauge(

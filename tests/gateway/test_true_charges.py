@@ -93,10 +93,10 @@ async def test_a_call_that_does_not_fit_what_is_left_today_is_a_429_until_midnig
     harness.sonnet(reply(usage=InferRouteUsage(input_tokens=10, output_tokens=850)))
     harness.keys_mode()
     harness.quotas()
-    await harness.keys.set_tenant_limits("acme", Limits(daily_tokens=1000))
+    await harness.keys.set_tenant_limits("acme", Limits(daily_tokens=1500))
     key = await harness.issue("acme")
-    assert (await harness.chat(key, max_tokens=900)).status_code == 200  # 860 used, 140 left
-    r = await harness.chat(key, max_tokens=900)  # its bound (900 output and more) does not fit 140
+    assert (await harness.chat(key, max_tokens=900)).status_code == 200  # 860 used, 640 left
+    r = await harness.chat(key, max_tokens=900)  # its bound (900 output and more) does not fit 640
     assert (r.status_code, r.json()["error"]["code"]) == (429, "quota_exceeded")
     assert int(r.headers["retry-after"]) >= 1
 
@@ -149,13 +149,13 @@ class FallbackAdapter(FakeAdapter):
 
 @pytest.mark.asyncio
 async def test_a_call_a_refusal_fallback_may_answer_holds_both_attempts_against_the_quota(harness):
-    # One attempt (about 1,040 tokens) fits a 1,500-token day; the declined
+    # One attempt (about 1,500 tokens) fits a 2,500-token day; the declined
     # attempt and its fallback together cannot, since the quota settles to
     # their sum. Without fallbacks the same call is served.
     harness.providers(anthropic=("claude-sonnet-5-5", ("claude-*",), FallbackAdapter(reply())))
     harness.keys_mode()
     harness.quotas()
-    await harness.keys.set_tenant_limits("acme", Limits(daily_tokens=1500))
+    await harness.keys.set_tenant_limits("acme", Limits(daily_tokens=2500))
     key = await harness.issue("acme")
     r = await harness.chat(key, max_tokens=1000)
     assert (r.status_code, r.json()["error"]["code"]) == (400, "request_exceeds_quota")
@@ -166,7 +166,7 @@ async def test_a_call_a_refusal_fallback_may_answer_holds_both_attempts_against_
     message = r.json()["error"]["message"]
     assert "refusal fallback" in message and "INFERROUTE_ANTHROPIC_REFUSAL_FALLBACKS" in message
     assert "a lower max_tokens" in message
-    await harness.keys.set_tenant_limits("beta", Limits(daily_tokens=1500))  # a day of its own
+    await harness.keys.set_tenant_limits("beta", Limits(daily_tokens=2500))  # a day of its own
     assert (await harness.chat(await harness.issue("beta"), max_tokens=500)).status_code == 200
     harness.sonnet(reply())
     assert (await harness.chat(key, max_tokens=1000)).status_code == 200

@@ -65,12 +65,12 @@ async def test_a_tenants_token_quota_comes_from_its_plan(harness):
     harness.sonnet(reply(usage=InferRouteUsage(input_tokens=600, output_tokens=100)))
     harness.keys_mode()
     harness.quotas()
-    await harness.keys.set_tenant_limits("acme", Limits(daily_tokens=1000))
+    await harness.keys.set_tenant_limits("acme", Limits(daily_tokens=1500))
     key = await harness.issue("acme")
     # Changed on purpose (MON-11): a call must fit its bound under the quota,
     # so these calls cap their output; without it, the bound (16,384 output
     # tokens) is larger than the whole quota (see the next test but one).
-    # 700, 1400 (over): the third is refused.
+    # Each is held at about 600 and settles to 700: 700, 1400, and the third does not fit.
     assert await statuses(harness, key, 3, max_tokens=100) == [200, 200, 429]
     r = await harness.chat(key, max_tokens=100)
     assert r.json()["error"]["code"] == "quota_exceeded" and "tenant" in r.json()["error"]["message"]
@@ -81,7 +81,7 @@ async def test_a_keys_token_quota_is_its_own(harness):
     harness.sonnet(reply(usage=InferRouteUsage(input_tokens=600, output_tokens=100)))
     harness.keys_mode()
     harness.quotas()
-    capped = await harness.issue("acme", "capped", limits=Limits(monthly_tokens=500))
+    capped = await harness.issue("acme", "capped", limits=Limits(monthly_tokens=1000))
     other = await harness.issue("acme", "other")
     assert await statuses(harness, capped, 2, max_tokens=100) == [200, 429]  # max_tokens: see the test above
     r = await harness.chat(capped, max_tokens=100)
