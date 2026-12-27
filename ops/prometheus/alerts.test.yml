@@ -14,6 +14,7 @@ group_eval_order:
   - inferroute-providers
   - inferroute-billing
   - inferroute-limits
+  - inferroute-tracing
   - inferroute-backups
 
 tests:
@@ -53,6 +54,31 @@ tests:
               summary: "postgres is down for InferRoute at gw-1:8070"
               description: "Its check has failed for 2 minutes. While /v1/health/ready answers 503, the load balancer sends this instance no traffic. Without Postgres that is after about 10 minutes."
               runbook: "OPERATIONS.md#inferroutenotready"
+
+  # RUN-N6: gw-2 is up, and nothing on it says how its stores are. gw-3 is down, which has its own page.
+  - name: an instance does not say whether its dependencies are up
+    interval: 1m
+    input_series:
+      - series: 'up{job="inferroute", instance="gw-1:8070"}'
+        values: '1x10'
+      - series: 'inferroute_dependency_up{dependency="postgres", instance="gw-1:8070", job="inferroute"}'
+        values: '1x10'
+      - series: 'up{job="inferroute", instance="gw-2:8070"}'
+        values: '1x10'
+      - series: 'up{job="inferroute", instance="gw-3:8070"}'
+        values: '0x10'
+    alert_rule_test:
+      - eval_time: 4m
+        alertname: InferRouteDependenciesUnchecked
+        exp_alerts: []
+      - eval_time: 6m
+        alertname: InferRouteDependenciesUnchecked
+        exp_alerts:
+          - exp_labels: {severity: ticket, job: inferroute, instance: "gw-2:8070"}
+            exp_annotations:
+              summary: "gw-2:8070 does not say whether its dependencies are up"
+              description: "It exports no inferroute_dependency_up, so InferRouteNotReady cannot fire for it."
+              runbook: "OPERATIONS.md#inferroutedependenciesunchecked"
 
   - name: the key store refuses requests
     interval: 1m
@@ -100,7 +126,7 @@ tests:
         exp_alerts:
           - exp_labels: {severity: ticket, provider: anthropic}
             exp_annotations:
-              summary: "anthropic fails 33.33% of its attempts"
+              summary: "anthropic fails 33.33% of its calls"
               description: "Failover hides most of this from callers, at the price of latency and a second attempt."
               runbook: "OPERATIONS.md#providererrorratiohigh"
 
@@ -120,6 +146,81 @@ tests:
               summary: "The circuit breaker for openai has been open for 2 minutes"
               description: "No traffic goes to openai; its calls fail over to the other providers."
               runbook: "OPERATIONS.md#circuitbreakeropen"
+
+  # ROUTE-N1. vllm has never been healthy: no server runs behind it.
+  - name: a provider leaves routing and stays out
+    interval: 1m
+    input_series:
+      - series: 'inferroute_provider_healthy{provider="anthropic", instance="gw-1:8070", job="inferroute"}'
+        values: '1x5 0x20'
+      - series: 'inferroute_provider_healthy{provider="openai", instance="gw-1:8070", job="inferroute"}'
+        values: '1x5 0x5 1x15'
+      - series: 'inferroute_provider_healthy{provider="vllm", instance="gw-1:8070", job="inferroute"}'
+        values: '0x25'
+    alert_rule_test:
+      - eval_time: 14m
+        alertname: ProviderOutOfRouting
+        exp_alerts: []
+      - eval_time: 18m
+        alertname: ProviderOutOfRouting
+        exp_alerts:
+          - exp_labels: {severity: ticket, provider: anthropic, instance: "gw-1:8070", job: inferroute}
+            exp_annotations:
+              summary: "anthropic has been out of routing for 10 minutes at gw-1:8070"
+              description: "Its models list fails, and no call to its default model has succeeded lately. Calls go to the other providers, or to it when there is no other."
+              runbook: "OPERATIONS.md#provideroutofrouting"
+
+  - name: a process died during two calls, and the next one bills them
+    interval: 1m
+    input_series:
+      - series: 'python_info{instance="gw-1:8070", job="inferroute"}'
+        values: '1x200'
+      - series: 'inferroute_usage_attempts_interrupted_total{instance="gw-1:8070", job="inferroute"}'
+        values: '0x90 2x110'
+    alert_rule_test:
+      - eval_time: 89m
+        alertname: CallsInterrupted
+        exp_alerts: []
+      - eval_time: 95m
+        alertname: CallsInterrupted
+        exp_alerts:
+          - exp_labels: {severity: ticket, instance: "gw-1:8070"}
+            exp_annotations:
+              summary: "A gateway process died during calls to a provider, found at gw-1:8070"
+              description: "2 calls were cut off in the last hour and are billed at their bound: a crash, an out-of-memory kill, or a stop that did not wait for the drain."
+              runbook: "OPERATIONS.md#callsinterrupted"
+      - eval_time: 160m
+        alertname: CallsInterrupted
+        exp_alerts: []
+
+  - name: the trace collector goes away on one instance, and refuses one span in twenty of another
+    interval: 1m
+    input_series:
+      - series: 'inferroute_trace_spans_exported_total{outcome="exported", instance="gw-1:8070", job="inferroute"}'
+        values: '0+60x20 1200x60'
+      - series: 'inferroute_trace_spans_exported_total{outcome="failed", instance="gw-1:8070", job="inferroute"}'
+        values: '0x20 0+30x60'
+      - series: 'inferroute_trace_spans_exported_total{outcome="dropped", instance="gw-1:8070", job="inferroute"}'
+        values: '0x20 0+30x60'
+      - series: 'inferroute_trace_spans_exported_total{outcome="exported", instance="gw-2:8070", job="inferroute"}'
+        values: '0+95x80'
+      - series: 'inferroute_trace_spans_exported_total{outcome="failed", instance="gw-2:8070", job="inferroute"}'
+        values: '0+5x80'
+      # No call, so no span: gw-3 has nothing to lose.
+      - series: 'inferroute_trace_spans_exported_total{outcome="failed", instance="gw-3:8070", job="inferroute"}'
+        values: '0x80'
+    alert_rule_test:
+      - eval_time: 45m
+        alertname: TraceSpansLost
+        exp_alerts: []
+      - eval_time: 70m
+        alertname: TraceSpansLost
+        exp_alerts:
+          - exp_labels: {severity: ticket, instance: "gw-1:8070"}
+            exp_annotations:
+              summary: "gw-1:8070 loses 100% of its trace spans"
+              description: "The trace collector refuses them or does not answer. Calls are not affected, but nobody can look one up."
+              runbook: "OPERATIONS.md#tracespanslost"
 
   - name: a usage row is dropped
     interval: 1m
@@ -278,6 +379,26 @@ tests:
               summary: "The ledger Redis has stopped answering gw-1:8070"
               description: "Budgets, quotas and rate limits are not being checked against Redis."
               runbook: "OPERATIONS.md#ledgerredisbreakeropen"
+
+  - name: the cache Redis stays away from one instance, and blinks at another
+    interval: 1m
+    input_series:
+      - series: 'inferroute_redis_breaker_open{client="cache", instance="gw-1:8070"}'
+        values: '0 1x20'
+      - series: 'inferroute_redis_breaker_open{client="cache", instance="gw-2:8070"}'
+        values: '0 1x5 0x15'
+    alert_rule_test:
+      - eval_time: 10m
+        alertname: CacheRedisBreakerOpen
+        exp_alerts: []
+      - eval_time: 12m
+        alertname: CacheRedisBreakerOpen
+        exp_alerts:
+          - exp_labels: {severity: ticket, client: cache, instance: "gw-1:8070"}
+            exp_annotations:
+              summary: "The cache Redis has not answered gw-1:8070 for 10 minutes"
+              description: "Nothing fails, but every lookup misses: each call is made and paid for again."
+              runbook: "OPERATIONS.md#cacheredisbreakeropen"
 
   - name: the reconcile finds the ledger below the log
     interval: 1m
@@ -675,6 +796,8 @@ tests:
         values: '0+100x60'
       - series: 'inferroute_http_responses_total{route="unmatched", status_code="404", cause="invalid_request", provider="none", job="inferroute", instance="gw-1:8070"}'
         values: '0+200x60'
+      - series: 'inferroute_dependency_up{dependency="postgres", job="inferroute", instance="gw-1:8070"}'
+        values: '1x60'
       - series: 'up{job="inferroute", instance="gw-1:8070"}'
         values: '1x60'
       - series: 'inferroute_backup_last_success_timestamp_seconds{job="inferroute-backup", instance="backup-metrics:9100"}'
@@ -734,6 +857,8 @@ tests:
   - name: a healthy hour, with the few failures and refusals every hour has
     interval: 1m
     input_series:
+      - series: 'inferroute_dependency_up{dependency="postgres", job="inferroute", instance="gw-1:8070"}'
+        values: '1x120'
       - series: 'up{job="inferroute", instance="gw-1:8070"}'
         values: '1x120'
       - series: 'python_info{job="inferroute", instance="gw-1:8070"}'
@@ -914,8 +1039,46 @@ tests:
           - exp_labels: {severity: ticket, provider: anthropic}
             exp_annotations:
               summary: "anthropic rate-limits 100% of its calls"
-              description: "The provider account's limit is reached: calls fail over, or their callers get a 429."
+              description: "The provider account's limit is reached: calls fail over, or their callers get a 429. Most are held back here until its Retry-After is over."
               runbook: "OPERATIONS.md#providerratelimiting"
+
+  # RUN-N1, at the rates measured on the gateway: one of two models limited, Retry-After 30, most calls held back.
+  # The page fired on neither: 5 real 429s a minute beside 295 good calls, and 285 booked as the caller's.
+  - name: one of two models is rate-limited, and most of its calls are held back
+    interval: 1m
+    input_series:
+      - series: 'inferroute_http_responses_total{route="/v1/chat/completions", status_code="429", cause="provider_rate_limited", provider="groq"}'
+        values: '0+290x60'
+      - series: 'inferroute_http_responses_total{route="/v1/chat/completions", status_code="200", cause="none", provider="groq"}'
+        values: '0+295x60'
+      - series: 'inferroute_provider_attempts_total{provider="groq", model_family="llama", outcome="rate_limited"}'
+        values: '0+5x60'
+      - series: 'inferroute_provider_attempts_total{provider="groq", model_family="llama", outcome="success"}'
+        values: '0+295x60'
+      - series: 'inferroute_provider_held_back_total{provider="groq", cause="rate_limited"}'
+        values: '0+285x60'
+      # The tenants' shares of openai's limit are used up, and its connections run out: only the first is the limit's.
+      - series: 'inferroute_provider_attempts_total{provider="openai", model_family="gpt", outcome="success"}'
+        values: '0+80x60'
+      - series: 'inferroute_provider_held_back_total{provider="openai", cause="share_used_up"}'
+        values: '0+20x60'
+      - series: 'inferroute_provider_attempts_total{provider="vllm", model_family="other", outcome="success"}'
+        values: '0+50x60'
+      - series: 'inferroute_provider_held_back_total{provider="vllm", cause="gateway_busy"}'
+        values: '0+50x60'
+      # Overloaded, and most calls held back until it takes more: a failure of the provider's.
+      - series: 'inferroute_provider_attempts_total{provider="anthropic", model_family="claude", outcome="provider_error"}'
+        values: '0+2x60'
+      - series: 'inferroute_provider_held_back_total{provider="anthropic", cause="overloaded"}'
+        values: '0+48x60'
+    promql_expr_test:
+      - expr: 'count by (alertname, provider, route) (ALERTS{alertstate="firing", alertname=~"Caller.*|Provider.*"})'
+        eval_time: 15m
+        exp_samples:
+          - {labels: '{alertname="CallerRequestsFailing", route="/v1/chat/completions"}', value: 1}
+          - {labels: '{alertname="ProviderErrorRatioHigh", provider="anthropic"}', value: 1}
+          - {labels: '{alertname="ProviderRateLimiting", provider="groq"}', value: 1}
+          - {labels: '{alertname="ProviderRateLimiting", provider="openai"}', value: 1}
 
   - name: a provider refuses half its calls, from three tenants at once
     interval: 1m

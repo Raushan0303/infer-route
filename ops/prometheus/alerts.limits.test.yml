@@ -13,6 +13,7 @@ group_eval_order:
   - inferroute-providers
   - inferroute-billing
   - inferroute-limits
+  - inferroute-tracing
   - inferroute-backups
 
 tests:
@@ -305,6 +306,28 @@ tests:
         exp_samples:
           - {labels: '{alertname="ProviderRateLimiting", provider="12-of-100"}', value: 1}
           - {labels: '{alertname="ProviderRateLimiting", provider="21-in-5m"}', value: 1}
+
+  - name: trace spans that are lost
+    interval: 1m
+    input_series:
+      - series: 'inferroute_trace_spans_exported_total{outcome="failed", job="inferroute", instance="12-of-100"}'
+        values: '0+6x60'
+      - series: 'inferroute_trace_spans_exported_total{outcome="dropped", job="inferroute", instance="12-of-100"}'
+        values: '0+6x60'
+      - series: 'inferroute_trace_spans_exported_total{outcome="exported", job="inferroute", instance="12-of-100"}'
+        values: '0+88x60'
+      - series: 'inferroute_trace_spans_exported_total{outcome="failed", job="inferroute", instance="9-of-100"}'
+        values: '0+9x60'
+      - series: 'inferroute_trace_spans_exported_total{outcome="exported", job="inferroute", instance="9-of-100"}'
+        values: '0+91x60'
+    promql_expr_test:
+      - expr: 'count by (alertname, instance) (ALERTS{alertstate="firing", alertname="TraceSpansLost"})'
+        eval_time: 30m
+        exp_samples: []
+      - expr: 'count by (alertname, instance) (ALERTS{alertstate="firing", alertname="TraceSpansLost"})'
+        eval_time: 33m
+        exp_samples:
+          - {labels: '{alertname="TraceSpansLost", instance="12-of-100"}', value: 1}
 
   - name: calls a provider refuses as invalid
     interval: 1m

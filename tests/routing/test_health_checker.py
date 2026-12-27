@@ -1,11 +1,12 @@
 import asyncio
+import time
 from unittest.mock import AsyncMock
 
 import pytest
 from prometheus_client import REGISTRY
 
-from app.routing.health_checker import HealthChecker
-from app.routing.provider_registry import ProviderRegistry
+from app.routing.health_checker import SERVED_LATELY_S, HealthChecker
+from app.routing.provider_registry import ProviderRegistry, routable
 
 
 @pytest.mark.asyncio
@@ -227,7 +228,7 @@ async def test_start_returns_with_every_provider_probed():
     try:
         assert status_of(registry, "hc_never_up") == "UNHEALTHY"
         assert status_of(registry, "hc_up") == "HEALTHY"
-        assert [p.provider_id for p in registry.get_healthy()] == ["hc_up"]
+        assert [p.provider_id for p in routable(registry.get_all())] == ["hc_up"]
     finally:
         await checker.stop()
 
@@ -240,3 +241,37 @@ async def test_a_provider_never_seen_working_leaves_routing_on_its_first_failed_
     assert healthy_gauge("hc_first") == 0
     await checker.check_once()  # and comes in on its first passing one
     assert status_of(registry, "hc_first") == "HEALTHY"
+
+
+# -- What a failing probe does not show (ROUTE-N1) ------------------------------
+
+
+@pytest.mark.asyncio
+async def test_a_provider_that_serves_calls_stays_in_routing_while_its_probe_fails():
+    registry, checker = checked(("hc_serves", ScriptedProbe(True, False)), threshold=3)
+    await checker.check_once()
+    registry.note_served("hc_serves")
+    for _ in range(5):
+        await checker.check_once()
+    assert status_of(registry, "hc_serves") == "HEALTHY"
+    assert healthy_gauge("hc_serves") == 1
+
+
+@pytest.mark.asyncio
+async def test_a_call_served_over_a_minute_ago_no_longer_speaks_for_the_provider():
+    registry, checker = checked(("hc_quiet", ScriptedProbe(True, False)), threshold=3)
+    await checker.check_once()
+    registry.get_all()[0].last_served_at = time.monotonic() - SERVED_LATELY_S - 1
+    for _ in range(3):
+        await checker.check_once()
+    assert status_of(registry, "hc_quiet") == "UNHEALTHY"
+
+
+@pytest.mark.asyncio
+async def test_a_call_served_brings_a_provider_back_though_its_probe_still_fails():
+    registry, checker = checked(("hc_proved", ScriptedProbe(False)))
+    await checker.check_once()
+    assert status_of(registry, "hc_proved") == "UNHEALTHY"
+    registry.note_served("hc_proved")
+    await checker.check_once()
+    assert status_of(registry, "hc_proved") == "HEALTHY"

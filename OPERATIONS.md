@@ -144,8 +144,10 @@ Readiness runs these checks at once, each cut off after `INFERROUTE_READY_CHECK_
 
 A verdict is reused for 1 s, and callers that arrive while one is being worked out wait for it, so
 a flood of anonymous ready checks costs each dependency at most one probe a second. Each check sets
-`inferroute_dependency_up{dependency}` (1 or 0); a down check is logged once when it goes down and
-once when it comes back. Anyone sees the status; the admin token (or open mode's local callers)
+`inferroute_dependency_up{dependency}` (1 or 0), and the gateway runs them itself every 15 s, so the
+gauge and its alert work where no load balancer asks (`ops/deploy/compose.yml` has none). A down check
+is logged once when it goes down and once when it comes back. A health check or a scrape that is
+answered well writes no access line (it is there at `DEBUG`) and no span; one that fails has its line. Anyone sees the status; the admin token (or open mode's local callers)
 also sees `checks`, each `ok` or `down: <error type>`.
 
 A busy pool is not a Postgres that is down. Slow queries on a healthy server (`GET /v1/usage`
@@ -177,6 +179,14 @@ To keep serving tenants with no USD cap, drop the `redis` check (one line) **and
 each process counts the quota itself; [LedgerRedisBreakerOpen](#ledgerredisbreakeropen) still pages.
 A tenant with a USD cap is refused either way. Provider outages never make an instance
 unready: failover and the breakers handle them, and every instance shares the same providers.
+
+**The providers' own health check** asks each for its models list every
+`INFERROUTE_HEALTH_CHECK_INTERVAL_S`, since a real call would be paid for. The list can fail while
+calls work, so it decides only the order: a provider that fails it 3 times is left out while another
+healthy one can take the call. It stays in while calls to its default model succeed (one in the last
+minute), and when no healthy one is left it is called all the same. What refuses a call is the
+breaker, which counts real calls. A 429 there is a provider that is up; what its limit costs shows as
+[ProviderRateLimiting](#providerratelimiting).
 
 ## Upgrade and rollback
 
@@ -315,13 +325,13 @@ are floors, not a restore time objective: time the drill on a copy of production
 |---|---|---|---|
 | Postgres down or unreachable | For the first 9.5 minutes or so, chat and embeddings go on for the keys each instance has served in the last 10 minutes (their usage rows wait in the outbox); a key it has not gets 503 `key_registry_unavailable`, and `/v1/usage`, the admin API and RAG documents fail or degrade. A key revoked just before the outage can work until those 10 minutes are up. After that every instance is unready, and callers get the load balancer's own refusal (often a 502 or 503, which meshloop retries twice) for every route | [InferRouteNotReady](#inferroutenotready) (postgres), [UsageOutboxNotDraining](#usageoutboxnotdraining), [KeyStoreUnavailable](#keystoreunavailable) | Bring Postgres back; the outbox replays by itself. If it cannot come back, [restore](#backups-and-restore) |
 | The ledger Redis down, or hung (the same answers, up to about 3 s later until its breaker opens) | Every tenant's model calls: 503 `limits_unavailable` with Retry-After, because the token quota refuses when it cannot be checked (`INFERROUTE_QUOTA_ON_STORE_OUTAGE=closed`, the default; a plan may set `quota_on_outage` to `local`). A tenant with a USD cap is refused whatever its plan says. Rate limits go on, counted in each process | [LedgerRedisBreakerOpen](#ledgerredisbreakeropen), [CallerRequestsFailing](#callerrequestsfailing), [BudgetStoreErrors](#budgetstoreerrors) (capped tenants), InferRouteNotReady (redis) | Bring Redis back. Budgets and token quotas are rebuilt from `usage_log` when Redis lost them. A restart in keys mode while it is down fails (the startup check) |
-| The cache Redis down | Nothing but latency: every lookup misses | `inferroute_redis_breaker_open{client="cache"}` | Bring it back; caches refill |
+| The cache Redis down | Nothing but latency: every lookup misses | [CacheRedisBreakerOpen](#cacheredisbreakeropen) | Bring it back; caches refill |
 | The key store down (keys mode) | As the row on Postgres: known keys keep working for 10 minutes, every other keyed call is a 503 `key_registry_unavailable` | [KeyStoreUnavailable](#keystoreunavailable), InferRouteNotReady (key_store) | With the Postgres store, this is Postgres: as above |
-| One provider down | Failover to the next provider; a little latency | [ProviderErrorRatioHigh](#providererrorratiohigh), [ProviderRateLimiting](#providerratelimiting), [ProviderRefusesCallers](#providerrefusescallers), [CircuitBreakerOpen](#circuitbreakeropen) | Check the provider's status page. Nothing to do on the gateway unless it is a key problem (401s): rotate the key |
+| One provider down | Failover to the next provider; a little latency | [ProviderErrorRatioHigh](#providererrorratiohigh), [ProviderRateLimiting](#providerratelimiting), [ProviderRefusesCallers](#providerrefusescallers), [CircuitBreakerOpen](#circuitbreakeropen), [ProviderOutOfRouting](#provideroutofrouting) | Check the provider's status page. Nothing to do on the gateway unless it is a key problem (401s): rotate the key |
 | Every provider for a model down | 502 or 503 with Retry-After; meshloop retries twice | [CallerRequestsFailing](#callerrequestsfailing), ProviderErrorRatioHigh and CircuitBreakerOpen for each | As above; tell the tenants |
 | The outbox disk full, or not writable | Calls still served, but their usage rows are lost while Postgres is also away | [UsageRowsDropped](#usagerowsdropped) | Free the volume; find out why Postgres refuses rows |
 | Postgres refusing rows (not away: a bad row) | Nothing | UsageRowsDropped, the log line "Usage row for request ... LOST" or "refused" | The log names the request and the reason; fix the cause, then re-insert from the log if needed |
-| An instance killed with SIGKILL (no drain) | Requests in flight on it are cut off | `inferroute_usage_attempts_interrupted_total`: each call a provider had is billed at its bound, as an `attempt:interrupted` row with `cost_status` `unconfirmed`, from the attempt journal on the outbox volume, once a gateway runs on that volume again | Give the container its stop grace period (above), and start the next one on the same volume |
+| An instance killed with SIGKILL (no drain) | Requests in flight on it are cut off | [CallsInterrupted](#callsinterrupted), from `inferroute_usage_attempts_interrupted_total`: each call a provider had is billed at its bound, as an `attempt:interrupted` row with `cost_status` `unconfirmed`, from the attempt journal on the outbox volume, once a gateway runs on that volume again | Give the container its stop grace period (above), and start the next one on the same volume |
 | The gateway full | 503 `gateway_overloaded` with Retry-After | [GatewayOverloaded](#gatewayoverloaded), CallerRequestsFailing | Add instances; find what got slow |
 | A bug in the gateway | 500 `internal_error` | CallerRequestsFailing (`cause` `internal`) | Roll back; the log has the traceback |
 | Prometheus cannot scrape | Nothing | [InferRouteDown](#inferroutedown), or [InferRouteAbsent](#inferrouteabsent) when the target is gone from its list | Check the instance, then the metrics token |
@@ -367,7 +377,9 @@ curl -s -H "Authorization: Bearer $INFERROUTE_ADMIN_TOKEN" http://<instance>:807
 
 Callers' requests are failing, whatever the cause: this is the page for an outage no other alert
 names. It counts every response that is not the caller's own doing: a 5xx, a stream that broke
-after its 200, and a 429 a provider's rate limit caused. A caller's mistake (a bad key or body, a
+after its 200, and a 429 a provider's rate limit caused, whether the provider said it or the gateway
+held the call back (until the provider's Retry-After is over, or because the tenant's share of the
+account is used up). A caller's mistake (a bad key or body, a
 spent quota or budget, its own rate limit, leaving early) is left out of both sides of the ratio,
 as are health checks and `/metrics`.
 
@@ -377,11 +389,11 @@ for a route when a month's allowance burns 14.4 times too fast over an hour and 
 the window. **CallerRequestsFailingSlowly** is the ticket for a leak too small to page: 1.5% over a
 day and the last 2 hours.
 
-1. Which failure: `sum by (cause, provider, status_code, route) (rate(inferroute_http_responses_total[5m]))`,
+1. Which failure (the dashboard's first row shows it by route, cause and build): `sum by (cause, provider, status_code, route) (rate(inferroute_http_responses_total[5m]))`,
    or the access log's `cause`. `internal` is a bug in the gateway: the log has the traceback, and
    the last deploy is the first suspect ([rollback](#upgrade-and-rollback)). `provider_*` and
-   `no_provider`: see [ProviderErrorRatioHigh](#providererrorratiohigh) and
-   [CircuitBreakerOpen](#circuitbreakeropen). `limits_unavailable`: [LedgerRedisBreakerOpen](#ledgerredisbreakeropen).
+   `no_provider`: see [ProviderErrorRatioHigh](#providererrorratiohigh),
+   [ProviderRateLimiting](#providerratelimiting) and [CircuitBreakerOpen](#circuitbreakeropen). `limits_unavailable`: [LedgerRedisBreakerOpen](#ledgerredisbreakeropen).
    `unavailable`: [GatewayOverloaded](#gatewayoverloaded).
 2. One instance or all: the same query `by (instance)`. One: replace it.
 3. One tenant or all: `tenant_id` in the access log. A caller that sends a very short
@@ -503,8 +515,15 @@ The `dependency` label says which: `postgres`, `redis` (the ledger Redis) or `ke
 `/v1/health/ready` with the admin token for the error type; the log has a "Dependency down: ..."
 line with the full error. Usually the dependency is down for every instance (then fix the
 dependency); when only one instance is unready, look at that instance's network path to it, then
-replace the instance. The gauge is set by each readiness probe, so it is only current where
-something probes readiness.
+replace the instance. The gateway sets the gauge itself every 15 s, whether or not anything probes
+readiness.
+
+### InferRouteDependenciesUnchecked
+
+An instance is scraped and exports no `inferroute_dependency_up`, for 5 minutes, so InferRouteNotReady
+cannot fire for it. It runs an older release than its rules (one that set the gauge only when readiness
+was asked), or its own checks have not finished one round: look for "Readiness checks failed" in its
+log. Ask `/v1/health/ready` by hand until it is replaced.
 
 ### KeyStoreUnavailable
 
@@ -516,8 +535,9 @@ does not know, or of routes other than chat, embeddings and the model list.
 
 ### ProviderErrorRatioHigh
 
-More than 10% of a provider's attempts have failed for 10 minutes (errors, attempts it never
-answered, replies that could not be used), with at least 20 attempts in 5 minutes. Failover hides
+More than 10% of a provider's calls have failed for 10 minutes (errors, attempts it never
+answered, replies that could not be used, and calls held back because it said it was overloaded and
+asked for a wait), with at least 20 in 5 minutes. Failover hides
 most of it from callers, at the cost of latency and a second attempt. Check the provider's status
 page and `inferroute_provider_attempts_total` by outcome on the dashboard. A run of `unanswered`
 means timeouts: the provider is slow or the network is. A key problem shows as 401 or 403 in the
@@ -525,8 +545,12 @@ access log's provider errors: [rotate the provider key](#provider-api-keys).
 
 ### ProviderRateLimiting
 
-A provider answers more than 10% of calls with a 429 for 10 minutes. `"auto"` calls fail over; a
-named model's callers get the 429. The account's own limit is reached: ask the provider for more,
+For 10 minutes, a provider's rate limit has cost more than 10% of the calls meant for it. `"auto"`
+calls fail over; a named model's callers get the 429. Most of them never reach the provider: after a
+429 with a `Retry-After` the gateway holds the next calls back until it is over. So
+`inferroute_provider_attempts_total{outcome="rate_limited"}` has a few, and
+`inferroute_provider_held_back_total` the rest, by `cause`: `rate_limited`, or `share_used_up` when a
+tenant's share of the account was used up. The account's own limit is reached: ask the provider for more,
 or set `INFERROUTE_UPSTREAM_REQUESTS_PER_MINUTE` so each tenant gets its share of what there is.
 Which tenant sends the most: `inferroute_request_total` by `tenant_id`.
 
@@ -550,6 +574,16 @@ The state is worked out at each scrape, so a breaker nobody calls stops showing 
 cooldown ends. The label is the provider, or `provider/model family` for a named model. One tenant's
 failures do not open the breaker the others use. They do show here when no tenant's calls are
 answered, so with a single tenant calling, check that tenant's requests as well as the provider.
+
+### ProviderOutOfRouting
+
+A provider that was in routing today has failed its health check (its models list) for 10 minutes, and
+no call to its default model has succeeded in the last minute. Calls go to the other providers; those
+only it can serve still go to it, and its breaker judges them. When
+`inferroute_provider_attempts_total` shows its calls succeeding, only the list is broken: a proxy that
+does not pass `/models`, or a key that may not read it. When it gets no calls, try the list with its
+key by hand; a 401 is the key ([rotate it](#provider-api-keys)). A provider taken away for good stops
+the alert after a day. One that has never been healthy raises nothing: vLLM is always registered.
 
 ### UsageRowsDropped
 
@@ -576,6 +610,16 @@ cannot read, or the gateway's user may not open, is in neither: look for `cannot
 log, and make the file readable and writable for that user. The next pass bills it, and on an
 instance with nothing else to write no pass runs by itself: make one call through it, or restart it.
 Before replacing the instance, make sure the new one mounts the same volume.
+
+### CallsInterrupted
+
+A gateway process died while providers had calls of its tenants: a crash, an out-of-memory kill, or a
+stop that did not wait for the drain. Those callers got no answer, and each call is billed at its bound
+(`attempt:interrupted` rows, `cost_status` `unconfirmed`). It shows up when the next process starts on
+the same outbox volume and reads the attempt journal, so look at what ended the process before it: the
+container's exit code (137 is a kill), its memory limit, the last deploy's stop grace period
+([Deploy and sizing](#deploy-and-sizing)). Once in a while after a host failure is expected; after
+each deploy is a grace period that is too short.
 
 ### CostUnknown
 
@@ -633,6 +677,12 @@ restart, budgets and token quotas are rebuilt from `usage_log` on first use; rat
 full. If Postgres is away at the same time, a budget refuses and a quota counts from what Redis has,
 until `usage_log` can be read and the rows in the outbox can be written.
 
+### CacheRedisBreakerOpen
+
+The cache Redis has not answered an instance for 10 minutes. No call fails: every lookup misses, so
+repeated questions go to the provider and are paid for again, and latency rises. Check that server as
+for LedgerRedisBreakerOpen. If both fire it is one Redis, or one network: start with the ledger's.
+
 ### BudgetLedgerDrift
 
 The nightly reconcile found the ledger more than $1 below `usage_log` and raised it to the log.
@@ -650,6 +700,14 @@ Before any reconcile has finished, the clock starts when the first instance bega
 Look for the reconcile's log lines around `INFERROUTE_BUDGET_RECONCILE_HOUR_UTC` on each instance:
 Postgres or Redis was down at that hour, or the query timed out. With
 `INFERROUTE_BUDGET_RECONCILE_ENABLED` off everywhere the gauge is 0 and the alert stays quiet.
+
+### TraceSpansLost
+
+For 30 minutes an instance has lost over 10% of its trace spans: the collector refused them or did not
+answer (`failed`), or the queue was full (`dropped`), in `inferroute_trace_spans_exported_total`. Calls,
+bills and metrics are not affected. Check the collector at `INFERROUTE_OTLP_EXPORTER_ENDPOINT` (its
+credentials, its own limits); the log has the exporter's error. Only `dropped`: more spans than it takes
+in time, so lower `INFERROUTE_TRACE_SAMPLE_RATIO`.
 
 ### BackupStale
 

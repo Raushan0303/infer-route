@@ -282,6 +282,19 @@ def test_the_dashboard_has_a_panel_for_each_signal_the_plan_names():
         assert metric in exprs
 
 
+def test_the_dashboard_answers_the_runbook_s_first_questions():
+    """RUN-N4: which failure, of whom, under which build, and is the gateway full. They were queries to type."""
+    exprs = " ".join(expr for _, expr in _panel_exprs())
+    for part in ("inferroute:failed_requests:ratio_rate5m", "by (cause, provider)", "by (commit)",
+                 "inferroute_provider_held_back_total", "inferroute_gateway_calls_in_flight",
+                 "inferroute_gateway_overloaded_total"):
+        assert part in exprs
+    recorded = {rule["record"] for rule in _rules() if "record" in rule}
+    assert set(re.findall(r"\binferroute:[\w:]+", exprs)) <= recorded
+    places = [(p["gridPos"]["x"], p["gridPos"]["y"]) for p in json.loads(DASHBOARD.read_text())["panels"]]
+    assert len(places) == len(set(places))
+
+
 def test_prometheus_loads_the_rules_and_compose_mounts_them():
     config = yaml.safe_load((REPO / "prometheus.yml").read_text())
     assert config["rule_files"] == ["/etc/prometheus/rules/*.yml"]

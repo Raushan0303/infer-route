@@ -8,7 +8,8 @@ sees every response: the 401s and 429s of auth and rate limiting, the 413
 of the body limit, a crash's 500, and a stream to its last byte.
 
 What the request came to is noted while it is served (note()): the provider
-and model last tried, by the attempt observer (app/observability/attempts.py);
+and model last tried, by the attempt observer (app/observability/attempts.py),
+or the provider a call was held back from, by the error it got;
 the model that answered and the cost, by the chat route; how a stream ended.
 The error code is read from the error body the gateway wrote, whichever
 layer wrote it, or from the stream's own error event.
@@ -39,6 +40,9 @@ _MAX_ERROR_BODY = 64 * 1024
 # nginx's code for a client that went away before the response: no response was sent.
 CLIENT_CLOSED = 499
 NO_PROVIDER = "none"
+# What a load balancer and Prometheus ask, every few seconds and for ever: some 30,000 calls a day of an idle
+# instance (RUN-N3). Answered well they are worth a count, not a log line or a span. One that fails has its line.
+PROBES_AND_SCRAPES = frozenset({"/v1/health", "/v1/health/live", "/v1/health/ready", "/metrics"})
 
 # Causes named by the gateway's own error codes. Every other response's
 # cause follows from its status (error_cause).
@@ -51,6 +55,8 @@ _CAUSE_BY_CODE = {
     "key_registry_unavailable": "key_store_unavailable",
     "no_provider_available": "no_provider",
     "provider_overloaded": "provider_overloaded",  # package 16: every provider tried was overloaded
+    # The account's limit ran out, which the operator buys: the tenant is inside its own plan (RUN-N1).
+    "upstream_share_exhausted": "provider_rate_limited",
     "schema_validation_failed": "unusable_reply",
     "schema_enforcement_failed": "unusable_reply",
     "streamed_text_withdrawn": "unusable_reply",
@@ -90,7 +96,8 @@ def error_cause(status: int, code: str | None, *, provider_tried: bool) -> str:
     if status == 403:
         return "permission"
     if status == 429:
-        # The gateway's own limiter refuses before any provider is tried.
+        # The gateway's own limiter refuses before any provider is tried. A call held back until a provider's
+        # Retry-After is over has the same code, and names that provider (app/gateway/errors.py).
         return "provider_rate_limited" if provider_tried else "rate_limited"
     if status == CLIENT_CLOSED:
         return "client_closed"
@@ -273,7 +280,11 @@ class AccessLogMiddleware:
         labels = {"route": fields["route"], "cause": fields["cause"]}
         http_responses_total.labels(status_code=str(fields["status"]), provider=fields["provider"], **labels).inc()
         http_request_duration.labels(**labels).observe(line.seconds)
-        level = logging.WARNING if fields["status"] >= 500 or fields["cause"] in _WARNING_CAUSES else logging.INFO
+        level = logging.INFO
+        if fields["status"] >= 500 or fields["cause"] in _WARNING_CAUSES:
+            level = logging.WARNING
+        elif fields["path"] in PROBES_AND_SCRAPES and fields["cause"] == "none":
+            level = logging.DEBUG
         logger.log(level, "%s %s %s %.1fms", fields["method"], fields["path"], fields["status"],
                    fields["duration_ms"], extra={EVENT_FIELDS: {"event": "access", **fields}})
 

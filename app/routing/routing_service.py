@@ -10,7 +10,7 @@ from app.adapters.stream_events import StreamEnd, StreamEvent, StreamStart
 from app.budget.estimate import InputBound, measure_input
 from app.gateway.billing_context import journaled
 from app.gateway.models import InferRouteRequest, InferRouteResponse, InferRouteUsage
-from app.routing.provider_registry import ProviderRegistry
+from app.routing.provider_registry import ProviderRegistry, routable
 from app.routing.config_registry import (
     ConfigLookupFailed,
     ConfigRegistry,
@@ -104,11 +104,6 @@ class RouteInputs:
     """
     complexity: str | None = None
     config: RoutingConfig | None = None
-
-
-def _health_wait() -> float:
-    """When a provider marked unhealthy can be healthy again: its next health check."""
-    return float(settings.health_check_interval_s)
 
 
 @dataclass(frozen=True)
@@ -244,8 +239,8 @@ class RoutingService:
 
         Raises ModelNotServed (no provider serves a pinned model, or none
         the tenant's routing config lists does), UnsupportedInput (none of
-        them can take the input) or NoProviderAvailable (they exist but none
-        is healthy).
+        them can take the input) or NoProviderAvailable (the gateway has no
+        provider at all).
         """
         inputs = inputs or RouteInputs()
         target = parse_model(request.model, self._registry.get_all())
@@ -282,14 +277,11 @@ class RoutingService:
         if config is not None:
             candidates = self._listed_by(config, candidates, target.model)
         candidates = self._able_to_read(candidates, request)
-        healthy_ids = {p.provider_id for p in self._registry.get_healthy()}
-        healthy = [p for p in candidates if p.provider_id in healthy_ids]
-        if not healthy:
-            raise NoProviderAvailable(f"No healthy provider serves {target.model!r}", retry_after_s=_health_wait())
+        candidates = routable(candidates)
         if config is not None:
-            ordered = self._config_order(healthy, config)
+            ordered = self._config_order(candidates, config)
         else:  # no tenant config: spread load over the best-matching providers
-            ordered = await self._balance(healthy, target, request)
+            ordered = await self._balance(candidates, target, request)
         if request.model != target.model:
             request = request.model_copy(update={"model": target.model})
         return RoutePlan(providers=ordered, request=request, pinned=True,
@@ -302,10 +294,10 @@ class RoutingService:
             return self._config_plan(inputs.config, request)
 
         # Mode 2: Strategy-based routing (heuristic/auto)
-        healthy = self._registry.get_healthy()
-        if not healthy:
-            raise NoProviderAvailable("No healthy providers available", retry_after_s=_health_wait())
-        capable = self._able_to_answer(self._able_to_read(healthy, request), request)
+        providers = routable(self._registry.get_all())
+        if not providers:
+            raise NoProviderAvailable("No providers are registered")
+        capable = self._able_to_answer(self._able_to_read(providers, request), request)
 
         strategy = self._registry.strategy_instance
         tiered = strategy if isinstance(strategy, IntelligenceAware) else None
@@ -323,7 +315,9 @@ class RoutingService:
             selected = await (tiered.select(capable, request=request, complexity=complexity) if tiered is not None
                               else strategy.select(capable, request=request))
         if selected is None or selected not in capable:
-            selected = capable[0]
+            # No strategy picks an unhealthy provider: with none healthy, the tiers' own order decides.
+            ranked = tiered.failover_order(capable, complexity) if tiered is not None and complexity else capable
+            selected = ranked[0]
 
         rest = [p for p in capable if p.provider_id != selected.provider_id]
         if tiered is not None and complexity is not None:
@@ -333,16 +327,11 @@ class RoutingService:
     def _config_plan(self, config: RoutingConfig, request: InferRouteRequest) -> RoutePlan:
         """For "auto" under a tenant config: only its targets, each asking for its own model, at most retry_attempts calls.
 
-        Raises RoutingConfigUnusable when the gateway has none of its targets
-        (waiting will not help), NoProviderAvailable when it has them but
-        none is healthy (it may).
+        Raises RoutingConfigUnusable when the gateway has none of its targets.
         """
-        if not self._dynamic_router.targets(config):
-            raise RoutingConfigUnusable(config.config_id)
         ordered = self._dynamic_router.select(config)
         if not ordered:
-            raise NoProviderAvailable(f"None of the providers routing config {config.config_id!r} lists is healthy",
-                                      retry_after_s=_health_wait())
+            raise RoutingConfigUnusable(config.config_id)
         capable = self._able_to_answer(self._able_to_read(ordered, request), request)
         logger.debug("Config-based routing: config=%s → %s (%d targets)", config.config_id,
                      capable[0].provider_id, len(capable))
@@ -421,6 +410,11 @@ class RoutingService:
             return known or maybe
         raise UnsupportedInput(f"no model the gateway can choose for this request supports {needs[0].what}; "
                                "name a model that does", param=needs[0].param)
+
+    def _note_served(self, provider: ProviderHealth, plan: RoutePlan) -> None:
+        """A call succeeded. Only the default model's speaks for the provider: the probe asks after that one."""
+        if plan.model_at(provider) is None:
+            self._registry.note_served(provider.provider_id)
 
     def _enter(self, provider_id: str) -> None:
         self._registry.increment_in_flight(provider_id)
@@ -510,6 +504,7 @@ class RoutingService:
                     response = await provider.adapter.complete(plan.request_for(provider),
                                                                extra_headers=extra_headers)
                 self._settle_share(provider, place, response.usage)
+                self._note_served(provider, plan)
                 self._registry.update_latency(provider.provider_id, response.latency_ms)
                 response.routing_tier = provider.tier  # the plan entry's: a config target's is its model's
                 return response
@@ -555,6 +550,7 @@ class RoutingService:
             self._leave(provider_id)
             self._give_back_if_unsent(provider, place, error)
             raise
+        self._note_served(provider, plan)
         model = plan.model_at(provider)
         tenant = (extra_headers or {}).get(TENANT_HEADER)
 

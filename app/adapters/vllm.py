@@ -34,10 +34,11 @@ class VLLMAdapter(OpenAIAdapter):
 
         A server that is up without that model loaded answers every call with
         a 404 (Ollama: "model not found, try pulling it first"); reporting it
-        down keeps routing off it until the model is there.
+        down keeps routing off it until the model is there. A 503 is a proxy
+        with no server behind it: down too, where a hosted API's is an overload.
         """
         if response.status_code != 200:
-            return False
+            return response.status_code == 429
         if not self.default_model:
             return True
         data = response.json().get("data")

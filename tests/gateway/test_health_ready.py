@@ -86,6 +86,39 @@ async def test_a_check_that_hangs_is_down_after_the_timeout_and_holds_no_other_b
 
 
 @pytest.mark.asyncio
+async def test_the_watch_keeps_the_gauge_current_and_outlives_a_round_that_fails():
+    away, rounds, seen = False, 0, asyncio.Queue()
+
+    async def postgres() -> None:
+        if away:
+            raise ConnectionRefusedError("connection refused")
+
+    class RideOut(PostgresRideOut):
+        def postgres_answered(self) -> None:
+            nonlocal rounds
+            rounds += 1
+            if rounds == 1:
+                raise OSError("the outbox's volume is gone")  # not a check's failure: a bug, or the disk
+            seen.put_nowait("up")
+
+        async def holds(self) -> bool:
+            seen.put_nowait("down")
+            return False
+
+    readiness = Readiness([ReadyCheck("postgres", postgres, on_postgres=True)], timeout_s=1, reuse_s=0,
+                          ride_out=RideOut(outbox_path="x", min_free_bytes=0, limit_s=None))
+    watch = asyncio.create_task(readiness.watch(every_s=0.001))
+    try:
+        assert await asyncio.wait_for(seen.get(), 30) == "up" and _up("postgres") == 1
+        away = True
+        while await asyncio.wait_for(seen.get(), 30) != "down":
+            pass
+        assert _up("postgres") == 0
+    finally:
+        watch.cancel()
+
+
+@pytest.mark.asyncio
 async def test_a_verdict_is_reused_so_a_flood_of_checks_reaches_each_dependency_once():
     clock = [100.0]
     probe = Counting(delay_s=0.01)

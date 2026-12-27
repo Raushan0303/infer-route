@@ -2611,7 +2611,7 @@ The advised stop grace period should be 75 s, not 45: the drain (5 s), the reque
 
 **The image is built and run before it ships (RUN-P2)**
 
-- `ops/smoke_image.sh` (`make smoke-image`, CI's `image` job) builds the image, starts it from `ops/deploy/compose.yml` with Redis, Postgres and a fake provider, waits for ready, makes a call, and stops it with SIGTERM while a call is in flight. That call takes 15 s, well past the 5 s drain, so an image that cuts calls off right after the drain fails. **Not run yet**: this lane may not run Docker. Its steps are tested against real gateway processes behind a stand-in for `docker` (`tests/ops/test_smoke_image.py`).
+- `ops/smoke_image.sh` (`make smoke-image`, CI's `image` job) builds the image, starts it from `ops/deploy/compose.yml` with Redis, Postgres and a fake provider, waits for ready, makes a call, and stops it with SIGTERM while a call is in flight. That call takes 15 s, well past the 5 s drain, so an image that cuts calls off right after the drain fails. **Not proved for the release commit**: an image of 5473010 was built, no output of a passed run was kept, and application code has changed since. Run `make smoke-image` on the release commit and keep its output; CI's `image` job does the same after the push. Its steps are tested against real gateway processes behind a stand-in for `docker` (`tests/ops/test_smoke_image.py`).
 - `ops/deploy/compose.yml` is one host's deployment: the gateway, its ledger and cache Redis, Postgres, the nightly backup, Prometheus and Alertmanager. Only loopback ports are published, and it does not start without its passwords.
 
 **Which build is it (RUN-O4)**
@@ -2793,6 +2793,65 @@ What the last re-check left open in routing, the caches, the alerts and the secr
 - Default taken 2026-12-27, owner to confirm: the nightly CPU test passes, with a warning, on a kind of processor that has no figure.
 - Default taken 2026-12-27, owner to confirm: a call cut off by its own deadline still counts on no breaker.
 
+## Lane health (2026-12-27): what changed and why
+
+What the re-score found in provider health and in what the operator can see. Each gap that changed code has tests that fail on the code before it; the control cases pass on both.
+
+**A failing models list took a working provider away from everybody (ROUTE-N1)**
+
+- The health check asks a provider for its models list, because a real call is paid for. When the list failed and chat worked (a rate limit on the list, a proxy that does not pass it, a key that may not read it), three probes later every call for that provider's models was a 503 `no_provider_available`, for every tenant, though no call had failed.
+- The rule now: the health check orders the providers, and the breakers refuse. With a healthy provider for the call, an unhealthy one is left out, as before. With none, all of them are asked. A provider that is really down fails a few calls, its breaker opens, and callers get the 503 with the breaker's own `Retry-After`. The same holds for a named model, for `"auto"` and for a tenant's routing config, which still never goes outside its list. (`routable()` in `app/routing/provider_registry.py`; `routing_service.py`, `dynamic_router.py`)
+- A probe says less than a call, so a provider that has served its default model in the last 60 s passes a failing probe, and comes back at the next one. Only the default model counts: a vLLM server that serves another model must not hide that its own is gone. (`app/routing/health_checker.py`)
+- A probe answered 429 is a provider that is up. One answered 503 or 529 proves nothing for a hosted provider and changes nothing. For vLLM a 503 is still down: it is a proxy with no server behind it. (`app/adapters/base.py` `shows_up()`)
+- What it costs: with no healthy provider left, the first callers wait for a dead one until its breaker opens, where they got a 503 at once.
+- Five existing tests stated the old rule, a 503 on the probe's word alone. They now state the new one. (`tests/routing/test_probe_against_calls.py` is new)
+
+**Calls held back after a provider's 429 counted as the caller's own rate limit (RUN-N1)**
+
+- After a 429 with a `Retry-After`, the gateway answers the next calls itself until the time is over. No provider was noted for them, so the cause was `rate_limited`, the caller's own limit, which the failure page leaves out. With the only provider for a model at its limit, nearly every call failed and nothing fired.
+- Such a call now names the provider that asked for the wait, and its cause is `provider_rate_limited` or `provider_overloaded`, on the access line and in the metric. So does one that joined an identical call in flight. A tenant past its share of the account's limit (`upstream_share_exhausted`) counts there too: it is inside its own plan, and the account is the operator's.
+- `inferroute_provider_held_back_total{provider, cause}` counts them (`rate_limited`, `overloaded`, `share_used_up`, `gateway_busy`). They used to be in `inferroute_provider_attempts_total` as the provider's errors, or nowhere; nothing was sent, so they are no attempt. ProviderRateLimiting and ProviderErrorRatioHigh add the ones that are the provider's.
+- How the two gaps meet: a provider that answers 429 stays healthy and closes its breaker, the hold keeps calls off it until the time it named, and the metrics and the page say that callers fail because of it. (`app/observability/attempts.py`, `access_log.py`, `app/gateway/errors.py`, `app/resilience/failover.py`; `tests/gateway/test_held_back_calls.py`)
+
+**Nothing asked readiness, so InferRouteNotReady could not fire (RUN-N6)**
+
+- `inferroute_dependency_up` was set only when somebody asked `/v1/health/ready`. In `ops/deploy/compose.yml` nobody does: the image's probe asks liveness, and Prometheus asks `/metrics`.
+- The gateway now runs the checks itself every 15 s, and stops before its stores close. A load balancer's question still shares a verdict less than 1 s old. (`Readiness.watch` in `app/gateway/readiness.py`, `app/main.py`)
+- InferRouteDependenciesUnchecked is a ticket for an instance that is scraped and does not export the gauge.
+
+**Five more signals have an alert (RUN-N2)**
+
+- Tickets, each with a promtool case and a runbook section: ProviderOutOfRouting, CallsInterrupted, CacheRedisBreakerOpen, TraceSpansLost, and InferRouteDependenciesUnchecked above. ProviderOutOfRouting asks only after a provider that was healthy within the day, because vLLM is always registered, also where no server runs.
+
+**Health checks and scrapes filled the logs and the trace store (RUN-N3)**
+
+- Some 30,000 access lines and spans a day for each idle instance. One that is answered well is now a `DEBUG` line and no span, and still counts in the metrics. One that fails keeps its line. (`app/observability/access_log.py`, `app/gateway/middleware.py`)
+
+**The dashboard answers the runbook's first questions (RUN-N4)**
+
+- Six panels: failure ratio by route, failed requests by cause and provider, requests by build, calls lost to a provider's rate limit, calls in flight, and calls refused because the gateway was full. "Provider error ratio" now reads what its alert reads.
+
+**An unknown stop reason of Claude's was a finished answer (WIRE-N3)**
+
+- `pause_turn`, `server_timeout` and any reason added later became `finish_reason` `stop`, and the reply could be cached. They are `length` now, a tool call the reply ended in is dropped, and the reply is not cached. The gateway asks for nothing that brings one today. (`app/adapters/anthropic.py`, `app/cache/pipeline.py`)
+
+**Strict schemas on OpenAI-compatible servers are described as they are (WIRE-N1)**
+
+- The gateway checks a reply against a strict schema on Claude only. The README says so now, and that on OpenAI, Groq and vLLM a server that ignores the schema gives a 200. Checking there too is a larger change, and the owner's to decide. No code changed.
+
+**Left**
+
+- One tenant or one model that fails alone still raises no alert (RUN-N5): the threshold needs real traffic.
+- No Kubernetes manifest (RUN-N8): where the outbox lives when a pod is replaced is a decision, and nothing here can prove a manifest.
+- The release commit's image has not been run (RUN-N7, under Lane ops).
+
+**Defaults taken**
+
+- Default taken 2026-12-27, owner to confirm: with no healthy provider, calls go out and the breakers decide.
+- Default taken 2026-12-27, owner to confirm: a call served in the last 60 s outweighs a failing probe.
+- Default taken 2026-12-27, owner to confirm: a tenant past its share of the provider's limit counts as a failure, not as the caller's doing.
+- Default taken 2026-12-27, owner to confirm: the gateway checks its dependencies every 15 s, and the thresholds of the five new tickets.
+
 ## What an existing caller will notice (changed on purpose)
 
 1. A call without an `ir_` key gets a 401. For local use, `INFERROUTE_AUTH_MODE=open`.
@@ -2876,6 +2935,10 @@ What the last re-check left open in routing, the caches, the alerts and the secr
 79. `ledger reset` can now end with "Run the reset again". Counters before the named one are set, and that one and those after it are as they were.
 80. A capped tenant's first call after a Redis loss waits at most 10 s for the rebuild, then gets the 503 `limits_unavailable` it got before when usage_log could not be read. The rebuild goes on, so a later retry finds it done.
 81. A 429 `quota_exceeded` just after an outage can carry a short `Retry-After` (15 s at most) with `held_by_calls_in_flight` false. `reset_at` still says when the window ends.
+82. A provider that fails its health check is asked all the same when no healthy one can take the call. So a 503 `no_provider_available` means that breakers are open, and its `Retry-After` is the soonest breaker test, not the health check's interval.
+83. Dashboards: calls the gateway holds back left `inferroute_provider_attempts_total` for `inferroute_provider_held_back_total`. A response held back because of a provider's limit has the cause `provider_rate_limited`, with that provider, where it was `rate_limited` and `none`; so has `upstream_share_exhausted`.
+84. An answered health check or scrape writes no access line at `INFO` and no span.
+85. A Claude reply that stopped for a reason the gateway does not know has `finish_reason` `length`, where it was `stop`.
 
 ## Found and left for later
 

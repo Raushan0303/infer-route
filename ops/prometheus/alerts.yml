@@ -261,6 +261,18 @@ groups:
           description: "Its check has failed for 2 minutes. While /v1/health/ready answers 503, the load balancer sends this instance no traffic. Without Postgres that is after about 10 minutes."
           runbook: "OPERATIONS.md#inferroutenotready"
 
+      - alert: InferRouteDependenciesUnchecked
+        # InferRouteNotReady reads a series the gateway sets every 15 s. Without it that page can never
+        # fire, and nothing else says so.
+        expr: up{job="inferroute"} == 1 unless on (instance, job) inferroute_dependency_up
+        for: 5m
+        labels:
+          severity: ticket
+        annotations:
+          summary: "{{ $labels.instance }} does not say whether its dependencies are up"
+          description: "It exports no inferroute_dependency_up, so InferRouteNotReady cannot fire for it."
+          runbook: "OPERATIONS.md#inferroutedependenciesunchecked"
+
       - alert: KeyStoreUnavailable
         expr: |
           sum(
@@ -317,41 +329,62 @@ groups:
     rules:
       - alert: ProviderErrorRatioHigh
         # Failures the provider caused (an error, no answer, a reply that could not be used) over every
-        # attempt, per provider; only once the provider gets at least 20 attempts in 5 minutes, so a
-        # single failure at night does not page.
+        # call meant for it; only once there are at least 20 in 5 minutes, so a single failure at night
+        # raises nothing. A call held back because the provider said it was overloaded is one of them: it
+        # made no attempt, and a provider that asks for a wait gets few.
         expr: |
           (
-            sum by (provider) (rate(inferroute_provider_attempts_total{outcome=~"provider_error|unanswered|unusable_reply"}[5m]))
+            sum by (provider) (
+              rate(inferroute_provider_attempts_total{outcome=~"provider_error|unanswered|unusable_reply"}[5m])
+                or rate(inferroute_provider_held_back_total{cause="overloaded"}[5m])
+            )
               /
-            sum by (provider) (rate(inferroute_provider_attempts_total[5m]))
+            sum by (provider) (
+              rate(inferroute_provider_attempts_total[5m])
+                or rate(inferroute_provider_held_back_total{cause="overloaded"}[5m])
+            )
           ) > 0.10
           and
-          sum by (provider) (increase(inferroute_provider_attempts_total[5m])) >= 20
+          sum by (provider) (
+            increase(inferroute_provider_attempts_total[5m])
+              or increase(inferroute_provider_held_back_total{cause="overloaded"}[5m])
+          ) >= 20
         for: 10m
         labels:
           severity: ticket
         annotations:
-          summary: "{{ $labels.provider }} fails {{ $value | humanizePercentage }} of its attempts"
+          summary: "{{ $labels.provider }} fails {{ $value | humanizePercentage }} of its calls"
           description: "Failover hides most of this from callers, at the price of latency and a second attempt."
           runbook: "OPERATIONS.md#providererrorratiohigh"
 
       - alert: ProviderRateLimiting
         # Its own rule: a 429 is not a failure of the provider's (the breaker does not count it), so
-        # ProviderErrorRatioHigh leaves it out, and a provider that refused every call raised nothing.
+        # ProviderErrorRatioHigh leaves it out, and a provider that refused every call raised nothing. With
+        # the calls held back until its Retry-After is over, or because the tenant's share of the account
+        # is used up: they are most of what a limit costs, and none of them is an attempt (RUN-N1).
         expr: |
           (
-            sum by (provider) (rate(inferroute_provider_attempts_total{outcome="rate_limited"}[5m]))
+            sum by (provider) (
+              rate(inferroute_provider_attempts_total{outcome="rate_limited"}[5m])
+                or rate(inferroute_provider_held_back_total{cause=~"rate_limited|share_used_up"}[5m])
+            )
               /
-            sum by (provider) (rate(inferroute_provider_attempts_total[5m]))
+            sum by (provider) (
+              rate(inferroute_provider_attempts_total[5m])
+                or rate(inferroute_provider_held_back_total{cause=~"rate_limited|share_used_up"}[5m])
+            )
           ) > 0.10
           and
-          sum by (provider) (increase(inferroute_provider_attempts_total[5m])) >= 20
+          sum by (provider) (
+            increase(inferroute_provider_attempts_total[5m])
+              or increase(inferroute_provider_held_back_total{cause=~"rate_limited|share_used_up"}[5m])
+          ) >= 20
         for: 10m
         labels:
           severity: ticket
         annotations:
           summary: "{{ $labels.provider }} rate-limits {{ $value | humanizePercentage }} of its calls"
-          description: "The provider account's limit is reached: calls fail over, or their callers get a 429."
+          description: "The provider account's limit is reached: calls fail over, or their callers get a 429. Most are held back here until its Retry-After is over."
           runbook: "OPERATIONS.md#providerratelimiting"
 
       - alert: ProviderRefusesCallers
@@ -404,6 +437,18 @@ groups:
           description: "No traffic goes to {{ $labels.provider }}; its calls fail over to the other providers."
           runbook: "OPERATIONS.md#circuitbreakeropen"
 
+      - alert: ProviderOutOfRouting
+        # Only a provider that was in routing within the day: vLLM is always registered, and where no
+        # server runs behind it, it has never been healthy, which is nobody's ticket.
+        expr: inferroute_provider_healthy == 0 and max_over_time(inferroute_provider_healthy[1d]) == 1
+        for: 10m
+        labels:
+          severity: ticket
+        annotations:
+          summary: "{{ $labels.provider }} has been out of routing for 10 minutes at {{ $labels.instance }}"
+          description: "Its models list fails, and no call to its default model has succeeded lately. Calls go to the other providers, or to it when there is no other."
+          runbook: "OPERATIONS.md#provideroutofrouting"
+
   - name: inferroute-billing
     rules:
       - alert: UsageRowsDropped
@@ -433,6 +478,24 @@ groups:
           summary: "Usage rows have waited in the local outbox for 10 minutes on {{ $labels.instance }}"
           description: "The oldest billing row on this instance's disk has waited {{ $value | humanizeDuration }} for usage_log."
           runbook: "OPERATIONS.md#usageoutboxnotdraining"
+
+      - alert: CallsInterrupted
+        # A process that dies during a call leaves only this: the next one on its volume counts the calls.
+        expr: |
+          sum by (instance) (
+            (
+              inferroute_usage_attempts_interrupted_total
+                unless inferroute_usage_attempts_interrupted_total offset 1h
+            ) + 0
+              and on (instance, job) (python_info{job="inferroute"} offset 1h)
+            or increase(inferroute_usage_attempts_interrupted_total[1h])
+          ) > 0
+        labels:
+          severity: ticket
+        annotations:
+          summary: "A gateway process died during calls to a provider, found at {{ $labels.instance }}"
+          description: "{{ $value | humanize }} calls were cut off in the last hour and are billed at their bound: a crash, an out-of-memory kill, or a stop that did not wait for the drain."
+          runbook: "OPERATIONS.md#callsinterrupted"
 
       - alert: CostUnknown
         expr: |
@@ -515,6 +578,16 @@ groups:
           description: "Budgets, quotas and rate limits are not being checked against Redis."
           runbook: "OPERATIONS.md#ledgerredisbreakeropen"
 
+      - alert: CacheRedisBreakerOpen
+        expr: inferroute_redis_breaker_open{client="cache"} == 1
+        for: 10m
+        labels:
+          severity: ticket
+        annotations:
+          summary: "The cache Redis has not answered {{ $labels.instance }} for 10 minutes"
+          description: "Nothing fails, but every lookup misses: each call is made and paid for again."
+          runbook: "OPERATIONS.md#cacheredisbreakeropen"
+
       - alert: BudgetLedgerDrift
         expr: inferroute_budget_ledger_drift_usd{direction="ledger_below_log"} > 1
         labels:
@@ -538,6 +611,22 @@ groups:
           summary: "The nightly budget reconcile has not finished on any instance for over a day"
           description: "Ledger drift is not being caught."
           runbook: "OPERATIONS.md#budgetreconcilestale"
+
+  - name: inferroute-tracing
+    rules:
+      - alert: TraceSpansLost
+        expr: |
+          sum by (instance) (rate(inferroute_trace_spans_exported_total{outcome=~"failed|dropped"}[15m]))
+            /
+          sum by (instance) (rate(inferroute_trace_spans_exported_total[15m]))
+            > 0.10
+        for: 30m
+        labels:
+          severity: ticket
+        annotations:
+          summary: "{{ $labels.instance }} loses {{ $value | humanizePercentage }} of its trace spans"
+          description: "The trace collector refuses them or does not answer. Calls are not affected, but nobody can look one up."
+          runbook: "OPERATIONS.md#tracespanslost"
 
   - name: inferroute-backups
     rules:

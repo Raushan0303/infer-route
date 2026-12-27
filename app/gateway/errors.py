@@ -46,6 +46,7 @@ from app.core.foreign_text import repeatable, shortened
 from app.gateway import models as gateway_models
 from app.gateway.billing_signal import BILLED_HEADER, Billed, most
 from app.gateway.models import UnsupportedValue
+from app.observability.access_log import note
 from app.ratelimit.outage import LimitsUnavailable
 from app.resilience.failover import NoProviderAvailable, ProvidersExhausted
 from app.routing.config_registry import ConfigLookupFailed, RoutingConfigNotFound, RoutingConfigUnusable
@@ -484,6 +485,8 @@ def _from_budget_failure(exc: Exception) -> GatewayError | None:
 def _from_held_back(held: list[ProviderError]) -> GatewayError:
     """The refusal of a call the gateway kept back everywhere: the one the caller may retry soonest."""
     soonest = min(held, key=lambda e: e.retry_after_s or 0)
+    if soonest.code != "gateway_overloaded":  # that one is the gateway's own
+        note(provider=soonest.provider_id)
     seconds = max(1, math.ceil(soonest.retry_after_s or 1))
     return GatewayError(soonest.status, f"{soonest.message} ({soonest.provider_id})",
                         error_type=soonest.error_type or "server_error", code=soonest.code,
@@ -499,7 +502,7 @@ def _with_retry_after(error: GatewayError, exc: Exception) -> GatewayError:
     """A 503 always says when to try again; a 502 does when an upstream said (RR-9).
 
     A 503 means nothing could take the call now: the wait is the soonest
-    breaker test, or the next health check, or 1 s when nothing says. A 502
+    breaker test, or 1 s when nothing says. A 502
     means providers were tried and failed: a client is told to wait only
     when one of them gave a wait. A 502 with nothing to say keeps the
     client's own backoff, with its jitter, rather than a made-up second:
@@ -516,7 +519,7 @@ def _with_retry_after(error: GatewayError, exc: Exception) -> GatewayError:
 
 
 def _wait_from(exc: Exception) -> float | None:
-    """The wait the failure itself carries, if any: a breaker's or health check's, or an upstream's own."""
+    """The wait the failure itself carries, if any: a breaker's, or an upstream's own."""
     if isinstance(exc, (NoProviderAvailable, ConfigLookupFailed)):
         return exc.retry_after_s
     errors = exc.errors if isinstance(exc, ProvidersExhausted) else [exc]
@@ -563,6 +566,8 @@ def _routing_error(exc: Exception) -> GatewayError:
             return _from_provider_error(exc.caller_error)
         last = _describe(made[-1])
         if exc.all_rate_limited:
+            # A call that shared another's answer made no attempt, which is what names the provider.
+            note(provider=exc.tried[-1])
             seconds = _retry_after(made)
             return GatewayError(429, f"Every provider for this request is rate-limited. Last: {last}",
                                 error_type="rate_limit_error", code="rate_limit_exceeded",

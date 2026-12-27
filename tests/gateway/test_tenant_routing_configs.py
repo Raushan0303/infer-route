@@ -126,9 +126,14 @@ async def test_a_target_off_the_providers_default_has_its_own_breaker(harness, a
 
 
 @pytest.mark.asyncio
-async def test_when_no_listed_target_is_healthy_the_call_is_refused_not_sent_elsewhere(harness, acme):
-    adapters = _providers(harness, _config(("anthropic", "claude-haiku-5-5")))
+async def test_when_no_listed_target_is_healthy_the_call_stays_with_them_and_is_never_sent_elsewhere(harness, acme):
+    adapters = _providers(harness, _config(("anthropic", "claude-sonnet-5-5")))
     app.state.registry.mark_unhealthy("anthropic")
+    assert (await harness.chat(acme, model="auto", headers=CFG)).status_code == 200
+    assert len(adapters["anthropic"].requests) == 1
+    breaker = CircuitBreaker("anthropic", failure_threshold=1, cooldown_seconds=30)
+    app.state.routing_service.register_circuit_breaker("anthropic", breaker)
+    await breaker.record_failure()
     r = await harness.chat(acme, model="auto", headers=CFG)
     assert r.status_code == 503, r.text
     assert r.json()["error"]["code"] == "no_provider_available" and "Retry-After" in r.headers
@@ -182,8 +187,8 @@ async def test_a_pinned_model_goes_only_to_the_listed_providers(harness, acme):
     adapters = _providers(harness, _config(("anthropic-cheap", "claude-haiku-5-5")))
     app.state.registry.mark_unhealthy("anthropic-cheap")
     r = await harness.chat(acme, model="claude-sonnet-5-5", headers=CFG)
-    assert r.status_code == 503  # "anthropic" serves claude-* too, but the config does not list it
-    assert not adapters["anthropic"].requests
+    assert r.status_code == 200 and len(adapters["anthropic-cheap"].requests) == 1
+    assert not adapters["anthropic"].requests  # it serves claude-* too, and is healthy, but the config does not list it
 
 
 @pytest.mark.asyncio

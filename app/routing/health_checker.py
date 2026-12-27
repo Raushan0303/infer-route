@@ -19,8 +19,14 @@ check (the probes used to run one after another, without a timeout).
 
 A probe answers True (it works), False (it does not) or None: no result,
 since the probe never got to ask (no connection of the gateway's own came
-free, say). No result proves nothing, so it leaves the provider, and its
-count of failed probes, as they were.
+free, say) or was told "overloaded". No result proves nothing, so it leaves
+the provider, and its count of failed probes, as they were.
+
+A probe asks for the models list, never for a paid call, and the list can
+fail while calls are answered. So a call that succeeded in the last
+SERVED_LATELY_S counts for more than the probe that failed: the provider
+stays, or comes back, and its breaker judges its calls. And routing refuses
+nothing on the probe's word alone (routable(), app/routing/provider_registry.py).
 """
 import asyncio
 import logging
@@ -36,6 +42,7 @@ from app.routing.strategies import ProviderHealth
 logger = logging.getLogger("inferroute")
 
 DEFAULT_FAILURE_THRESHOLD = 3
+SERVED_LATELY_S = 60.0
 
 
 class HealthChecker:
@@ -114,12 +121,20 @@ class HealthChecker:
             logger.debug("Health check failed for %s: %s", provider.provider_id, e)
         return False
 
+    @staticmethod
+    def _served_lately(provider: ProviderHealth) -> bool:
+        return provider.last_served_at is not None and time.monotonic() - provider.last_served_at < SERVED_LATELY_S
+
     def _record(self, provider: ProviderHealth, healthy: bool | None) -> None:
         provider_id = provider.provider_id
         if healthy is None:
             logger.info("Health check for %s gave no result; it stays as it was", provider_id)
             return
         provider.last_check_time = time.time()
+        if not healthy and self._served_lately(provider):
+            logger.info("Health check failed for %s, which has served a call in the last %.0f s: it stays in routing",
+                        provider_id, SERVED_LATELY_S)
+            healthy = True
         if healthy:
             self._failures[provider_id] = 0
             self._seen_working.add(provider_id)

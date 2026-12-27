@@ -24,6 +24,7 @@ class ProviderHealth:
     ewma_latency: float = 0.0
     weight: float = 1.0
     last_check_time: float = field(default_factory=time.time)
+    last_served_at: float | None = None  # when a call to its default model last succeeded (time.monotonic)
     last_latency_ms: float = 0.0
     cost_per_1m_input: float = 0.0
     cost_per_1m_output: float = 0.0

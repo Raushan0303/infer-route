@@ -1,4 +1,5 @@
 import logging
+import time
 from app.routing.strategies import (
     ProviderHealth,
     LoadBalancingStrategy,
@@ -8,6 +9,17 @@ from app.core.config import settings
 from app.core.constants import STATUS_HEALTHY
 
 logger = logging.getLogger("inferroute")
+
+
+def routable(candidates: list[ProviderHealth]) -> list[ProviderHealth]:
+    """The healthy ones, or all of them when none is.
+
+    A probe is a models-list call, and that can fail while chat works: with
+    no healthy provider left, refusing on the probe's word alone made an
+    outage of it (ROUTE-N1). The breakers refuse what is really down, after a
+    few calls, and say when to come back.
+    """
+    return [p for p in candidates if p.status == STATUS_HEALTHY] or candidates
 
 
 class ProviderRegistry:
@@ -70,9 +82,6 @@ class ProviderRegistry:
             provider_id, weight, tier, cost_per_1m_input, cost_per_1m_output,
         )
 
-    def get_healthy(self) -> list[ProviderHealth]:
-        return [p for p in self._providers.values() if p.status == STATUS_HEALTHY]
-
     def get_all(self) -> list[ProviderHealth]:
         return list(self._providers.values())
 
@@ -92,6 +101,11 @@ class ProviderRegistry:
             self._providers[provider_id].status = STATUS_HEALTHY
             if old_status != STATUS_HEALTHY:
                 logger.info("Provider %s marked HEALTHY (recovered)", provider_id)
+
+    def note_served(self, provider_id: str) -> None:
+        """A call to the provider's default model succeeded: better evidence than a probe (HealthChecker)."""
+        if provider_id in self._providers:
+            self._providers[provider_id].last_served_at = time.monotonic()
 
     def increment_in_flight(self, provider_id: str):
         if provider_id in self._providers:

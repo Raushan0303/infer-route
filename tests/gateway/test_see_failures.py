@@ -17,7 +17,10 @@ from prometheus_client import REGISTRY
 from app.adapters.errors import ProviderError
 from app.adapters.stream_events import StreamStart, TextDelta
 from app.auth.keys import Limits
+from app.gateway.middleware import METRICS_PATH, PUBLIC_PATHS
 from app.gateway.models import InferRouteUsage
+from app.gateway.readiness import Readiness, ReadyCheck
+from app.observability.access_log import PROBES_AND_SCRAPES
 from app.observability.logs import configure_logging
 from app.observability.tracing import TracingContext
 from app.observability.tracing_backend import NoopBackend, _langfuse_level
@@ -117,6 +120,39 @@ async def test_a_served_request_writes_one_json_access_line_with_its_ids_provide
     assert access["duration_ms"] >= 0 and "time" in access
     # No prompt or answer text on any line (package 9's rule).
     assert not any("jane@example.com" in json.dumps(line) for line in lines)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("path", sorted(PROBES_AND_SCRAPES))
+async def test_a_probe_or_a_scrape_that_is_answered_leaves_a_count_and_neither_a_line_nor_a_span(
+        harness, log_lines, exported, path):
+    """RUN-N3: an idle instance wrote some 30,000 lines and spans a day, all of them "all is well"."""
+    harness.open_mode()
+    harness.sonnet()
+    count, labels = _responses(200, "none", route=path)
+    before = _sample(count, **labels)
+    assert (await harness.request("GET", path)).status_code == 200
+    assert _sample(count, **labels) == before + 1
+    assert [line for line in log_lines() if line.get("event") == "access"] == []
+    assert exported.get_finished_spans() == ()
+
+
+@pytest.mark.asyncio
+async def test_a_failed_probe_and_a_refused_scrape_keep_their_line(harness, log_lines):
+    async def down():
+        raise ConnectionError("refused")
+
+    harness.set_state(readiness=Readiness([ReadyCheck("redis", down)], timeout_s=1))
+    assert (await harness.request("GET", "/v1/health/ready")).status_code == 503
+    access = _access(log_lines())
+    assert (access["level"], access["route"], access["status"]) == ("WARNING", "/v1/health/ready", 503)
+    harness.keys_mode()
+    assert (await harness.request("GET", "/metrics")).status_code == 401
+    assert _access(log_lines())["cause"] == "authentication"
+
+
+def test_the_quiet_paths_are_the_probes_and_the_scrape():
+    assert PROBES_AND_SCRAPES == PUBLIC_PATHS | {METRICS_PATH}
 
 
 @pytest.mark.asyncio

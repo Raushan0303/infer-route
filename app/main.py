@@ -564,6 +564,7 @@ async def lifespan(app: FastAPI):
     app.state.readiness = Readiness(
         standard_checks(settings, db=db, limits_redis=limits_redis, key_registry=app.state.key_registry),
         timeout_s=settings.ready_check_timeout_s, ride_out=postgres_ride_out(settings, app.state.key_registry))
+    app.state.readiness_watch = start_outside_request(app.state.readiness.watch())
     if settings.auth_mode == "keys":  # so that no valid key is held back as unknown, its first use here included
         loaders.append(start_outside_request(_load_from_postgres(
             "API key hashes", app.state.auth.learn_known_keys, db.reconnect_backoff_s)))
@@ -653,6 +654,7 @@ async def lifespan(app: FastAPI):
         ("MCP gateway", mcp_gateway and mcp_gateway.close),
         ("RAG embeddings", rag_embedding and rag_embedding.close),
         ("health checker", health_checker.stop),
+        ("readiness watch", lambda: _cancel([app.state.readiness_watch])),  # before the stores it asks close
         ("provider clients", app.state.routing_service.close),
         ("tracing flush", tracing_ctx and tracing_ctx.flush),
         ("budget reconcile", reconcile.stop if reconcile else None),  # before the ledger Redis closes

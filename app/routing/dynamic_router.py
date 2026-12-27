@@ -17,7 +17,7 @@ from dataclasses import replace
 
 from app.routing.config_registry import RoutingConfig, RoutingTarget
 from app.routing.pricing import prices_for
-from app.routing.provider_registry import ProviderRegistry
+from app.routing.provider_registry import ProviderRegistry, routable
 from app.routing.strategies import ProviderHealth
 from app.core.constants import STATUS_HEALTHY
 
@@ -135,20 +135,21 @@ class DynamicRouter:
     def select(self, config: RoutingConfig) -> list[ProviderHealth]:
         """The config's healthy targets, best score first, then its healthy fallback targets in their order.
 
-        Only what the config lists, ever: when none of it is healthy the list
-        is empty and the request is refused (a 503), where it used to go to
-        any healthy provider, so a tenant that listed one provider for data
-        reasons could be sent to another. Fallback targets are health-checked
-        too; they used to be added unchecked. Breakers are left to the
-        failover chain, which skips an open one and says so in the trail.
+        Only what the config lists, ever: when none of it is healthy the call
+        goes to what it lists all the same, in the config's order (routable()),
+        where it used to go to any healthy provider, so a tenant that listed
+        one provider for data reasons could be sent to another. Fallback
+        targets are health-checked too; they used to be added unchecked.
+        Breakers are left to the failover chain, which skips an open one and
+        says so in the trail.
         """
-        entries = {(p.provider_id, p.default_model): p for p in self.targets(config)}
+        entries = {(p.provider_id, p.default_model): p for p in routable(self.targets(config))}
         scored: list[tuple[float, ProviderHealth]] = []
         for target in config.targets:
             entry = entries.pop((target.provider, target.model), None)
-            if entry is not None and entry.status == STATUS_HEALTHY:
+            if entry is not None:
                 scored.append((self._score_provider(entry, target, config), entry))
         scored.sort(key=lambda x: x[0], reverse=True)
         fallbacks = [entries.pop((t.provider, t.model)) for t in config.fallback_targets
                      if (t.provider, t.model) in entries]
-        return [p for _, p in scored] + [p for p in fallbacks if p.status == STATUS_HEALTHY]
+        return [p for _, p in scored] + fallbacks

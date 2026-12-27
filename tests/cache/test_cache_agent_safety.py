@@ -180,6 +180,16 @@ async def test_a_declined_reply_is_not_cached():
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("unfinished,kept", [(True, 0), (False, 1)])
+async def test_a_reply_that_stopped_for_a_reason_the_gateway_does_not_know_is_not_cached(unfinished, kept):
+    """WIRE-N3: half an answer was given again to everyone who asked, until its entry expired."""
+    exact = RecordingCache()
+    routing = SlowRouting(resp(content="half", finish_reason="length", unfinished=unfinished), delay=0)
+    await pipeline(exact, routing=routing).process("t", req())
+    assert exact.sets == kept
+
+
+@pytest.mark.asyncio
 async def test_the_semantic_tier_is_asked_only_when_the_policy_turns_it_on():
     """Off by default: similar questions can have different answers, so a tenant's plan opts in."""
     semantic = RecordingCache(hit=resp("similar"))

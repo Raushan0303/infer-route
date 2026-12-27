@@ -18,6 +18,18 @@ def upstream_headers(extra_headers: dict | None) -> dict[str, str] | None:
     return kept or None
 
 
+def shows_up(models_status: int) -> bool | None:
+    """What the status of a provider's models list says of its chat calls, in health_check()'s words.
+
+    A 429 is about the rate, and proves the provider is up, as its breaker
+    takes a 429 to a call. An overloaded one (a 529, a 503) answers some calls
+    and not others: the calls themselves show which, to the breaker.
+    """
+    if models_status in (503, 529):
+        return None
+    return models_status in (200, 429)
+
+
 class LLMProviderAdapter(Protocol):
 
     async def complete(self, request: InferRouteRequest, extra_headers: dict | None = None) -> InferRouteResponse:
@@ -28,7 +40,7 @@ class LLMProviderAdapter(Protocol):
         ...
 
     async def health_check(self) -> bool | None:
-        """True: up. False: down. None: no result, since the probe never went out (it leaves the last verdict)."""
+        """True: up. False: down. None: no result (it never went out, or was told "overloaded"): the last verdict stays."""
         ...
 
     async def close(self) -> None:
