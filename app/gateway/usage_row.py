@@ -67,6 +67,11 @@ OUTBOX_LINE_FIELDS: dict[int, tuple[str, ...]] = {
         "routing_decision", "trace_id", "request_id", "key_id", "requested_model", "cache_read_tokens",
         "cache_write_tokens", "finish_reason", "metadata", "cost_status", "sanitized", "row_id",
         "purpose", "part", "cache_write_1h_tokens", "unit_prices", "price_version", "region"),
+    # What the caps were charged (MONEY-N4).
+    3: ("tenant_id", "provider", "model", "input_tokens", "output_tokens", "cost_usd", "cache_hit",
+        "routing_decision", "trace_id", "request_id", "key_id", "requested_model", "cache_read_tokens",
+        "cache_write_tokens", "finish_reason", "metadata", "cost_status", "sanitized", "row_id",
+        "purpose", "part", "cache_write_1h_tokens", "unit_prices", "price_version", "region", "charged_usd"),
 }
 OUTBOX_LINE_VERSION = max(OUTBOX_LINE_FIELDS)
 
@@ -111,6 +116,12 @@ class UsageRow:
     for one call (0 first); `unit_prices` are the rates each token was billed
     at (USD per 1M, region applied), `price_version` the price table's
     fingerprint and `region` where the provider ran it (usage.inference_geo).
+
+    charged_usd: what the budget ledger was charged for the call, which a lost
+    ledger is rebuilt from (app/budget/rebuild.py). It is not the cost where a
+    capped tenant's cost was unknown or estimated: the cap is kept by charging
+    the attempt's bound or the whole hold. None: the ledger was charged the
+    cost, whatever that is (nothing, when it is unknown).
     """
 
     tenant_id: str
@@ -139,6 +150,7 @@ class UsageRow:
     unit_prices: dict[str, float | None] | None = None
     price_version: str | None = None
     region: str | None = None
+    charged_usd: float | None = None
 
     def insert_args(self) -> list:
         """The values for _USAGE_INSERT (app/gateway/routes.py), in its column order."""
@@ -151,6 +163,7 @@ class UsageRow:
             self.cost_usd, self.sanitized, self.row_id, self.cost_status,
             self.purpose, self.part, self.cache_write_1h_tokens,
             None if self.unit_prices is None else json.dumps(self.unit_prices), self.price_version, self.region,
+            self.charged_usd,
         ]
 
     def storable(self) -> tuple["UsageRow", list[str]]:

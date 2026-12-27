@@ -8,13 +8,17 @@ nothing is sent to one: routes are planned, never called.
 """
 import asyncio
 import logging
+import time
 
 import pytest
 from fastapi.testclient import TestClient
 
 from app.core.config import settings
+from app.gateway import routes
+from app.gateway.embeddings import ObservedEmbeddings
 from app.gateway.models import InferRouteRequest
 from app.main import _shutdown, app
+from tests.gateway.test_attempt_journal import PostgresAwayAtFirst, _attempt, _dead_journal
 
 
 @pytest.fixture
@@ -64,6 +68,12 @@ def test_every_provider_with_a_key_is_registered_with_its_catalog(client):
 def test_a_pinned_model_routes_only_to_the_providers_that_serve_it(client, model, served_by):
     plan = client.portal.call(app.state.routing_service.plan, request_for(model))
     assert {p.provider_id for p in plan.providers} == served_by
+
+
+def test_every_rag_embedding_goes_through_the_attempt_observer(client):
+    embeddings = app.state.rag_embedding  # /v1/embeddings and the RAG upsert
+    assert isinstance(embeddings, ObservedEmbeddings)
+    assert app.state.rag_service._retriever._embedding_service is embeddings  # /v1/rag/query and a chat's retrieval
 
 
 def test_auto_reaches_each_provider_as_its_own_default_model(client):
@@ -241,3 +251,20 @@ def test_the_drain_of_finishing_streams_gets_its_grace_beyond_a_step_s_limit(mon
     with TestClient(app, base_url="http://127.0.0.1"):
         pass
     assert ended == [0.4]
+
+
+def test_a_start_with_postgres_away_still_bills_what_an_earlier_process_left(production_keys, monkeypatch):
+    """The replay started only when Postgres answered at startup: an idle instance never billed it (RUN-P6)."""
+    db = PostgresAwayAtFirst()
+    monkeypatch.setattr(routes, "db", db)
+    monkeypatch.setattr(settings, "usage_writer_retry_s", 0.01)
+    journal = _dead_journal(routes._outbox, _attempt())
+
+    with TestClient(app, base_url="http://127.0.0.1"):
+        assert app.state.db is None and journal.exists()  # Postgres did not answer, and nothing is lost
+        db.up = True
+        for _ in range(3000):  # the gateway's loop runs in a thread of its own
+            if not journal.exists():
+                break
+            time.sleep(0.01)
+    assert [row[8] for row in db.rows] == ["attempt:interrupted"]

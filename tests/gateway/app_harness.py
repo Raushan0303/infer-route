@@ -10,7 +10,7 @@ outside the instance __dict__, where pytest's monkeypatch cannot see an old
 value to put back.
 """
 import asyncio
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 
 import fakeredis
 import httpx
@@ -34,6 +34,11 @@ ADMIN_TOKEN = "admin-token-" + "0123456789abcdef" * 2
 READONLY_ADMIN_TOKEN = "readonly-admin-token-" + "fedcba9876543210" * 2
 _MISSING = object()
 SONNET = ("claude-sonnet-5-5", ("claude-*",))
+
+# How a provider starts a stream. Claude counts the input first and says so when the reply starts; OpenAI,
+# and every server that speaks its API, says nothing of usage until the stream's last chunk. A stream that ends
+# early is billed differently for each, so the billing tests run in both: @pytest.mark.parametrize("shape", STREAM_SHAPES).
+CLAUDE_SHAPE, OPENAI_SHAPE = STREAM_SHAPES = ("claude", "openai")
 
 # Every app.state attribute a test may depend on; all are reset per test.
 _STATE = ("rate_limiter", "quota_enforcer", "budget_ledger", "cache_pipeline", "rag_service", "shadow_traffic",
@@ -70,11 +75,13 @@ class FakeAdapter:
 
     A queued item may be an exception (raised before anything is sent) or,
     for stream(), a list of events, where an exception is raised at its
-    place and an asyncio.Event is waited on.
+    place and an asyncio.Event is waited on. `shape` OPENAI_SHAPE: every
+    stream starts without usage, whatever its events say.
     """
 
-    def __init__(self, *replies):
+    def __init__(self, *replies, shape: str = CLAUDE_SHAPE):
         self.replies = list(replies) or [reply()]
+        self.shape = shape
         self.requests = []
         self.headers = []  # the extra_headers each call got
         self.open_streams = 0  # streams started and not yet closed
@@ -104,6 +111,8 @@ class FakeAdapter:
                 if isinstance(event, asyncio.Event):
                     await event.wait()
                     continue
+                if isinstance(event, StreamStart) and self.shape == OPENAI_SHAPE:
+                    event = replace(event, usage=None)
                 yield event
         finally:
             self.open_streams -= 1
@@ -157,8 +166,8 @@ class Harness:
         self.set_state(registry=registry, routing_service=service)
         return service
 
-    def sonnet(self, *replies) -> FakeAdapter:
-        adapter = FakeAdapter(*replies)
+    def sonnet(self, *replies, shape: str = CLAUDE_SHAPE) -> FakeAdapter:
+        adapter = FakeAdapter(*replies, shape=shape)
         self.providers(anthropic=(*SONNET, adapter))
         return adapter
 

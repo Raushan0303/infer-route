@@ -8,20 +8,26 @@ after every row that process left in the outbox, so a call whose row did
 reach usage_log is never billed twice.
 """
 import asyncio
+import errno
 import json
 import os
 import subprocess
 import sys
 import textwrap
 from contextlib import asynccontextmanager, contextmanager
+from datetime import datetime
 from pathlib import Path
 
 import asyncpg
 import pytest
+from prometheus_client import CollectorRegistry, generate_latest
 
+from app.core.config import settings
 from app.core.database import USAGE_ROW_ID_INDEX
 from app.gateway import attempt_journal, routes
-from app.gateway.attempt_journal import COMPACT_AT_BYTES, AttemptJournal, journal_glob, take_orphans
+from app.gateway.attempt_journal import COMPACT_AT_BYTES, AttemptJournal, dead_journals, journal_glob, take_orphans
+from app.gateway.usage_outbox import UsageOutbox, Waiting
+from app.observability.outbox_gauge import PENDING_BYTES, register_outbox_gauge
 from tests.gateway.app_harness import FakeAdapter, reply
 
 REAL_LOG_USAGE = routes._log_usage  # the harness captures rows instead; these tests need the real writer
@@ -405,7 +411,7 @@ async def test_a_call_two_models_billed_for_is_kept_whole_or_its_attempt_stays_o
     try:
         await routes._log_call(parts, InferRouteUsage(input_tokens=200, output_tokens=20), CallCost(0.0009, "priced"),
                                tenant_id="t_1", provider="anthropic", model="claude-sonnet-5", row_id=ROW_ID,
-                               routing_decision="direct")
+                               charged_usd=0.0009, routing_decision="direct")
     except _Killed:
         pass
     await routes._writer.stop()
@@ -414,3 +420,236 @@ async def test_a_call_two_models_billed_for_is_kept_whole_or_its_attempt_stays_o
     assert [row["part"] for row in kept] == [0, 1]  # both, in one write
     assert kept[0]["row_id"] == ROW_ID and kept[1]["row_id"] != ROW_ID
     assert not outbox.attempts.is_open(ROW_ID)
+
+
+# -- Postgres away when the process that takes over starts (RUN-P6) ----------------
+
+
+class PostgresAwayAtFirst(UniqueRowsDB):
+    """Refuses connections until `up` is set."""
+
+    def __init__(self):
+        super().__init__()
+        self.up = False
+        self.refused = 0
+
+    async def get_pool(self):
+        if not self.up:
+            self.refused += 1
+            raise ConnectionRefusedError("Postgres is away")
+        return await super().get_pool()
+
+
+async def _until(condition) -> None:
+    for _ in range(1000):
+        if condition():
+            return
+        await asyncio.sleep(0.01)
+    raise AssertionError("never happened")
+
+
+@pytest.mark.asyncio
+async def test_an_idle_instance_bills_a_dead_processes_calls_once_postgres_answers(monkeypatch, outbox):
+    """Its first pass, at startup, found Postgres away: no row waits in the outbox, and no call comes in to start another."""
+    db = PostgresAwayAtFirst()
+    monkeypatch.setattr(routes, "db", db)
+    monkeypatch.setattr(settings, "usage_writer_retry_s", 0.01)
+    journal = _dead_journal(outbox, _attempt())
+
+    routes.start_usage_replay()
+    await _until(lambda: db.refused >= 2)
+    db.up = True
+    await _until(lambda: not journal.exists())
+
+    assert [(row[8], row[19]) for row in db.rows] == [("attempt:interrupted", ROW_ID)]
+    await _until(lambda: not routes._writer._running())  # nothing left to look for
+
+
+@pytest.mark.asyncio
+async def test_the_writer_does_not_keep_looking_for_a_living_processes_journal(monkeypatch, outbox):
+    monkeypatch.setattr(routes, "db", UniqueRowsDB())
+    journal = _dead_journal(outbox, _attempt())
+    with _locked(journal):
+        routes.start_usage_replay()
+        await _until(lambda: not routes._writer._running())
+        assert outbox.has_journals() and not outbox.has_dead_journals()
+    assert journal.exists()
+
+
+def test_the_gauges_count_the_calls_a_dead_process_left_open(outbox):
+    ended = _attempt("5c0e9a5e-0000-4000-8000-000000000001", created_at="2020-01-01T00:00:00+00:00")
+    journal = _dead_journal(outbox, ended, _attempt(), ended=(ended["row_id"],))
+    made = datetime.fromisoformat(_attempt()["created_at"])
+
+    assert outbox.waiting() == Waiting(1, made)
+    assert outbox.oldest_row_at() == made and outbox.pending_bytes() == journal.stat().st_size
+    newer_format = UsageOutbox(outbox.path.with_name("newer.v9"), earlier=[outbox.path])
+    assert newer_format.waiting() == Waiting(1, made) and newer_format.pending_bytes() == journal.stat().st_size
+
+
+def test_the_gauges_leave_out_living_calls_and_journals_with_nothing_open(outbox):
+    outbox.attempts.begin(_attempt())  # this process's own call, under way
+    done = _attempt("5c0e9a5e-0000-4000-8000-000000000001")
+    _dead_journal(outbox, done, ended=(done["row_id"],))
+
+    assert outbox.waiting() == Waiting(0, None)
+    assert outbox.oldest_row_at() is None and outbox.pending_bytes() == 0
+
+
+# -- A dead process's journal on a disk that lost some of it ----------------------------
+
+SECOND_ROW_ID = "7a2d3c0f-2e1b-4d66-8b4f-3c8e5f901b22"
+
+
+def _damaged_journal(outbox) -> Path:
+    """Two calls, and between them a line whose bytes are no longer text, as a bad block leaves it."""
+    path = outbox.path.with_name(f"{outbox.path.name}.attempts.99999.1")
+    first, second = (json.dumps({"begin": _attempt(row_id)}).encode() for row_id in (ROW_ID, SECOND_ROW_ID))
+    path.write_bytes(first + b'\n{"begin":{"row_id":"\xff\xfe\x00"}}\n' + second + b"\n")
+    return path
+
+
+def _unreadable(monkeypatch, journal: Path) -> None:
+    real_read = Path.read_bytes
+
+    def read_bytes(path: Path) -> bytes:
+        if path == journal:
+            raise OSError(errno.EIO, "Input/output error")
+        return real_read(path)
+
+    monkeypatch.setattr(Path, "read_bytes", read_bytes)
+
+
+def _scraped(outbox) -> str:
+    registry = CollectorRegistry()
+    register_outbox_gauge(lambda: outbox, registry)
+    return generate_latest(registry).decode()
+
+
+def test_a_damaged_line_in_a_dead_journal_does_not_break_the_gauges(outbox):
+    """One byte that was not UTF-8 failed the whole /metrics scrape until somebody removed the file."""
+    journal = _damaged_journal(outbox)
+    assert outbox.waiting() == Waiting(2, datetime.fromisoformat(_attempt()["created_at"]))
+    assert f"{PENDING_BYTES} {float(journal.stat().st_size)}" in _scraped(outbox)
+
+
+@pytest.mark.asyncio
+async def test_the_calls_around_a_damaged_line_are_billed_and_the_line_is_reported(monkeypatch, outbox, caplog):
+    db = UniqueRowsDB()
+    monkeypatch.setattr(routes, "db", db)
+    journal = _damaged_journal(outbox)
+    assert await routes.replay_usage_outbox() == 2
+    assert [row[19] for row in db.rows] == [ROW_ID, SECOND_ROW_ID]
+    assert not journal.exists()
+    assert "Dropped 1 unreadable lines of the attempt journal" in caplog.text
+
+
+DEEP = b"[" * 200_000 + b"\n"
+
+
+@pytest.mark.asyncio
+async def test_a_line_nested_past_the_parsers_stack_costs_only_itself(monkeypatch, outbox):
+    """In a journal or in the outbox, it failed the scrape and every pass, and no row was written again."""
+    db = UniqueRowsDB()
+    monkeypatch.setattr(routes, "db", db)
+    journal = outbox.path.with_name(f"{outbox.path.name}.attempts.99999.1")
+    journal.write_bytes(DEEP + json.dumps({"begin": _attempt()}).encode() + b"\n")
+    outbox.path.write_bytes(DEEP)
+    _kept_row(outbox, SECOND_ROW_ID)
+    assert PENDING_BYTES in _scraped(outbox)
+    assert await routes.replay_usage_outbox() == 2
+    assert [row[19] for row in db.rows] == [SECOND_ROW_ID, ROW_ID] and not journal.exists()
+
+
+def test_a_time_without_a_zone_does_not_break_the_gauges(outbox):
+    _dead_journal(outbox, _attempt(created_at="2026-12-26T08:00:00"), _attempt(SECOND_ROW_ID))
+    assert outbox.waiting() == Waiting(2, datetime.fromisoformat(_attempt()["created_at"]))
+
+
+@pytest.mark.asyncio
+async def test_a_torn_last_line_is_not_reported_as_damage(monkeypatch, outbox, caplog):
+    monkeypatch.setattr(routes, "db", UniqueRowsDB())
+    _dead_journal(outbox, _attempt())
+    assert await routes.replay_usage_outbox() == 1
+    assert "unreadable" not in caplog.text
+
+
+@pytest.mark.asyncio
+async def test_a_lost_ledger_is_rebuilt_beside_a_damaged_journal(monkeypatch, outbox):
+    """It raised, so every capped tenant whose ledger Redis had lost was refused."""
+    async def spent_in_log(scope) -> int:
+        return 7
+
+    monkeypatch.setattr(routes, "db", UniqueRowsDB())
+    monkeypatch.setattr(routes, "spent_in_log", spent_in_log)
+    _damaged_journal(outbox)
+    _kept_row(outbox, "0d4a3f6e-2b1c-4e8d-9f7a-5c6b7d8e9f00")
+    assert await routes.spent_on_record(None) == 7
+
+
+@pytest.mark.asyncio
+async def test_a_journal_the_disk_cannot_read_stays_and_holds_up_no_other(monkeypatch, outbox, caplog):
+    db = UniqueRowsDB()
+    monkeypatch.setattr(routes, "db", db)
+    unreadable = _damaged_journal(outbox)  # listed first: its name sorts before the other's
+    readable = outbox.path.with_name(f"{outbox.path.name}.attempts.99999.2")
+    readable.write_text(json.dumps({"begin": _attempt("0d4a3f6e-2b1c-4e8d-9f7a-5c6b7d8e9f00")}) + "\n")
+    _unreadable(monkeypatch, unreadable)
+
+    assert outbox.waiting().rows == 1
+    assert f"{PENDING_BYTES} {float(readable.stat().st_size)}" in _scraped(outbox)
+    assert await routes.replay_usage_outbox() == 1
+    assert [row[19] for row in db.rows] == ["0d4a3f6e-2b1c-4e8d-9f7a-5c6b7d8e9f00"]
+    assert unreadable.exists() and not readable.exists()
+    assert "cannot be read" in caplog.text
+
+
+@pytest.mark.asyncio
+@pytest.mark.skipif(os.geteuid() == 0, reason="root may open every file")
+@pytest.mark.parametrize("mode", [0o000, 0o400, 0o200])
+async def test_a_journal_this_process_may_not_open_is_reported_and_holds_up_no_other(monkeypatch, outbox, caplog, mode):
+    """Left by a process of another user, say. It was passed over in silence: its calls were never billed or seen."""
+    db = UniqueRowsDB()
+    monkeypatch.setattr(routes, "db", db)
+    closed = _dead_journal(outbox, _attempt())  # listed first: its name sorts before the other's
+    open_to_us = outbox.path.with_name(f"{outbox.path.name}.attempts.99999.2")
+    open_to_us.write_text(json.dumps({"begin": _attempt(SECOND_ROW_ID)}) + "\n")
+    closed.chmod(mode)
+
+    assert outbox.waiting().rows == 1
+    assert await routes.replay_usage_outbox() == 1
+    assert closed.exists() and not open_to_us.exists()
+    [error] = [record for record in caplog.records if record.levelname == "ERROR"]
+    assert closed.name in error.getMessage() and "cannot be read" in error.getMessage()
+
+    closed.chmod(0o600)  # put right by the operator: the next pass bills it
+    assert await routes.replay_usage_outbox() == 1
+    assert [row[19] for row in db.rows] == [SECOND_ROW_ID, ROW_ID]
+
+
+def test_a_journal_another_pass_removed_meanwhile_is_not_reported_or_made_again(monkeypatch, outbox, caplog):
+    gone = outbox.path.with_name(f"{outbox.path.name}.attempts.99999.1")
+    monkeypatch.setattr(Path, "glob", lambda self, pattern: iter([gone]))
+    assert dead_journals(outbox.path) == [] and take_orphans(outbox.path, None) == []
+    assert not gone.exists() and caplog.records == []
+
+
+@pytest.mark.asyncio
+async def test_a_pass_that_fails_in_a_way_nobody_foresaw_is_tried_again(monkeypatch, outbox):
+    """The writer's task died with the pass, and nothing wrote usage rows until the next call came in."""
+    db = UniqueRowsDB()
+    monkeypatch.setattr(routes, "db", db)
+    monkeypatch.setattr(settings, "usage_writer_retry_s", 0.01)
+    _kept_row(outbox, ROW_ID)
+    real_replay, passes = outbox.replay_batches, []
+
+    async def fails_once(*args, **kwargs):
+        passes.append(1)
+        if len(passes) == 1:
+            raise RuntimeError("a bug")
+        return await real_replay(*args, **kwargs)
+
+    monkeypatch.setattr(outbox, "replay_batches", fails_once)
+    routes.start_usage_replay()
+    await _until(lambda: db.rows)
+    assert [row[19] for row in db.rows] == [ROW_ID]

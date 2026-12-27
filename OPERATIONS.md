@@ -169,7 +169,10 @@ moves the key, an old one's RAG writes reach its memory only (`app/core/database
 
 **Rollback**
 
-1. Roll the previous image back out the same way. It runs on the newer schema (above).
+1. Roll the previous image back out the same way. It runs on the newer schema (above). Do it
+   while Postgres answers: an instance writes the rows that wait in its outbox as it stops. An
+   earlier build does not read a newer line format's file (`.v3`), so rows and `.attempts.` files
+   still there afterwards are kept, but wait until a build that reads them runs again.
 2. If a release wrote data the old one misreads (CHANGES would say so), restore the pre-upgrade
    backup instead, into a new database (see Restore below), and keep the one it replaces. The
    usage rows written since the backup are only in the one it replaces: before any gateway points
@@ -366,6 +369,10 @@ second, so the alert reads the age of the oldest row
 startup, so it resumes by itself once Postgres answers. If Postgres is fine and the age does not
 fall, look for the writer's errors in the log. Do not delete the outbox files (the path itself and
 those beside it, `.v2` and later: one per line format): they are the only copy of those rows.
+The same goes for the `.attempts.` files: a call that a process died in waits there, counts in
+this age and in the pending bytes, and is billed once Postgres answers. An attempt journal the disk
+cannot read, or the gateway's user may not open, is in neither: look for `cannot be read` in the
+log, and make the file readable and writable for that user. The next pass bills it.
 Before replacing the instance, make sure the new one mounts the same volume.
 
 ### CostUnknown

@@ -17,7 +17,8 @@ NEW_USAGE_COLUMNS = ("request_id", "key_id", "requested_model", "cache_read_toke
                      "finish_reason", "metadata", "cost_usd_exact", "sanitized", "row_id", "cost_status",
                      # The bill of record (package 11).
                      "purpose", "part", "cache_write_1h_tokens", "unit_prices", "price_version", "region",
-                     "billing_period", "belongs_to_period")
+                     "billing_period", "belongs_to_period",
+                     "charged_usd")  # what the caps were charged (MONEY-N4)
 NEW_FEEDBACK_COLUMNS = ("tenant_id",)
 
 
@@ -50,6 +51,7 @@ RELEASED_MIGRATIONS = {
     4: "c1bc1a83500e2ed6e61ab4e8955b60ea5f19a7704d379ce63d87b7cba55a39b1",
     5: "57ba97e9140583697c59780c4e4a17519c0248d7321073a4db09b5628e3b26e3",
     6: "389620fab8b22acec565cd1525bbed4dd8cc8f510194c97d723d57e14463caba",
+    7: "68989a6db0de9d487a4dfec566571d5b0088be82bf2509901c89e5ab6c3bd355",
 }
 
 

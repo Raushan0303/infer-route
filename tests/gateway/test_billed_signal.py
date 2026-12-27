@@ -281,9 +281,10 @@ class _EmbeddingNeverAnswers:
 @pytest.mark.parametrize("error", [httpx.ReadTimeout, httpx.RemoteProtocolError], ids=["timeout", "dropped"])
 @pytest.mark.asyncio
 async def test_a_chat_retrieval_whose_embedding_got_no_answer_is_not_billed(harness, error, stream):
-    # SK-P6-2: the header speaks of the model call, and none was made; the embedding's hold is given
-    # back whole. A maybe here sent x-should-retry: false and paused meshloop's runs over a call nobody
-    # was charged for. It is the 502 it was before package 6, and a client may retry it.
+    # SK-P6-2: the header speaks of the model call, and none was made. A maybe here sent x-should-retry:
+    # false and paused meshloop's runs over a model call nobody made. It is the 502 it was before package 6,
+    # and a client may retry it. Changed on purpose (lane flow): the embedding, which its provider may have
+    # billed, is booked on its own, as a billed retrieval is; its hold used to be given back whole.
     adapter = harness.sonnet(reply())
     harness.open_mode()
     harness.set_state(rag_service=_EmbeddingNeverAnswers(error))
@@ -293,7 +294,10 @@ async def test_a_chat_retrieval_whose_embedding_got_no_answer_is_not_billed(harn
     body = r.json()["error"]
     assert body["code"] == "upstream_error" and "billed" not in body
     assert "query embedding" in body["message"]
-    assert adapter.requests == [] and harness.usage_rows == []
+    assert adapter.requests == []
+    [row] = harness.usage_rows
+    assert (row["routing_decision"], row["model"], row["cost_status"]) == (
+        "attempt:unanswered", "text-embedding-3-small", "unknown")
 
 
 @pytest.mark.asyncio

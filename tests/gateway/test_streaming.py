@@ -24,7 +24,7 @@ from app.observability.tracing import TracingContext
 from app.observability.tracing_backend import NoopBackend
 from app.rag.fencing import PREAMBLE
 from app.rag.rag_service import RetrievedDocuments
-from tests.gateway.app_harness import SONNET, FakeAdapter, reply
+from tests.gateway.app_harness import OPENAI_SHAPE, SONNET, STREAM_SHAPES, FakeAdapter, reply
 from tests.gateway.test_budget_routes import capped_tenant, month_ledger
 
 
@@ -49,6 +49,16 @@ def broke_off(*events) -> list:
     """A provider stream: these events, then a 529 part-way."""
     return [StreamStart("msg_x", "claude-sonnet-5-5", usage=InferRouteUsage(input_tokens=1000, output_tokens=0)),
             *events, ProviderError("anthropic", FailureKind.PROVIDER, 529, "Overloaded", error_type="overloaded_error")]
+
+
+# A prompt an estimate can be checked against by hand: with its role, 4,004 bytes at four a token, 8 for the message
+# and 16 for the request.
+PROMPT, PROMPT_ESTIMATE = "word" * 1000, 1000 + 4 + 3  # its text, one message, the reply's opening
+
+
+def input_booked(shape: str, counted: int) -> int:
+    """The input a stream that ended early is booked with: what the provider had counted, or the estimate."""
+    return PROMPT_ESTIMATE if shape == OPENAI_SHAPE else counted
 
 
 def counter(name: str, **labels) -> float:
@@ -196,9 +206,10 @@ async def test_a_reply_that_must_not_be_used_ends_the_stream_with_its_own_code_a
 # ----------------------------------------------------------------------
 
 @pytest.mark.asyncio
-async def test_a_finished_stream_is_logged_counted_and_metered(harness):
+@pytest.mark.parametrize("shape", STREAM_SHAPES)
+async def test_a_finished_stream_is_logged_counted_and_metered(harness, shape):
     harness.sonnet(reply(content="ok", usage=InferRouteUsage(input_tokens=1500, output_tokens=40,
-                                                             cache_write_tokens=500)))
+                                                             cache_write_tokens=500)), shape=shape)
     quota = harness.quotas()
     r = await harness.chat(stream=True, stream_options={"include_usage": True})
     row = harness.usage_rows[0]
@@ -223,35 +234,72 @@ async def test_a_finished_stream_is_logged_counted_and_metered(harness):
 
 
 @pytest.mark.asyncio
-async def test_a_stream_that_broke_off_is_logged_with_an_estimated_cost(harness):
+@pytest.mark.parametrize("shape", STREAM_SHAPES)
+async def test_a_stream_that_broke_off_is_logged_with_an_estimated_cost(harness, shape):
     # Changed on purpose: the row used to say NULL, so a stream that broke off
     # cost an uncapped tenant nothing although its input was billed.
-    harness.sonnet(broke_off(TextDelta("par")))
-    await harness.chat(stream=True)
+    harness.sonnet(broke_off(TextDelta("par")), shape=shape)
+    quota = harness.quotas()
+    await harness.chat(stream=True, messages=[{"role": "user", "content": PROMPT}])
     row = harness.usage_rows[0]
     assert (row["routing_decision"], row["finish_reason"]) == ("stream:upstream_error", None)
-    assert row["input_tokens"] == 1000  # what the provider had counted when it broke off
+    expected_input = input_booked(shape, counted=1000)
+    assert row["input_tokens"] == expected_input  # OpenAI's shape was booked with 0
     # 3 bytes sent at the budget's 2 bytes per token: 2 output tokens, at least.
     assert row["output_tokens"] == 2
-    assert row["cost_usd"] == pytest.approx((1000 * 2.00 + 2 * 10.00) / 1e6)
+    assert row["cost_usd"] == pytest.approx((expected_input * 2.00 + 2 * 10.00) / 1e6)
+    assert row["cost_status"] == "estimated"
+    # The token quota counts the same tokens as the row.
+    assert await quota.used(row["tenant_id"]) == (expected_input + 2, expected_input + 2)
 
 
 @pytest.mark.asyncio
-async def test_an_uncapped_tenant_is_charged_the_estimate_of_a_stream_it_left(harness):
-    harness.sonnet(broke_off(TextDelta("par")))
+@pytest.mark.parametrize("shape", STREAM_SHAPES)
+async def test_a_stream_finished_without_usage_is_booked_with_an_estimate_of_its_input(harness, shape):
+    # A server that ignores stream_options: the reply is whole, and its token counts are zeros, not facts.
+    whole = reply(content="done", usage=InferRouteUsage(input_tokens=0, output_tokens=0))
+    start = StreamStart("msg_n", "claude-sonnet-5-5", usage=InferRouteUsage(input_tokens=1000, output_tokens=0))
+    harness.sonnet([start, TextDelta("done"), StreamEnd(whole, usage_reported=False)], shape=shape)
+    await harness.chat(stream=True, messages=[{"role": "user", "content": PROMPT}])
+    [row] = harness.usage_rows
+    assert (row["routing_decision"], row["cost_status"]) == ("stream", "estimated")
+    assert (row["input_tokens"], row["output_tokens"]) == (input_booked(shape, counted=1000), 2)
+
+
+@pytest.mark.asyncio
+async def test_the_input_estimate_counts_the_context_retrieval_added(harness):
+    # The provider is sent, and bills, more than the caller wrote.
+    class Rag:
+        async def query_with_usage(self, tenant_id, namespace, query, top_k=3):
+            return RetrievedDocuments([{"content": PROMPT, "doc_id": "d1", "score": 0.9, "source": "atlas"}],
+                                      embedding_call=None)
+
+    adapter = harness.sonnet(broke_off(TextDelta("par")), shape=OPENAI_SHAPE)
+    harness.set_state(rag_service=Rag())
+    await harness.chat(stream=True, namespace="geo")
+    [row] = harness.usage_rows
+    sent = adapter.requests[0].messages[0].content
+    assert row["input_tokens"] == pytest.approx(len(sent.encode()) / 4, abs=30) and row["input_tokens"] > 1000
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("shape", STREAM_SHAPES)
+async def test_an_uncapped_tenant_is_charged_the_estimate_of_a_stream_it_left(harness, shape):
+    harness.sonnet(broke_off(TextDelta("par")), shape=shape)
     harness.keys_mode()
     harness.budgets()
     api_key = await harness.issue("acme")  # no USD cap: counted, not capped
     r = await harness.request("POST", "/v1/chat/completions", key=api_key, json={
-        "model": "claude-sonnet-5-5", "messages": [{"role": "user", "content": "hi"}], "stream": True})
+        "model": "claude-sonnet-5-5", "messages": [{"role": "user", "content": PROMPT}], "stream": True})
     assert r.status_code == 200
     spent, reserved = await month_ledger(harness)
-    assert (spent, reserved) == (to_nanos((1000 * 2.00 + 2 * 10.00) / 1e6), 0)
+    assert (spent, reserved) == (to_nanos((input_booked(shape, counted=1000) * 2.00 + 2 * 10.00) / 1e6), 0)
 
 
 @pytest.mark.asyncio
-async def test_a_capped_tenant_whose_stream_broke_off_is_charged_its_reservation(harness):
-    harness.sonnet(broke_off(TextDelta("par")))
+@pytest.mark.parametrize("shape", STREAM_SHAPES)
+async def test_a_capped_tenant_whose_stream_broke_off_is_charged_its_reservation(harness, shape):
+    harness.sonnet(broke_off(TextDelta("par")), shape=shape)
     api_key = await capped_tenant(harness, monthly_usd=5.0)
     body = {"model": "claude-sonnet-5-5", "messages": [{"role": "user", "content": "hi"}], "stream": True,
             "max_tokens": 1000}
@@ -323,17 +371,19 @@ async def leave_after(body: dict, chunks: int, *, spec_version: str, headers=())
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("shape", STREAM_SHAPES)
 @pytest.mark.parametrize("spec_version", ["2.3", "2.4"])
-async def test_a_client_that_leaves_mid_stream_settles_the_stream(harness, spec_version, monkeypatch):
+async def test_a_client_that_leaves_mid_stream_settles_the_stream(harness, spec_version, shape, monkeypatch):
     # With finish_after_client_leaves off (package 6), as every stream was before: the provider's stream is
     # closed when the client leaves, and the call is charged an estimate.
     monkeypatch.setattr(settings, "finish_after_client_leaves", False)
     still_writing = asyncio.Event()  # never set: the provider is still generating when the client leaves
     adapter = harness.sonnet([StreamStart("msg_y", "claude-sonnet-5-5",
                                           usage=InferRouteUsage(input_tokens=700, output_tokens=0)),
-                              TextDelta("Hel"), TextDelta("lo"), TextDelta(" wor"), still_writing, TextDelta("ld")])
+                              TextDelta("Hel"), TextDelta("lo"), TextDelta(" wor"), still_writing, TextDelta("ld")],
+                             shape=shape)
     api_key = await capped_tenant(harness, monthly_usd=5.0)
-    body = {"model": "claude-sonnet-5-5", "messages": [{"role": "user", "content": "hi"}], "stream": True,
+    body = {"model": "claude-sonnet-5-5", "messages": [{"role": "user", "content": PROMPT}], "stream": True,
             "max_tokens": 1000}
     received = await leave_after(body, chunks=2, spec_version=spec_version,
                                  headers=[(b"authorization", f"Bearer {api_key}".encode())])
@@ -343,15 +393,18 @@ async def test_a_client_that_leaves_mid_stream_settles_the_stream(harness, spec_
     spent, reserved = await month_ledger(harness)
     assert reserved == 0 and spent > 0  # settled (at the reservation: the cost is only estimated), not left held
     row = harness.usage_rows[0]
-    assert (row["routing_decision"], row["input_tokens"]) == ("stream:client_closed", 700)
+    expected_input = input_booked(shape, counted=700)
+    assert (row["routing_decision"], row["input_tokens"]) == ("stream:client_closed", expected_input)
     # "Hello" reached the client (5 bytes, so 3 tokens at least): the row has the floor estimate, not NULL.
     assert row["output_tokens"] >= 3
-    assert row["cost_usd"] == pytest.approx((700 * 2.00 + row["output_tokens"] * 10.00) / 1e6)
+    assert row["cost_usd"] == pytest.approx((expected_input * 2.00 + row["output_tokens"] * 10.00) / 1e6)
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("shape", STREAM_SHAPES)
 @pytest.mark.parametrize("spec_version", ["2.3", "2.4"])
-async def test_a_stream_whose_client_left_is_finished_and_billed_from_the_providers_usage(harness, spec_version):
+async def test_a_stream_whose_client_left_is_finished_and_billed_from_the_providers_usage(harness, spec_version,
+                                                                                         shape):
     # Package 6: the provider had the request and bills the whole reply whether anyone reads it, so the
     # gateway reads it to the end and bills what the provider reports, not an estimate from what was relayed.
     still_writing = asyncio.Event()
@@ -359,7 +412,7 @@ async def test_a_stream_whose_client_left_is_finished_and_billed_from_the_provid
     adapter = harness.sonnet([StreamStart("msg_y", "claude-sonnet-5-5",
                                           usage=InferRouteUsage(input_tokens=700, output_tokens=0)),
                               TextDelta("Hel"), TextDelta("lo"), still_writing, TextDelta(" world"),
-                              StreamEnd(finished)])
+                              StreamEnd(finished)], shape=shape)
     api_key = await capped_tenant(harness, monthly_usd=5.0)
     body = {"model": "claude-sonnet-5-5", "messages": [{"role": "user", "content": "hi"}], "stream": True,
             "max_tokens": 1000}

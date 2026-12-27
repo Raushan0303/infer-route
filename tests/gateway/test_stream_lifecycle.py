@@ -156,6 +156,17 @@ async def test_shutdown_ends_a_stream_still_finishing_after_its_client_left_and_
 
 
 @pytest.mark.asyncio
+async def test_a_stream_left_the_moment_shutdown_begins_still_settles():
+    # Cancelled before its first step, the finishing task never ran: no row, no charge, the hold left to expire.
+    books, closes = Books(), []
+    stream = ChatCompletionStream(opened(TextDelta("hi"), asyncio.Event(), closes=closes), books,
+                                  include_usage=False, started_at=time.monotonic())
+    await stream.close()
+    await stop_finishing_streams()
+    assert [outcome for outcome, _ in books.settled] == ["client_closed"] and closes == [None]
+
+
+@pytest.mark.asyncio
 async def test_with_finishing_off_a_cancelled_request_settles_at_once():
     closes, sent = [], []
     books = Books(sent)

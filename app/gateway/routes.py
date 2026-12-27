@@ -19,7 +19,12 @@ from pydantic import ValidationError
 from app.adapters.errors import ProviderError
 from app.auth.authenticator import Principal, default_tenant_limits
 from app.auth.keys import Limits
-from app.budget.estimate import UnpricedModel, attempt_bound_usd, bound_counts_a_fallback, token_bound
+from app.budget.estimate import (
+    UnpricedModel,
+    attempt_bound_usd,
+    bound_counts_a_fallback,
+    token_bound,
+)
 from app.budget.hold import BoundSettings, BudgetHold, open_hold, open_spend_hold
 from app.budget.ledger import BudgetScope, BudgetStoreUnavailable, budget_scopes
 from app.budget.rebuild import REBUILD_QUERY_TIMEOUT_S, spent_in_log
@@ -45,7 +50,13 @@ from app.gateway.bodies import (
     refuse_unknown_fields,
     tool_arguments,
 )
-from app.gateway.embeddings import check_embedding_model_allowed, embeddings_reply, read_embedding_request
+from app.gateway.embeddings import (
+    EMBEDDING_PROVIDER,
+    answered_embeddings,
+    check_embedding_model_allowed,
+    embeddings_reply,
+    read_embedding_request,
+)
 from app.gateway.errors import (
     GatewayError,
     from_routing_failure,
@@ -53,6 +64,9 @@ from app.gateway.errors import (
     from_validation_error,
     limits_unavailable,
 )
+from app.gateway.group_commit import on_disk
+from app.gateway.in_flight import PLACE_STATE_KEY
+from app.gateway.input_estimate import estimated_input_tokens
 from app.gateway.middleware import client_address, get_authenticator, open_mode_refusal
 from app.gateway.models import (
     InferRouteRequest,
@@ -72,6 +86,7 @@ from app.gateway.billing_context import (
     GATEWAY_INTERNAL,
     BillingContext,
     GatewayCall,
+    billing_scope,
     current_billing,
     set_billing,
 )
@@ -108,7 +123,11 @@ from app.rag.store import DocumentIdTaken
 from app.ratelimit.outage import LimitsUnavailable, outage_mode
 from app.ratelimit.quota import UNLIMITED, QuotaHold, QuotaResult
 from app.resilience.attempts_trail import collect_attempts
-from app.resilience.billable_attempts import collect_billable_attempts
+from app.resilience.billable_attempts import (
+    collect_billable_attempts,
+    report_billable_attempt,
+    report_cancelled_attempt,
+)
 from app.resilience.in_flight import default_requests_per_minute
 from app.resilience.upstream_share import WEIGHT_HEADER, plan_weight
 from app.routing.config_registry import (
@@ -237,7 +256,7 @@ class QuotaHolds:
     async def settle_held(self) -> None:
         """Count every held token as used: an attempt the provider got and never answered may have used them all.
 
-        The same rule BudgetHold.settle_unanswered applies to money. Without
+        The same rule _unanswered_charge applies to money. Without
         it, a tenant limited by token quotas alone could run any number of
         paid calls that time out, and each would give its tokens back.
         """
@@ -376,9 +395,9 @@ _USAGE_INSERT = """INSERT INTO usage_log
     (tenant_id, provider, model, input_tokens, output_tokens, total_tokens, cost_usd, cache_hit,
      routing_decision, trace_id, request_id, key_id, requested_model, cache_read_tokens,
      cache_write_tokens, finish_reason, metadata, cost_usd_exact, sanitized, row_id, cost_status,
-     purpose, part, cache_write_1h_tokens, unit_prices, price_version, region, created_at)
+     purpose, part, cache_write_1h_tokens, unit_prices, price_version, region, charged_usd, created_at)
     VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17::jsonb, $18, $19,
-            $20::uuid, $21, $22, $23, $24, $25::jsonb, $26, $27, COALESCE($28::timestamptz, NOW()))"""
+            $20::uuid, $21, $22, $23, $24, $25::jsonb, $26, $27, $28, COALESCE($29::timestamptz, NOW()))"""
 
 # Failures that say this row cannot go in as it is (a value out of range, a
 # broken constraint). Every other failure (Postgres down, unreachable, timing
@@ -398,10 +417,10 @@ USAGE_INSERT_TIMEOUT_S = 5.0
 # OUTBOX_LINE_FIELDS). A build up to 720cead keeps rows in
 # INFERROUTE_USAGE_OUTBOX_PATH itself, and its replay drops a line with
 # fields it does not know (the bill-of-record ones: TypeError). During a
-# rolling deploy old and new workers share that directory, so this build
-# writes `<path>.v2`, which no older build claims, and drains `<path>` as
-# well: an older build's lines are rows this one can read. A later format
-# gets its own file the same way, and drains this one.
+# rolling deploy old and new workers share that directory, so each later
+# format has a file of its own, `<path>.v<format>`, which no older build
+# claims. A build writes its newest and drains every older one as well: an
+# older build's lines are rows this one can read.
 USAGE_OUTBOX_FORMAT_SUFFIX = outbox_file("", OUTBOX_LINE_VERSION)
 
 
@@ -524,7 +543,8 @@ async def _log_usage(tenant_id: str, provider: str, model: str,
                      metadata: dict[str, str] | None = None, cost_status: str | None = None,
                      row_id: str | None = None, purpose: str = "tenant", part: int = 0,
                      cache_write_1h_tokens: int = 0, unit_prices: dict | None = None,
-                     price_version: str | None = None, region: str | None = None):
+                     price_version: str | None = None, region: str | None = None,
+                     charged_usd: float | None = None):
     """One usage_log row per billed call (a served request, an attempt that got no answer, a model's part).
 
     The billing and attribution record. `model` is the model that served the
@@ -542,7 +562,7 @@ async def _log_usage(tenant_id: str, provider: str, model: str,
         cache_read_tokens=cache_read_tokens, cache_write_tokens=cache_write_tokens, finish_reason=finish_reason,
         metadata=metadata or {}, cost_status=cost_status, purpose=purpose, part=part,
         cache_write_1h_tokens=cache_write_1h_tokens, unit_prices=unit_prices, price_version=price_version,
-        region=region, **_given_row_id(row_id),
+        region=region, charged_usd=charged_usd, **_given_row_id(row_id),
     )
     together = _kept_together.get()
     if together is not None:
@@ -568,7 +588,31 @@ async def _kept_in_one_write() -> AsyncIterator[None]:
             await _record(*rows)
 
 
+# The rows being kept now (_record): a call cancelled meanwhile leaves its own to be kept without it.
+_being_kept: set[asyncio.Task] = set()
+
+
 async def _record(*rows: UsageRow) -> None:
+    """Keep one call's `rows` (_keep), and return once they are safe.
+
+    In a task of its own, so that a cancel landing while the disk syncs (a
+    shutdown past its grace) loses neither the rows nor their way to
+    Postgres when the disk refuses them. stop_usage_replay waits for it.
+    """
+    keeping = asyncio.get_running_loop().create_task(_keep(*rows))
+    _being_kept.add(keeping)
+    keeping.add_done_callback(_being_kept.discard)
+    await asyncio.shield(keeping)
+
+
+async def _rows_kept() -> None:
+    """Until every row a cancelled call left to be kept is."""
+    here = [task for task in _being_kept if task.get_loop() is asyncio.get_running_loop()]
+    if here:
+        await asyncio.wait(here)
+
+
+async def _keep(*rows: UsageRow) -> None:
     """Keep one call's `rows` for the writer, on disk, in one write; rows the disk refuses go straight to Postgres.
 
     One write, so a crash keeps every row of the call or none, and the
@@ -578,7 +622,8 @@ async def _record(*rows: UsageRow) -> None:
     """
     made = datetime.now(timezone.utc).isoformat()
     try:
-        _outbox.append_all([{"v": OUTBOX_LINE_VERSION, "row": row.to_outbox(), "created_at": made} for row in rows])
+        await on_disk(_outbox.append_soon(
+            [{"v": OUTBOX_LINE_VERSION, "row": row.to_outbox(), "created_at": made} for row in rows]))
     except OSError as disk_error:
         for row in rows:
             await _insert_now(row, disk_error)
@@ -622,7 +667,7 @@ def _kept_row(kept: dict) -> tuple[UsageRow, datetime]:
     return UsageRow.from_outbox(kept["row"], kept.get("v")), created_at
 
 
-def _keep_for_newer_build(kept: dict, version: int) -> None:
+async def _keep_for_newer_build(kept: dict, version: int) -> None:
     """A line of a format this build does not know: moved to that format's file, which the build that writes it drains.
 
     Dropped (with an error) only when the disk refuses it there too. A
@@ -632,7 +677,7 @@ def _keep_for_newer_build(kept: dict, version: int) -> None:
     base = str(_outbox.path).removesuffix(USAGE_OUTBOX_FORMAT_SUFFIX)
     target = outbox_file(base, version)
     try:
-        UsageOutbox(target).append(kept)
+        await on_disk(UsageOutbox(target).append_soon([kept]))
     except OSError as e:
         _drop_unreadable(kept, e)
         return
@@ -686,7 +731,11 @@ class UsageWriter:
             self._wake.set()
 
     def kick(self) -> None:
-        """Write what the outbox holds now (startup: rows an earlier process kept), unless a pass is under way."""
+        """Write what the outbox holds now (startup: what an earlier process left), unless a pass is under way.
+
+        Then again until all of it is written: Postgres may be away now, and
+        this instance may get no call that would start a pass (RUN-P6).
+        """
         if not self._running() and (_outbox.pending() or _outbox_has_orphans()):
             self._start()
 
@@ -716,7 +765,7 @@ class UsageWriter:
             result = await _replay_pass()
             if self._arrived:
                 continue  # rows came in during the pass
-            if not _outbox.pending():
+            if not (_outbox.pending() or _outbox.has_dead_journals()):
                 return
             if result.busy:
                 continue  # another worker's pass is under way: look again after the batch window
@@ -760,6 +809,7 @@ async def stop_usage_replay() -> None:
     await _writer.stop()
     try:
         async with asyncio.timeout(settings.usage_flush_timeout_s):
+            await _rows_kept()
             await replay_usage_outbox()
     except TimeoutError:
         logger.warning("Usage rows still in the outbox %s at shutdown: written at the next start", _outbox.path)
@@ -811,7 +861,7 @@ async def _replay_pass() -> ReplayResult:
                 rows.append(_kept_row(kept))
                 line_of.append(index)
             except LineFromNewerBuild as newer:
-                _keep_for_newer_build(kept, newer.version)
+                await _keep_for_newer_build(kept, newer.version)
             except (KeyError, TypeError, ValueError) as e:
                 _drop_unreadable(kept, e)
         try:
@@ -839,6 +889,8 @@ async def _replay_pass() -> ReplayResult:
                                               settle_orphans=bill_interrupted)
     except OSError as e:
         logger.warning("Usage outbox pass failed, retried later: %s", e)
+    except Exception:  # a fault of ours: the rows are kept, and the writer must live to try again
+        logger.exception("Usage outbox pass failed, retried later")
     await _publish_outbox_depth()
     return ReplayResult(written, result.finished, busy=result.busy)
 
@@ -884,6 +936,7 @@ def interrupted_row(attempt: dict) -> tuple[UsageRow, datetime]:
         trace_id=attempt.get("trace_id") or "", request_id=attempt.get("request_id"), key_id=attempt.get("key_id"),
         requested_model=attempt.get("requested_model"), metadata=attempt.get("metadata") or {},
         cost_status="unconfirmed", row_id=attempt["row_id"], price_version=PRICE_VERSION,
+        charged_usd=attempt.get("held_usd"),  # a hold nobody settled is charged in full when it expires
     )
     return row, datetime.fromisoformat(attempt["created_at"])
 
@@ -892,12 +945,19 @@ async def _bill_interrupted(orphans: list[OrphanJournal]) -> int:
     """Bill every attempt the dead processes left open; each journal goes once its rows are in. Rows added.
 
     Postgres going away stops it: the journals stay, for the next pass, and
-    an attempt billed already is refused then by its row id.
+    an attempt billed already is refused then by its row id. A journal the
+    disk cannot read stays too, and holds up none of the others.
     """
     added = 0
     for orphan in orphans:
         try:
-            for attempt in orphan.open_attempts():
+            attempts = orphan.open_attempts()
+        except OSError as e:
+            logger.error("The attempt journal %s of a process that died cannot be read, tried again later: %s",
+                         orphan.path, e)
+            continue
+        try:
+            for attempt in attempts:
                 added += await _bill_one_interrupted(attempt)
         except Exception as e:
             logger.warning("Billing the calls of a process that died (%s) stopped, retried later: %s",
@@ -957,8 +1017,8 @@ def _priced_as(part: PricedPart | None, usage: InferRouteUsage) -> dict:
 
 
 async def _log_call(parts: list[PricedPart], usage: InferRouteUsage, cost: CallCost, *, tenant_id: str,
-                    provider: str, model: str, row_id: str | None, finish_reason: str | None = None,
-                    **fields) -> None:
+                    provider: str, model: str, row_id: str | None, charged_usd: float | None,
+                    finish_reason: str | None = None, **fields) -> None:
     """The usage rows for one billed call: one, or one per model that billed for it (MON-05).
 
     A server-side fallback (one model declined, another answered) used to be
@@ -968,22 +1028,51 @@ async def _log_call(parts: list[PricedPart], usage: InferRouteUsage, cost: CallC
     last, the model that answered. Part 0 carries the call's row id (its
     attempt line's); each later part has an id of its own, made with it and
     kept with it in the outbox. All of them are kept in one write (_kept_in_one_write).
+    charged_usd (what the ledger was charged for the call) is split so that
+    its rows add up to it (_charged_by_part).
     """
     if len(parts) <= 1:
         await _log_usage(tenant_id, provider, model, usage.input_tokens, usage.output_tokens, cost_usd=cost.usd,
                          cost_status=cost.status, cache_read_tokens=usage.cache_read_tokens,
                          cache_write_tokens=usage.cache_write_tokens, finish_reason=finish_reason, row_id=row_id,
-                         **_priced_as(parts[0] if parts else None, usage), **fields)
+                         charged_usd=charged_usd, **_priced_as(parts[0] if parts else None, usage), **fields)
         return
     async with _kept_in_one_write():
-        for index, part in enumerate(parts):
+        for index, (part, charged) in enumerate(zip(parts, _charged_by_part(parts, charged_usd), strict=True)):
             await _log_usage(tenant_id, provider, part.model, part.usage.input_tokens, part.usage.output_tokens,
                              cost_usd=part.usd, cost_status="priced" if part.usd is not None else "unknown",
                              cache_read_tokens=part.usage.cache_read_tokens,
                              cache_write_tokens=part.usage.cache_write_tokens,
                              finish_reason=finish_reason if index == len(parts) - 1 else None,
-                             row_id=row_id if index == 0 else None, part=index, **_priced_as(part, part.usage),
-                             **fields)
+                             row_id=row_id if index == 0 else None, part=index, charged_usd=charged,
+                             **_priced_as(part, part.usage), **fields)
+
+
+def _charged_by_part(parts: list[PricedPart], charged_usd: float | None) -> list[float | None]:
+    """What the ledger was charged for a call, over the rows of the models that billed for it.
+
+    Each its own cost, when those add up to the charge. Otherwise the charge
+    is one no part explains (a whole hold, or nothing for the gateway's own
+    call that counts against no cap), so the last row carries all of it.
+    """
+    if charged_usd is None:
+        return [None for _ in parts]
+    costs = [part.usd for part in parts if part.usd is not None]
+    # A charge is the parts' sum rounded to 8 decimals (total_cost).
+    if len(costs) == len(parts) and math.isclose(sum(costs), charged_usd, abs_tol=1e-8):
+        return list(costs)
+    return [*(0.0 for _ in parts[1:]), charged_usd]
+
+
+def _charge(hold: BudgetHold, cost: CallCost) -> float | None:
+    """What settling `hold` for a call that cost `cost` charges the ledger.
+
+    The whole hold where a capped tenant's cost is unknown or a floor (the
+    cap must hold), else the cost. None: nothing known was charged.
+    """
+    if hold.capped and (cost.usd is None or cost.status == "estimated"):
+        return hold.reserved_usd
+    return cost.usd
 
 
 async def _record_gateway_call(request: Request, principal: Principal, call: GatewayCall) -> None:
@@ -992,12 +1081,13 @@ async def _record_gateway_call(request: Request, principal: Principal, call: Gat
     Charged to the tenant's budget only when the gateway's own calls count
     against caps (INFERROUTE_GATEWAY_INTERNAL_COUNTS_AGAINST_CAPS, off).
     """
+    counted = settings.gateway_internal_counts_against_caps
     await _log_call(call.parts, call.usage, call.cost, tenant_id=principal.tenant_id, provider=call.provider,
-                    model=call.model, row_id=None, routing_decision=f"system:{call.kind}", purpose=GATEWAY_INTERNAL,
+                    model=call.model, row_id=None, charged_usd=call.cost.usd if counted else 0.0, routing_decision=f"system:{call.kind}", purpose=GATEWAY_INTERNAL,
                     trace_id=getattr(request.state, "trace_id", ""),
                     request_id=getattr(request.state, "request_id", None), key_id=principal.key_id,
                     requested_model=call.model)
-    if settings.gateway_internal_counts_against_caps and call.cost.usd:
+    if counted and call.cost.usd:
         await _charge_budget(request, principal, call.cost.usd)
 
 
@@ -1032,13 +1122,21 @@ def _tenant_caps(principal: Principal) -> Limits:
 
 async def _open_budget(request: Request, principal: Principal, internal_request: InferRouteRequest) -> BudgetHold:
     """Reserve the call's upper bound in the tenant's (and key's) budgets. 402/503/400 are raised here."""
-    return await open_hold(
+    hold = await open_hold(
         getattr(request.app.state, "budget_ledger", None),
         tenant_id=principal.tenant_id, key_id=principal.key_id,
         tenant_limits=_tenant_caps(principal), key_limits=principal.key_limits,
         request=internal_request, providers=_bound_candidates(request),
         bound_settings=_bound_settings(),
     )
+    billing = current_billing()
+    if billing is not None:  # read at each attempt: retrieval may add to the hold (BudgetHold.cover)
+        billing.held_usd = lambda: _held_usd(hold)
+    return hold
+
+
+def _held_usd(hold: BudgetHold) -> float | None:
+    return hold.reserved_usd if hold.capped else None
 
 
 def _check_model_allowed(request: Request, principal: Principal, requested: str) -> None:
@@ -1224,16 +1322,16 @@ class _StreamAccounting:
     ended. A stream that broke off before the provider reported its usage
     (the client went away, the provider failed part-way) has an unknown
     cost: output tokens, thinking included, are counted only at the end. So
-    a capped tenant is charged its whole reservation (BudgetHold.settle(None)
-    keeps the cap), and the usage row has the input counted so far, a NULL
-    cost and routing_decision "stream:client_closed" or "stream:upstream_error".
+    a capped tenant is charged its whole reservation (_charge
+    keeps the cap), and the usage row has an estimate, marked so (_usage),
+    and routing_decision "stream:client_closed" or "stream:upstream_error".
     A reply the provider finished that must not reach the client (it broke a
     strict schema, or left out text already sent: StreamResult.unusable) ends
     the stream with an error too, but is priced from its own usage.
     """
 
     def __init__(self, request: Request, principal: Principal, internal_request: InferRouteRequest,
-                 hold: BudgetHold, metadata: dict[str, str], quota: QuotaHolds, *,
+                 hold: BudgetHold, metadata: dict[str, str], quota: QuotaHolds, *, sent: InferRouteRequest,
                  complexity: str | None = None, attempts: list[dict] | None = None,
                  served_tier: str | None = None):
         self._request = request
@@ -1242,10 +1340,12 @@ class _StreamAccounting:
         self._hold = hold
         self._metadata = metadata
         self._quota = quota
+        self._sent = sent  # what the provider got: the caller's request, with the context retrieval added
         self._complexity = complexity  # the classifier's verdict, for "auto" without a routing config only
         self._served_tier = served_tier  # the streaming provider's and model's tier, for "auto" only
         self._attempts = attempts if attempts is not None else []
         self._cost: CallCost | None = None
+        self._input_estimate: InferRouteUsage | None = None
         self._parts: list[PricedPart] = []
         self._billing = current_billing()  # the stream's books are written after the route returned
 
@@ -1266,11 +1366,8 @@ class _StreamAccounting:
 
     async def settle(self, result: StreamResult) -> None:
         cost = self._price(result)
-        # First: the money; never raises.
-        if cost.status == "estimated":
-            await self._hold.settle_estimate(cost.usd)
-        else:
-            await self._hold.settle(cost.usd)
+        charged_usd = _charge(self._hold, cost)
+        await self._hold.settle(charged_usd)  # first: the money; never raises
         usage = self._usage(result)
         await self._quota.settle(usage)
         routing_decision = "stream" if result.outcome == "finished" else f"stream:{result.outcome}"
@@ -1282,6 +1379,7 @@ class _StreamAccounting:
         await _log_call(
             self._parts, usage, cost, tenant_id=self._principal.tenant_id, provider=result.provider_id,
             model=self._model(result), row_id=self._billing.row_id_for_reply() if self._billing else None,
+            charged_usd=charged_usd,
             finish_reason=result.finish_reason, cache_hit=False, routing_decision=routing_decision,
             trace_id=getattr(self._request.state, "trace_id", ""),
             request_id=getattr(self._request.state, "request_id", None), key_id=self._principal.key_id,
@@ -1300,15 +1398,28 @@ class _StreamAccounting:
     def _usage(self, result: StreamResult) -> InferRouteUsage:
         """The provider's usage; for a stream that broke off, an estimate of it.
 
-        The input was counted when the reply started; the output is at least
-        what reached the client, at two bytes a token. It is a
-        floor: thinking and unsent tokens are billed too but cannot be seen.
+        The input is what the provider had counted when the reply started
+        (Claude says so then), or else an estimate from the request it got.
+        The output is at least what reached the client, at two bytes a token.
+        It is a floor: thinking and unsent tokens are billed too but cannot
+        be seen.
         """
         if self._reported(result):
             return result.usage
-        usage = result.usage
+        usage = result.start.usage or self._estimated_input(result)
         relayed = math.ceil(result.relayed_bytes / _RELAYED_BYTES_PER_TOKEN)
         return usage.model_copy(update={"output_tokens": max(usage.output_tokens, relayed)})
+
+    def _estimated_input(self, result: StreamResult) -> InferRouteUsage:
+        """The prompt's tokens when the provider never counted them: an OpenAI-compatible stream that ended early.
+
+        Booked as 0, such a stream was all but free for an uncapped tenant,
+        and its quota never heard of the prompt, though the provider bills it.
+        """
+        if self._input_estimate is None:
+            tokens = estimated_input_tokens(self._sent, self._model(result))
+            self._input_estimate = InferRouteUsage(input_tokens=tokens, output_tokens=0)
+        return self._input_estimate
 
     def _price(self, result: StreamResult) -> CallCost:
         # Once: the usage chunk and the settlement must show the same cost.
@@ -1343,7 +1454,7 @@ class _StreamAccounting:
         reply = result.billed or InferRouteResponse(id=result.start.response_id, model=result.start.model,
                                                     usage=result.usage, provider=result.provider_id)
         _record_llm_trace(self._request, reply, provider=result.provider_id, routing_decision=routing_decision,
-                          cost=cost, usage=result.usage)
+                          cost=cost, usage=self._usage(result))
         # The status line said 200; the error event the client got says what failed.
         failed = result.error if result.outcome == "upstream_error" else None
         error = from_stream_failure(failed) if failed is not None else None
@@ -1362,8 +1473,9 @@ class _StreamAccounting:
 
 
 @asynccontextmanager
-async def _billable_attempts_paid_for(request: Request, principal: Principal, internal_request: InferRouteRequest,
-                                      hold: BudgetHold, quota: QuotaHolds, metadata: dict[str, str]):
+async def _billable_attempts_paid_for(request: Request, principal: Principal, requested_model: str,
+                                      hold: BudgetHold, quota: QuotaHolds, metadata: dict[str, str], *,
+                                      in_billed_header: bool = True):
     """The call inside, with an attempt the provider billed, or may have billed, paid for, not dropped.
 
     FailoverChain stops at such an attempt and reports it
@@ -1371,6 +1483,8 @@ async def _billable_attempts_paid_for(request: Request, principal: Principal, in
     caller: a reply that must not be used (_account_unusable), or a request
     that went out and got no answer (_account_unanswered). Shielded: a
     cancellation landing here must not lose the charge or the row.
+    `in_billed_header` False: booked, but not what X-InferRoute-Billed is
+    about (a chat's retrieval: the header speaks of the model call).
     """
     with collect_billable_attempts() as attempts:
         try:
@@ -1378,15 +1492,16 @@ async def _billable_attempts_paid_for(request: Request, principal: Principal, in
         finally:
             for attempt in attempts:
                 account = _account_unusable if attempt.billed is not None else _account_unanswered
-                mark_billed("yes" if attempt.billed is not None else "maybe")  # X-InferRoute-Billed on the error
+                if in_billed_header:  # X-InferRoute-Billed on the error
+                    mark_billed("yes" if attempt.billed is not None else "maybe")
                 with anyio.CancelScope(shield=True):
-                    await account(request, principal, internal_request, hold, quota, metadata, attempt)
+                    await account(request, principal, requested_model, hold, quota, metadata, attempt)
             billing = current_billing()
             if billing is not None:
                 billing.end_unbilled_failures()
 
 
-async def _account_unusable(request: Request, principal: Principal, internal_request: InferRouteRequest,
+async def _account_unusable(request: Request, principal: Principal, requested_model: str,
                             hold: BudgetHold, quota: QuotaHolds, metadata: dict[str, str],
                             attempt: ProviderError) -> None:
     """A reply the provider billed and the caller never got (it broke a strict schema) is booked as the call it was.
@@ -1399,20 +1514,21 @@ async def _account_unusable(request: Request, principal: Principal, internal_req
     reply = attempt.billed
     parts = _priced_parts(request, reply)
     cost = total_cost(parts)
-    await hold.settle(cost.usd)  # first: the money; never raises
+    charged_usd = _charge(hold, cost)
+    await hold.settle(charged_usd)  # first: the money; never raises
     await quota.settle(reply.usage)
     record_billed_usage(principal.tenant_id, parts)
     _note_attempt_cost(cost)
     unusable_replies_total.labels(provider=reply.provider, code=attempt.code or "").inc()
     await _log_call(
         parts, reply.usage, cost, tenant_id=principal.tenant_id, provider=reply.provider, model=reply.model,
-        row_id=_failure_row_id(attempt), routing_decision="attempt:unusable",
+        row_id=_failure_row_id(attempt), charged_usd=charged_usd, routing_decision="attempt:unusable",
         trace_id=getattr(request.state, "trace_id", ""), request_id=getattr(request.state, "request_id", None),
-        key_id=principal.key_id, requested_model=internal_request.model, metadata=metadata,
+        key_id=principal.key_id, requested_model=requested_model, metadata=metadata,
     )
 
 
-async def _account_unanswered(request: Request, principal: Principal, internal_request: InferRouteRequest,
+async def _account_unanswered(request: Request, principal: Principal, requested_model: str,
                               hold: BudgetHold, quota: QuotaHolds, metadata: dict[str, str],
                               attempt: ProviderError) -> None:
     """A capped tenant is charged the attempt's bound, its token quota counts every held token, and usage_log gets its row.
@@ -1420,8 +1536,9 @@ async def _account_unanswered(request: Request, principal: Principal, internal_r
     The row has no tokens (the provider reported none), a NULL cost and
     cost_status "unknown", so /v1/usage counts it as an unpriced request.
     """
-    model = attempt.model or internal_request.model
-    await hold.settle_unanswered(attempt.provider_id, model)  # first: the money; never raises
+    model = attempt.model or requested_model
+    charged_usd = _unanswered_charge(hold, attempt)
+    await hold.settle(charged_usd)  # first: the money; never raises
     await quota.settle_held()
     _note_attempt_cost(CallCost(usd=None, status="unknown"))  # as its usage row: billed, amount unknown
     unanswered_attempts_total.labels(provider=attempt.provider_id).inc()
@@ -1432,9 +1549,27 @@ async def _account_unanswered(request: Request, principal: Principal, internal_r
         principal.tenant_id, attempt.provider_id, model, 0, 0,
         routing_decision="attempt:unanswered", trace_id=getattr(request.state, "trace_id", ""), cost_usd=None,
         request_id=getattr(request.state, "request_id", None), key_id=principal.key_id,
-        requested_model=internal_request.model, metadata=metadata, cost_status="unknown",
-        row_id=_failure_row_id(attempt), price_version=PRICE_VERSION,
+        requested_model=requested_model, metadata=metadata, cost_status="unknown",
+        row_id=_failure_row_id(attempt), price_version=PRICE_VERSION, charged_usd=charged_usd,
     )
+
+
+def _unanswered_charge(hold: BudgetHold, failure: ProviderError) -> float | None:
+    """What an attempt that reached a provider and got no answer charges the ledger.
+
+    The provider may have run it and billed it, and never said what for: a
+    capped tenant is charged the attempt's bound (the one on its attempt
+    line), never more than the hold, which is all the cap allowed, or the
+    whole hold when the attempt has no price. An uncapped one has nothing
+    honest to add (None): its usage row records the attempt.
+    """
+    if not hold.capped:
+        return None
+    billing = current_billing()
+    attempt = billing.failed_attempt(failure, failure.provider_id) if billing is not None else None
+    if attempt is None or attempt.bound_usd is None:
+        return hold.reserved_usd
+    return min(attempt.bound_usd, hold.reserved_usd)
 
 
 def _failure_row_id(attempt: ProviderError) -> str | None:
@@ -1456,7 +1591,8 @@ def _note_attempt_cost(cost: CallCost) -> None:
     elif so_far.get("cost_usd") is None or cost.usd is None:
         note(cost_usd=None, cost_status="unknown")
     else:
-        note(cost_usd=round(so_far["cost_usd"] + cost.usd, 8), cost_status="priced")
+        estimated = "estimated" in (so_far["cost_status"], cost.status)
+        note(cost_usd=round(so_far["cost_usd"] + cost.usd, 8), cost_status="estimated" if estimated else "priced")
 
 
 def _covered(transform, hold: BudgetHold):
@@ -1497,10 +1633,10 @@ async def _stream_chat(request: Request, principal: Principal, internal_request:
         # Inside the hold, as for a plain call: the classifier can be a paid call.
         complexity = await _classify(request, internal_request) if _classified(internal_request, config) else None
         covered = _covered(transform, hold)
-        route_request = await covered(internal_request) if covered is not None else internal_request
-        # Failover happens inside, until a provider's reply has started, within the call's deadline.
-        async with _billable_attempts_paid_for(request, principal, internal_request, hold, quota, metadata):
+        # Retrieval, then failover until a provider's reply has started, all within the call's deadline.
+        async with _billable_attempts_paid_for(request, principal, internal_request.model, hold, quota, metadata):
             async with bounded_call(request, deadline_s, what="stream's start"):
+                route_request = await covered(internal_request) if covered is not None else internal_request
                 opened = await routing_service.open_stream(route_request, extra_headers=extra_headers,
                                                            inputs=RouteInputs(complexity=complexity, config=config))
     except BaseException as e:
@@ -1510,11 +1646,12 @@ async def _stream_chat(request: Request, principal: Principal, internal_request:
             request_total.labels(provider=noted().get("provider", "unknown"), status="error", tenant_id=tenant_id).inc()
             raise from_routing_failure(e) from None
         raise
-    accounting = _StreamAccounting(request, principal, internal_request, hold, metadata, quota,
+    accounting = _StreamAccounting(request, principal, internal_request, hold, metadata, quota, sent=route_request,
                                    complexity=complexity, attempts=getattr(request.state, "attempts", None),
                                    served_tier=opened.tier)
     include_usage = bool(internal_request.stream_options and internal_request.stream_options.include_usage)
-    stream = ChatCompletionStream(opened, accounting, include_usage=include_usage, started_at=started_at)
+    stream = ChatCompletionStream(opened, accounting, include_usage=include_usage, started_at=started_at,
+                                  place=getattr(request.state, PLACE_STATE_KEY, None))
     request.state.stream_ends_trace_span = True  # the accounting ends it, once the usage is known
     headers = {**_STREAM_HEADERS, **_cost_unknown_headers(_stream_cost_unknown(request, opened))}
     return EventStreamResponse(stream, headers=headers)
@@ -1676,7 +1813,7 @@ async def _chat_completions(request: Request, response_headers: Response):
             # Inside the hold: the classifier can be a paid call, and a request
             # refused for its budget must not cost the gateway one.
             complexity = await _classify(request, internal_request) if _classified(internal_request, config) else None
-            async with _billable_attempts_paid_for(request, principal, internal_request, hold, quota, metadata):
+            async with _billable_attempts_paid_for(request, principal, internal_request.model, hold, quota, metadata):
                 # Every attempt within the call's deadline; a client that leaves cancels it only
                 # until a request has gone out (app/gateway/call_deadline.py).
                 async with bounded_call(request, deadline_s):
@@ -1693,7 +1830,8 @@ async def _chat_completions(request: Request, response_headers: Response):
                 mark_billed("yes")  # a failure from here on loses a reply the provider billed
             parts = _priced_parts(request, response) if billed else []
             cost = total_cost(parts) if billed else CallCost.not_billed()
-            await hold.settle(cost.usd)
+            charged_usd = _charge(hold, cost)
+            await hold.settle(charged_usd)
     except BaseException as e:
         await quota.release()
         if isinstance(e, Exception):
@@ -1724,7 +1862,7 @@ async def _chat_completions(request: Request, response_headers: Response):
     billing = current_billing()
     await _log_call(
         parts, response.usage, cost, tenant_id=tenant_id, provider=response.provider, model=response.model,
-        row_id=billing.row_id_for_reply() if billed and billing is not None else None,
+        row_id=billing.row_id_for_reply() if billed and billing is not None else None, charged_usd=charged_usd,
         finish_reason=response.finish_reason, cache_hit=not billed, routing_decision=routing_decision,
         trace_id=getattr(request.state, "trace_id", ""), request_id=getattr(request.state, "request_id", None),
         key_id=principal.key_id, requested_model=internal_request.model, metadata=metadata,
@@ -2031,12 +2169,13 @@ def _check_rag_documents(documents: list[dict]) -> None:
 
 
 async def _metered_embedding(request: Request, principal: Principal, model: str, texts: list[str], *,
-                             purpose: str, embed):
+                             purpose: str, embed, for_chat: bool = False):
     """Run `embed()` (embedding on the gateway's own key) metered like a chat call; its result.
 
     See _charged_embedding(), which also says what the call was charged.
     """
-    result, _ = await _charged_embedding(request, principal, model, texts, purpose=purpose, embed=embed)
+    result, _ = await _charged_embedding(request, principal, model, texts, purpose=purpose, embed=embed,
+                                         for_chat=for_chat)
     return result
 
 
@@ -2049,7 +2188,7 @@ class _EmbeddingCharge:
 
 
 async def _charged_embedding(request: Request, principal: Principal, model: str, texts: list[str], *,
-                             purpose: str, embed) -> tuple[Any, _EmbeddingCharge | None]:
+                             purpose: str, embed, for_chat: bool = False) -> tuple[Any, _EmbeddingCharge | None]:
     """Run `embed()` (embedding on the gateway's own key) metered like a chat call; its result and charge.
 
     The token quota and the USD budget are held before the call, at an upper
@@ -2059,29 +2198,38 @@ async def _charged_embedding(request: Request, principal: Principal, model: str,
     no call (a retrieval its cache served), nothing was billed: both holds
     are given back, no row is written, and the charge is None. Raises the
     429/402 before anything is spent.
+
+    A call that got no answer (embed() reports it: report_billable_attempt)
+    is booked as a chat attempt that got none: a capped tenant is charged
+    the bound, the quota counts it, and it gets an attempt:unanswered row.
+    `for_chat`: the call is a chat's retrieval, which X-InferRoute-Billed
+    does not speak of.
     """
     tokens_bound = sum(math.ceil(len(t.encode()) / settings.budget_bytes_per_token) for t in texts)
     quota = await _reserve_quota(request, principal, tokens_bound)
     billing = current_billing() or _billing_context(request, principal, model, {})
-    attempt = None
+    bound_usd = embedding_cost(model, tokens_bound).usd
     try:
-        hold = await open_spend_hold(
-            getattr(request.app.state, "budget_ledger", None),
-            tenant_id=principal.tenant_id, key_id=principal.key_id, tenant_limits=_tenant_caps(principal),
-            key_limits=principal.key_limits, model=model, bound_usd=embedding_cost(model, tokens_bound).usd)
-        async with hold:  # left without a settle, it gives the whole hold back
-            # Its attempt line first, as for a chat call: a crash during the call still leaves a row.
-            attempt = billing.begin("openai", model, embedding_cost(model, tokens_bound).usd)
-            result, call = await embed()
-            if call is not None:
-                usage = InferRouteUsage(input_tokens=call.tokens if call.tokens is not None else tokens_bound,
-                                        output_tokens=0)
-                cost = embedding_cost(model, usage.input_tokens)
-                await hold.settle(cost.usd)
+        with billing_scope(billing):
+            hold = await open_spend_hold(
+                getattr(request.app.state, "budget_ledger", None),
+                tenant_id=principal.tenant_id, key_id=principal.key_id, tenant_limits=_tenant_caps(principal),
+                key_limits=principal.key_limits, model=model, bound_usd=bound_usd)
+            async with hold:  # left without a settle, it gives the whole hold back
+                # Its attempt line first, as for a chat call: a crash during the call still leaves a row.
+                attempt = await billing.begin(EMBEDDING_PROVIDER, model, bound_usd, _held_usd(hold))
+                async with _billable_attempts_paid_for(request, principal, model, hold, quota, {},
+                                                       in_billed_header=not for_chat):
+                    result, call = await embed()
+                    attempt.answered = True
+                if call is not None:
+                    usage = InferRouteUsage(input_tokens=call.tokens if call.tokens is not None else tokens_bound,
+                                            output_tokens=0)
+                    cost = embedding_cost(model, usage.input_tokens)
+                    charged_usd = _charge(hold, cost)
+                    await hold.settle(charged_usd)
     except BaseException as e:
-        await quota.release()
-        if attempt is not None:
-            billing.end(attempt)  # it failed, so it billed nothing (a cancel is the one gap: see CHANGES)
+        await quota.release()  # changes nothing once an unanswered call has settled it
         if isinstance(e, Exception):
             raise from_routing_failure(e) from None
         raise
@@ -2093,20 +2241,26 @@ async def _charged_embedding(request: Request, principal: Principal, model: str,
     charged = CallCost(cost.usd, cost.status if call.tokens is not None or cost.usd is None else "estimated")
     # In Prometheus spend too, as chat is (OBS-07): usage_log had it, the dashboards did not.
     record_billed_usage(principal.tenant_id, [PricedPart(model, usage, cost.usd)])
+    _note_attempt_cost(charged)  # on the access line; a chat whose retrieval this is notes its own over it
     attempt.billed = True
     await _log_usage(
-        principal.tenant_id, "openai", model, usage.input_tokens, 0, routing_decision=purpose,
+        principal.tenant_id, EMBEDDING_PROVIDER, model, usage.input_tokens, 0, routing_decision=purpose,
         trace_id=getattr(request.state, "trace_id", ""), cost_usd=cost.usd,
         request_id=getattr(request.state, "request_id", None), key_id=principal.key_id, requested_model=model,
         cost_status=charged.status, row_id=attempt.row_id, unit_prices=embedding_unit_prices(model),
-        price_version=PRICE_VERSION,
+        price_version=PRICE_VERSION, charged_usd=charged_usd,
     )
     return result, _EmbeddingCharge(usage.input_tokens, charged)
 
 
 async def _embed_texts(embedding_service, texts: list[str], **options) -> tuple[list[list[float]], EmbeddingCall]:
     """`texts` embedded in one call (with the embeddings API's `options`), and that call, as _metered_embedding() takes them."""
-    embeddings, tokens = await embedding_service.embed_with_usage(texts, **options)
+    try:
+        embeddings, tokens = await embedding_service.embed_with_usage(texts, **options)
+    except ProviderError as e:
+        if e.unanswered:
+            report_billable_attempt(e)
+        raise
     return embeddings, EmbeddingCall(tokens)
 
 
@@ -2128,14 +2282,22 @@ def _retrieval_unanswered(error: ProviderError) -> ProviderError:
     """A chat retrieval's query embedding that got no answer, as a failure X-InferRoute-Billed does not count.
 
     The header speaks of the model call, and none was made: the embedding is
-    the gateway's own small call, its hold is given back whole, and the RAG
-    cache answers it on a retry. Counted as a maybe, it sent x-should-retry:
-    false over a call nobody was charged for, and paused meshloop's runs
-    (SK-P6-2). The reply is the 502 it was before package 6. On /v1/rag/query
-    and /v1/embeddings the embedding is the call, and stays a maybe.
+    the gateway's own small call, booked on its own (its attempt:unanswered
+    row, and a capped tenant's bound). Counted as a maybe, it sent
+    x-should-retry: false over a model call nobody made, and paused
+    meshloop's runs (SK-P6-2). The reply is the 502 it was before package 6.
+    On /v1/rag/query and /v1/embeddings the embedding is the call, and stays
+    a maybe.
     """
     return ProviderError.unavailable(error.provider_id, f"the retrieval's query embedding got no answer "
                                      f"({error.message})", status=error.status)
+
+
+@dataclass(frozen=True)
+class _SearchFailed:
+    """A retrieval whose embedding was answered, and billed, before its store failed with `error`."""
+
+    error: Exception
 
 
 async def _metered_rag_query(request: Request, principal: Principal, rag_service, namespace: str, query,
@@ -2147,19 +2309,37 @@ async def _metered_rag_query(request: Request, principal: Principal, rag_service
     what the provider billed (the bound, when it did not say) and leaves its
     own usage row ("rag:query") under the request's id. A result the
     service's cache served made no call: it costs nothing and leaves no row.
-    /v1/rag/query and a chat request with a namespace (for_chat) both retrieve through here.
+    A search that fails once its embedding was answered pays for it all the
+    same. /v1/rag/query and a chat request with a namespace (for_chat) both
+    retrieve through here.
     """
     async def search():
-        try:
-            retrieved = await rag_service.query_with_usage(principal.tenant_id, namespace, query, top_k=top_k)
-        except ProviderError as e:
-            if for_chat and e.unanswered:
-                raise _retrieval_unanswered(e) from None
-            raise
+        with answered_embeddings() as answered:
+            try:
+                retrieved = await rag_service.query_with_usage(principal.tenant_id, namespace, query, top_k=top_k)
+            except ProviderError as e:
+                if e.unanswered:
+                    report_billable_attempt(e)
+                    if for_chat:
+                        raise _retrieval_unanswered(e) from None
+                raise
+            except asyncio.CancelledError:
+                if answered:  # cut off in the store: booked as a call cut off while it embedded is
+                    report_cancelled_attempt(EMBEDDING_PROVIDER, settings.rag_embedding_model)
+                raise
+            except Exception as e:
+                if not answered:
+                    raise
+                return _SearchFailed(e), answered[-1]
         return retrieved.documents, retrieved.embedding_call
 
-    return await _metered_embedding(request, principal, settings.rag_embedding_model, texts,
-                                    purpose="rag:query", embed=search)
+    found = await _metered_embedding(request, principal, settings.rag_embedding_model, texts,
+                                     purpose="rag:query", embed=search, for_chat=for_chat)
+    if isinstance(found, _SearchFailed):
+        if not for_chat:  # there the header speaks of the model call, and none was made
+            mark_billed("yes")
+        raise from_routing_failure(found.error) from None
+    return found
 
 
 async def _json_body(request: Request) -> dict:

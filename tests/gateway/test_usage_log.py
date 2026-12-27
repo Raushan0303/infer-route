@@ -67,7 +67,7 @@ async def test_a_row_carries_every_attribution_field(monkeypatch):
                             cache_read_tokens=4000, cache_write_tokens=600, finish_reason="stop",
                             metadata={"campaign": "q4"}, cost_status="priced",
                             unit_prices={"input": 5.0, "output": 25.0}, price_version="prices-x", region="us",
-                            cache_write_1h_tokens=100)
+                            cache_write_1h_tokens=100, charged_usd=0.05)
     assert db.executed == []  # changed on purpose: the reply no longer waits for Postgres (PERF-03)
     await routes.flush_usage()
     sql, args = db.executed[0]
@@ -75,16 +75,16 @@ async def test_a_row_carries_every_attribution_field(monkeypatch):
     # The cost goes in twice: cost_usd (six decimals on older tables) and
     # cost_usd_exact; sanitized False (stored as written); then the row's own
     # id and how its cost was arrived at; then how it was billed (purpose,
-    # part, 1-hour cache writes, unit prices, price version, region); and
-    # created_at: when the row was made, kept with it in the outbox.
-    *values, row_id, cost_status, purpose, part, one_hour, unit_prices, version, region, created_at = args
+    # part, 1-hour cache writes, unit prices, price version, region); what the
+    # budget ledger was charged for it; and created_at: when the row was made, kept with it in the outbox.
+    *values, row_id, cost_status, purpose, part, one_hour, unit_prices, version, region, charged, created_at = args
     assert values == ["t_1", "anthropic", "claude-opus-4-8", 5000, 300, 5300, 0.0321, False, "direct", "tr1",
                       "req_1", "key_1", "claude-sonnet-5-5", 4000, 600, "stop", json.dumps({"campaign": "q4"}),
                       0.0321, False]
     assert str(uuid.UUID(row_id)) == row_id and cost_status == "priced"
     assert (purpose, part, one_hour, json.loads(unit_prices), version, region) == (
         "tenant", 0, 100, {"input": 5.0, "output": 25.0}, "prices-x", "us")
-    assert created_at.tzinfo is not None
+    assert charged == 0.05 and created_at.tzinfo is not None
 
 
 @pytest.mark.asyncio
@@ -262,11 +262,11 @@ async def test_rows_an_earlier_build_kept_are_written_when_replayed(monkeypatch,
     assert await routes.replay_usage_outbox() == 2
 
     (_, first), (_, second) = back.executed
-    *values, row_id, cost_status, _purpose, _part, _one_hour, _unit_prices, _version, _region, created_at = first
+    *values, row_id, cost_status, _purpose, _part, _one_hour, _unit_prices, _version, _region, charged, created_at = first
     assert values == ["t_1", "anthropic", "claude-sonnet-5-5", 100, 10, 110, 0.0003, False, "direct", "trace1",
                       "req_a", "key1", "claude-sonnet-5-5", 40, 0, "stop", json.dumps({"campaign": "q4"}), 0.0003,
                       False]
-    assert cost_status is None and created_at.isoformat() == "2026-12-24T09:30:00+00:00"
+    assert cost_status is None and charged is None and created_at.isoformat() == "2026-12-24T09:30:00+00:00"
     assert str(uuid.UUID(row_id)) == row_id and second[19] != row_id  # each row its own id
     assert not outbox.pending()
 
