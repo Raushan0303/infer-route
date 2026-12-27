@@ -23,13 +23,13 @@ class FakeUsageDB:
         db = self
 
         class Conn:
-            async def fetch(self, sql, *args):
+            async def fetch(self, sql, *args, **_):
                 db.queries.append((sql, args))
                 return db.rows
 
         class Pool:
             @asynccontextmanager
-            async def acquire(self):
+            async def acquire(self, **_):
                 yield Conn()
         return Pool()
 

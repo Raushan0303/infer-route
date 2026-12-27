@@ -110,9 +110,9 @@ def test_only_a_number_with_an_exponent_or_past_17_digits_is_read_to_see_whether
         whole = str(rng.randrange(10 ** rng.randrange(1, 25)))
         number = f"{rng.choice(['', '-'])}{whole}.{'0' * rng.choice([0, 0, 3, 8])}{rng.randrange(10 ** rng.randrange(1, 22))}"
         grows = len(json.dumps(json.loads(number))) > len(number)
-        assert not grows or estimate._MAY_GROW.search(number), number
+        assert not grows or estimate._may_grow(number), number
     assert estimate._growth_as_an_object("12345678901234567.0") == 3  # goes out as 1.2345678901234568e+16
-    assert not estimate._MAY_GROW.search(json.dumps({"path": [1.5, -0.25, 1234567890123456.5], "id": 12345678901234567}))
+    assert not estimate._may_grow(json.dumps({"path": [1.5, -0.25, 1234567890123456.5], "id": 12345678901234567}))
 
 
 def test_text_outside_the_messages_counts_its_utf8_bytes():

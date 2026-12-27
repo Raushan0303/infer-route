@@ -103,7 +103,10 @@ connection pools, so add instances when `inferroute_gateway_calls_in_flight` sta
 the process takes about 200 MiB and the bodies in flight up to `INFERROUTE_MAX_BODY_BYTES_IN_FLIGHT`
 (320 MiB in memory, which is about five prompts or three images of 28 MiB at once); past it, large bodies get the same 503,
 counted under `cause="body_bytes"`. The rest is for small bodies and for the call being written to its
-provider. With more memory, raise the setting by as much. Size the stores from the instance count:
+provider. With more memory, raise the setting by as much. One event loop serves every tenant of an
+instance: the largest legal request holds it for up to about 0.3 s of CPU (a 28 MiB text with an
+emoji, or a RAG upsert full of metadata; CHANGES-agents-gateway.md, SEC-R1), so a tenant that sends such
+requests one after the other slows the others' calls on that instance. Size the stores from the instance count:
 
 | Store | Per instance | So the server needs |
 |---|---|---|
@@ -150,9 +153,10 @@ is logged once when it goes down and once when it comes back. A health check or 
 answered well writes no access line (it is there at `DEBUG`) and no span; one that fails has its line. Anyone sees the status; the admin token (or open mode's local callers)
 also sees `checks`, each `ok` or `down: <error type>`.
 
-A busy pool is not a Postgres that is down. Slow queries on a healthy server (`GET /v1/usage`
-over a long range, the nightly reconcile, a RAG search) can hold every pooled connection for
-seconds; a check that queued behind them would time out and take every instance under the same
+A busy pool is not a Postgres that is down. Slow queries on a healthy server (the nightly
+reconcile, RAG searches, `GET /v1/usage` over a long range) can together hold every pooled connection for
+seconds (`GET /v1/usage` alone cannot: one read a caller at a time, a fifth of the pool for all of
+them, and 10 s a query); a check that queued behind them would time out and take every instance under the same
 load out of the load balancer at once, a wider outage than the slow queries cause. So a busy pool
 is asked about on a connection of the check's own, opened and closed for it (one more
 connection per Postgres check, for the second at most, while the pool is full). And a pool that is not open is

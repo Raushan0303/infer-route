@@ -79,7 +79,6 @@ app/rag/retriever.py: error: Incompatible default for parameter "top_k" (default
 app/rag/retriever.py: error: Need type annotation for "scores" (hint: "scores: dict[<type>, <type>] = ...")  [var-annotated]
 app/rag/store.py: error: Incompatible default for parameter "top_k" (default has type "None", parameter has type "int")  [assignment]
 app/rag/store.py: error: Incompatible default for parameter "top_k" (default has type "None", parameter has type "int")  [assignment]
-app/rag/store.py: error: Need type annotation for "doc_freq" (hint: "doc_freq: dict[<type>, <type>] = ...")  [var-annotated]
 app/ratelimit/token_bucket.py: error: Incompatible default for parameter "cost" (default has type "None", parameter has type "int")  [assignment]
 app/resilience/circuit_breaker.py: error: Incompatible default for parameter "cooldown_seconds" (default has type "None", parameter has type "int")  [assignment]
 app/resilience/circuit_breaker.py: error: Incompatible default for parameter "failure_threshold" (default has type "None", parameter has type "int")  [assignment]
