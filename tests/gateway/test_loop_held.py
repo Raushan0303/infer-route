@@ -2,6 +2,7 @@
 
 Each bound is several times what the longest step takes (tests/loop_steps.py), and a fraction of what it took before.
 """
+import asyncio
 import json
 import random
 import re
@@ -12,8 +13,8 @@ import pytest
 
 from app.budget import estimate
 from app.gateway.models import InferRouteRequest
-from app.rag.embeddings import RAGEmbeddingService
-from app.rag.store import Document, VectorStore
+from app.rag.embeddings import VECTORS_PER_STEP, RAGEmbeddingService, _vectors
+from app.rag.store import SEARCHED_CHARS, Document, VectorStore
 from app.resilience.circuit_breaker import CircuitBreaker
 from app.routing.complexity_classifier import ComplexityClassifier
 from app.routing.provider_registry import ProviderRegistry
@@ -139,6 +140,17 @@ async def test_a_long_query_over_long_documents_does_not_hold_the_loop():
 
 
 @pytest.mark.asyncio
+async def test_a_keyword_search_reads_both_ends_of_a_query_of_any_length():
+    """A chat's message is the query, up to 28 MiB of it: 25 MiB of different words held the loop for 0.9 s."""
+    store = _store_with(["first", "middle", "last", "w7"])
+    padding = " ".join(f"p{number:x}" for number in range(SEARCHED_CHARS // 4))
+    found = await store.query_bm25("t", "docs", f"first {padding} middle {padding} last", top_k=10)
+    assert {name for name, _ in found} == {"d0", "d2"}
+    whole = ("w7 " * SEARCHED_CHARS)[:SEARCHED_CHARS - 7] + " middle"
+    assert {name for name, _ in await store.query_bm25("t", "docs", whole, top_k=10)} == {"d1", "d3"}
+
+
+@pytest.mark.asyncio
 async def test_the_keyword_scores_are_bm25s():
     rng = random.Random(12)
     contents = [" ".join(rng.choices("alpha Beta gamma delta eps zeta".split(), k=rng.randrange(1, 30)))
@@ -162,6 +174,23 @@ async def test_the_keyword_scores_are_bm25s():
 
 
 # -- the reply of /v1/embeddings --------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_the_loop_is_let_go_while_a_replys_vectors_are_checked():
+    turns = 0
+
+    async def another_call():
+        nonlocal turns
+        while True:
+            turns += 1
+            await asyncio.sleep(0)
+
+    other = asyncio.create_task(another_call())
+    data = {"data": [{"index": i, "embedding": [0.5]} for i in range(4 * VECTORS_PER_STEP)]}
+    assert await _vectors(data, 4 * VECTORS_PER_STEP) == [[0.5]] * (4 * VECTORS_PER_STEP)
+    other.cancel()
+    assert turns >= 4
 
 
 def _provider_reply(count: int, dimensions: int) -> bytes:

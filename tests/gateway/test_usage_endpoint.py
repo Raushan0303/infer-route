@@ -1,7 +1,9 @@
 """GET /v1/usage: cost and tokens over any date range, grouped, and only ever the caller's own."""
+import asyncio
 from contextlib import asynccontextmanager
 from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal
+from weakref import WeakValueDictionary
 
 import pytest
 
@@ -9,6 +11,13 @@ from app.auth.keys import Limits
 from app.gateway import usage
 from app.gateway.tenancy import tenant_id_for_name
 from tests.gateway.app_harness import ADMIN_TOKEN
+
+
+@pytest.fixture(autouse=True)
+def no_places_of_another_tests_loop(monkeypatch):
+    """The app has one event loop; each test has its own, and a semaphore belongs to one."""
+    monkeypatch.setattr(usage, "_places", WeakValueDictionary())
+    monkeypatch.setattr(usage, "_turns", WeakValueDictionary())
 
 
 class FakeUsageDB:
@@ -161,6 +170,114 @@ async def test_the_budget_shows_the_live_ledger(harness, usage_db):
     assert budget["month"]["cap_usd"] == 5.0 and budget["month"]["spent_usd"] == spent
     assert budget["month"]["remaining_usd"] == pytest.approx(5.0 - spent)
     assert budget["day"]["cap_usd"] is None and budget["day"]["remaining_usd"] is None
+
+
+class SlowUsageDB(FakeUsageDB):
+    """Each query of the tenants in `slow` takes `takes_s`; the most reads at once are counted."""
+
+    def __init__(self, *slow: str, takes_s: float):
+        super().__init__([row("2026-12-01")])
+        self.slow, self.takes_s = {tenant_id_for_name(name) for name in slow}, takes_s
+        self.now = self.most = 0
+
+    async def get_pool(self):
+        db = self
+
+        class Conn:
+            async def fetch(self, sql, tenant_id, *args, **_):
+                if tenant_id in db.slow:
+                    await asyncio.sleep(db.takes_s)
+                return db.rows
+
+        class Pool:
+            @asynccontextmanager
+            async def acquire(self, **_):
+                db.now += 1
+                db.most = max(db.most, db.now)
+                try:
+                    yield Conn()
+                finally:
+                    db.now -= 1
+        return Pool()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("busy", [2, 4])
+async def test_callers_with_slow_reads_leave_the_others_theirs(harness, monkeypatch, busy):
+    """Two of them held both places in turn, for seconds each: every other tenant's history was "unavailable"."""
+    noisy = [f"noisy{n}" for n in range(busy)]
+    db = SlowUsageDB(*noisy, takes_s=30)
+    monkeypatch.setattr(usage, "db", db)
+    monkeypatch.setattr(usage, "QUICK_S", 0.05)
+    monkeypatch.setattr(usage, "POOL_ACQUIRE_TIMEOUT_S", 0.5)
+    monkeypatch.setattr(usage, "READ_TIMEOUT_S", 3.0)
+    harness.keys_mode()
+    slow_keys, quiet = [await harness.issue(name) for name in noisy], await harness.issue("quiet")
+
+    async def again_and_again(key):
+        while True:
+            await get(harness, key)
+
+    loops = [asyncio.create_task(again_and_again(key)) for key in slow_keys]
+    try:
+        for _ in range(20):
+            await asyncio.sleep(0.05)
+            assert (await get(harness, quiet)).json()["usage_store"] == "ok"
+    finally:
+        for task in loops:
+            task.cancel()
+        await asyncio.gather(*loops, return_exceptions=True)
+    assert db.most == 2 and db.now == 0  # a fifth of the pool of 10, and every place given back
+
+
+@pytest.mark.asyncio
+async def test_a_caller_kept_waiting_by_others_is_not_told_that_its_own_reads_are_in_the_way(harness, monkeypatch, caplog):
+    monkeypatch.setattr(usage, "db", SlowUsageDB("noisy0", "noisy1", takes_s=2))
+    monkeypatch.setattr(usage, "QUICK_S", 30)
+    monkeypatch.setattr(usage, "POOL_ACQUIRE_TIMEOUT_S", 0.2)
+    harness.keys_mode()
+    slow = [asyncio.create_task(get(harness, await harness.issue(name))) for name in ("noisy0", "noisy1")]
+    quiet = await harness.issue("quiet")
+    await asyncio.sleep(0.1)
+    answers = await asyncio.gather(*(get(harness, quiet) for _ in range(5)))
+    assert [(r.status_code, r.json()["usage_store"]) for r in answers] == [(200, "unavailable")] * 5
+    assert "the reads of other callers take every place" in caplog.text
+    assert [(await task).json()["usage_store"] for task in slow] == ["ok", "ok"]
+
+
+@pytest.mark.asyncio
+async def test_a_caller_whose_own_read_is_slow_is_told_to_wait_for_it(harness, monkeypatch):
+    monkeypatch.setattr(usage, "db", SlowUsageDB("acme", takes_s=1))
+    monkeypatch.setattr(usage, "POOL_ACQUIRE_TIMEOUT_S", 0.2)
+    harness.keys_mode()
+    key = await harness.issue("acme")
+    first = asyncio.create_task(get(harness, key))
+    await asyncio.sleep(0.1)
+    second = await get(harness, key)
+    assert (second.status_code, second.json()["error"]["code"]) == (429, "tenant_concurrency_limit")
+    assert (await first).json()["usage_store"] == "ok"
+
+
+@pytest.mark.asyncio
+async def test_the_time_of_a_read_covers_both_of_its_queries(harness, monkeypatch):
+    db = SlowUsageDB("acme", takes_s=0.4)
+    db.rows = [row(f"run-{n}") for n in range(usage.MAX_GROUPS + 1)]  # more than one answer holds: the totals are asked for
+    monkeypatch.setattr(usage, "db", db)
+    monkeypatch.setattr(usage, "QUICK_S", 0.05)
+    monkeypatch.setattr(usage, "READ_TIMEOUT_S", 0.6)
+    harness.keys_mode()
+    key = await harness.issue("acme")
+    assert (await get(harness, key)).json()["usage_store"] == "unavailable"
+    monkeypatch.setattr(usage, "READ_TIMEOUT_S", 5.0)
+    assert (await get(harness, key)).json()["has_more"] is True
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("query,param", [("?group_by=metadata.a%00b", "group_by"), ("?after=run%00", "after")])
+async def test_a_nul_is_the_callers_mistake_and_no_outage(harness, usage_db, query, param):
+    harness.keys_mode()
+    r = await get(harness, await harness.issue("acme"), query)
+    assert (r.status_code, r.json()["error"]["param"]) == (400, param) and not usage_db.queries
 
 
 def test_the_query_parser_on_its_own():

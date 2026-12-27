@@ -20,7 +20,7 @@ import logging
 import time
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal
 from weakref import WeakValueDictionary
@@ -45,10 +45,12 @@ METADATA_GROUP = "metadata."
 # 4.8 MiB, built on the event loop in 0.6 s (SEC-R2).
 MAX_GROUPS = 1000
 # One read may sum millions of rows. A caller has one at a time, and all of them together a fifth of the Postgres
-# pool, which key lookups and usage writes share: 15 reads of one tenant took every connection of it.
+# pool, which key lookups and usage writes share: 15 reads of one tenant took every connection of it. A read that is
+# not done in QUICK_S begins again among the slow ones, with READ_TIMEOUT_S for all it asks Postgres.
+QUICK_S = 1.0
 READ_TIMEOUT_S = 10.0
-_EVERY_CALLER = "*"
-_places: WeakValueDictionary[str, asyncio.Semaphore] = WeakValueDictionary()  # caller -> gone once no read holds it
+_turns: WeakValueDictionary[str, "_Turn"] = WeakValueDictionary()  # by caller; gone once no read of it is about
+_places: WeakValueDictionary[str, asyncio.Semaphore] = WeakValueDictionary()  # gone once no read holds or awaits one
 # Fixed SQL for each grouping; a metadata key is a bind parameter, never SQL text.
 _GROUP_SQL = {
     "day": "to_char(created_at AT TIME ZONE 'UTC', 'YYYY-MM-DD')",
@@ -150,8 +152,11 @@ def parse_usage_query(params, tenant_id: str, today: date) -> UsageQuery:
     if (end - start).days >= MAX_RANGE_DAYS:
         raise GatewayError(400, f"A range covers at most {MAX_RANGE_DAYS} days", code="invalid_value",
                            param="start")
-    return UsageQuery(tenant_id=tenant_id, start=start, end=end, group_by=_group_by(params.get("group_by")),
-                      after=params.get("after"))
+    group_by, after = _group_by(params.get("group_by")), params.get("after")
+    for param, value in (("group_by", group_by), ("after", after)):
+        if value and "\0" in value:  # Postgres has no such text: it failed the query, and looked like an outage
+            raise GatewayError(400, f"{param} must not hold a NUL character", code="invalid_value", param=param)
+    return UsageQuery(tenant_id=tenant_id, start=start, end=end, group_by=group_by, after=after)
 
 
 def _number(value) -> float:
@@ -177,49 +182,88 @@ class UsageStoreUnavailable(RuntimeError):
     """Postgres could not answer the usage query."""
 
 
+class _NoPlace(Exception):
+    """The place a read waited for did not come free in time."""
+
+
+@dataclass(eq=False)
+class _Turn:
+    """One caller's reads run one at a time: `place` is held by the one whose turn it is."""
+
+    place: asyncio.Semaphore = field(default_factory=lambda: asyncio.Semaphore(1))
+    reading: bool = False  # that one is at Postgres, or has been: it is slow itself, and does not only wait for others
+
+
 @asynccontextmanager
-async def _place_to_read(caller: str) -> AsyncIterator[None]:
-    """Wait for the caller's turn, then for a place among every caller's reads.
+async def _held(place: asyncio.Semaphore, within_s: float) -> AsyncIterator[None]:
+    try:
+        await asyncio.wait_for(place.acquire(), within_s)
+    except TimeoutError:
+        raise _NoPlace from None
+    try:
+        yield
+    finally:
+        place.release()
+
+
+async def _read(query: UsageQuery) -> tuple[list, list]:
+    pool = await db.get_pool()
+    async with pool.acquire(timeout=POOL_ACQUIRE_TIMEOUT_S) as conn:
+        sql, args = query.sql()
+        rows = await conn.fetch(sql, *args)
+        if query.after is None and len(rows) <= MAX_GROUPS:
+            return rows, rows
+        sql, args = query.totals_sql()
+        return rows, await conn.fetch(sql, *args)
+
+
+async def _read_among_the_others(query: UsageQuery, turn: _Turn) -> tuple[list, list]:
+    """Read in a place among every caller's reads, begun again in the slow ones' if it is not quick.
+
+    Two callers whose reads took seconds held both places in turn, and every
+    other tenant's read was refused. A quick place now comes free within
+    QUICK_S, and the slow reads never have all of them.
+    """
+    at_once = max(1, settings.postgres_pool_max_size // 5)
+    places = _places.setdefault("every caller", asyncio.Semaphore(at_once))
+    slow = _places.setdefault("slow reads", asyncio.Semaphore(max(1, at_once - 1)))
+    async with _held(places, POOL_ACQUIRE_TIMEOUT_S):
+        turn.reading = True
+        try:
+            async with asyncio.timeout(QUICK_S) as quick:
+                return await _read(query)
+        except TimeoutError:
+            if not quick.expired():
+                raise
+    async with _held(slow, READ_TIMEOUT_S), _held(places, POOL_ACQUIRE_TIMEOUT_S), asyncio.timeout(READ_TIMEOUT_S):
+        return await _read(query)
+
+
+async def fetch_usage(query: UsageQuery, caller: str) -> tuple[list, list]:
+    """(the rows of this answer's groups and of one more if there is one, the rows that make the totals).
 
     A dashboard that sends its four reads together gets all four, one after
     the other. The 429 is for a caller whose own reads take longer than that.
     """
-    own = _places.setdefault(caller, asyncio.Semaphore(1))
-    shared = _places.setdefault(_EVERY_CALLER, asyncio.Semaphore(max(1, settings.postgres_pool_max_size // 5)))
+    turn = _turns.setdefault(caller, _Turn())
     try:
-        await asyncio.wait_for(own.acquire(), POOL_ACQUIRE_TIMEOUT_S)
-    except TimeoutError:
+        async with _held(turn.place, POOL_ACQUIRE_TIMEOUT_S):
+            try:
+                return await _read_among_the_others(query, turn)
+            except _NoPlace:
+                logger.warning("Usage read refused: the reads of other callers take every place")
+                raise UsageStoreUnavailable("other callers' usage reads take every place") from None
+            except Exception as e:
+                logger.warning("Usage query failed: %s: %s", type(e).__name__, e)
+                raise UsageStoreUnavailable(str(e)) from None
+            finally:
+                turn.reading = False
+    except _NoPlace:
+        if not turn.reading:  # the caller's earlier read only waits, for the others' reads: that is not its doing
+            raise UsageStoreUnavailable("other callers' usage reads take every place") from None
         raise GatewayError(429, "An earlier usage read of yours is still running; send the next when it ends",
                            error_type="rate_limit_error", code="tenant_concurrency_limit",
                            headers={"Retry-After": "1"}, extra={"limit": 1}) from None
-    try:
-        try:
-            await asyncio.wait_for(shared.acquire(), POOL_ACQUIRE_TIMEOUT_S)
-        except TimeoutError:
-            raise UsageStoreUnavailable("other callers' usage reads take every place") from None
-        try:
-            yield
-        finally:
-            shared.release()
-    finally:
-        own.release()
-
-
-async def fetch_usage(query: UsageQuery, caller: str) -> tuple[list, list]:
-    """(the rows of this answer's groups and of one more if there is one, the rows that make the totals)."""
-    sql, args = query.sql()
-    async with _place_to_read(caller):
-        try:
-            pool = await db.get_pool()
-            async with pool.acquire(timeout=POOL_ACQUIRE_TIMEOUT_S) as conn:
-                rows = await conn.fetch(sql, *args, timeout=READ_TIMEOUT_S)
-                if query.after is None and len(rows) <= MAX_GROUPS:
-                    return rows, rows
-                sql, args = query.totals_sql()
-                return rows, await conn.fetch(sql, *args, timeout=READ_TIMEOUT_S)
-        except Exception as e:
-            logger.warning("Usage query failed: %s: %s", type(e).__name__, e)
-            raise UsageStoreUnavailable(str(e)) from None
 
 
 async def _target(request: Request, principal: Principal) -> tuple[str, str | None, Limits]:

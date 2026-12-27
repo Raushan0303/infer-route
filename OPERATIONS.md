@@ -156,7 +156,7 @@ also sees `checks`, each `ok` or `down: <error type>`.
 A busy pool is not a Postgres that is down. Slow queries on a healthy server (the nightly
 reconcile, RAG searches, `GET /v1/usage` over a long range) can together hold every pooled connection for
 seconds (`GET /v1/usage` alone cannot: one read a caller at a time, a fifth of the pool for all of
-them, and 10 s a query); a check that queued behind them would time out and take every instance under the same
+them, and 10 s a read); a check that queued behind them would time out and take every instance under the same
 load out of the load balancer at once, a wider outage than the slow queries cause. So a busy pool
 is asked about on a connection of the check's own, opened and closed for it (one more
 connection per Postgres check, for the second at most, while the pool is full). And a pool that is not open is

@@ -151,6 +151,11 @@ def _in_id_order(documents: list[Document]) -> list[Document]:
 _MEMORY_BYTES_PER_DOCUMENT = 640
 
 
+# How much of a query the keyword search reads: of a longer one (a chat's message may be 28 MiB) half from its beginning
+# and half from its end, as the classifier does. 25 MiB of different words held the event loop for 0.9 s.
+SEARCHED_CHARS = 64 * 1024
+
+
 def _keyword_entry(doc: Document) -> dict:
     """The document's entry in the keyword (BM25) index: how often it holds each word, and how many words it is.
 
@@ -536,6 +541,8 @@ class VectorStore:
             return []
 
         top_k = top_k or settings.rag_top_k
+        if len(query) > SEARCHED_CHARS:
+            query = f"{query[:SEARCHED_CHARS // 2]} {query[-SEARCHED_CHARS // 2:]}"
         query_tokens = set(query.lower().split())
 
         entries = list(self._bm25_index[ns_key].values())

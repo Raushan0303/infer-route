@@ -3,6 +3,7 @@
 Skipped without INFERROUTE_TEST_POSTGRES_DSN (tests/postgres_server.py).
 """
 import asyncio
+from weakref import WeakValueDictionary
 
 import pytest
 import pytest_asyncio
@@ -13,6 +14,13 @@ from app.gateway.tenancy import tenant_id_for_name
 from tests.postgres_server import migrated
 
 BY_RUN = "/v1/usage?group_by=metadata.run_id"
+
+
+@pytest.fixture(autouse=True)
+def no_places_of_another_tests_loop(monkeypatch):
+    """The app has one event loop; each test has its own, and a semaphore belongs to one."""
+    monkeypatch.setattr(usage, "_places", WeakValueDictionary())
+    monkeypatch.setattr(usage, "_turns", WeakValueDictionary())
 
 
 @pytest_asyncio.fixture
