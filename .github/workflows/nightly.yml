@@ -80,6 +80,15 @@ jobs:
       # All of tests/smoke, so a load test added there runs here too.
       - name: Two gateways on shared stores, and an upgrade from the previous release
         run: make test-nightly PYTHON=python
+      # On a kind of processor with no committed figure, the CPU test records this run's and passes: to be
+      # committed as benchmarks/results/cpu_per_call.json. Otherwise the file is the committed one.
+      - name: Keep the CPU figure
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: cpu-per-call
+          path: benchmarks/results/cpu_per_call.json
+          if-no-files-found: ignore
       - name: Mutation testing (90% killed, every survivor in tests/mutation/equivalent.json)
         run: make mutate PYTHON=python
       - name: Keep the mutation report

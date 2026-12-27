@@ -7,6 +7,7 @@ answered stayed open for all of them, each paying for five such calls.
 """
 import asyncio
 
+import anyio
 import pytest
 from prometheus_client import REGISTRY
 
@@ -190,6 +191,25 @@ async def test_a_threshold_of_one_still_needs_two_tenants():
     assert breaker.state is CLOSED
     await breaker.record_failure(source="b")
     assert breaker.state is OPEN
+
+
+@pytest.mark.asyncio
+async def test_calls_their_callers_cut_off_close_the_provider_to_nobody():
+    """A written limit, kept on purpose (SK2-ROUTE-5): the chain cannot tell a hang from a model that is thinking.
+
+    Counted as failures, the short deadlines of tenants a and b would refuse a healthy provider to c.
+    """
+    gateway = Gateway()
+
+    async def thinks_for_minutes(provider):
+        await asyncio.Event().wait()
+
+    for tenant in ("a", "b") * 10:
+        with anyio.move_on_after(0) as deadline:
+            await gateway.chain.execute([P()], thinks_for_minutes, tenant=tenant)
+        assert deadline.cancelled_caught
+    assert gateway.shared.state == CLOSED
+    assert [await gateway.call(tenant) for tenant in ("a", "b", "c")] == ["ok"] * 3
 
 
 @pytest.mark.asyncio

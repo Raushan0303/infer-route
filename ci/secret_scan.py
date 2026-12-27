@@ -6,17 +6,23 @@
 
 It knows the shapes of the credentials this gateway handles. The gateway's own secrets (the admin and
 metrics tokens, the tenant secret) are random text with no shape, so for those it goes by the name they are
-given to: anything that ends in TOKEN, SECRET, KEY, PASSWORD or _PASS. It reports only values random enough
-to be real, so `sk-ant-test` in a test is not a finding, and neither is a model's name. A finding is printed
-as its place, its kind and a fingerprint, never the value: CI's log is as public as the repo. A made-up value
-that looks real goes into ci/secret-scan-allow.txt by its fingerprint. A real one is revoked first: removing
-the line does not take it back. Exits 1 on a finding and 2 when git cannot be read.
+given to: anything that ends in TOKEN, SECRET, KEY, PASSWORD, PASSPHRASE, CREDENTIAL (or a plural of these) or
+PASS. The value is given to it as NAME=value, NAME: value or --name value; in Python also as a typed default
+(NAME: str = "value"), the argument after the name (setenv("NAME", "value"), also as value="value"), a default
+after `or`, bytes, an f-string, in triple quotes on one line, or first inside a call or bracket or two
+(SecretStr("value"), ["value"]). It reports only values random enough to be real, so `sk-ant-test` in a test
+is not a finding, and neither is a model's name. A finding is printed as its place, its kind and a fingerprint,
+never the value: CI's log is as public as the repo. A made-up value that looks real goes into
+ci/secret-scan-allow.txt by its fingerprint. A real one is revoked first: removing the line does not take it
+back. Exits 1 on a finding and 2 when git cannot be read.
 
 What it cannot see: a password made of words, or of letters alone; one that holds what reads as a template or
 a call, such as ${NAME} or name(; a token in a URL's path; a random value with no telling name right before it
-on its line (Kubernetes puts the name on the line above); a secret under 16 characters outside a URL; an
-unquoted one with symbols, unless NAME=value or name: value is all its line holds; binary files; and commit
-messages.
+on its line (Kubernetes puts the name on the line above, and so does a call broken over two lines), or whose
+name ends in another word; a value after the first in a list or tuple; a raw string (r"value"), since those are
+patterns; a value whose type has a quoted text in it (Annotated[str, Field(description="...")]); a secret under
+16 characters outside a URL; an unquoted one with symbols, unless NAME=value or name: value is all its line
+holds; binary files; and commit messages.
 
 A script of ours, not gitleaks: it needs no binary whose checksum somebody has to keep.
 """
@@ -32,7 +38,19 @@ from pathlib import Path
 from typing import NamedTuple
 
 ALLOW = Path(__file__).with_name("secret-scan-allow.txt")
-_NAME = r"(?i:TOKEN|SECRET|KEY|PASSWORD|PASSWD|[_-]PASS)"
+_NAME = (r"(?:(?i:TOKENS?|SECRETS?|KEYS?|PASSWORDS?|PASSWD|PASSPHRASE|CREDENTIALS?|[_-]PASS)(?i:_VALUE)?"
+         r"|(?<=[A-Z])PASS)")  # DBPASS; a compass is no password
+# What Python puts between a name and a quoted value, besides = and :. In order: a type (NAME: str = "...", with
+# calls in it: Annotated[str, Field(min_length=1)]), a comma (setenv("NAME", "...")) or a default (getenv("NAME")
+# or "..."); then the argument's own name (value="..."); then what it is wrapped in, up to twice: a call
+# (SecretStr("..."), Field(default="...")) or a bare bracket (["..."]); then the b of bytes, or
+# the f of a string with no {field} in it: with one it is a template. Not r: a raw string is a pattern. Bounded,
+# so that a long line costs no more than its length.
+_ARGUMENT = r"(?:\w{1,40}\s{0,8}=\s{0,8})?"
+_IN_CODE = (r"[\"'`]?[)\]]{0,3}\s{0,8}"
+            r"(?::\s{0,8}(?:[\w.\[\], |]|\([\w.=, ]{0,40}\)){1,60}?=|:=|[=:,]|\bor\b)\s{0,8}"
+            + _ARGUMENT + r"(?:[\w.]{0,40}[(\[{]\s{0,8}" + _ARGUMENT + r"){0,2}(?:[bB]|[fF](?=[\"'`]+[^\s\"'`{]+[\"'`]))?")
+_QUOTE = r"(?:\"{3}|'{3}|[\"'`])"
 # The first group is the value. The first kind to match a value names it, so the narrower come first.
 KINDS: dict[str, re.Pattern[str]] = {kind: re.compile(pattern) for kind, pattern in {
     "Anthropic key": r"\b(sk-ant-[\w-]{20,})",
@@ -54,6 +72,8 @@ KINDS: dict[str, re.Pattern[str]] = {kind: re.compile(pattern) for kind, pattern
     # code, not a value.
     "value of a secret's name": _NAME + r"[\"'`]?(?:\s*(?:[:=]=|[=:])\s*|\s+)"
                                 r"(?:[\"'`]([^\s\"'`]{16,})[\"'`]|([\w~+/=-]{16,})(?!\.?[\w(\[~+/=-]))",
+    # The same with Python in between: only a quoted value, since anything else there is code.
+    "value of a secret's name, in code": _NAME + _IN_CODE + _QUOTE + r"([^\s\"'`]{16,})[\"'`]",
     # A line of an env file or of YAML, where an unquoted value may hold symbols.
     "value of a secret's name, on its own line":
         r"^\s*(?:-\s+)?(?:export\s+)?[\w.-]*" + _NAME + r"(?:=|:\s+)([^\s\"'`]{16,})\s*(?:#.*)?$",
@@ -64,10 +84,12 @@ RANDOM_ENOUGH = 3.5
 RANDOM_HEX = 3.0
 # A short value cannot reach 3.5 (10 different characters have 3.3), so it is held to this share of the most it can.
 SHARE_OF_THE_MOST = 0.8
-# Not a value: a place for one (${NAME}, $NAME, $(command), {name}, <name>), a call (make_token(...)), or a
-# URL, whose password has a kind of its own.
+# Not a value: a place for one (${NAME}, $NAME, $(command), {name}, <name>), a call (make_token(...)), a
+# constant's name (MAX_OUTPUT_TOKENS), a path or a query (/v1/admin/tenants, ?tenant_id=...), or a URL, whose
+# password has a kind of its own.
 _PLACEHOLDER = re.compile(r"^[a-z][\w+]*://|\$[{(]\w|^\$\w+$|\$[A-Z_]{3,}|\{\w+\}|<[A-Za-z][\w -]{2,}>"
-                          r"|^[A-Za-z_][\w.]{2,}[(\[]")
+                          r"|^[A-Za-z_][\w.]{2,}[(\[]|^_?[A-Z]+\d?(?:_[A-Z\d]{1,12})+$"
+                          r"|^/[a-z\d_-]+(?:/[a-z\d_-]+)+$|^\?[a-z_]+=")
 _DIGIT_OR_SYMBOL = re.compile(r"[\d!#%&*@^$?]")
 # claude-haiku-4-5-20251001, text-embedding-3-small, meta-llama/Llama-3.3-70B-Instruct: words, versions, sizes and
 # dates, and at least three of them. A gateway's KEY and TOKEN names have model names beside them all day.
@@ -95,7 +117,7 @@ def _looks_real(kind: str, value: str) -> bool:
     enough = RANDOM_HEX if re.fullmatch(r"[0-9a-fA-F]+", value) else RANDOM_ENOUGH
     enough = min(enough, SHARE_OF_THE_MOST * math.log2(len(value)))
     random = _entropy(value) >= enough and _DIGIT_OR_SYMBOL.search(value)
-    return bool(random) and not _PLACEHOLDER.search(value) and not _READABLE.fullmatch(value)
+    return bool(random) and not _PLACEHOLDER.search(value) and not _READABLE.fullmatch(value.rstrip(","))
 
 
 def scan(lines: Iterable[tuple[str, str]], allowed: frozenset[str] = frozenset()) -> list[Finding]:

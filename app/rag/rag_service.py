@@ -6,6 +6,7 @@ from dataclasses import dataclass
 from app.core.config import settings
 from app.auth.tenant_data import delete_keys_matching
 from app.core.constants import RAG_KEY_PREFIX
+from app.rag.degraded import watching_searches
 from app.rag.embeddings import EmbeddingCall
 from app.rag.store import Document, UpsertResult, VectorStore
 from app.rag.retriever import HybridRetriever, RetrievalResult
@@ -107,9 +108,25 @@ class RAGService:
                 logger.warning("RAG cache read error: %s", e)
 
         query_embedding, embedding_call = await self._retriever.embed_query(query)
+        with watching_searches() as search:
+            enriched = await self._search(tenant_id, namespace, query, query_embedding, top_k)
+
+        if self._redis and cache_key and not search.degraded:
+            try:
+                await self._redis.setex(cache_key, self._cache_ttl, json.dumps(enriched))
+            except Exception as e:
+                logger.warning("RAG cache write error: %s", e)
+        if not search.degraded:  # Postgres answers: it may have what it once did not take
+            await self._store.recheck_unpersisted(tenant_id, namespace)
+
+        rag_query_duration.observe(time.monotonic() - start)
+        return RetrievedDocuments(enriched, embedding_call)
+
+    async def _search(self, tenant_id: str, namespace: str, query: str, query_embedding: list[float] | None,
+                      top_k: int) -> list[dict]:
+        """The best documents for the query, each with its text as Postgres, or else memory, has it."""
         results = await self._retriever.retrieve(tenant_id, namespace, query, query_embedding=query_embedding,
                                                  top_k=top_k)
-
         enriched = []
         for result in results:
             doc = await self._store.get_document(tenant_id, namespace, result.doc_id)
@@ -120,15 +137,7 @@ class RAGService:
                 "source": result.source,
                 "metadata": doc.metadata if doc else {},
             })
-
-        if self._redis and cache_key:
-            try:
-                await self._redis.setex(cache_key, self._cache_ttl, json.dumps(enriched))
-            except Exception as e:
-                logger.warning("RAG cache write error: %s", e)
-
-        rag_query_duration.observe(time.monotonic() - start)
-        return RetrievedDocuments(enriched, embedding_call)
+        return enriched
 
     async def upsert(
         self,

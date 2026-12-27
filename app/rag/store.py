@@ -1,12 +1,16 @@
+import hashlib
 import logging
 import json
+import math
 import sys
+import time
 from collections import OrderedDict
 from dataclasses import dataclass, field
 
 from app.core.config import settings
 from app.core.database import POOL_ACQUIRE_TIMEOUT_S, Database, UndefinedColumnError, UndefinedTableError, db
 from app.observability.metrics import rag_documents_forgotten_total
+from app.rag.degraded import note_degraded_search
 
 logger = logging.getLogger("inferroute")
 
@@ -80,6 +84,18 @@ _NEWEST_DOCUMENTS = """SELECT tenant_id, namespace, id, content, metadata FROM (
     WHERE newest <= $1 ORDER BY created_at DESC, id"""
 # Rows read from Postgres per round trip while warm() loads: only a batch is held besides what it keeps.
 _WARM_BATCH_ROWS = 200
+
+
+# Which of these documents Postgres holds just as they are here (recheck_unpersisted).
+_STORED_AS_GIVEN = """SELECT id FROM rag_documents JOIN unnest($3::text[], $4::text[]) AS held(held_id, digest)
+    ON id = held_id WHERE tenant_id = $1 AND namespace = $2 AND md5(content) = digest"""
+# How often a namespace with such documents is asked about: every search would hash them all again.
+_RECHECK_EVERY_S = 30.0
+
+
+def _md5(text: str) -> str:
+    """As Postgres's md5() gives it. Text it could never hold (half a surrogate pair) matches nothing there."""
+    return hashlib.md5(text.encode("utf-8", "surrogatepass"), usedforsecurity=False).hexdigest()
 
 
 def _vector(embedding: list[float]) -> str | None:
@@ -215,6 +231,8 @@ class VectorStore:
         # Dense search compares a query only with vectors of this model: another
         # model's, even of the same size, cannot be compared with it.
         self._embedding_model = embedding_model or settings.rag_embedding_model
+        self._loading = False  # warm() has started and not finished: the keyword index is missing documents
+        self._rechecked_at: dict[str, float] = {}  # "tenant:namespace" -> when recheck_unpersisted last asked
         self._model_column = False  # whether rag_documents has embedding_model yet (_has_model_column)
 
     def _ns_key(self, tenant_id: str, namespace: str) -> str:
@@ -262,6 +280,7 @@ class VectorStore:
         budget = settings.rag_warm_max_bytes if max_bytes is None else max_bytes
         if budget <= 0:
             return 0
+        self._loading = True  # until it succeeds: a failure is tried again, and the index stays short till then
         pool = await self._db.get_pool()
         picked: dict[str, list[tuple[str, Document, dict, int]]] = {}  # tenant -> its documents, newest first
         rooms: dict[str, _Room] = {}
@@ -282,8 +301,11 @@ class VectorStore:
                     room.documents, room.bytes, total = room.documents - 1, room.bytes - cost, total + cost
                     picked.setdefault(tenant_id, []).append((ns_key, doc, entry, cost))
         except UndefinedTableError:
+            self._loading = False
             return 0
-        return sum(self._remember_older(tenant_id, reversed(documents)) for tenant_id, documents in picked.items())
+        loaded = sum(self._remember_older(tenant_id, reversed(documents)) for tenant_id, documents in picked.items())
+        self._loading = False
+        return loaded
 
     def _room_of(self, tenant_id: str) -> _Room:
         return _Room(self._max_documents - len(self._remembered.get(tenant_id, ())),
@@ -401,6 +423,7 @@ class VectorStore:
             self._bm25_index.pop(ns_key, None)
         self._remembered.pop(tenant_id, None)
         self._remembered_bytes.pop(tenant_id, None)
+        self._rechecked_at = {k: at for k, at in self._rechecked_at.items() if not k.startswith(prefix)}
         return forgotten
 
     def _forget(self, ns_key: str, doc_id: str) -> None:
@@ -409,11 +432,40 @@ class VectorStore:
             namespace.pop(doc_id, None)
             if not namespace:
                 documents.pop(ns_key, None)
+                self._rechecked_at.pop(ns_key, None)
 
     def holds_unpersisted(self, tenant_id: str, namespace: str) -> bool:
         """Whether this process has a document of the namespace that no other instance can find."""
         held = self._store.get(self._ns_key(tenant_id, namespace), {})
         return any(not doc.persisted for doc in held.values())
+
+    async def recheck_unpersisted(self, tenant_id: str, namespace: str) -> None:
+        """Ask Postgres, now and then, whether it has the namespace's unpersisted documents after all (CACHE-SK11).
+
+        The client's retry of such an upsert may reach another instance, which
+        stores it. This one would keep its cache apart until it restarted.
+        A document with another text there stays marked: a search here can
+        still find the text only this process has.
+        """
+        ns_key = self._ns_key(tenant_id, namespace)
+        unpersisted = [doc for doc in self._store.get(ns_key, {}).values() if not doc.persisted]
+        now = time.monotonic()
+        if not unpersisted or now - self._rechecked_at.get(ns_key, -math.inf) < _RECHECK_EVERY_S:
+            return
+        self._rechecked_at[ns_key] = now
+        try:
+            pool = await self._db.get_pool()
+            async with pool.acquire(timeout=POOL_ACQUIRE_TIMEOUT_S) as conn:
+                rows = await conn.fetch(_STORED_AS_GIVEN, tenant_id, namespace,
+                                        [doc.id for doc in unpersisted], [_md5(doc.content) for doc in unpersisted])
+        except Exception as e:
+            logger.debug("Could not ask Postgres about unpersisted RAG documents: %s", e)
+            return
+        stored = {row["id"] for row in rows}
+        for doc in unpersisted:  # the ones asked about: an upsert meanwhile put its own in their place
+            doc.persisted = doc.id in stored
+        if len(stored) == len(unpersisted):
+            self._rechecked_at.pop(ns_key, None)
 
     async def query_dense(
         self,
@@ -442,7 +494,10 @@ class VectorStore:
                 )
                 if rows:
                     return [(row["id"], float(row["similarity"])) for row in rows]
+        except UndefinedTableError:
+            pass  # Postgres answered: it has no RAG table, so what memory has is all there is
         except Exception as e:
+            note_degraded_search()
             logger.debug("pgvector query failed, falling back to in-memory: %s", e)
 
         # Fallback to in-memory
@@ -469,6 +524,8 @@ class VectorStore:
         query: str,
         top_k: int = None,
     ) -> list[tuple[str, float]]:
+        if self._loading:
+            note_degraded_search()
         ns_key = self._ns_key(tenant_id, namespace)
         if ns_key not in self._bm25_index:
             return []
@@ -524,7 +581,10 @@ class VectorStore:
                         namespace=row["namespace"],
                         metadata=json.loads(row["metadata"]) if row["metadata"] else {},
                     )
+        except UndefinedTableError:
+            pass
         except Exception as e:
+            note_degraded_search()
             logger.debug("Postgres get_document failed, falling back to in-memory: %s", e)
 
         ns_key = self._ns_key(tenant_id, namespace)

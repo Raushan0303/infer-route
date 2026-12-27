@@ -2377,7 +2377,7 @@ Seven gaps of the 2026-12-26 re-score, in failover and the breakers. Each was re
 
 **WIRE-R2: one replica that hung made the whole vLLM provider unhealthy.** Its probe used up the health check's time. Each replica's probe now has 80% of the time the checker gives, and they run side by side; the provider is healthy while any replica passes. Tested with a replica that accepts and never answers, and one whose connect never completes. A probe that says "no result" (`None`) leaves the provider's state and failure count as they were. (`app/routing/replicas.py`, `health_checker.py`)
 
-**WIRE-R5: one failing replica opened the provider's breaker.** Each replica now has a breaker of its own (with the same rule about tenants), and a replica that failed its probe is skipped until it passes one. The provider's breaker is charged only when no other replica is left. A replica that answers 429 or 503 with a `Retry-After` is skipped for that long, by the rules of WIRE-R6 below, while the others serve; only with none left does the provider ask for a wait, until its first replica is back. After any "busy" answer, with a time or without, the other replicas come first for the pool's cooldown (10 s): a caller that waited the second it was told to was sent back to the busy replica by its prompt's prefix, and 12 of 12 calls got a 429 with two replicas idle; now one does. With no other replica to take the call, the busy one is asked. (`app/routing/replicas.py`)
+**WIRE-R5: one failing replica opened the provider's breaker.** Each replica now has a breaker of its own (with the same rule about tenants), and a replica that failed its probe is skipped until it passes one. The provider's breaker is charged only when no other replica is left. A replica that answers 429 or 503 with a `Retry-After` is skipped for that long, by the rules of WIRE-R6 below, while the others serve; only with none left does the provider ask for a wait, until its first replica is back. After any "busy" answer, with a time or without, the other replicas come first for the pool's cooldown (10 s), while they have room (SK3-ROUTE-1, in "Lane rest" below): a caller that waited the second it was told to was sent back to the busy replica by its prompt's prefix, and 12 of 12 calls got a 429 with two replicas idle; now one does. With no other replica to take the call, the busy one is asked. (`app/routing/replicas.py`)
 
 **WIRE-R6: a provider that said "wait" was asked again at once.** The gateway forgot a `Retry-After` when the request ended, and tried `anthropic-cheap` with the key that had just been refused. Now a model at a provider account is skipped until the wait has passed, for at most `INFERROUTE_UPSTREAM_RETRY_AFTER_MAX_S` (60 s). In the probe a throttled provider got 1 call where it got 11. The wait holds back the tenant that was given it, and everyone once a second tenant has been given one too: a 429 can be about one tenant's own oversized prompt. A 429 without a `Retry-After` skips the account's other entry for that request only. The memory is per process and holds 1,024 models. (`app/resilience/retry_after.py`)
 
@@ -2396,7 +2396,7 @@ Seven gaps of the 2026-12-26 re-score, in failover and the breakers. Each was re
 - Default taken 2026-12-26, owner to confirm: the shared breaker never opens on one tenant's failures, even when it is the only one calling. That tenant's own breaker stops it.
 - Default taken 2026-12-26, owner to confirm: two tenants are enough to open it, for timeouts too, and one tenant counts for at most half the threshold, rounded up.
 - Default taken 2026-12-26, owner to confirm: a call a replica failed with an error or a timeout is not sent to another replica. The first may still be running it, and a prompt that crashes one server would crash the next.
-- Default taken 2026-12-26, owner to confirm: a replica that answered "busy" comes last for 10 s, for every tenant. Being wrong costs its callers a cold prompt cache, never a refusal.
+- Default taken 2026-12-26, owner to confirm: a replica that answered "busy" comes last for 10 s, for every tenant. Being wrong costs its callers a cold prompt cache. It could cost refusals too, a wave of them, until 2026-12-27 (SK3-ROUTE-1, in "Lane rest" below).
 - Default taken 2026-12-26, owner to confirm: a `Retry-After` is believed for at most 60 s, and one tenant's holds back that tenant alone until a second tenant is given one.
 - Default taken 2026-12-26, owner to confirm: a call cut off by its deadline counts on no breaker, however long it waited.
 - Default taken 2026-12-26, owner to confirm: the two account limits stay off by default, with a warning at startup, since only the owner knows what the accounts allow.
@@ -2430,7 +2430,7 @@ From the rescore of 2026-12-26. Each gap was reproduced on 35e04e5 first, and ea
 - `top_k` is in the RAG key. Two namespaces and queries that joined to the same text ("a:b" with "c", "a" with "b:c") no longer share one.
 - Known limit: when Redis cannot be told of an upsert, the instance that took it stops using the old answers, but another instance may serve them until they expire. Two upserts at once could make that instance forget it too (CACHE-SK5): an earlier one's late reply from Redis cleared the later one's note. Each change has a note of its own now.
 - Known limit: a gateway killed after Postgres stored the documents and before it replied leaves the old version in place, so old answers stand until they expire: up to 30 minutes for `/v1/rag/query`, an hour for a chat. The caller got no reply, and sending the same upsert again ends it. Closing it needs the version in the same Postgres transaction as the documents.
-- An instance that could not find a new document answered for the one that could (CACHE-SK7). Reproduced with two instances and one cache, by keyword search only: one took a document, the other was asked first and cached a result without it, and the first then served that result. The version in the keys now names the instance too, for a namespace where instances cannot find the same documents: there is no embedding service, or Postgres did not take a document (`persisted: false`). The gateway as shipped always has an embedding service, so there only the second applies. Sharing returns when Postgres has the document.
+- An instance that could not find a new document answered for the one that could (CACHE-SK7). Reproduced with two instances and one cache, by keyword search only: one took a document, the other was asked first and cached a result without it, and the first then served that result. The version in the keys now names the instance too, for a namespace where instances cannot find the same documents: there is no embedding service, or Postgres did not take a document (`persisted: false`). The gateway as shipped always has an embedding service, so there only the second applies. Sharing returns when the instance finds the document in Postgres (CACHE-SK11, in "Lane rest" below).
 - Known limit: with an embedding service, another instance finds a new document by meaning and not by keyword until it restarts (as before), and its result is shared. Reproduced: a new document with a part number, whose vector was not among the 10 nearest, was missing from the second instance's result, and then from the first one's too, for up to 30 minutes (an hour for a chat). Keeping every namespace's cache apart would end the sharing and not the gap. The real fix is to load what another instance took into the keyword index.
 
 **The exact cache's key left out the `refusal` of a replayed reply (seen under MONEY-N1)**
@@ -2463,7 +2463,7 @@ From the rescore of 2026-12-26. Each gap was reproduced on 35e04e5 first, and ea
 - README holds no test counts (it had three that disagreed) and no link to a file that is not there; `tests/test_docs.py` keeps it so (QUAL-DOCS-DRIFT).
 - `make test-load`, and each night with `make test-nightly` (PERF-15, QUAL-NO-PERF-TEST): two gateway processes, with a connection pool filled by four tenants, a disk that stops, and the CPU one call takes, with the exact cache on. None of it compares a wall-clock time: the provider and the disk are held until the test lets go, and the CPU is divided by that of a fixed task that runs beside the calls.
 - The CPU test fails at 1.5 times the figure in `benchmarks/results/cpu_per_call.json`. Its first version let a doubled cost pass (CACHE-SK3): the figure was recorded on an overloaded machine, the limit was twice that, and the fixed task ran before the calls, not beside them. Measured on the seven lanes' code together, on an arm64 laptop: 0.35 to 0.38 units when quiet, 0.39 to 0.41 with 6 to 24 other busy processes, and 0.76 with a call planted to cost twice as much (0.66 on a busy machine), which fails. An hour later, on the lanes' newer code and with their test runs beside it, it read 0.42 to 0.47, and in the last review 0.44 to 0.49, against a limit of 0.55 (CACHE-SK8). The committed figure is older than the code it guards: record it again once the lanes are merged, on a quiet machine.
-- There is one figure for each kind of processor. Only arm64 has one, so on x86 the test fails, and prints what to record, until somebody commits that figure. The nightly job runs on x86, so it is red until then: commit both figures with the merge.
+- There is one figure for each kind of processor. Only arm64 has one. On x86, where the nightly job runs, the test records the figure and passes until somebody commits it (since 2026-12-27; it failed before: CACHE-SK8, in "Lane rest" below).
 - The first two of these need the wider pool (lane wire) and the journal's group commit (lane flow). They pass on those lanes' code together with this one, and fail on this branch alone. The third is about those lanes' code too.
 - The latency figures in README are marked old. `benchmarks/cache_latency.py` measures the new semantic cache.
 
@@ -2483,7 +2483,7 @@ From the rescore of 2026-12-26. Each gap was reproduced on 35e04e5 first, and ea
 - Default taken 2026-12-26, owner to confirm: instances go on sharing cached answers for a namespace whose documents Postgres has, though their keyword indexes may differ after an upsert. Not sharing would cost a provider call per instance for each repeated question.
 - Default taken 2026-12-26, owner to confirm: when the documents' version cannot be read, a chat with a `namespace` skips the caches rather than risk an old answer.
 - Default taken 2026-12-26, owner to confirm: cached answers are not shared between routing configs, nor between A/B variants, at the cost of some cache hits.
-- Default taken 2026-12-26, owner to confirm: the CPU test fails at 1.5 times the recorded figure, and on a kind of processor that has none.
+- Default taken 2026-12-26, owner to confirm: the CPU test fails at 1.5 times the recorded figure. (On a kind of processor that has none it failed too, until 2026-12-27.)
 
 ## Lane edge (6.4 to 8): what changed and why
 
@@ -2571,7 +2571,7 @@ The advised stop grace period should be 75 s, not 45: the drain (5 s), the reque
 - A stream, or a finished reply, whose client left before its last byte is now `cause="client_closed"` in the access log and in `inferroute_http_responses_total`. It was `none`, a call served, so a provider that stalled every stream looked healthy. The status and the bill do not change.
 - `InferRouteAbsent` pages when no gateway is scraped at all. Tickets: `GatewayOverloaded`, `LatencyP95High` (over 120 s), `ProviderRateLimiting` (over 10% of a provider's calls) and `ProviderRefusesCallers` (a 4xx on over 20% of its calls from 3 tenants or more, or over 90% whoever calls), read from the new `inferroute_provider_caller_errors_total`, a tenant refused only once included. `Watchdog` always fires: point its receiver at a service that calls you when it stops.
 - Proof: `ops/prometheus/alerts.test.yml` has a case for each, the hour of total failure and a healthy hour with every caller mistake in it that raises nothing but the watchdog. The cases that last many hours are in `alerts.days.test.yml`, evaluated every 10 minutes: they took half of promtool's time. Each share, floor and wait has a case just over it and one just under in `alerts.limits.test.yml`: moved by a quarter, a number fails one of them. A case where every health check, scrape and unknown path goes wrong raises nothing. All three files name the order of the rule groups: promtool takes them in a random one otherwise, and a case could pass on one run and fail on the next.
-- What stays unseen is in OPERATIONS.md, under each alert: one tenant or one model failing alone, fewer than 10 failures of a route in 6 hours (or 20 leavers or refusals in 10 minutes), a hang spread over the instances that makes 15% of a route's callers leave or fewer, refusals for one cause that are half of the calls or fewer, and requests that never reach the gateway.
+- What stays unseen is in OPERATIONS.md, under each alert: one tenant or one model failing alone, fewer than 10 failures of a route in 6 hours (or 20 leavers or refusals in 10 minutes), a hang that makes at most 15% of a route's callers leave and at most half of any one instance's (spread over the instances, or on one of them), refusals for one cause that are half of the calls or fewer, and requests that never reach the gateway.
 
 **The image is built and run before it ships (RUN-P2)**
 
@@ -2691,6 +2691,70 @@ The findings of the last review on the edge, the adapters and the usage writer. 
 - Default taken 2026-12-27, owner to confirm: the cost of an embeddings answer nobody can use is the tenant's, as for a chat's. Why: the provider billed it, and `yes` tells the caller so.
 - Default taken 2026-12-27, owner to confirm: an image counts three times its size for every provider. Why: which one serves the call is not known when the body is counted, and Claude's adapter holds that much.
 
+## Lane rest (2026-12-27): what changed and why
+
+What the last re-check left open in routing, the caches, the alerts and the secret scan. Each gap was reproduced first, and each new test fails with its fix taken out.
+
+**One "busy" answer from a vLLM replica started a wave of refusals (SK3-ROUTE-1)**
+
+- Reproduced in a simulation: three replicas that refuse above 10 calls at once, clients that ask again after 1 s, 60% load, and one 429. The replica that said "busy" came last for 10 s however full the others were. Its share pushed the next one over its limit, then the next, and the refusals had not stopped after two minutes.
+- The others now come first only while they have room, by the load bound the routing already uses (1.25 times the average number of calls in flight). Past it, the call goes to the busy replica, which answers for itself. In the simulation at most 5 calls are refused, all in the first minute, at 60% to 80% load, with 2, 3 and 4 replicas, for a 429 and a 503, with a named wait and without. An idle replica still takes a busy one's callers, as before.
+- The rule holds only while some replica is busy. Its first version ran on every pick, and with nobody busy it kept a prompt from the replica that holds its prefix in 11% to 23% of random loads: the prefix cache hit rate of the repo's own simulation fell from 80.3% to 75.3% with 8 replicas at 24 calls a second. With nobody busy each policy now picks as it did before this change, in 36,000 random cases, and the hit rates are the old ones (SK4-ROUTE-1).
+- At 90% load and more the simulated replicas refuse calls all the time, about as many with the rule as without it (104 and 118 in two minutes). That is too little capacity, and no routing rule mends it.
+- Not checked: which model servers refuse above a limit. The wave needs one that does, or a proxy in front that does. (`app/routing/replicas.py`; `tests/routing/test_busy_wave.py` runs two minutes of it in virtual time, so a slow machine changes nothing)
+
+**Callers were told to wait 60 s for a replica that is tested again in 15 s (SK3-ROUTE-3)**
+
+- With one replica's breaker open and the other asking for 60 s, the `Retry-After` was the second one's. It is now the time until the first replica may take a call: the end of a wait, a breaker's next test, or the end of a cooldown. (`app/routing/replicas.py`)
+
+**A result made while Postgres was away was cached for every instance (CACHE-SK10)**
+
+- Reproduced with two instances on one Postgres and one cache. One lost Postgres, was asked about a document, found nothing, and the empty result and the chat reply made without it were cached. With Postgres back, both instances served them: up to 30 minutes for `/v1/rag/query`, an hour for a chat.
+- A search that could not ask Postgres is now marked, and neither its result nor the chat reply made from it is stored, in any cache. So is a search made before the keyword index has been loaded at a start. The caller still gets the answer, as before. (`app/rag/degraded.py`, `store.py`, `rag_service.py`, `app/cache/pipeline.py`)
+- What it costs: while an instance cannot reach Postgres, every chat with a `namespace` there goes to the provider and is billed, and every `/v1/rag/query` pays for its embedding. Identical calls in flight are still shared.
+- A Postgres that answers and has no RAG table (no pgvector) is not away: memory is all there is, and results are cached as before. A test now holds this after the load at a start too, as every gateway makes it (SK4-CACHE-1).
+
+**Cache sharing did not return when a retry reached another instance (CACHE-SK11)**
+
+- An upsert answered with `persisted: false` marks the instance's documents as its own, and its cache is kept apart. The retry often reaches another instance, which stores the document, and the first one stayed apart until it restarted.
+- After a search that Postgres answered, the instance asks whether Postgres has those documents with the same text, at most every 30 s for each namespace, and shares its cache again when it has them all. With another text there it stays apart, since it can still find its old text by keyword; that ends when it takes the document itself, drops it from memory or restarts. A search answered from the instance's own cache does not ask, so sharing can take as long as those entries last.
+
+**The secret scan missed the gateway's own secrets in ordinary Python (OPS-T1)**
+
+- 1,000 random secrets in each of five shapes, and none was found: `setenv("ADMIN_TOKEN", "...")`, `ADMIN_TOKEN: str = "..."`, `SecretStr("...")`, `getenv("ADMIN_TOKEN") or "..."` and `b"..."`. Nor after names ending in TOKENS, CREDENTIALS, PASSPHRASE, SECRET_VALUE, or PASS with nothing before it (`DBPASS`). All of these are found now: the same probe finds at least 99% of 1,000 random values in each.
+- So are values in a bracket (`("...")`, `["..."]`, `{"..."}`), in triple quotes on one line, in an f-string with no field in it, given as `value="..."`, or after a type with a call in it (`Annotated[str, Field(min_length=1)]`). None of 300 values in each was found before, and at least 99% are now (SK4-OPS-1). Still unseen, and named in the docstring: a value after the first in a list, a raw string (`r"..."` is a pattern), and a value whose type has a quoted text in it.
+- `make secret-scan` is clean on this repo's files and history with no new line in the allow list. To keep it so, a constant's name, a path and a query string are not taken for values. What the scan cannot see is in its docstring, a call broken over two lines included.
+
+**The windows of the recording rules are held by a test (OPS-T2)**
+
+- `ratio_rate5m` could read two minutes, and `ratio_rate1d` three days, with every promtool case passing. Each recorded name must now say the window that its expression reads.
+
+**A hang that stays silent is described as it is (OPS-T3)**
+
+- OPERATIONS.md named only a hang spread over the instances. One instance that hangs on just under half of its own calls is silent too, when that is 15% of the route's calls or less. It says so now, and a promtool case holds it, with a hang of a little over half as the control. No rule changed: a lower limit for one instance would page for people who stop an answer they no longer want.
+
+**The nightly job was red on a processor nobody had measured (CACHE-SK8)**
+
+- `benchmarks/results/cpu_per_call.json` has no x86_64 figure, and the CPU test failed without one, where the nightly job runs. It now records this run's figure, says "NOTHING COMPARED" in a warning at the end of the run, and passes. The job keeps the file as the artifact `cpu-per-call`.
+- Until somebody commits that file, the nightly job does not notice a call that got dearer on x86_64. The arm64 figure is still the one from 2026-12-26: this laptop was too busy to record a new one.
+
+**A hanging provider whose callers all give up early: looked at again, and left (SK2-ROUTE-5)**
+
+- A call cut off by its own deadline still counts on no breaker. Having the adapters report the head of a reply would tell a hang from thinking for streams only: a plain reply sends its head when it is done. Counting the cut without that would let two tenants with short deadlines close a healthy provider to everyone. A test now holds this choice.
+- What limits it already: a provider that hangs altogether hangs its health probe too, and leaves routing after three failed probes in a row (10 s apart, 5 s each). What is left is a provider that lists its models and hangs on the calls. Those calls end as 504s, which the failure alerts count.
+
+**What a caller will notice**
+
+- From several vLLM replicas under load, fewer 429s and 503s after one replica was busy, and a shorter `Retry-After` when a replica is back sooner than the one that asked for a wait.
+- While Postgres is away, a repeated question with a `namespace` is not served from the cache: it is asked again, and billed.
+
+**Defaults taken**
+
+- Default taken 2026-12-27, owner to confirm: while Postgres is away, a repeated RAG question costs a new call rather than risk a poorer answer that outlives the outage.
+- Default taken 2026-12-27, owner to confirm: when the other replicas are past the load bound, the busy replica is asked again, though it may refuse.
+- Default taken 2026-12-27, owner to confirm: the nightly CPU test passes, with a warning, on a kind of processor that has no figure.
+- Default taken 2026-12-27, owner to confirm: a call cut off by its own deadline still counts on no breaker.
+
 ## What an existing caller will notice (changed on purpose)
 
 1. A call without an `ir_` key gets a 401. For local use, `INFERROUTE_AUTH_MODE=open`.
@@ -2768,6 +2832,7 @@ The findings of the last review on the edge, the adapters and the usage writer. 
 73. Half of a surrogate pair in a reply arrives as U+FFFD, where the call was a 500.
 74. A provider's 400, 422 or 429 with an unusual error body keeps its status and is billed `no`, where it could be a 502 billed `maybe`.
 75. A chat body with several texts that hold half of a surrogate pair is refused for the first of them, not one near the end. It is the same 400, with that field as its `param`.
+76. While Postgres is away, a repeated question with a `namespace` is not served from the cache: each one goes to the provider and is billed.
 
 ## Found and left for later
 

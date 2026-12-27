@@ -10,7 +10,8 @@ that the calls did not: the same code read 1.7 times as dear on a busy laptop.
 
 results/cpu_per_call.json holds one figure for each kind of processor, since
 the two tasks do not speed up alike from one to another. The nightly load test
-(tests/smoke/test_load.py) compares with the one for its own. Record a new
+(tests/smoke/test_load.py) compares with the one for its own; where there is
+none it records what it measured, says so and passes (judged). Record a new
 one, on a quiet machine, when a change is meant to cost CPU:
 
     LOAD_TEST_RECORD=1 make test-load TEST_ENV=<file naming the test services>
@@ -114,6 +115,24 @@ def record(units: float, cpu_ms_per_call: float) -> None:
         "cpu_per_call_in_reference_units": round(units, 4), "cpu_ms_per_call_there": round(cpu_ms_per_call, 2),
         "python": platform.python_version(), "recorded_at": datetime.now(timezone.utc).date().isoformat()}
     RESULT.write_text(json.dumps(figures, indent=2, sort_keys=True) + "\n")
+
+
+def judged(units: float, cpu_ms_per_call: float) -> tuple[bool, str]:
+    """Whether a call's cost is still about the recorded one, and what to tell whoever reads the run.
+
+    On a kind of processor nobody has a figure for, nothing can be compared:
+    this run's figure is recorded, for somebody to commit, and it passes. It
+    used to fail there, so the nightly job was red for a reason that no
+    change to the code could mend, and a red job hides the next failure
+    (CACHE-SK8).
+    """
+    measured = f"a call costs {units:.4f} reference units of CPU ({cpu_ms_per_call:.2f} ms)"
+    figure = recorded()
+    if figure is None:
+        record(units, cpu_ms_per_call)
+        return True, (f"NOTHING COMPARED: {measured} on {platform.machine()}, which had no figure. "
+                      f"It is now in {RESULT}: commit that file, and later runs are held to it")
+    return not too_dear(units, figure), f"{measured}, against {figure:.4f} recorded in {RESULT}"
 
 
 def too_dear(units: float, figure: float) -> bool:

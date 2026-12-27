@@ -427,7 +427,8 @@ Two more alerts catch a hang that is less than half of the route:
    `tenant_id` in the access log.
 
 They cannot see a hang that fewer than 20 clients give up on (in 10 minutes for the pages, in 30 for the
-ticket), nor one spread over the instances that costs 15% of the route's calls or less.
+ticket), nor one that is at most half of every instance's calls and at most 15% of the route's: spread thin
+over the instances, or on one of them that hangs on just under half of its own.
 [LatencyP95High](#latencyp95high) sees some of those, where clients wait longer than 2 minutes.
 
 ### CallersMostlyRefused

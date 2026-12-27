@@ -138,6 +138,13 @@ def test_the_failure_ratio_leaves_out_the_callers_causes_and_no_other():
         assert set(matched["cause"].split("|")) - {"none"} == CALLER_CAUSES
 
 
+@pytest.mark.parametrize("record, expr", [(rule["record"], rule["expr"]) for rule in _rules() if "record" in rule])
+def test_a_recorded_series_reads_the_window_its_name_says(record, expr):
+    """ratio_rate5m could read two minutes, and ratio_rate1d three days, with every promtool case passing (OPS-T2)."""
+    windows = re.findall(r"\[([^\]]+)\]", expr)
+    assert set(windows) == {re.search(r"(?:rate|increase)(\d+[mhd])$", record).group(1)}
+
+
 def test_health_checks_scrapes_and_unknown_paths_are_in_no_share_of_the_callers_requests():
     """A route left out of one of the lists only shows when that route goes wrong."""
     answers = [route.path for route in _routes_of(app.main.app) if getattr(route, "path", None)]
