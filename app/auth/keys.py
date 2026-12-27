@@ -198,7 +198,7 @@ class Limits:
     daily_usd: float | None = None
     monthly_usd: float | None = None
     # Calls to a model route in flight at once. Unset: scaled from the plan's
-    # rate limit (app/resilience/in_flight.py tenant_in_flight_limit).
+    # rate limit, up to a share of the gateway (app/resilience/in_flight.py tenant_in_flight_limit).
     max_in_flight: int | None = None
     rate_limit_on_outage: str | None = None  # None: INFERROUTE_RATE_LIMIT_ON_STORE_OUTAGE
     quota_on_outage: str | None = None  # None: INFERROUTE_QUOTA_ON_STORE_OUTAGE

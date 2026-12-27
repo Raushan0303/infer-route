@@ -43,6 +43,7 @@ from app.gateway.errors import GatewayError
 from app.gateway.middleware import get_authenticator
 from app.gateway.tenancy import tenant_id_for_name
 from app.gateway.tenant_deletion import CachePurgeFailed, TenantDataUnavailable, delete_tenant
+from app.resilience.in_flight import large_plan_warning
 
 logger = logging.getLogger("inferroute")
 
@@ -183,13 +184,16 @@ def _limits(value, param: str = "limits") -> Limits:
 
 
 def _policy_view(policy: TenantPolicy | None, tenant: str) -> dict:
+    """The plan as the admin API shows it, with `warnings` only when there is one."""
     own = policy.limits if policy else Limits()
+    warning = large_plan_warning(own)
     return {
         "tenant": tenant,
         "tenant_id": tenant_id_for_name(tenant),
         "limits": own.to_dict(),
         "effective_limits": own.over(default_tenant_limits()).to_dict(),
         "updated_at": policy.updated_at.isoformat() if policy else None,
+        **({"warnings": [warning]} if warning else {}),
     }
 
 
@@ -364,6 +368,8 @@ async def set_tenant(tenant: str, request: Request):
         raise _registry_down(e) from None
     get_authenticator(request.app).forget()  # every cached key of this tenant carries the old plan
     logger.info("Set limits for tenant %s: %s", tenant, limits.to_dict())
+    if warning := large_plan_warning(limits):
+        logger.warning("Tenant %s: %s", tenant, warning)
     return _policy_view(policy, tenant)
 
 

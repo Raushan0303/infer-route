@@ -33,6 +33,7 @@ from app.auth.keys import Limits
 from app.auth.registry import KeyNotActive, KeyRegistry
 from app.auth.store import JsonFileKeyStore, KeyFileContents, KeyStoreError, PostgresKeyStore
 from app.gateway.tenancy import tenant_id_for_name
+from app.resilience.in_flight import large_plan_warning
 
 # (flag, Limits field, type)
 _LIMIT_FLAGS = (
@@ -166,7 +167,9 @@ async def run(args: argparse.Namespace, registry: KeyRegistry, out: TextIO, err:
         _print(out, await _import_json(registry, Path(args.path)))
     elif command == ("tenants", "set"):
         policy = await registry.set_tenant_limits(args.tenant, _limits(args), actor=CLI)
-        _print(out, {**policy.to_dict(), "tenant_id": tenant_id_for_name(policy.tenant)})
+        warning = large_plan_warning(policy.limits)
+        _print(out, {**policy.to_dict(), "tenant_id": tenant_id_for_name(policy.tenant),
+                     **({"warnings": [warning]} if warning else {})})
     elif command == ("tenants", "list"):
         _print(out, [p.to_dict() for p in await registry.tenants()])
 

@@ -36,6 +36,16 @@ read of many megabytes can outlast the timeout on a healthy Redis, and with
 the breaker shared, three of them would have refused every capped tenant for
 a cooldown. The command still fails; only a server that sent nothing is one
 that does not answer.
+
+Nor does a timeout on an event loop that was late itself (PERF-N1). At about
+100 calls a second the loop did not get round to finishing its connects in
+time, each counted as a failure, and the breaker shut every capped tenant
+out of a Redis that was well. So a timeout counts only when the loop
+was on time for at least ON_TIME_SHARE of it (app/core/loop_lateness.py): a
+Redis that is slow or hung does not make the loop late, and still opens the
+breaker. The command fails either way, and a limit it was checking answers
+as it does for any check Redis did not answer: a USD cap and a token quota
+refuse (503 limits_unavailable), and nothing is let past a cap.
 """
 import asyncio
 import logging
@@ -50,12 +60,20 @@ from redis.exceptions import ResponseError
 from redis.exceptions import TimeoutError as RedisTimeoutError
 
 from app.core.config import settings
-from app.observability.metrics import redis_breaker_open
+from app.core.loop_lateness import LoopLateness
+from app.observability.metrics import redis_breaker_open, redis_late_loop_timeouts_total
 
 logger = logging.getLogger("inferroute")
 
 # What says Redis did not answer, as opposed to answering with an error.
 _NO_ANSWER = (RedisConnectionError, RedisTimeoutError, OSError, asyncio.TimeoutError)
+
+# Of a timeout, how much the event loop must have been on time for its passing to say something about Redis:
+# an answer takes a healthy one a few milliseconds, but the loop needs up to three rounds to send, read and
+# hand it over. Half leaves room for them, and a hung Redis on a busy loop still opens the breaker.
+ON_TIME_SHARE = 0.5
+# Timeouts of a late loop count all the same once Redis has answered nothing for this many cooldowns.
+LATE_LOOP_COOLDOWNS = 2
 
 
 class RedisUnavailable(RedisConnectionError):
@@ -84,6 +102,10 @@ class RedisBreaker:
         self._failures = 0
         self._open_until: float | None = None  # None: closed
         self._test_started_at: float | None = None  # a test command is out (half-open)
+        self._late_timeouts = 0  # since Redis last answered, not counted against it
+        self._late_since = 0.0  # the first of them
+        self.lateness = LoopLateness()  # of the loop its clients' commands run on
+        self._late_loop_logged_at: float | None = None
 
     @property
     def name(self) -> str:
@@ -116,7 +138,7 @@ class RedisBreaker:
         self._test_started_at = now
 
     def record_success(self) -> None:
-        self._failures = 0
+        self._failures = self._late_timeouts = 0
         if self._open_until is not None:
             logger.info("Redis (%s) answers again: breaker closed", self.name)
             self._show(False)
@@ -133,6 +155,32 @@ class RedisBreaker:
             self._show(True)
         self._open_until = self._clock() + self._cooldown_s
         self._test_started_at = None
+
+    def record_late_loop(self, error: BaseException, began: float, late_s: float) -> None:
+        """A command that `began` then timed out while the loop was late: no verdict on Redis.
+
+        Unless Redis has answered nothing at all for LATE_LOOP_COOLDOWNS
+        cooldowns: a healthy one gets some answers through on the latest of
+        loops. By time and not by number alone, because one long stall ends
+        every command that was out in the same moment.
+        """
+        redis_late_loop_timeouts_total.inc()
+        now = self._clock()
+        if self._late_timeouts == 0:
+            self._late_since = now
+        self._late_timeouts += 1
+        if (self._late_timeouts >= self._threshold
+                and now - self._late_since >= LATE_LOOP_COOLDOWNS * self._cooldown_s):
+            self._late_timeouts = 0
+            self._failures = max(self._failures, self._threshold - 1)
+            self.record_failure(error)
+            return
+        if self._test_started_at is not None and began >= self._test_started_at:
+            self._test_started_at = None  # it was the test, and nothing was learned: another may be
+        if self._late_loop_logged_at is None or now - self._late_loop_logged_at >= self._cooldown_s:
+            self._late_loop_logged_at = now
+            logger.warning("A command to Redis (%s) timed out while this process's event loop was %.1fs late: not "
+                           "counted against Redis. The instance has more work than one CPU can do", self.name, late_s)
 
 
 class _BreakerConnection:
@@ -152,6 +200,9 @@ class _BreakerConnection:
     _bytes_in_at_send = 0  # and how much of it came before the command now waiting for its reply
     _counted_reader: asyncio.StreamReader | None = None
     _in_handshake = False
+    # redis-py's own, None: no timeout
+    socket_timeout: float | None
+    socket_connect_timeout: float | None
 
     def _count_bytes_in(self) -> None:
         """Count what arrives on the current socket: redis-py does not say if a timed-out reply had begun."""
@@ -166,18 +217,25 @@ class _BreakerConnection:
 
         reader.feed_data = feed_and_count
 
-    def _record_failure(self, error: BaseException) -> None:
+    def _record_failure(self, error: BaseException, began: float, allowed_s: float | None) -> None:
+        """`error` ended a wait on Redis that `began` then (time.monotonic()) and could take `allowed_s`."""
         if getattr(error, "_breaker_counted", False):
             return
         error._breaker_counted = True  # type: ignore[attr-defined]
+        if allowed_s and isinstance(error, (RedisTimeoutError, TimeoutError)):
+            late_s = self.breaker.lateness.late_since(began)
+            if time.monotonic() - began - late_s < allowed_s * ON_TIME_SHARE:
+                self.breaker.record_late_loop(error, began, late_s)
+                return
         self.breaker.record_failure(error)
 
     async def connect_check_health(self, *args, **kwargs):
         self._in_handshake = True
+        began = time.monotonic()
         try:
             return await super().connect_check_health(*args, **kwargs)  # type: ignore[misc]
         except _NO_ANSWER as e:
-            self._record_failure(e)
+            self._record_failure(e, began, self.socket_connect_timeout)
             raise
         except ResponseError:
             self.breaker.record_success()  # the handshake was refused, so this is all the command will hear
@@ -186,10 +244,11 @@ class _BreakerConnection:
             self._in_handshake = False
 
     async def send_packed_command(self, *args, **kwargs):
+        began = time.monotonic()
         try:
             await super().send_packed_command(*args, **kwargs)  # type: ignore[misc]
         except _NO_ANSWER as e:
-            self._record_failure(e)
+            self._record_failure(e, began, self.socket_timeout)
             raise
         # Noted after the send: a send on a new connection runs the handshake first, and its replies are not
         # this command's.
@@ -197,6 +256,7 @@ class _BreakerConnection:
         self._bytes_in_at_send = self._bytes_in
 
     async def read_response(self, *args, **kwargs):
+        began = time.monotonic()
         try:
             response = await super().read_response(*args, **kwargs)  # type: ignore[misc]
         except _NO_ANSWER as e:
@@ -204,7 +264,7 @@ class _BreakerConnection:
                 e._breaker_counted = True  # type: ignore[attr-defined]
                 self._record_answer()  # too slow for this command, but Redis is answering
                 raise
-            self._record_failure(e)
+            self._record_failure(e, began, self.socket_timeout)
             raise
         except ResponseError:
             self._record_answer()  # NOSCRIPT from a restarted Redis, say: the test command was answered
@@ -235,6 +295,7 @@ class BreakerConnectionPool(BlockingConnectionPool):
 
     async def get_connection(self, *args, **kwargs):
         self.breaker.admit()
+        self.breaker.lateness.watch()
         return await super().get_connection(*args, **kwargs)
 
 

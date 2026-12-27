@@ -19,8 +19,8 @@ from app.core.config import settings
 from app.gateway.streaming import finishing_streams_done, stop_finishing_streams
 from app.gateway.tenancy import tenant_id_for_name
 from app.main import app
-from app.resilience.in_flight import tenant_in_flight_limit
-from tests.gateway.app_harness import SONNET, FakeAdapter, reply
+from app.resilience.in_flight import GATEWAY, InFlight, large_plan_warning, tenant_in_flight_limit
+from tests.gateway.app_harness import ADMIN_TOKEN, SONNET, FakeAdapter, reply
 from tests.gateway.test_streaming import leave_after
 
 
@@ -69,6 +69,117 @@ def test_a_plan_without_an_in_flight_limit_gets_one_scaled_from_its_rate_limit()
     assert tenant_in_flight_limit(Limits(requests_per_minute=60), 600) == 3
     assert tenant_in_flight_limit(Limits(requests_per_minute=1), 600) == 2
     assert tenant_in_flight_limit(Limits(requests_per_minute=60, max_in_flight=7), 600) == 7
+
+
+def test_a_high_rate_limit_is_worth_half_the_gateway_at_most_and_a_plan_may_ask_for_more(monkeypatch):
+    """PERF-N2: 12,000 requests a minute came to 600 calls in flight, more than the whole process lets in."""
+    assert tenant_in_flight_limit(Limits(requests_per_minute=5_000), 600) == 250
+    assert tenant_in_flight_limit(Limits(requests_per_minute=12_000), 600) == 256
+    assert tenant_in_flight_limit(Limits(), 12_000) == 256  # a high default rate too
+    assert tenant_in_flight_limit(Limits(max_in_flight=500), 600) == 500
+    monkeypatch.setattr(settings, "tenant_in_flight_share", 0.25)
+    assert tenant_in_flight_limit(Limits(requests_per_minute=12_000), 600) == 128
+    monkeypatch.setattr(settings, "gateway_max_in_flight", 2)
+    assert tenant_in_flight_limit(Limits(), 600) == 2  # never under the least a tenant gets
+
+
+def test_the_last_places_are_for_tenants_with_at_most_one_call_in_flight():
+    """PERF-N2: three plans that asked for everything filled the process, and a quiet tenant got a 503."""
+    in_flight, large = InFlight(), [("a", 512)]
+    held = 0
+    while in_flight.enter(large, 512) is None:
+        held += 1
+    assert held == 512 - 32
+    assert [in_flight.enter([("b", 512)], 512) for _ in range(3)] == [None, None, GATEWAY]  # another large one
+    quiet = [[(f"quiet-{i}", 30)] for i in range(30)]
+    assert [in_flight.enter(scopes, 512) for scopes in quiet] == [None] * 30
+    assert in_flight.enter([("late", 30)], 512) == GATEWAY  # the ceiling is still the ceiling
+    in_flight.leave([("b", 512)])
+    assert in_flight.enter(large, 512) == GATEWAY  # what a newcomer leaves is kept for the next one
+    assert in_flight.enter([("late", 30)], 512) is None
+
+
+def test_a_key_with_a_limit_of_its_own_is_no_newcomer_while_its_tenant_has_calls():
+    in_flight = InFlight()
+    for _ in range(30):
+        assert in_flight.enter([("a", 32)], 32) is None
+    assert in_flight.enter([("a", 32), ("a:key:new", 5)], 32) == GATEWAY
+    assert in_flight.enter([], 32) is None  # the operator has the whole ceiling
+
+
+def test_only_a_plan_that_asks_for_more_than_the_share_is_warned_about():
+    assert [large_plan_warning(plan) for plan in (
+        Limits(), Limits(requests_per_minute=10**6), Limits(max_in_flight=256))] == [None] * 3
+    assert "hold 300 of them at once, which leaves 212" in large_plan_warning(Limits(max_in_flight=300))
+    assert "hold 480 of them at once, which leaves 32" in large_plan_warning(Limits(max_in_flight=10_000))
+
+
+@pytest.mark.asyncio
+async def test_the_admin_api_says_what_a_large_plan_takes_from_the_others(harness, caplog):
+    harness.keys_mode()
+
+    async def put(limits: dict) -> dict:
+        reply = await harness.request("PUT", "/v1/admin/tenants/large", key=ADMIN_TOKEN, json={"limits": limits})
+        assert reply.status_code == 200
+        return reply.json()
+
+    assert "warnings" not in await put({"max_in_flight": 200})
+    assert "leaves 112 for every other tenant" in (await put({"max_in_flight": 400}))["warnings"][0]
+    assert any("Tenant large" in r.getMessage() and r.levelname == "WARNING" for r in caplog.records)
+
+
+class HeldUntil(FakeAdapter):
+    """Holds every call of a tenant in `held_tenants` until it is cancelled or `release` is set; then it may fail."""
+
+    def __init__(self, *tenants: str):
+        super().__init__(reply())
+        self.tenants, self.release, self.held = {tenant_id_for_name(t) for t in tenants}, asyncio.Event(), 0
+        self.fails = False
+
+    async def complete(self, request, extra_headers=None):
+        if extra_headers.get("x-tenant-id") in self.tenants:
+            self.held += 1
+            await self.release.wait()
+            if self.fails:
+                raise ProviderError.unavailable("anthropic", "broke")
+        return await super().complete(request, extra_headers)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("ends", ["served", "fails", "cancelled"])
+async def test_large_tenants_together_leave_a_quiet_one_its_place_and_every_place_comes_back(
+        harness, monkeypatch, ends):
+    monkeypatch.setattr(settings, "gateway_max_in_flight", 16)  # one place kept
+    monkeypatch.setattr(settings, "finish_after_client_leaves", False)
+    harness.keys_mode()
+    large = []
+    for name in ("large-1", "large-2"):
+        await harness.keys.set_tenant_limits(name, Limits(max_in_flight=16))
+        large.append(await harness.issue(name))
+    quiet = await harness.issue("quiet")
+    adapter = HeldUntil("large-1", "large-2")
+    harness.providers(anthropic=(*SONNET, adapter))
+
+    held = [asyncio.create_task(harness.chat(large[i % 2])) for i in range(15)]
+    await _until(lambda: adapter.held == 15)
+    assert [(await harness.chat(key)).status_code for key in large] == [503, 503]
+    assert [(await harness.chat(quiet)).status_code for _ in range(3)] == [200] * 3
+    adapter.fails = ends == "fails"
+    if ends == "cancelled":
+        for call in held:
+            call.cancel()
+    adapter.release.set()
+    await asyncio.gather(*held, return_exceptions=True)
+    assert REGISTRY.get_sample_value("inferroute_gateway_calls_in_flight") == 0
+    assert app_in_flight().total == 0
+
+
+def app_in_flight() -> InFlight:
+    """The counts of the app under test, found among its middlewares."""
+    layer = app.middleware_stack
+    while not isinstance(getattr(layer, "in_flight", None), InFlight):
+        layer = layer.app
+    return layer.in_flight
 
 
 def test_a_plan_may_set_its_in_flight_limit():

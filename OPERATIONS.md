@@ -96,11 +96,29 @@ readinessProbe:
 
 **Sizing.** Default taken 2026-12-26, owner to confirm: start each instance at 1 vCPU and 1 GiB,
 and run at least two behind the load balancer, so a deploy or a lost node never takes the gateway
-down. The gateway mostly waits on providers; what bounds an instance is
-`INFERROUTE_GATEWAY_MAX_IN_FLIGHT` (512 calls at once, then 503 `gateway_overloaded`) and its
-connection pools, so add instances when `inferroute_gateway_calls_in_flight` stays near it or
-`inferroute_gateway_overloaded_total` rises. Large request bodies are the other bound: of the 1 GiB,
-the process takes about 200 MiB and the bodies in flight up to `INFERROUTE_MAX_BODY_BYTES_IN_FLIGHT`
+down. An instance is one process on one CPU, and three things bound it. Which comes first depends on how
+long your providers take to answer:
+
+- **CPU**, when replies take a few seconds. A call costs about TO-FILL(calls_in_flight[3].cpu_ms_per_call) ms of
+  it, whether 50 or 400 others are in flight. One process kept up with
+  TO-FILL(calls_a_second.one_process_keeps_up_with) calls a second (TO-FILL(machine.processor), limits, budget and
+  exact cache on: `make figures`, `benchmarks/results/gateway_figures.json`); plan for half of what you measure on
+  your own machines. Streams and long prompts cost more. Add instances when `process_cpu_seconds_total`
+  rises by more than 0.6 a second. Past one CPU the event loop falls behind and every call on the instance waits:
+  `inferroute_redis_late_loop_timeouts_total` rises when it is late by a quarter of a second or more.
+- **Calls in flight**, when replies take longer than about TO-FILL(512 / one_process_keeps_up_with) s:
+  `INFERROUTE_GATEWAY_MAX_IN_FLIGHT` (512 at once, then 503 `gateway_overloaded`). In flight = calls a second x
+  seconds a reply takes, so 30 s replies fill it at 17 calls a second. Add instances when
+  `inferroute_gateway_calls_in_flight` stays near it or `inferroute_gateway_overloaded_total` rises. Raising it
+  costs memory and open files, and helps only while there is CPU to spare.
+- **Large request bodies**, below.
+
+One tenant cannot take all of the 512. Its limit is one call per 20 requests a minute of its plan, up to
+`INFERROUTE_TENANT_IN_FLIGHT_SHARE` (half) of them, and the last sixteenth (32; none under
+a ceiling of 16) is kept for tenants with at most one call in flight. A plan with a higher `max_in_flight` of
+its own gets it: the admin API's reply and the log warn, with the places left for everyone else. Give such a tenant instances of its own, or raise the ceiling.
+
+Of the 1 GiB, the process takes about 200 MiB and the bodies in flight up to `INFERROUTE_MAX_BODY_BYTES_IN_FLIGHT`
 (320 MiB in memory, which is about five prompts or three images of 28 MiB at once); past it, large bodies get the same 503,
 counted under `cause="body_bytes"`. The rest is for small bodies and for the call being written to its
 provider. With more memory, raise the setting by as much. One event loop serves every tenant of an
@@ -485,7 +503,8 @@ by the switch, check Prometheus's `/alerts`, then Alertmanager's page, then the 
 ### GatewayOverloaded
 
 Calls got a 503 `gateway_overloaded` with `Retry-After`: this process was full. `cause` says of what:
-`calls_in_flight` (`INFERROUTE_GATEWAY_MAX_IN_FLIGHT`, 512), `attempts_in_flight`
+`calls_in_flight` (`INFERROUTE_GATEWAY_MAX_IN_FLIGHT`, 512; tenants with more than one call in flight are
+refused from 480 on, so that a quiet one still gets in), `attempts_in_flight`
 (`INFERROUTE_RETRY_BUDGET_MAX_CONCURRENT`, 512), `connection_pool` (a provider's connections:
 `INFERROUTE_UPSTREAM_MAX_CONNECTIONS`) or `body_bytes` (request bodies held at once:
 `INFERROUTE_MAX_BODY_BYTES_IN_FLIGHT`, 320 MiB).
@@ -498,7 +517,8 @@ One call in 20 on this route has taken 2 minutes or more, for 15 minutes (calls 
 those the client gave up on are in). Compare
 `inferroute_provider_attempt_duration_seconds` by provider: when it rose too, the provider is slow
 (or callers ask for longer replies: compare output tokens per call). When it did not, the time goes
-in the gateway: Redis or Postgres slow, or the instance out of CPU. Long plan calls are normal for
+in the gateway: Redis or Postgres slow, or the instance out of CPU
+(`inferroute_redis_late_loop_timeouts_total` rises then: Sizing). Long plan calls are normal for
 some deployments: tune the 120 s to yours.
 
 ### InferRouteDown
@@ -676,7 +696,8 @@ was rebuilt or got an outage's tokens in the meantime, run it again: that counte
 ### LedgerRedisBreakerOpen
 
 The ledger Redis failed several commands in a row, so the gateway stopped asking it for a few
-seconds at a time. With the default settings every tenant's model calls now get 503
+seconds at a time. (It is the Redis or the network: timeouts of an instance that was short of CPU itself are
+not counted here.) With the default settings every tenant's model calls now get 503
 `limits_unavailable`: the token quota cannot be checked, and refuses. Tenants whose plan says
 `quota_on_outage: "local"` and that have no USD cap are still served; rate limits count in each
 process. Check the Redis server: memory, `maxclients`, the network. If it lost its data on a

@@ -231,13 +231,13 @@ def observe_answer_bytes(client: Any) -> Any:
     otherwise (a new httpx) is left too, with a warning, and then no close
     on it counts as unread (Exchange.closed_unread).
     """
-    for transport in _transports(client):
+    for transport in transports_of(client):
         if hasattr(transport, "_pool"):  # else not a network transport: no connections to observe
             _observe_pool(transport._pool)
     return client
 
 
-def _transports(client: Any) -> list[Any]:
+def transports_of(client: Any) -> list[Any]:
     """Every transport a request of `client` may go through: the default one, and each mounted one."""
     mounted = getattr(client, "_mounts", None) or {}
     return [getattr(client, "_transport", None), *mounted.values()]  # a mount of None (NO_PROXY) has no pool

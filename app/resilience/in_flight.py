@@ -8,6 +8,12 @@ ceiling for every tenant together, refused with a 503 of its own
 (gateway_overloaded), which protects the gateway, not one tenant from
 another.
 
+Two rules keep one tenant from being the whole of that ceiling (PERF-N2). A
+limit scaled from a plan's rate stops at INFERROUTE_TENANT_IN_FLIGHT_SHARE of
+it, and the last places (NEWCOMER_PLACES) are for tenants with at most one
+call in flight: several large plans together, or one that asks for
+everything, leave a quiet tenant its place.
+
 The counts are this process's. Several gateway processes each hold a tenant
 to its limit, so a tenant can have that many calls in flight on each.
 """
@@ -23,6 +29,12 @@ from app.core.config import settings
 # call at a time, so that is 30 agent runs at once.
 REQUESTS_PER_MINUTE_PER_CALL_IN_FLIGHT = 20
 MIN_TENANT_IN_FLIGHT = 2
+# Of the process's ceiling, the part kept for tenants with fewer than QUIET_BELOW calls in flight: 32 of the
+# default 512, so 32 quiet tenants at once find a place on a gateway the busy ones have filled. Under 16 it is
+# none. Below 2, not none: a call's place comes back a moment after its answer, so a tenant that makes one call
+# after another often has the last one's place still when it sends the next, and would get a 503 for it.
+NEWCOMER_PLACES = 1 / 16
+QUIET_BELOW = 2
 
 GATEWAY = "*"  # the key of the process-wide count in a refusal
 
@@ -56,11 +68,37 @@ def default_requests_per_minute() -> float:
 
 
 def tenant_in_flight_limit(limits: Limits, default_rate: float) -> int:
-    """The plan's own limit, else one scaled from its rate limit (`default_rate` a minute when it sets none)."""
+    """The plan's own limit, else one scaled from its rate limit (`default_rate` a minute when it sets none).
+
+    The scaled one stops at tenant_share(). The plan's own does not: somebody
+    chose it, and large_plan_warning() told them what it means.
+    """
     if limits.max_in_flight is not None:
         return limits.max_in_flight
     rate = limits.requests_per_minute or default_rate
-    return max(MIN_TENANT_IN_FLIGHT, math.ceil(rate / REQUESTS_PER_MINUTE_PER_CALL_IN_FLIGHT))
+    scaled = math.ceil(rate / REQUESTS_PER_MINUTE_PER_CALL_IN_FLIGHT)
+    return max(MIN_TENANT_IN_FLIGHT, min(scaled, tenant_share()))
+
+
+def tenant_share() -> int:
+    """The most calls in flight a tenant gets without asking for them."""
+    return int(settings.gateway_max_in_flight * settings.tenant_in_flight_share)
+
+
+def large_plan_warning(limits: Limits) -> str | None:
+    """What to tell the operator whose plan asks for more than tenant_share(); None when it does not."""
+    asked = limits.max_in_flight
+    if asked is None or asked <= max(MIN_TENANT_IN_FLIGHT, tenant_share()):
+        return None
+    ceiling = settings.gateway_max_in_flight
+    held = min(asked, ceiling - newcomer_places(ceiling))
+    return (f"max_in_flight {asked} is more than {tenant_share()}, a tenant's share of the {ceiling} calls one gateway "
+            f"process lets in: this tenant can hold {held} of them at once, which leaves {ceiling - held} for every "
+            "other tenant together. Lower it, or raise INFERROUTE_GATEWAY_MAX_IN_FLIGHT")
+
+
+def newcomer_places(max_total: int) -> int:
+    return int(max_total * NEWCOMER_PLACES)
 
 
 class InFlight:
@@ -85,15 +123,18 @@ class InFlight:
     def enter(self, scopes: Iterable[tuple[str, int]], max_total: int) -> str | None:
         """Count a call in every scope, or name the first that is full (GATEWAY for the process) and count nothing.
 
-        `scopes` pairs each scope with its limit. A tenant's own limit is
-        checked first: a tenant over it gets its own 429 even while the
-        gateway is full too.
+        `scopes` pairs each scope with its limit, the tenant's first. A
+        tenant's own limit is checked first: a tenant over it gets its own
+        429 even while the gateway is full too. Then the ceiling, which is
+        newcomer_places() lower for a tenant with QUIET_BELOW calls in
+        flight. The operator has no scope, and is held to the whole ceiling.
         """
         scopes = list(scopes)
         for scope, limit in scopes:
             if self.count(scope) >= limit:
                 return scope
-        if self._total >= max_total:
+        busy = bool(scopes) and self.count(scopes[0][0]) >= QUIET_BELOW
+        if self._total >= max_total - (newcomer_places(max_total) if busy else 0):
             return GATEWAY
         for scope, _ in scopes:
             self._counts[scope] = self.count(scope) + 1
