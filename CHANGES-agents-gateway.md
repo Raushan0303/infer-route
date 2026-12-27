@@ -2162,7 +2162,7 @@ One was a fault, not a gap: a key lookup that failed after its caller had left w
 
 - Before: the replay started only if Postgres answered at startup. After that it waited for a new call, and the outbox gauges read 0 meanwhile.
 - Now it starts either way, and tries again every `INFERROUTE_USAGE_WRITER_RETRY_S` until nothing is left. Calls that a dead process left open count in `inferroute_usage_outbox_rows`, `_pending_bytes` and `_oldest_row_age_seconds`, so `UsageOutboxNotDraining` can fire for them.
-- A dead process's journal that the disk damaged does not stop anything. A line that cannot be read is dropped with an ERROR, and the calls around it are billed. That includes a line of nothing but brackets, too deep for the JSON parser, in a journal or in the outbox. A journal that cannot be read at all stays on disk, is left out of the gauges, is logged as an ERROR at each try, and holds up no other journal. The same goes for one the process may not open (another user's file, say), which used to be passed over in silence; the next pass after its permissions are put right bills it. (In the first version of this change one bad byte failed the whole `/metrics` scrape, the writer and the ledger rebuild.)
+- A dead process's journal that the disk damaged does not stop anything. A line that cannot be read is dropped with an ERROR, and the calls around it are billed. That includes a line of nothing but brackets, too deep for the JSON parser, in a journal or in the outbox. A journal that cannot be read at all stays on disk, is left out of the gauges, is logged as an ERROR at each try, and holds up no other journal. The same goes for one the process may not open (another user's file, say), which used to be passed over in silence; the next pass after its permissions are put right bills it (on an instance with nothing else to write, that pass comes with the next call or a restart). (In the first version of this change one bad byte failed the whole `/metrics` scrape, the writer and the ledger rebuild.)
 - An error nobody foresaw during a pass is logged, and the writer tries again. It used to end the writer until the next call.
 
 **Each usage row says what the caps were charged**
@@ -2186,7 +2186,7 @@ One was a fault, not a gap: a key lookup that failed after its caller had left w
 - A chat's complexity classifier (`auto` only) still runs before the call's deadline starts, within its own `INFERROUTE_CLASSIFIER_TIMEOUT_S`.
 - A journal that cannot be read is logged at every pass, so a busy instance writes that ERROR several times a second until someone fixes the file.
 - The access log is still written on the event loop.
-- The usage writer and the replay still live in `routes.py`.
+- The usage writer and the replay still live in `routes.py`. A script that moves them into a module of their own is tested and waits for the branches to be merged, since tests in all of them patch these names.
 
 ## Lane money (2026-12-26): what changed and why
 
@@ -2361,7 +2361,6 @@ From the rescore of 2026-12-26 (WIRE-P1, P2, P4 to P8, WIRE-R4, PERF-02b, RUN-O2
 
 - A server that sends a new id and the function name with every piece of one tool call has it split into several calls. It looks the same as several calls.
 - The 2 schema processes are fixed, not a setting.
-- A plain answer without readable `usage` gives its token quota back, until the change to `QuotaHolds.settle` in `app/gateway/routes.py` is merged (money is charged already).
 - `usage` that cannot be read beside no usable choice still counts as no usage: billed `no`, and the next provider is tried.
 - `reasoning_content` in replies.
 - `param` for a Claude refusal: its message names the field, in Claude's own path.
@@ -2500,7 +2499,7 @@ Five findings of the second scorecard, on the edge of the gateway: what a reques
 - **The long texts of a body of 1 MiB or more are decoded in steps** of 256 KiB, with the event loop let go in between, and put back into what json parsed of the rest. A thread does not help: json holds the GIL for the whole parse, and in a thread it stopped the loop for as long as inline. The first version parsed in a second interpreter, which copies the body there and back: for 27 MiB of text with one emoji it took 328 MiB at its peak and 193 ms, where the steps take 115 MiB and 41 ms and hold the loop for 10 ms. The steps give what `json.loads` gives (90,000 random bodies cut at random places, and a smaller such test in the suite).
 - **The JSON in a tool call's `arguments` counts too**, against the same limits. It arrives as one string, so the first version counted it as one value; the Claude adapter then parsed it on the event loop. 26 MiB of small keys in it held the loop for 0.7 to 2.3 s, on a tenant with the default quota, and cost the sender nothing. The same body is now a 400 `too_much_json` whose `param` names the call, with no step of the loop over 4 ms in the probe. The text in arguments has no limit of its own, since it costs what a message's does: a tool call that writes a 24 MiB file held the loop for 164 ms, a 24 MiB message for 146 ms. The costliest arguments still allowed (numbers of 4,300 digits) held it for 92 ms.
 - **The memory of the bodies held at once is bounded**: 128 MiB for a tenant, 320 MiB for the process, counted until the response is sent.
-  - A body counts for what it takes in Python, not for its bytes on the wire: twice its size for plain text, up to six times for text with an emoji, since one emoji makes Python keep the whole text around it at 4 bytes a letter. That is what a call was measured to hold while Claude worked (55 MiB for 27 MiB of plain text, 161 with one emoji). The text inside a tool call's `arguments` counts again, since the Claude adapter keeps it parsed. (The first version counted bytes on the wire, so eight bodies inside its limits took a process from 193 MiB to over 4 GiB on macOS.)
+  - A body counts for what it takes in Python, not for its bytes on the wire: twice its size for plain text, up to six times for text with an emoji, since one emoji makes Python keep the whole text around it at 4 bytes a letter. That is what a call was measured to hold while Claude worked (54 MiB for 27 MiB of plain text, 161 with one emoji). Images and bodies of many small values were counted too low here; "Lane gate" below corrects that. The text inside a tool call's `arguments` counts again, since the Claude adapter keeps it parsed. (The first version counted bytes on the wire, so eight bodies inside its limits took a process from 193 MiB to over 4 GiB on macOS.)
   - A body alone always fits. A tenant's share counts what its calls announce, so one too many is refused at its first chunk; the process's total counts only what has arrived, so nobody fills it by announcing.
   - A refused body stops counting at once. (It counted until its answer was sent, so of ten 28 MiB bodies sent together none or one was served where nine fitted. Now all that fit are served: 5 of 10, with the memory counted as above.)
   - A body that counts for 256 KiB or less (128 KiB of plain text) is never refused for the process's total. (Five tenants with large bodies had every other tenant's 20 KB chat refused for as long as their calls ran.) The 512 calls in flight hold all such bodies together to 128 MiB.
@@ -2518,9 +2517,9 @@ The limits are defaults taken 2026-12-26, owner to confirm: `INFERROUTE_MAX_JSON
 | 2, one tenant | 418, now 355 MiB | 658, now 488 MiB (the second is a 429) |
 | 8, four tenants | 1053, now 600 MiB (5 served) | 1857, now 578 MiB (1 served) |
 
-These are from macOS with its allocator told not to keep large freed blocks (`MallocLargeCache=0`). With the allocator as it comes, which keeps them, the most was 928 MiB. The Linux image was not measured. By the count, the worst mix is about 900 MiB: 193 for the process, 320 for the bodies, 128 for small ones beside them, and about 256 for the one call being written for its provider.
+These are from macOS with its allocator told not to keep large freed blocks (`MallocLargeCache=0`). With the allocator as it comes, which keeps them, the most was 928 MiB. The Linux image was not measured. By the count, the worst mix is about 900 MiB: 193 for the process, 320 for the bodies, 128 for small ones beside them, and about 256 for the one call being written for its provider. (That sum held for text only until lane gate made the count true for images and small values.)
 
-**What stays.** Texts of less than 64 KiB, and those of up to 256 KiB that arrive in one piece, are parsed with the rest at once: 30 MiB of 330-byte texts full of line breaks hold the loop for about 95 ms, the costliest parse the limits leave. While large bodies fill the process's 320 MiB, a medium one (400 KB, say) from another tenant still gets the 503. A body refused before all of it has arrived is answered at once and its connection closed: a client that does not read while it sends (Python's urllib) can see a dropped connection in place of the 400 or 429. A legal 27 to 30 MiB body still holds the loop for 56 to 260 ms at one time, while it is validated or written for the provider (the base: 73 to 490 ms for the same bodies). JSON that Python reads and cannot write (`NaN`, `1e999`, half of a surrogate pair), in a schema or in arguments, is lane wire's to refuse, by the field's place.
+**What stays.** Texts of less than 64 KiB, and those of up to 256 KiB that arrive in one piece, are parsed with the rest at once: 30 MiB of 330-byte texts full of line breaks hold the loop for about 95 ms, the costliest parse the limits leave. While large bodies fill the process's 320 MiB, a medium one (400 KB, say) from another tenant still gets the 503. A body refused before all of it has arrived is answered at once and its connection closed: a client that does not read while it sends (Python's urllib) can see a dropped connection in place of the 400 or 429. A legal 27 to 30 MiB body still holds the loop, while it is validated or written for the provider. This said 56 to 260 ms; with quota, budget and cache on it was up to 550 ms (the base: 1,170). Lane gate below has the figures since. JSON that Python reads and cannot write (`NaN`, `1e999`, half of a surrogate pair), in a schema or in arguments, is lane wire's to refuse, by the field's place.
 
 ### SEC-N2: other people's junk keys could lock a valid key out
 
@@ -2619,6 +2618,79 @@ The advised stop grace period should be 75 s, not 45: the drain (5 s), the reque
 
 - The receivers in `ops/alertmanager/alertmanager.yml`, the watchdog's included, are placeholders: no alert reaches a person until the owner fills them in.
 
+## Lane gate (2026-12-27): what changed and why
+
+The findings of the last review on the edge, the adapters and the usage writer. Each was reproduced first, and each fix has a test that fails without it.
+
+### EDGE-U1: an error could repeat megabytes of the caller's own text
+
+- Reproduced: a 400 names the place of the mistake, and a place holds the caller's own field names. One field name of 28 MiB came back three times in an 86 MiB answer, held the loop for 205 to 573 ms and took a process from 191 to 1,162 MiB. A wide content part `type` or `tool_choice` did the same with 57 and 76 MiB.
+- A field name longer than 4,096 bytes is now a 400 `json_key_too_long`, found while the body arrives and before it is parsed. Names inside a tool call's `arguments` are not limited: a model wrote those, and no error repeats them.
+- Every error reply has a bound, whoever wrote the text: 800 characters for `message`, 200 for `type`, `code` and `param`. What is cut keeps its beginning and its end, with `[...]` between them.
+- Measured: the 28 MiB name is answered with 223 bytes in 1 to 2 ms of loop time, and the process goes from 194 to 220 MiB. No error in the probes is over 5 KB. Eight such bodies from eight tenants peak at 378 MiB, where they took 1,304.
+
+### SK3-1: a provider's odd error became the gateway's own fault
+
+- Reproduced: an error whose `type`, `code` or `param` is a number, a list or an object broke the code that reads errors. The caller's 400 became a 502 billed `maybe`, and a few of them opened the breaker of a healthy provider.
+- Those fields are now read as whatever JSON they are. The status decides: a 400, 422 or 429 stays one, billed `no`, plain and streamed, on the first call and on the sixth.
+- A `Retry-After` too large for a number is ignored. It raised.
+
+### SK3-2 and SK3-4: a paid answer was lost over a detail
+
+- **Half of a letter in a reply** (SK3-2). JSON can carry half of a surrogate pair (`"\ud83d"`), and no UTF-8 reply can. Such an answer was a 500 after the provider was paid. It is now served with U+FFFD in place of the half letter. In a stream, two halves that come in two chunks are joined into the letter they make.
+- **A broken field beside a good answer** (SK3-2). `completion_tokens_details` holding `NaN`, text or lists was the same 500 on OpenAI. Only its counts are passed on now.
+- **Token counts no provider sends** (SK3-4). A count above 1,000,000,000, alone or in the sum of its parts, is read as no usage. Before, the sum of three legal counts could pass the limit and lose the answer.
+- **Claude's own unreadable usage** (found on the way). The Claude adapter answered a 502 for a good reply whose `usage` could not be read. It now serves the reply with an unknown cost, as the OpenAI adapter does.
+
+### SK3-3 and FLOW-SK3-1 to 3: streams and the usage writer
+
+- A stream that finished without readable usage gave its token quota an estimate, where a plain call keeps its whole hold. Both keep the whole hold now. A stream that broke off keeps the estimate of what it sent.
+- A journal whose permissions are put right is billed at the next pass. An idle instance has no pass until the next call or a restart, and OPERATIONS now says that. The sentence was wrong, not the code: a retry on a timer would log an ERROR every 5 s for a file that belongs to another user's running process.
+- One outbox line of brackets that Python can read and cannot write held back every row after it. It is dropped with an ERROR now.
+- The comment above `COST_STATUS_HEADER` and one in `tests/gateway/test_streaming.py` say what the code does.
+
+### EDGE-U2: bodies counted for less than they hold
+
+- Reproduced with tracemalloc at the moment the provider is called. Text was exact. An image for Claude held 1.5 times its count, because its data is copied out of the data URL. 4,000 short messages held 2.9 times theirs, small tools and tool calls 2 times.
+- An object, a list or a named field now counts 288 bytes, and a bare value in a list 64 as before, so token ids for embeddings cost no more room. An image sent as a data URL counts once more. A call now holds at most 1.04 times its count in every shape measured. Some shapes are counted too high: a tool list with 19,000 properties at 1.5 to 1.8 times, JSON in arguments for an OpenAI-compatible provider more.
+- A body refused for its image or its arguments gives its room back at once. Of eight 28 MB images from four tenants, one was served where three fit; now all three are.
+- Measured on macOS, those eight images peak at 750 MiB (658 with `MallocLargeCache=0`), where five were let in and took 855 (728). 60 tool lists of 19,000 properties with 300 chats of 680 messages peak at 451 MiB, where they took 868.
+
+### EDGE-U3: a large legal body held the loop for all its passes together
+
+- The text check, the validation, the token bound and the cache key each go over the whole body, one after the other. For a body of 1 MiB or more the loop now gets a turn between them.
+- **The text check itself goes in steps** (GATE-SK3; `app/gateway/text_check.py`). It wrote the whole body out as JSON and encoded it, in one step: 139 ms for 28.6 MiB with one emoji on a quiet laptop, and up to 241 ms on a loaded one, so the 82 to 135 ms this entry first gave were too low. It now looks at 256 K letters at a time, 0.7 ms at most, and at far fewer bytes: 8 ms in all for the same body. Many small values cost more in all (100,000 numbers: 33 ms, where it was 2), and a small chat 0.005 ms.
+- Measured with quota, budget and exact cache on, as CPU time of the longest step, 28 to 30 MiB with an emoji. Before this lane: 229 to 333 ms, on a loaded laptop. Now, up to the provider's own write: 47 to 95 ms in one probe and 52 to 149 ms in another. The write is one step of the Claude SDK and the longest: 99 to 217 ms (212 to 310 ms on the loaded laptop). Three runs of each shape, at a load average of 5 to 8; under load every figure is higher.
+
+### GATE-SK1: a long `model` held the loop for more than a second
+
+- Reproduced: a `model` of 28 million letters was read letter by letter for control characters before its length was looked at. The free 400 held the loop for 1.1 to 1.8 s, and any key could send it again and again.
+- The length is checked first now. The same body holds the loop for 2 ms, and gets the same 400. A name that is both too long and holds a control character is refused for its length.
+
+### GATE-FX1: a small body with long field names could take gigabytes (found on the way)
+
+- Reproduced: when a body held half of a surrogate pair, the check wrote down the full place of every value to name the one at fault. A place holds all the names above it, so 90 KiB with 20 long names above 4,000 numbers took 306 MiB. The limits allow 90 names above 80,000 numbers in 587 KiB: about 27 GiB by the same sum (not run).
+- The place is put together once, for the error. The 587 KiB body now takes 2 MiB and gets its 400. Of several wrong texts, the first in the body is named, where it was one near the end.
+
+### GATE-SK2: an embeddings answer that is paid for and cannot be used
+
+- An embedding call whose answer cannot be used is booked as a chat's is: a 502 `unusable_reply` billed `yes`, a usage row `attempt:unusable`, charged at what the provider says it billed, or at the bound when it does not say. For `/v1/embeddings`, `/v1/rag/query` and `/v1/rag/upsert`. A chat whose retrieval failed that way books the embedding and stays billed `no`, since no model call was made.
+- What stays: the embeddings client (`app/rag/embeddings.py`) does not report such an answer yet. A `usage` that is not an object, a negative count and a body nested too deep are still a 500 billed `no`, a NaN in a vector a 500 billed `yes`, and a count has no upper bound.
+
+### Tests that depended on speed
+
+- Two tests of the `: keep-alive` comments gave a stream a fixed time to be silent, and failed on a loaded machine. The provider's silence now ends when the third comment has been seen.
+
+**Decisions**
+
+- Default taken 2026-12-27, owner to confirm: a field name may have 4,096 bytes, and names in a tool call's `arguments` any length. Why: no API has a name of that size, and a model may write one.
+- Default taken 2026-12-27, owner to confirm: 800 characters for an error's message and 200 for its other fields. Why: long enough for every message the gateway writes and for a provider's 500 characters.
+- Default taken 2026-12-27, owner to confirm: half of a letter in a reply becomes U+FFFD. Why: the answer is paid for, and the rest of it is good.
+- Default taken 2026-12-27, owner to confirm: a finished stream without readable usage keeps its whole token hold. Why: plain calls do, and an estimate can be too low. On a server that never reports usage every stream pays its hold; a smaller `max_tokens` makes it smaller.
+- Default taken 2026-12-27, owner to confirm: an idle instance does not retry a journal it may not open. Why: see FLOW-SK3-1.
+- Default taken 2026-12-27, owner to confirm: the cost of an embeddings answer nobody can use is the tenant's, as for a chat's. Why: the provider billed it, and `yes` tells the caller so.
+- Default taken 2026-12-27, owner to confirm: an image counts three times its size for every provider. Why: which one serves the call is not known when the body is counted, and Claude's adapter holds that much.
+
 ## What an existing caller will notice (changed on purpose)
 
 1. A call without an `ir_` key gets a 401. For local use, `INFERROUTE_AUTH_MODE=open`.
@@ -2681,13 +2753,21 @@ The advised stop grace period should be 75 s, not 45: the drain (5 s), the reque
 58. The breaker gauge's `provider` label for a pinned model is its family, not the name the caller sent. A dashboard that matched full model names needs changing.
 59. Startup logs a warning for each hosted provider account with no limit set, and for each read timeout that is not below the request deadline.
 60. A body with more than 100,000 JSON keys and values (350,000 for embeddings and RAG) is a 400 `too_much_json`, and one nested more than 100 levels a 400 `json_too_deep`, before it is parsed. A chat with, say, 50,000 short messages gets this instead of `too_many_messages`. The JSON inside tool calls' `arguments` counts towards both. A chat's `tools` and `response_format` over 1 MiB together are a 400 `schemas_too_large`. A body in UTF-16 or UTF-32 is a 400 `invalid_json`.
-61. A tenant whose calls in flight hold 128 MiB of memory in request bodies gets a 429 `tenant_concurrency_limit` with `Retry-After: 1` for the next one that does not fit; a process that holds 320 MiB answers 503 `gateway_overloaded`, except to small bodies. Plain text and images count twice their size, text with an emoji up to six times: a tenant can have two 28 MiB images in flight at once, or one such text with an emoji. A body still arriving after 120 s is a 408 `request_timeout`: at 32 MiB, an upload slower than about 2.3 Mbit/s.
+61. A tenant whose calls in flight hold 128 MiB of memory in request bodies gets a 429 `tenant_concurrency_limit` with `Retry-After: 1` for the next one that does not fit; a process that holds 320 MiB answers 503 `gateway_overloaded`, except to small bodies. Plain text counts twice its size, an image three times, text with an emoji up to six times: a tenant can have two 28 MiB texts in flight at once, or one such image or text with an emoji. A body still arriving after 120 s is a 408 `request_timeout`: at 32 MiB, an upload slower than about 2.3 Mbit/s.
 62. While Postgres is away, a key used in the last 10 minutes goes on working for chat, embeddings and the model list, and `/v1/health/ready` stays 200 for about as long. A key revoked, or a tenant deleted, meanwhile can work for up to 10 minutes on an instance that cannot reach Postgres.
 63. In keys mode, tenants no longer share Claude's prompt cache: a prefix common to several is written once for each, so the first call of each costs more.
 64. A 429 `too_many_unknown_keys` says to try again in at most 5 s.
 65. A call whose `traceparent` says "not sampled" (flags `00`) leaves no trace in the collector or in Langfuse. Before, it was traced anyway.
 66. For the operator: the gateway does not start with `INFERROUTE_TRACING_SERVICE=langsmith`.
 67. For the operator: in the access log and `inferroute_http_responses_total`, a 200 whose client left before its last byte has `cause` `client_closed`, not `none`.
+68. A field name longer than 4,096 bytes is a 400 `json_key_too_long`.
+69. An error's `message` has at most 800 characters, and its `type`, `code` and `param` at most 200. A longer one is cut in the middle (`[...]`).
+70. Images and bodies of many small messages or tools use up the memory limits sooner (a 429 `tenant_concurrency_limit` or a 503 `gateway_overloaded`, both with `Retry-After`): one 28 MiB image a tenant at a time, where it was two.
+71. A Claude reply whose `usage` cannot be read is a 200 with `cost_usd: null`, where it was a 502.
+72. A finished stream without readable `usage` uses its whole token hold of the quota, not an estimate.
+73. Half of a surrogate pair in a reply arrives as U+FFFD, where the call was a 500.
+74. A provider's 400, 422 or 429 with an unusual error body keeps its status and is billed `no`, where it could be a 502 billed `maybe`.
+75. A chat body with several texts that hold half of a surrogate pair is refused for the first of them, not one near the end. It is the same 400, with that field as its `param`.
 
 ## Found and left for later
 

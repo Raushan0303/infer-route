@@ -27,6 +27,7 @@ from app.adapters.errors import (
     UNWRITABLE_JSON,
     ProviderError,
     ProviderUnreachable,
+    error_words,
     is_hosted_api,
     parse_retry_after,
     redact,
@@ -34,6 +35,8 @@ from app.adapters.errors import (
 from app.adapters.exchange import Exchange, note_resent, note_unread, observe_answer_bytes
 from app.adapters.pool import DEFAULT_MAX_CONNECTIONS, PROBE_CONNECTIONS, PROBE_POOL_WAIT_S
 from app.adapters.sse import sse_lines
+from app.adapters.token_counts import is_count, token_count, total_count
+from app.core.foreign_text import writable_text
 from app.resilience.billable_attempts import report_cancelled_attempt
 from app.resilience.timeouts import ReadTimeouts
 from app.adapters.stream_events import (
@@ -142,20 +145,6 @@ def _tool_call(call: dict) -> ToolCall:
     return ToolCall(id=call["id"], function=FunctionCall(name=function["name"], arguments=arguments))
 
 
-# More tokens than any call uses: past it a count is a fault, and may not fit the usage row's column.
-_MAX_COUNT = 1_000_000_000
-
-
-def _count(value: object) -> int:
-    """A token count, 0 when left out. Raises ValueError for anything that is not one."""
-    if value is None:
-        return 0
-    if isinstance(value, bool) or not isinstance(value, (int, float)) or value != value // 1 \
-            or not 0 <= value <= _MAX_COUNT:
-        raise ValueError("not a token count")
-    return int(value)
-
-
 def _reported_usage(usage: Any, service_tier: str | None = None, *, wrote: bool = False) -> InferRouteUsage | None:
     """The usage a provider reported, or None when it reported none that can be read.
 
@@ -176,16 +165,16 @@ def _reported_usage(usage: Any, service_tier: str | None = None, *, wrote: bool 
 
 def _read_usage(usage: Any, service_tier: str | None) -> InferRouteUsage:
     details = usage.get("prompt_tokens_details") or {}
-    prompt = _count(usage.get("prompt_tokens"))
-    cache_read = _count(details.get("cached_tokens"))
-    cache_write = _count(details.get("cache_write_tokens"))
+    prompt = token_count(usage.get("prompt_tokens"))
+    cache_read = token_count(details.get("cached_tokens"))
+    cache_write = token_count(details.get("cache_write_tokens"))
     if cache_read + cache_write > prompt:
         # This provider reports prompt_tokens without its cached tokens;
         # callers expect the inclusive count.
-        prompt += cache_read + cache_write
+        prompt = total_count(prompt, cache_read, cache_write)
     return InferRouteUsage(
         input_tokens=prompt,
-        output_tokens=_count(usage.get("completion_tokens")),
+        output_tokens=token_count(usage.get("completion_tokens")),
         cache_read_tokens=cache_read,
         cache_write_tokens=cache_write,
         service_tier=service_tier,
@@ -215,8 +204,12 @@ def _without_usable_choice(provider_id: str, data: dict, model: str, latency_ms:
 
 
 def _completion_details(usage: object) -> dict | None:
+    """The counts in OpenAI's completion_tokens_details, or None. They go into the reply as they are, so whatever
+    is not a count is left out: a NaN there was a 500 for a good answer (SK3-2)."""
     details = usage.get("completion_tokens_details") if isinstance(usage, dict) else None
-    return details if isinstance(details, dict) else None
+    if not isinstance(details, dict):
+        return None
+    return {writable_text(name): value for name, value in details.items() if is_count(value)} or None
 
 
 def _string(value: object) -> str | None:
@@ -238,17 +231,17 @@ def status_error(provider_id: str, resp: httpx.Response, api_key: str, *,
     """
     try:
         error = (resp.json() or {}).get("error") or {}
-    except (json.JSONDecodeError, ValueError, AttributeError):
+    except (ValueError, AttributeError, RecursionError):  # not JSON, not an object, or nested too deep to read
         error = {}
     if not isinstance(error, dict):
-        error = {"message": str(error)}
-    message = redact(str(error.get("message") or f"HTTP {resp.status_code}"), api_key)
-    hosted = bool(error.get("message")) and is_hosted_api(resp.request.url)
-    code = error.get("code")
+        error = {"message": error}
+    said = error_words(error.get("message"))
+    message = redact(said or f"HTTP {resp.status_code}", api_key)
+    hosted = bool(said) and is_hosted_api(resp.request.url)
     return ProviderError.from_status(
         provider_id, resp.status_code, message,
         error_type=error.get("type"),
-        code=str(code) if code is not None else None,
+        code=error.get("code"),
         param=error.get("param"),
         retry_after_s=parse_retry_after(resp.headers.get("retry-after")),
         overflow_param=overflow_param,
@@ -729,9 +722,9 @@ class ChunkReader:
     def _stream_error(self, error: object) -> ProviderError:
         """An error chunk inside a 200 stream. It has no HTTP status, so its type stands in for one."""
         if not isinstance(error, dict):
-            error = {"message": str(error)}
-        message = redact(str(error.get("message") or "the provider's stream reported an error"), self._api_key)
+            error = {"message": error}
+        message = redact(error_words(error.get("message")) or "the provider's stream reported an error",
+                         self._api_key)
         error_type, code = error.get("type"), error.get("code")
         status = 429 if error_type == "rate_limit_error" or code == "rate_limit_exceeded" else 502
-        return ProviderError.from_status(self._provider_id, status, message, error_type=error_type,
-                                         code=str(code) if code is not None else None)
+        return ProviderError.from_status(self._provider_id, status, message, error_type=error_type, code=code)

@@ -11,8 +11,10 @@ from app.auth.authenticator import Principal
 from app.auth.keys import Limits
 from app.core.config import settings
 from app.gateway import body as body_module
+from app.gateway import routes
 from app.gateway.body import (
     BODY_HOLD_STATE_KEY,
+    HELD_BYTES_PER_OBJECT_OR_FIELD,
     HELD_BYTES_PER_VALUE,
     JSON_SCAN_STATE_KEY,
     LARGE_BODY_BYTES,
@@ -312,6 +314,25 @@ def test_a_body_alone_fits_whatever_the_limits(monkeypatch, every_body_is_large)
     alone.grow_by(500)
 
 
+def test_bodies_that_grow_too_large_together_do_not_all_refuse_each_other(monkeypatch, every_body_is_large):
+    """What an image or a tool call takes beyond its bytes is known once the body is parsed. Of five that then
+    grow from 50 to 80, one was served where four fit: each refused one still counted."""
+    limits(monkeypatch, 100, 320)
+    bodies = BodiesInFlight()
+    together = [holder(bodies, f"t{n}") for n in range(5)]
+    for hold in together:
+        hold.grow_to(announced=50, arrived=50)
+    served = []
+    for hold in together:
+        try:
+            hold.grow_by(30)
+            served.append(hold)
+        except GatewayError as refused:
+            assert (refused.status, refused.code) == (503, "gateway_overloaded")
+    assert len(served) == 4
+    assert bodies.total == 4 * 80
+
+
 def test_bytes_only_announced_take_no_room_from_other_tenants(monkeypatch, every_body_is_large):
     limits(monkeypatch, 100, 150)
     bodies = BodiesInFlight()
@@ -480,7 +501,7 @@ async def test_a_declared_body_is_its_callers_whole_from_the_first_chunk_and_the
             seen.append((held.held_by(""), held.total))
 
     _, bodies, _ = await _through_middleware(app, [b"[1,2,", b"3]"], [(b"content-length", b"5000")])
-    values = 3 * HELD_BYTES_PER_VALUE
+    values = HELD_BYTES_PER_OBJECT_OR_FIELD + 2 * HELD_BYTES_PER_VALUE  # the list, and two after a comma
     assert seen == [(10_000, 5 + values), (10_000, 7 + values)]  # announced: its bytes, and its text in Python
     assert bodies.total == 0  # given back when the app is done
 
@@ -744,7 +765,9 @@ async def test_a_body_the_scan_did_not_count_is_parsed_at_once():
 
 
 @pytest.mark.asyncio
-async def test_a_long_text_as_a_key_is_read_too():
+async def test_a_long_text_as_a_key_is_read_too(monkeypatch):
+    """The scan refuses such a key today (MAX_KEY_BYTES); with another limit the parser must still read it."""
+    monkeypatch.setattr(body_module, "MAX_KEY_BYTES", 2 * LARGE_BODY_BYTES)
     large = {"k" * LARGE_BODY_BYTES: "v" * LONG_TEXT_BYTES * 8}
     assert await read_as_the_app_does(json.dumps(large).encode()) == large
 
@@ -946,3 +969,41 @@ async def test_arguments_that_are_not_json_are_left_to_the_adapter():
 async def test_what_is_not_a_tool_call_is_left_to_the_validation(messages):
     body = {"messages": messages}
     assert await read_chat_body(request_with(json.dumps(body).encode())) == body
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stream", [False, True])
+async def test_other_calls_get_a_turn_between_the_passes_over_a_large_body(harness, monkeypatch, stream):
+    """The check of its text, the validation, the token bound and what follows each go over all of it. Without a
+    turn in between, 29 MiB with an emoji held every other call for all of them together."""
+    turns, passes = 0, []
+
+    def noted(name):
+        original = getattr(routes, name)
+
+        def run(*args, **kwargs):
+            passes.append((name, turns))
+            return original(*args, **kwargs)
+        monkeypatch.setattr(routes, name, run)
+
+    async def others():
+        nonlocal turns
+        while True:
+            turns += 1
+            await asyncio.sleep(0)
+
+    noted("refuse_lone_surrogates")
+    noted("_named_upstream")  # the first after the validation
+    noted("_chat_token_bound")
+    noted("_reserve_quota")
+    harness.sonnet(reply())
+    body = {"model": MODEL, "max_tokens": 10, "stream": stream,
+            "messages": [{"role": "user", "content": "x" * (LARGE_BODY_BYTES + 1)}]}
+    other = asyncio.create_task(others())
+    try:
+        await harness.request("POST", CHAT, json=body)
+    finally:
+        other.cancel()
+    at = dict(passes)
+    assert at["refuse_lone_surrogates"] < at["_named_upstream"]
+    assert at["_chat_token_bound"] < at["_reserve_quota"]

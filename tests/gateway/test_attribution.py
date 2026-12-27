@@ -2,11 +2,12 @@
 import json
 
 import pytest
+from pydantic import ValidationError
 
 from app.adapters.openai import build_payload
 from app.auth.keys import Limits
-from app.gateway import routes
-from app.gateway.models import InferRouteUsage, ModelUsage
+from app.gateway import models, routes
+from app.gateway.models import InferRouteRequest, InferRouteUsage, ModelUsage
 from tests.gateway.app_harness import SONNET, FakeAdapter, reply
 
 
@@ -83,6 +84,23 @@ async def test_a_lone_surrogate_in_body_metadata_is_a_400(harness):
     assert r.status_code == 400, r.text
     assert (r.json()["error"]["code"], r.json()["error"]["param"]) == ("invalid_value", "metadata")
     assert not adapter.requests
+
+
+@pytest.mark.parametrize("model", ["a" * 257, "a" * 1_000_000, "\n".join(["a"] * 1000)])
+def test_a_long_model_name_is_refused_for_its_length_before_its_letters_are_read(monkeypatch, model):
+    """They are read one by one: 28 million held every other tenant's call for over a second (GATE-SK1)."""
+    read = []
+    first = models.first_control_character
+    monkeypatch.setattr(models, "first_control_character", lambda text: read.append(len(text)) or first(text))
+    with pytest.raises(ValidationError, match="model is longer than 256 characters"):
+        InferRouteRequest(model=model, messages=[{"role": "user", "content": "hi"}])
+    assert read == []
+
+
+def test_a_control_character_in_a_model_name_is_refused():
+    with pytest.raises(ValidationError, match=r"model contains U\+000A"):
+        InferRouteRequest(model="claude\nsonnet", messages=[{"role": "user", "content": "hi"}])
+    assert len(InferRouteRequest(model="m" * 256, messages=[{"role": "user", "content": "hi"}]).model) == 256
 
 
 @pytest.mark.asyncio

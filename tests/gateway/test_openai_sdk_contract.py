@@ -3,6 +3,7 @@
 The SDK talks to the app in process (httpx2.ASGITransport); fake adapters
 stand in for providers, so nothing leaves the process.
 """
+import asyncio
 import json
 
 import httpx2
@@ -11,6 +12,7 @@ import pytest
 
 from app.adapters.errors import FailureKind, ProviderError
 from app.adapters.stream_events import StreamEnd, StreamStart, TextDelta
+from app.core.config import settings
 from app.gateway.models import FunctionCall, InferRouteUsage, ToolCall
 from app.main import app
 from tests.gateway.app_harness import reply
@@ -20,13 +22,17 @@ TOOLS = [{"type": "function", "function": {"name": "get_weather", "parameters": 
     "type": "object", "properties": {"city": {"type": "string"}}, "required": ["city"]}}}]
 
 
+def _sdk(asgi_app) -> openai.AsyncOpenAI:
+    return openai.AsyncOpenAI(
+        api_key="ir-test-key", base_url="http://test/v1", max_retries=0,
+        http_client=httpx2.AsyncClient(transport=httpx2.ASGITransport(app=asgi_app), base_url="http://test"),
+    )
+
+
 @pytest.fixture
 def client(harness):
     harness.open_mode()
-    return openai.AsyncOpenAI(
-        api_key="ir-test-key", base_url="http://test/v1", max_retries=0,
-        http_client=httpx2.AsyncClient(transport=httpx2.ASGITransport(app=app), base_url="http://test"),
-    )
+    return _sdk(app)
 
 
 @pytest.mark.asyncio
@@ -77,23 +83,32 @@ async def test_the_sdk_gets_the_http_status_of_an_error_before_the_stream(harnes
     assert e.value.response.headers["retry-after"] == "2"
 
 
-@pytest.mark.asyncio
-async def test_the_sdk_skips_the_keep_alive_comments_of_a_stream_whose_model_thinks(harness, client, monkeypatch):
-    # G2 (package 6): a silent stream gets ": keep-alive" comment lines; the SDK, like every SSE client, skips them.
-    import asyncio
+def ending_silence_after(comments: int, silence: asyncio.Event):
+    """The app, with `silence` set once that many keep-alive comments went out on the wire, however long they take."""
+    async def wrapped(scope, receive, send):
+        sent = 0
 
-    from app.core.config import settings
-    monkeypatch.setattr(settings, "stream_keepalive_s", 0.05)
-    thinking = asyncio.Event()
+        async def counted(message):
+            nonlocal sent
+            sent += message.get("body", b"").count(b": keep-alive\n\n")
+            if sent >= comments:
+                silence.set()
+            await send(message)
+
+        await app(scope, receive, counted)
+    return wrapped
+
+
+@pytest.mark.asyncio
+async def test_the_sdk_skips_the_keep_alive_comments_of_a_stream_whose_model_thinks(harness, monkeypatch):
+    # G2 (package 6): a silent stream gets ": keep-alive" comment lines; the SDK, like every SSE client, skips them.
+    monkeypatch.setattr(settings, "stream_keepalive_s", 0.01)
+    harness.open_mode()
+    thinking = asyncio.Event()  # the model writes on only after three comments: the test waits for them, not a clock
     harness.sonnet([StreamStart("msg_k", "claude-sonnet-5-5"), TextDelta("Sunny"), thinking, TextDelta(", 21 C."),
                     StreamEnd(reply(content="Sunny, 21 C."))])
-    asyncio.get_running_loop().call_later(0.3, thinking.set)
-    stream = await client.chat.completions.create(model="claude-sonnet-5-5", messages=MESSAGES, stream=True)
+    stream = await _sdk(ending_silence_after(3, thinking)).chat.completions.create(
+        model="claude-sonnet-5-5", messages=MESSAGES, stream=True)
     chunks = [chunk async for chunk in stream]
+    assert thinking.is_set()
     assert "".join(c.choices[0].delta.content or "" for c in chunks if c.choices) == "Sunny, 21 C."
-    thinking.clear()
-    harness.sonnet([StreamStart("msg_k", "claude-sonnet-5-5"), TextDelta("Sunny"), thinking, TextDelta(", 21 C."),
-                    StreamEnd(reply(content="Sunny, 21 C."))])
-    asyncio.get_running_loop().call_later(0.3, thinking.set)
-    plain = await harness.chat(max_tokens=50, stream=True)
-    assert plain.text.count(": keep-alive\n\n") >= 3  # they were on the wire

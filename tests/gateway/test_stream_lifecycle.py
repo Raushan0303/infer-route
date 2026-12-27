@@ -278,17 +278,17 @@ async def test_a_silent_provider_gets_keep_alive_comments_so_idle_proxies_keep_t
     thinking = asyncio.Event()
     stream = ChatCompletionStream(opened(TextDelta("hi"), thinking, TextDelta(" there"), StreamEnd(REPLY),
                                          closes=closes), Books(sent), include_usage=False,
-                                  started_at=time.monotonic(), keepalive_s=0.05)
+                                  started_at=time.monotonic(), keepalive_s=0.01)
 
     async def send(message):
         sent.append(message)
+        if _body_of(sent).count(": keep-alive") >= 3:
+            thinking.set()  # the silence ends once three went out, however slow the machine
 
-    wake = asyncio.create_task(_set_later(thinking, 0.3))
     await response(stream)(SCOPE, receive, send)
-    await wake
     body = _body_of(sent)
     silent = body[body.index('"hi"'):body.index('" there"')]
-    assert silent.count(": keep-alive\n\n") >= 3  # one per 0.05 s of silence
+    assert silent.count(": keep-alive\n\n") >= 3
     assert body.endswith("data: [DONE]\n\n") and ": keep-alive" not in body[body.index('" there"'):]
 
 

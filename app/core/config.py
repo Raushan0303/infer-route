@@ -237,8 +237,9 @@ class Settings(BaseSettings):
     body_read_timeout_s: float = Field(default=120.0, gt=0)
     # Memory that request bodies hold at once, in this process: each counts from
     # its first byte until its response has been sent. What counts is what a
-    # body takes in Python, not its size on the wire: twice that for plain text
-    # or an image, up to six times for text with an emoji (app/gateway/body.py).
+    # body takes in Python, not its size on the wire: twice that for plain text,
+    # three times for an image, up to six times for text with an emoji, about
+    # 1 KB for a message however short (app/gateway/body.py).
     # Past its own share, which counts a body's announced size, a tenant gets a
     # 429 tenant_concurrency_limit; past the total, which counts what has come
     # in, a 503 gateway_overloaded. One body alone always fits, and one of up to

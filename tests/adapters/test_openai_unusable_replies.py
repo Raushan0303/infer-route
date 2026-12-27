@@ -112,6 +112,8 @@ UNREADABLE_USAGE = [
     {"prompt_tokens": 9000, "completion_tokens": None},  # it wrote an answer, so it wrote tokens
     {"prompt_tokens": 9000, "completion_tokens": 12, "prompt_tokens_details": [1]},
     {"prompt_tokens": 9000, "completion_tokens": 12, "prompt_tokens_details": {"cached_tokens": -5}},
+    {"prompt_tokens": 10**9, "completion_tokens": 12,  # each fits the row's column, and their sum does not
+     "prompt_tokens_details": {"cached_tokens": 10**9, "cache_write_tokens": 10**9}},
 ]
 
 

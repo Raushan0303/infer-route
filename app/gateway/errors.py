@@ -42,6 +42,7 @@ from app.adapters.errors import CONTEXT_LENGTH_EXCEEDED, FailureKind, ProviderEr
 from app.budget.estimate import UnpricedModel
 from app.budget.ledger import BudgetExceeded, BudgetStoreUnavailable
 from app.core.config import settings
+from app.core.foreign_text import repeatable, shortened
 from app.gateway import models as gateway_models
 from app.gateway.billing_signal import BILLED_HEADER, Billed, most
 from app.gateway.models import UnsupportedValue
@@ -53,7 +54,18 @@ from app.routing.model_pinning import ModelNotServed, UnsupportedInput
 logger = logging.getLogger("inferroute")
 
 
+# The longest message a caller reads. The gateway's own words fit; what they repeat of a request, or of a
+# provider's answer, may not.
+MAX_MESSAGE_CHARS = 800
+
+
 class GatewayError(Exception):
+    """An error reply. Every one is built here, so this is where what it repeats is bounded (EDGE-U1).
+
+    Any field may hold the caller's own text (a misspelt field's name) or a
+    provider's (its code), of any length, and may hold half of a letter,
+    which no reply can carry.
+    """
 
     def __init__(
         self,
@@ -67,12 +79,13 @@ class GatewayError(Exception):
         extra: dict | None = None,
         billed: Billed = "no",
     ):
+        message = repeatable(message, MAX_MESSAGE_CHARS)
         super().__init__(message)
         self.status = status
         self.message = message
-        self.error_type = error_type
-        self.code = code
-        self.param = param
+        self.error_type = repeatable(error_type)
+        self.code = repeatable(code) if code else code
+        self.param = repeatable(param) if param else param
         self.headers = headers or {}
         self.extra = extra or {}
         # The request's x_routing (its attempts trail), on an error routing reached: set by the route.
@@ -288,7 +301,7 @@ def _deepest(errors: Sequence[Any]) -> dict:
 
 
 def from_validation_error(exc: ValidationError) -> GatewayError:
-    first = _deepest(exc.errors())
+    first = _deepest(exc.errors(include_url=False))
     loc = _format_loc(tuple(first.get("loc", ())), _validated_model(exc))
     original = (first.get("ctx") or {}).get("error")
     if isinstance(original, UnsupportedValue):
@@ -303,6 +316,9 @@ def from_validation_error(exc: ValidationError) -> GatewayError:
     return GatewayError(400, f"Invalid value for {loc or 'request'}: {first.get('msg', 'invalid')}",
                         code="invalid_value", param=loc or None)
 
+
+# The most of a provider's own words the log keeps: it can quote the whole request back.
+_MAX_LOGGED_CHARS = 4000
 
 # What a caller reads in place of a provider's own error text (SEC-G18), by
 # the provider's status. The text itself is logged, under the request's id.
@@ -335,7 +351,7 @@ def _provider_words(e: ProviderError) -> str:
     if not e.provider_text:
         return _safe(e.message)
     logger.warning("Provider %s answered %s (type %s, code %s, param %s): %s", e.provider_id, e.status,
-                   e.error_type, e.code, e.param, _safe(e.message))
+                   e.error_type, e.code, e.param, shortened(_safe(e.message), _MAX_LOGGED_CHARS))
     if e.code == CONTEXT_LENGTH_EXCEEDED:
         return "the prompt is longer than the model's context window"
     if e.caller_text:
