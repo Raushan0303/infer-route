@@ -298,6 +298,13 @@ class Settings(BaseSettings):
     # The most an embedding may cost a request: a slow or unreachable endpoint
     # (egress blocked by a firewall) is a cache miss after this, not a stall.
     cache_embedding_timeout_s: float = Field(default=2.0, gt=0)
+    # The semantic cache answers only for a tenant whose plan sets
+    # semantic_cache. It embeds the last user turn; a longer one than this is
+    # skipped: a long text's embedding hardly moves when one fact in it does.
+    cache_semantic_max_chars: int = Field(default=2000, gt=0)
+    # The most answers kept per tenant and conversation so far (a partition);
+    # past it the oldest go. A lookup reads and scores every one of them.
+    cache_semantic_max_entries: int = Field(default=200, gt=0)
 
     rate_limit_enabled: bool = True
     rate_limit_capacity: int = Field(default=100, gt=0)

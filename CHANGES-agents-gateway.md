@@ -2123,6 +2123,89 @@ Packages 11, 13, 17 and 18 changed five of the mutated modules after package 21 
 
 One was a fault, not a gap: a key lookup that failed after its caller had left was logged as an unhandled error on Python 3.14, where `asyncio.shield` reports it. `Authenticator._lookup` waits for the shared lookup instead.
 
+## Lane cache (2026-12-26): what changed and why
+
+From the rescore of 2026-12-26. Each gap was reproduced on 35e04e5 first, and each fix has a test that fails without it.
+
+**The semantic cache answered a different question (PERF-04, SEC-N3)**
+
+- Reproduced: two short questions under one long system prompt. "Is aspirin safe for a child of 2?" got the stored answer about ibuprofen (with a stand-in embedding that counts words). All the messages were embedded as one text with their roles dropped, so the shared part made any two requests look alike.
+- It is off now, and on only for a tenant whose plan opts in. "Similar" is a guess, and a tenant should choose to take it.
+- When on, only the last user turn is compared by meaning. The messages before it with their roles, every setting that changes an answer, the namespace and the embedding model must match exactly.
+- A question over 2,000 characters (`INFERROUTE_CACHE_SEMANTIC_MAX_CHARS`) skips it: two long texts that differ in one fact look the same to an embedding.
+- Not measured: how often a real embedding model puts two different questions above the 0.95 threshold.
+- The plan field, `semantic_cache`, needs a column, so it comes with the merge of the schema work (lane flow). Until then no tenant can turn the semantic cache on.
+
+**A semantic lookup cost more the more a tenant stored (PERF-05)**
+
+- Before, every stored entry was read and scored on the event loop, and nothing capped them. A lookup took 327 ms at 1,000 entries (README's old figure), and other tenants' requests waited behind its scoring.
+- A partition keeps its newest 200 answers (`INFERROUTE_CACHE_SEMANTIC_MAX_ENTRIES`). The vectors are read in one call and scored in a thread, and only the reply that is served is read.
+- A request that misses embeds its question once, not once to look and once to store.
+- The old "XFetch" is gone (PERF-10). It was a random early miss, not XFetch, and nothing refreshed the entry.
+
+**An upsert did not change the answers (PERF-09), and `top_k` was ignored on a hit (PERF-NEW-TOPK)**
+
+- Reproduced: a price changed by `/v1/rag/upsert` was still answered with the old one for up to an hour. A query with `top_k: 1`, then the same with `top_k: 10`, returned one document both times.
+- Each tenant and namespace has a version (`app/rag/versions.py`), and every upsert ends it, a failed one too. It is in the keys of the RAG, exact and semantic caches, and calls in flight are shared only within one version.
+- It is a random token, not a count. The cache Redis may evict it, and a count that starts again would bring old answers back.
+- `top_k` is in the RAG key. Two namespaces and queries that joined to the same text ("a:b" with "c", "a" with "b:c") no longer share one.
+- Known limit: when Redis cannot be told of an upsert, the instance that took it stops using the old answers, but another instance may serve them until they expire. Two upserts at once could make that instance forget it too (CACHE-SK5): an earlier one's late reply from Redis cleared the later one's note. Each change has a note of its own now.
+- Known limit: a gateway killed after Postgres stored the documents and before it replied leaves the old version in place, so old answers stand until they expire: up to 30 minutes for `/v1/rag/query`, an hour for a chat. The caller got no reply, and sending the same upsert again ends it. Closing it needs the version in the same Postgres transaction as the documents.
+- An instance that could not find a new document answered for the one that could (CACHE-SK7). Reproduced with two instances and one cache, by keyword search only: one took a document, the other was asked first and cached a result without it, and the first then served that result. The version in the keys now names the instance too, for a namespace where instances cannot find the same documents: there is no embedding service, or Postgres did not take a document (`persisted: false`). The gateway as shipped always has an embedding service, so there only the second applies. Sharing returns when Postgres has the document.
+- Known limit: with an embedding service, another instance finds a new document by meaning and not by keyword until it restarts (as before), and its result is shared. Reproduced: a new document with a part number, whose vector was not among the 10 nearest, was missing from the second instance's result, and then from the first one's too, for up to 30 minutes (an hour for a chat). Keeping every namespace's cache apart would end the sharing and not the gap. The real fix is to load what another instance took into the keyword index.
+
+**The exact cache's key left out the `refusal` of a replayed reply (seen under MONEY-N1)**
+
+- Providers are sent it, so two different conversations could share one answer. It is in the key when it is set, and keys made without one stay valid.
+- A test sets every field of a request in turn and checks the bodies built for OpenAI and for Claude: if a body changes, the key must. A new field fails the test until someone says which side it is on.
+
+**An "auto" call got the answer of another routing config (CACHE-SK2)**
+
+- Reproduced, on 35e04e5 too: "hi" to `auto` under a config that lists Claude, then the same under a config that lists only gpt-4o-mini, was answered with Claude's reply from the cache. The keys held the request and not what chose the model.
+- The config, hashed whole, is in the keys of the exact and semantic caches and of calls in flight. An edited config takes effect at once. It counts for a named model too, where a config limits which providers may serve it.
+- The A/B variant's provider is in them as well. It was only in the key of calls in flight, so one variant's cached reply answered the other's callers.
+- A request with neither keeps the key it had, so an upgrade does not empty the cache.
+
+**An embedding of NaN or infinity matched everything (CACHE-SK1)**
+
+- A fault of this lane's own first version, found in review: a similarity of NaN is not below the threshold, so an unrelated stored answer was served. Such a vector is not stored or compared now, and only a similarity at or over the threshold is served.
+- On Python 3.11 two vectors of different lengths were compared by their first numbers. They are a miss now, as on 3.12 and later.
+- One stored vector of another length ended every lookup of its partition, a miss each time, until it expired (CACHE-SK9). It takes an embedding server that changes its vector size under the same model name. Such an entry is passed over now, and the others are compared.
+
+**A repeated request is served from the cache at any temperature, and the docs now say so (PERF-08)**
+
+- Nothing changed in what happens. README says it under "Why two cache tiers" and in the API reference, with the way out: `Cache-Control: no-cache` for a new answer, `no-store` to also store nothing.
+
+**Tests**
+
+- Mutation testing covers the cache modules, the document versions and the attempt journal. Of 160 planted bugs in the exact cache, the semantic cache, the pipeline and the versions, 150 fail a test; the other 10 change nothing a caller sees and are listed with why (`tests/mutation/equivalent.json`). New tests close what the rescore found alive: a similarity just under and just over the threshold, the cache lifetimes, the journal's sync before a call, and the 5 s wait for a connection.
+- The journal's list is for the module as lane flow rewrote it, checked on both lanes' code together. New tests there: a forked child's journal, a folder that is not there yet, a rename that fails, and that a running process bills a dead one's journal.
+- `make venv` and `make meshloop` install the meshloop commit CI pins, read from the workflow (QUAL-CONTRACT-LOCAL). With an older meshloop, `tests/contract` fails one test that says what is missing and what to run, where one test ended in an `AttributeError`.
+- README holds no test counts (it had three that disagreed) and no link to a file that is not there; `tests/test_docs.py` keeps it so (QUAL-DOCS-DRIFT).
+- `make test-load`, and each night with `make test-nightly` (PERF-15, QUAL-NO-PERF-TEST): two gateway processes, with a connection pool filled by four tenants, a disk that stops, and the CPU one call takes, with the exact cache on. None of it compares a wall-clock time: the provider and the disk are held until the test lets go, and the CPU is divided by that of a fixed task that runs beside the calls.
+- The CPU test fails at 1.5 times the figure in `benchmarks/results/cpu_per_call.json`. Its first version let a doubled cost pass (CACHE-SK3): the figure was recorded on an overloaded machine, the limit was twice that, and the fixed task ran before the calls, not beside them. Measured on the seven lanes' code together, on an arm64 laptop: 0.35 to 0.38 units when quiet, 0.39 to 0.41 with 6 to 24 other busy processes, and 0.76 with a call planted to cost twice as much (0.66 on a busy machine), which fails. An hour later, on the lanes' newer code and with their test runs beside it, it read 0.42 to 0.47, and in the last review 0.44 to 0.49, against a limit of 0.55 (CACHE-SK8). The committed figure is older than the code it guards: record it again once the lanes are merged, on a quiet machine.
+- There is one figure for each kind of processor. Only arm64 has one, so on x86 the test fails, and prints what to record, until somebody commits that figure. The nightly job runs on x86, so it is red until then: commit both figures with the merge.
+- The first two of these need the wider pool (lane wire) and the journal's group commit (lane flow). They pass on those lanes' code together with this one, and fail on this branch alone. The third is about those lanes' code too.
+- The latency figures in README are marked old. `benchmarks/cache_latency.py` measures the new semantic cache.
+
+**What a caller will notice**
+
+- `x_routing.cache_status` is no longer `semantic`, and a question that only resembles an earlier one goes to the provider and is billed, unless the plan opts in.
+- The same body under another `X-Config-Id`, or after its config was edited, goes to the provider and is billed, where it could be answered from the cache. So is a call in another A/B variant.
+- After an upsert that Postgres did not take (`persisted: false`), the instance that has the document shares no cached answer for that `namespace` with the others.
+- After an upsert, chats and queries with that `namespace` miss the caches once. When Redis cannot be read, a chat with a `namespace` skips them and does not share an identical call in flight.
+- `/v1/rag/query` returns the number of documents asked for (at most `INFERROUTE_RAG_RERANK_TOP_K`), also right after the same query with another `top_k`.
+
+**Defaults taken**
+
+- Default taken 2026-12-26, owner to confirm: the semantic cache is off, and on only when a tenant's plan opts in.
+- Default taken 2026-12-26, owner to confirm: a question over 2,000 characters skips it, and a partition keeps 200 answers, the oldest going first.
+- Default taken 2026-12-26, owner to confirm: a repeated request is served from the exact cache at any temperature, as before.
+- Default taken 2026-12-26, owner to confirm: instances go on sharing cached answers for a namespace whose documents Postgres has, though their keyword indexes may differ after an upsert. Not sharing would cost a provider call per instance for each repeated question.
+- Default taken 2026-12-26, owner to confirm: when the documents' version cannot be read, a chat with a `namespace` skips the caches rather than risk an old answer.
+- Default taken 2026-12-26, owner to confirm: cached answers are not shared between routing configs, nor between A/B variants, at the cost of some cache hits.
+- Default taken 2026-12-26, owner to confirm: the CPU test fails at 1.5 times the recorded figure, and on a kind of processor that has none.
+
 ## What an existing caller will notice (changed on purpose)
 
 1. A call without an `ir_` key gets a 401. For local use, `INFERROUTE_AUTH_MODE=open`.

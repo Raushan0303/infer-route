@@ -1,0 +1,8 @@
+{
+  "arm64": {
+    "cpu_ms_per_call_there": 3.44,
+    "cpu_per_call_in_reference_units": 0.3676,
+    "python": "3.14.6",
+    "recorded_at": "2026-12-26"
+  }
+}

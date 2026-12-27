@@ -20,6 +20,7 @@ class Document:
     metadata: dict = field(default_factory=dict)
     # The model `embedding` was made with: the store's, set when it is stored.
     embedding_model: str | None = None
+    persisted: bool = True  # False: Postgres did not take it, so only this process's memory has it
 
 
 @dataclass(frozen=True)
@@ -236,6 +237,8 @@ class VectorStore:
             doc.namespace = namespace
             doc.embedding_model = self._embedding_model if doc.embedding else None
         persisted = await self._persist(tenant_id, namespace, documents)
+        for doc in documents:
+            doc.persisted = persisted
         self._remember(tenant_id, namespace, documents)
         logger.info("Upserted %d documents into namespace '%s'", len(documents), self._ns_key(tenant_id, namespace))
         return UpsertResult(count=len(documents), persisted=persisted)
@@ -406,6 +409,11 @@ class VectorStore:
             namespace.pop(doc_id, None)
             if not namespace:
                 documents.pop(ns_key, None)
+
+    def holds_unpersisted(self, tenant_id: str, namespace: str) -> bool:
+        """Whether this process has a document of the namespace that no other instance can find."""
+        held = self._store.get(self._ns_key(tenant_id, namespace), {})
+        return any(not doc.persisted for doc in held.values())
 
     async def query_dense(
         self,

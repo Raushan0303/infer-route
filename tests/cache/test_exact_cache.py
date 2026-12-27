@@ -2,6 +2,7 @@ import json
 import pytest
 from unittest.mock import AsyncMock
 from app.cache.exact_cache import ExactMatchCache, canonical_json, request_hash, apply_ttl_jitter
+from app.core.config import settings
 from app.gateway.models import InferRouteRequest, InferRouteMessage, InferRouteResponse, InferRouteUsage
 
 
@@ -106,3 +107,10 @@ async def test_exact_cache_set():
     )
     await cache.set("tenant_a", req, response)
     mock_redis.setex.assert_called_once()
+    _, ttl, _ = mock_redis.setex.call_args.args
+    assert settings.cache_ttl_seconds * 0.9 - 1 <= ttl <= settings.cache_ttl_seconds * 1.1  # its lifetime, 10% either way
+
+
+def test_the_shortest_lifetime_is_one_second():
+    assert apply_ttl_jitter(1, 0) == 1
+    assert apply_ttl_jitter(0, 0) == 1  # Redis refuses a lifetime of 0

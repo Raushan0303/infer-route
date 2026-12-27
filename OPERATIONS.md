@@ -21,7 +21,7 @@ size, a retention), it says so: those are to be confirmed by the owner and tuned
 | The gateway (`python -m app.serve`, the image's command) | Nothing that must survive, except the usage outbox file | Start another; the outbox volume must survive (below) |
 | Postgres | `usage_log` (the bill of record), keys and plans (`api_keys`, `tenant_limits`, `provisioning_tokens`, `audit_log`, `deleted_tenants`), routing configs, RAG documents, feedback | Restore from backup. This is the one store that must be backed up |
 | The ledger Redis (`INFERROUTE_LEDGER_REDIS_URL`) | USD budgets, token quotas, rate buckets | Budgets are rebuilt from `usage_log` on first use (package 7); quotas and buckets start again from zero |
-| The cache Redis (`INFERROUTE_REDIS_URL`) | Exact and semantic cache, classifier cache, routing-config cache | Nothing: caches refill |
+| The cache Redis (`INFERROUTE_REDIS_URL`) | Exact, semantic and RAG cache, document versions, classifier cache, routing-config cache | Nothing: caches refill |
 | The outbox volume (`/var/lib/inferroute` in the image) | Usage rows Postgres could not take yet | The rows on it are lost: billed calls with no usage row |
 | Prometheus, Alertmanager, Grafana | Metrics history, alert state | History only; the gateway does not depend on them |
 

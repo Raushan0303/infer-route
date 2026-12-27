@@ -87,12 +87,15 @@ class RecordingCache:
         self.hit = hit
         self.gets = self.sets = 0
 
-    async def get(self, tenant_id, request):
+    async def get(self, tenant_id, request, question=None):
         self.gets += 1
         return self.hit
 
-    async def set(self, tenant_id, request, response):
+    async def set(self, tenant_id, request, response, question=None):
         self.sets += 1
+
+    def embedding_of(self, request):  # as the semantic tier
+        return object()
 
 
 class SlowRouting:
@@ -135,6 +138,10 @@ def test_cache_control_parsing():
     assert CachePolicy.from_header(None) == CachePolicy(read=True, write=True)
     assert CachePolicy.from_header("max-age=0, No-Store") == CachePolicy(read=False, write=False)
     assert CachePolicy.from_header("no-cache") == CachePolicy(read=False, write=True)
+    assert CachePolicy.from_header(None).semantic is False
+    assert CachePolicy.from_header(None, semantic=True) == CachePolicy(semantic=True)
+    assert CachePolicy.from_header("no-cache", semantic=True) == CachePolicy(read=False, write=True, semantic=True)
+    assert CachePolicy.from_header("no-store", semantic=True) == CachePolicy(read=False, write=False)
 
 
 @pytest.mark.asyncio
@@ -170,3 +177,24 @@ async def test_a_declined_reply_is_not_cached():
     routing = SlowRouting(resp(content=None, finish_reason="content_filter"), delay=0)
     await pipeline(exact, semantic, routing).process("t", req())
     assert exact.sets == 0 and semantic.sets == 0
+
+
+@pytest.mark.asyncio
+async def test_the_semantic_tier_is_asked_only_when_the_policy_turns_it_on():
+    """Off by default: similar questions can have different answers, so a tenant's plan opts in."""
+    semantic = RecordingCache(hit=resp("similar"))
+    p = pipeline(semantic=semantic)
+    assert (await p.process("t", req()))[1] == "upstream"
+    await p.drain()
+    assert (semantic.gets, semantic.sets) == (0, 0)
+    assert await p.process("t", req(), policy=CachePolicy(semantic=True)) == (resp("similar"), "semantic")
+
+    semantic.hit = None
+    assert (await p.process("t", req(), policy=CachePolicy(semantic=True)))[1] == "upstream"
+    await p.drain()
+    assert semantic.sets == 1
+    # A call with tools is not a question to match by meaning, whatever the plan says.
+    semantic.gets = 0
+    await p.process("t", req(tools=TOOLS), policy=CachePolicy(semantic=True))
+    await p.drain()
+    assert (semantic.gets, semantic.sets) == (0, 1)

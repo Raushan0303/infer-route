@@ -1,5 +1,5 @@
-.PHONY: help venv lock check-lock lint check-alerts test test-services test-ci ci dev infra gateway serve stop clean \
-	test-routing test-cache test-resilience test-ratelimit test-rag test-mcp test-chaos test-nightly mutate golden
+.PHONY: help venv meshloop lock check-lock lint check-alerts test test-services test-ci ci dev infra gateway serve stop clean \
+	test-routing test-cache test-resilience test-ratelimit test-rag test-mcp test-chaos test-nightly test-load mutate golden
 
 # bash, not /bin/sh (dash on Ubuntu has no `source`), and a recipe stops at its first failing command.
 SHELL := bash
@@ -17,6 +17,8 @@ ACTIONLINT ?= $(shell $(PYTHON) -c 'import sysconfig; print(sysconfig.get_path("
 TEST_ENV ?=
 # A meshloop source folder (agent-mesh's src/) to test against instead of the installed meshloop.
 MESHLOOP_SRC ?=
+# The meshloop commit CI tests against, read from the workflow so that there is one pin.
+MESHLOOP_SPEC ?= $(shell sed -n 's/^ *MESHLOOP_SPEC: "\(.*\)"$$/\1/p' .github/workflows/ci.yml)
 # The locks `make check-lock` holds this environment to. CI's test job installs only the dev lock
 # and passes LOCKS=requirements-dev.lock; the lint job and a developer's .venv have both.
 LOCKS ?= requirements-dev.lock requirements-lint.lock
@@ -32,10 +34,15 @@ endef
 help: ## Show this help
 	@grep -E '^[a-zA-Z_-]+:.*?## .*$$' $(MAKEFILE_LIST) | awk 'BEGIN {FS = ":.*?## "}; {printf "  \033[36m%-15s\033[0m %s\n", $$1, $$2}'
 
-venv: ## Create .venv and install the locked dependencies (requirements-dev.lock, requirements-lint.lock)
+venv: ## Create .venv with the locked dependencies and the meshloop commit CI pins (needs GitHub)
 	@if [ ! -x "$(PYTHON)" ]; then python3 -m venv "$(VENV)"; fi
 	@$(PYTHON) -m pip --version >/dev/null 2>&1 || $(PYTHON) -m ensurepip --upgrade  # a uv-made venv has no pip
 	$(PYTHON) -m pip install --require-hashes -r requirements-dev.lock -r requirements-lint.lock
+	$(MAKE) meshloop
+
+# --no-deps, as in CI: meshloop's own dependencies come from the lock.
+meshloop: ## Install the meshloop commit CI pins (tests/contract runs real meshloop agents)
+	$(PYTHON) -m pip install --no-deps --force-reinstall "$(MESHLOOP_SPEC)"
 
 lock: ## Compile requirements*.txt into the lock files, with hashes, for Python 3.11 and later (needs uv)
 	$(UV) pip compile requirements.txt --universal --python-version 3.11 --generate-hashes \
@@ -63,10 +70,10 @@ check-alerts: ## Check the alert rules and run their unit tests with promtool (o
 	$(PROMTOOL) test rules ops/prometheus/alerts.test.yml
 
 test: ## Run the test suite; the Redis, Postgres and meshloop tests skip when theirs is missing
-	$(PYTHON) -m pytest tests/ -q
+	@$(use_meshloop_src); $(PYTHON) -m pytest tests/ -q
 
 test-services: ## Run the test suite with the services TEST_ENV names; a missing one fails
-	@$(load_test_env); export INFERROUTE_TEST_REQUIRE_SERVICES=1; \
+	@$(load_test_env); $(use_meshloop_src); export INFERROUTE_TEST_REQUIRE_SERVICES=1; \
 	$(PYTHON) -m pytest tests/ -q -rs
 
 test-ci: ## CI's test step: every service and meshloop required (services from CI's job env, or TEST_ENV)
@@ -80,11 +87,15 @@ ci: check-lock lint check-alerts test-ci ## The steps of .github/workflows/ci.ym
 test-chaos: ## The chaos suite: every row of README's error and outage tables, on the assembled app (tests/chaos)
 	@$(load_test_env); $(PYTHON) -m pytest tests/chaos -q -rs
 
-test-nightly: ## The nightly tests: two gateway processes on shared stores, and an upgrade from HEAD~1 (tests/smoke)
+test-nightly: ## The nightly tests: two gateway processes on shared stores, load, and an upgrade from HEAD~1 (tests/smoke)
 	@$(load_test_env); export INFERROUTE_TEST_NIGHTLY=1 INFERROUTE_TEST_REQUIRE_SERVICES=1; \
 	$(PYTHON) -m pytest tests/smoke -q -rs
 
-mutate: ## Mutation testing on the money and tenancy modules: 90% killed, every survivor listed (ci/mutate.py)
+test-load: ## The load tests alone (a full pool, a stopped disk, CPU per call); LOAD_TEST_RECORD=1 records the CPU figure
+	@$(load_test_env); export INFERROUTE_TEST_NIGHTLY=1 INFERROUTE_TEST_REQUIRE_SERVICES=1; \
+	$(PYTHON) -m pytest tests/smoke/test_load.py -q -rs
+
+mutate: ## Mutation testing on the money, tenancy and cache modules: 90% killed, every survivor listed (ci/mutate.py)
 	@$(load_test_env); $(PYTHON) ci/mutate.py --report mutation-report.json
 
 golden: ## Record the golden replies meshloop's tests read again (tests/contract/golden), after a wire change

@@ -1,3 +1,4 @@
+import hashlib
 import json
 import logging
 import time
@@ -8,6 +9,7 @@ from app.core.constants import RAG_KEY_PREFIX
 from app.rag.embeddings import EmbeddingCall
 from app.rag.store import Document, UpsertResult, VectorStore
 from app.rag.retriever import HybridRetriever, RetrievalResult
+from app.rag.versions import DocumentVersions
 from app.observability.metrics import rag_query_total, rag_query_duration
 
 logger = logging.getLogger("inferroute")
@@ -24,10 +26,15 @@ class RetrievedDocuments:
 
 class RAGService:
 
-    def __init__(self, store: VectorStore, retriever: HybridRetriever, redis=None):
+    def __init__(self, store: VectorStore, retriever: HybridRetriever, redis=None,
+                 versions: DocumentVersions | None = None):
         self._store = store
         self._retriever = retriever
         self._redis = redis
+        # Shared with the reply caches (app/cache/pipeline.py), which must notice an upsert too.
+        self._versions = versions or (DocumentVersions(redis) if redis else None)
+        if self._versions:
+            self._versions.keep_apart_when(self._finds_what_others_cannot)
         self._cache_ttl = settings.rag_cache_ttl
 
     def forget_tenant_documents(self, tenant_id: str) -> int:
@@ -41,10 +48,26 @@ class RAGService:
         """Delete a deleted tenant's cached query results: how many keys went."""
         return await delete_keys_matching(self._redis, f"{RAG_KEY_PREFIX}:{tenant_id}:*") if self._redis else 0
 
-    def _cache_key(self, tenant_id: str, namespace: str, query: str) -> str:
-        import hashlib
-        h = hashlib.sha256(f"{tenant_id}:{namespace}:{query}".encode()).hexdigest()
-        return f"{RAG_KEY_PREFIX}:{tenant_id}:{h}"
+    def _finds_what_others_cannot(self, tenant_id: str, namespace: str) -> bool:
+        """Whether a search here depends on documents that are in this process's memory only.
+
+        With no embedding service every search does: the keyword index is
+        this process's own, and an upsert reaches only the instance that took it.
+        """
+        return self._retriever.keyword_only or self._store.holds_unpersisted(tenant_id, namespace)
+
+    async def _cache_key(self, tenant_id: str, namespace: str, query: str, top_k: int) -> str | None:
+        """Where this query's result is cached, or None when it may not be.
+
+        top_k is part of the question: a result for 1 document used to answer
+        a later query for 10. The parts are JSON, not joined by ":", which a
+        namespace may contain: "a:b" with "c" was the same key as "a" with "b:c".
+        """
+        version = await self._versions.current(tenant_id, namespace) if self._versions else None
+        if version is None:
+            return None
+        asked = json.dumps([namespace, version, top_k, query])
+        return f"{RAG_KEY_PREFIX}:{tenant_id}:{hashlib.sha256(asked.encode()).hexdigest()}"
 
     async def query(
         self,
@@ -72,8 +95,9 @@ class RAGService:
         start = time.monotonic()
         rag_query_total.labels(tenant_id=tenant_id).inc()
 
-        cache_key = self._cache_key(tenant_id, namespace, query)
-        if self._redis:
+        top_k = top_k or settings.rag_top_k
+        cache_key = await self._cache_key(tenant_id, namespace, query, top_k)
+        if self._redis and cache_key:
             try:
                 cached = await self._redis.get(cache_key)
                 if cached:
@@ -97,7 +121,7 @@ class RAGService:
                 "metadata": doc.metadata if doc else {},
             })
 
-        if self._redis:
+        if self._redis and cache_key:
             try:
                 await self._redis.setex(cache_key, self._cache_ttl, json.dumps(enriched))
             except Exception as e:
@@ -113,7 +137,12 @@ class RAGService:
         documents: list[dict],
         embeddings: list[list[float]] = None,
     ) -> UpsertResult:
-        """Store the documents (VectorStore.upsert: raises DocumentIdTaken, storing none of them)."""
+        """Store the documents (VectorStore.upsert: raises DocumentIdTaken, storing none of them).
+
+        The caches are told after the write, however it ended (one cut off
+        at its deadline may have reached Postgres), so none answers from the
+        old documents.
+        """
         docs = []
         for i, d in enumerate(documents):
             doc = Document(
@@ -125,4 +154,8 @@ class RAGService:
             )
             docs.append(doc)
 
-        return await self._store.upsert(tenant_id, namespace, docs)
+        try:
+            return await self._store.upsert(tenant_id, namespace, docs)
+        finally:
+            if self._versions:
+                await self._versions.outdate(tenant_id, namespace)
