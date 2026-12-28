@@ -28,7 +28,7 @@ from app.resilience.call_progress import tracking_attempt
 from app.resilience.circuit_breaker import CircuitBreaker
 from app.resilience.retry_budget import RetryBudget
 from app.resilience.failover import FailoverChain, NoProviderAvailable
-from app.resilience.in_flight import backend_full, enter_backend
+from app.resilience.in_flight import backend_answered, backend_full, enter_backend
 from app.resilience.upstream_share import (
     WEIGHT_HEADER,
     AccountPlace,
@@ -200,13 +200,15 @@ class OpenedStream:
 
     def __init__(self, provider_id: str, start: StreamStart, events: AsyncGenerator[StreamEvent, None],
                  on_close: Callable[[BaseException | None], Awaitable[None]], *, tier: str | None = None,
-                 on_usage: Callable[[InferRouteUsage], None] = lambda usage: None):
+                 on_usage: Callable[[InferRouteUsage], None] = lambda usage: None,
+                 on_event: Callable[[], None] = lambda: None):
         self.provider_id = provider_id
         self.tier = tier  # the tier of the provider and model streaming (x_routing.tier)
         self.start = start
         self._events = events
         self._on_close = on_close
         self._on_usage = on_usage  # told what the provider counted, when the reply ends
+        self._on_event = on_event  # told that the provider said something
         self._closed = False
 
     def __aiter__(self) -> "OpenedStream":
@@ -214,6 +216,7 @@ class OpenedStream:
 
     async def __anext__(self) -> StreamEvent:
         event = await self._events.__anext__()
+        self._on_event()
         if isinstance(event, StreamEnd):
             self._on_usage(event.reply.usage)
         return event
@@ -478,6 +481,11 @@ class RoutingService:
 
         return leave
 
+    def _note_answer(self, provider: ProviderHealth, error: BaseException | None = None) -> None:
+        """The provider answered, unless `error` is not its own: one that is silent looks hung (app/resilience/in_flight.py)."""
+        if error is None or isinstance(error, ProviderError) and error.from_provider:
+            backend_answered(_backend_of(provider))
+
     def warn_of_unshared_accounts(self) -> None:
         """At startup, with every provider registered (app/resilience/upstream_share.py)."""
         providers = self._registry.get_all()
@@ -563,12 +571,14 @@ class RoutingService:
                 with _own_failures_told_apart(provider.provider_id, plan.model_for(provider)):
                     response = await provider.adapter.complete(plan.request_for(provider),
                                                                extra_headers=extra_headers)
+                self._note_answer(provider)
                 self._settle_share(provider, place, response.usage)
                 self._note_served(provider, plan)
                 self._registry.update_latency(provider.provider_id, response.latency_ms)
                 response.routing_tier = provider.tier  # the plan entry's: a config target's is its model's
                 return response
             except Exception as error:
+                self._note_answer(provider, error)
                 self._give_back_if_unsent(provider, place, error)
                 raise
             finally:
@@ -610,8 +620,10 @@ class RoutingService:
             with anyio.CancelScope(shield=True):
                 await events.aclose()
             leave()
+            self._note_answer(provider, error)
             self._give_back_if_unsent(provider, place, error)
             raise
+        self._note_answer(provider)
         model = plan.model_at(provider)
         tenant = (extra_headers or {}).get(TENANT_HEADER)
 
@@ -619,8 +631,10 @@ class RoutingService:
             # No update_latency here: a stream's duration is the reply's
             # length, not the provider's speed, and would skew latency routing.
             leave()
-            if error is not None and _charges_breaker(error):
-                await self._breakers.gate(provider_id, model, tenant).failed()
+            if error is not None:
+                self._note_answer(provider, error)
+                if _charges_breaker(error):
+                    await self._breakers.gate(provider_id, model, tenant).failed()
 
         def on_end(usage: InferRouteUsage) -> None:
             self._note_served(provider, plan)  # only now: one that starts its replies and breaks them off serves none
@@ -628,7 +642,8 @@ class RoutingService:
 
         if first.usage is not None:  # Claude counts the input before it replies
             self._settle_share(provider, place, first.usage, ended=False)
-        return OpenedStream(provider_id, first, events, on_close, tier=provider.tier, on_usage=on_end)
+        return OpenedStream(provider_id, first, events, on_close, tier=provider.tier, on_usage=on_end,
+                            on_event=lambda: self._note_answer(provider))
 
     def get_provider_status(self) -> list[dict]:
         statuses = self._registry.get_provider_status()

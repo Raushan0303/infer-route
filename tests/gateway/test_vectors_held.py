@@ -21,6 +21,7 @@ from tests.gateway.app_harness import reply, until
 from tests.rag.test_store import _UnreachableDatabase
 
 INPUTS = 2048
+MIB = 1024 * 1024
 
 
 class SlowEmbeddings:
@@ -66,6 +67,28 @@ async def test_a_tenant_s_large_embeddings_are_held_to_its_share_of_the_memory(h
     assert refused.json()["error"]["code"] == "tenant_concurrency_limit" and refused.headers["Retry-After"] == "1"
     assert (await other).status_code == 200
     assert (await harness.request("POST", path, key=noisy, json=CALLS[path](INPUTS))).status_code == 200  # given back
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("path", CALLS)
+async def test_the_shortest_vectors_count_for_what_is_around_their_numbers(harness, monkeypatch, path):
+    """2,048 vectors of one number counted for 10 KB, and were 1.3 MiB."""
+    harness.keys_mode()
+    # Room for the four bodies (0.15 and 2.1 MB each), and not for the vectors of four, which are 1.6 MB a call.
+    monkeypatch.setattr(settings, "max_body_bytes_in_flight_per_tenant", MIB * (4 if path == "/v1/embeddings" else 9))
+    monkeypatch.setattr(settings, "rag_embedding_dim", 1)
+    provider = SlowEmbeddings(size=1)
+    embedder = RAGEmbeddingService(api_key="test", transport=httpx.MockTransport(provider))
+    store = VectorStore(_UnreachableDatabase())
+    harness.set_state(rag_embedding=embedder, rag_service=RAGService(store, HybridRetriever(store, embedder), None))
+    key = await harness.issue("acme")
+    asked = CALLS[path](INPUTS) | ({"dimensions": 1} if path == "/v1/embeddings" else {})
+    calls = [asyncio.create_task(harness.request("POST", path, key=key, json=asked)) for _ in range(4)]
+    await until(lambda: provider.calls + sum(task.done() for task in calls) == 4)
+    assert 1 <= provider.calls <= 3
+    provider.answer.set()
+    answers = [r.status_code for r in await asyncio.gather(*calls)]
+    assert sorted(answers) == [200] * provider.calls + [429] * (4 - provider.calls)
 
 
 @pytest.mark.asyncio

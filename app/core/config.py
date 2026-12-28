@@ -246,7 +246,7 @@ class Settings(BaseSettings):
     # total, which counts what has come in, a 503 gateway_overloaded, so a few
     # tenants cannot take all of it. One body alone always fits, and one of up to
     # 256 KiB (as counted) is never refused for the total. The vectors a call
-    # asks for count as well, 5 bytes a number (app/rag/embeddings.py).
+    # asks for count as well, 768 bytes each and 5 a number (app/rag/embeddings.py).
     # In the 1.5 GiB an instance is advised, the total leaves room for the process
     # itself (about 200 MiB), the small bodies beside it (128 MiB at most), the
     # RAG documents (128 MiB) and
@@ -504,9 +504,9 @@ class Settings(BaseSettings):
     # replica. A provider not listed has gateway_max_in_flight, so every call let in finds one.
     upstream_max_connections: str = ""
     # The most of gateway_max_in_flight that calls to one backend (a chat provider's account, an MCP tool server, the
-    # embeddings API) take when no other is busy: one that hangs, until its breaker opens (upstream_read_timeout_s),
-    # otherwise fills the gateway for the tenants of the others. It is held as a multiple of the places that are free,
-    # share / (1 - share), so that several that hang leave some too (app/resilience/in_flight.py). Past it a call goes
+    # embeddings API) may take: one that hangs, until its breaker opens (upstream_read_timeout_s), otherwise fills the
+    # gateway for the tenants of the others. One that looks hung may take this share only of what the calls to the
+    # others leave, so that several that hang leave some too (app/resilience/in_flight.py). Past it a call goes
     # to its next provider, or gets a 503 gateway_overloaded at once. A lone chat provider may take every place, one in
     # upstream_max_connections has that number instead, and 1 turns this off.
     provider_in_flight_share: float = Field(default=0.75, gt=0, le=1)

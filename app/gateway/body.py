@@ -374,8 +374,8 @@ def _tenant_full(principal: Principal | None) -> GatewayError:
     limit = settings.max_body_bytes_in_flight_per_tenant
     return GatewayError(429, f"This tenant's calls in flight already hold as much of its {limit} bytes of request "
                              "bodies as leaves no room for this one (plain text counts twice its size, an image three "
-                             "times, text with an emoji about six times, and each number of an embedding asked for "
-                             "5 bytes); send it when one ends",
+                             "times, text with an emoji about six times, and an embedding asked for 768 bytes and "
+                             "5 for each of its numbers); send it when one ends",
                         error_type="rate_limit_error", code="tenant_concurrency_limit",
                         headers=_RETRY_AFTER, extra={"limit": limit})
 
@@ -494,12 +494,12 @@ async def read_chat_body(request: Request) -> dict:
     return body
 
 
-def hold_vectors(request: Request, numbers: int, bytes_per_number: int) -> None:
-    """Count the vectors a call asks for with its body: 2,048 of them are 15 to 30 MiB, asked for with 20 KB, and a
-    tenant may have 30 such calls in flight. Before the call is made, so a refused one costs nothing."""
+def hold_vectors(request: Request, held: int) -> None:
+    """Count the bytes `held` for the vectors a call asks for with its body: 2,048 of them are 1 to 32 MiB, asked for
+    with 20 KB, and a tenant may have 30 such calls in flight. Before the call is made, so a refused one costs nothing."""
     hold: BodyHold | None = request.scope.get("state", {}).get(BODY_HOLD_STATE_KEY)
     if hold is not None:
-        hold.grow_by(numbers * bytes_per_number)
+        hold.grow_by(held)
 
 
 async def let_others_run(request: Request) -> None:

@@ -119,7 +119,7 @@ from app.observability.trace_context import TraceContext
 from app.observability.usage_metrics import record_billed_usage
 from app.core.database import db
 from app.core.config import settings
-from app.rag.embeddings import HELD_BYTES_PER_NUMBER, EmbeddingCall
+from app.rag.embeddings import EmbeddingCall, held_bytes
 from app.rag.fencing import context_prefix, fenced_documents
 from app.rag.store import DocumentIdTaken
 from app.ratelimit.outage import LimitsUnavailable, outage_mode
@@ -1735,7 +1735,7 @@ async def create_embeddings(request: Request):
 
     known = EMBEDDING_MODELS.get(asked.model)  # any other is the configured one
     size = asked.dimensions or (known.dimensions if known else settings.rag_embedding_dim)
-    hold_vectors(request, len(texts) * size, HELD_BYTES_PER_NUMBER)
+    hold_vectors(request, held_bytes(len(texts), size))
 
     def embed():
         return _embed_texts(rag_embedding, texts, model=asked.model, dimensions=asked.dimensions,
@@ -1812,7 +1812,7 @@ async def rag_upsert(request: Request):
     rag_embedding = getattr(request.app.state, "rag_embedding", None)
     embeddings = None
     if rag_embedding:
-        hold_vectors(request, len(texts) * settings.rag_embedding_dim, HELD_BYTES_PER_NUMBER)
+        hold_vectors(request, held_bytes(len(texts), settings.rag_embedding_dim))
         embeddings = await _metered_embedding(request, principal, rag_embedding.model, texts,
                                               purpose="rag:upsert",
                                               embed=lambda: deadline.run(lambda: _embed_texts(

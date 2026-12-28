@@ -17,11 +17,12 @@ everything, leave a quiet tenant its place.
 And one rule keeps what the calls wait for from being the whole of it
 (ROUTE-B1, SHARE-N3, SHARE-N6): a chat provider's account, a tool server or
 the embeddings API that hangs keeps each call it gets for as long as a call
-may wait, and those took every place. Such a backend may hold at most a
-multiple of the places that are free NOW: 3 times as many at the default
-INFERROUTE_PROVIDER_IN_FLIGHT_SHARE of 0.75, so that one alone gets three
-quarters. Each that hangs shrinks what the others may take, and some are
-always left, however many hang and without anyone having to say which do:
+may wait, and those took every place. No backend may hold more than a share
+of the places, INFERROUTE_PROVIDER_IN_FLIGHT_SHARE: three quarters. One that
+looks hung may hold that share only of the places no other backend's call
+holds, which is 3 times as many as are free; and what it holds is not there
+for the others to share. So each that hangs shrinks what the others may take,
+and some are always left, however many hang:
 
     backends that hang          1     2     3     4
     places each of them holds   360   206   144   111
@@ -31,10 +32,21 @@ always left, however many hang and without anyone having to say which do:
 it settles. When a second one hangs later, the first still has its 360 until
 those calls have ended, and a healthy one gets 23 until then.
 
+Busy is not hung. Held to 3 times what is free, two healthy providers with
+230 calls each were refused calls the gateway had places for. A backend looks
+hung once it has taken many calls since it last answered (UNANSWERED_CALLS)
+and that was a moment ago (SILENT_FOR_S). Both, because either alone is wrong
+of a healthy one: a slow tool with one call out is silent for long, and a
+burst is all out before the first of its replies is in. One that never
+answered was always silent, so a cold burst counts as a hang until its first
+reply. A backend that answers some calls and hangs the rest does not look
+hung: its share of all the places is what holds it.
+
 The counts are this process's. Several gateway processes each hold a tenant
 to its limit, so a tenant can have that many calls in flight on each.
 """
 import math
+import time
 from collections import Counter
 from collections.abc import Callable, Iterable
 from contextvars import ContextVar
@@ -55,6 +67,14 @@ MIN_TENANT_IN_FLIGHT = 2
 # after another often has the last one's place still when it sends the next, and would get a 503 for it.
 NEWCOMER_PLACES = 1 / 16
 QUIET_BELOW = 2
+
+# When a backend looks hung. It has taken this part of the places since its last answer: 30 of the 480 a busy tenant's
+# calls may fill. And the answer is this long ago. The longer, the more calls a backend that stops answering takes
+# before the rule holds it: two that stop together, at 100 calls a second between them, take 100 in a second, and
+# would have every place in five.
+# Default taken 2026-12-28, owner to confirm: 1/16 and 1 s.
+UNANSWERED_CALLS = 1 / 16
+SILENT_FOR_S = 1.0
 
 GATEWAY = "*"  # the key of the process-wide count in a refusal
 
@@ -129,10 +149,13 @@ class InFlight:
     count, so two calls cannot both take the last place.
     """
 
-    def __init__(self) -> None:
+    def __init__(self, clock: Callable[[], float] = time.monotonic) -> None:
         self._counts: dict[str, int] = {}
         self._total = 0
         self._at_backend: Counter[str] = Counter()  # of them, those that wait for a backend, by which
+        self._since_answer: Counter[str] = Counter()  # calls a backend has taken since it last answered
+        self._answered_at: dict[str, float] = {}
+        self._clock = clock
 
     @property
     def total(self) -> int:
@@ -169,27 +192,45 @@ class InFlight:
     def enter_backend(self, backend: str) -> Callable[[], None]:
         """Count a call that goes to `backend`; what comes back says it has left."""
         self._at_backend[backend] += 1
+        self._since_answer[backend] += 1
 
         def leave() -> None:
             self._at_backend[backend] -= 1
             if not self._at_backend[backend]:
-                del self._at_backend[backend]
+                del self._at_backend[backend], self._since_answer[backend]
+                self._answered_at.pop(backend, None)
 
         return leave
 
-    def backend_full(self, backend: str, ceiling: int, *, alone: bool) -> bool:
-        """Whether `backend` has all the calls it may have while so few of `ceiling` places are free.
+    def backend_answered(self, backend: str) -> None:
+        """`backend` itself said something: a reply, a part of one, or an error of its own."""
+        if backend in self._at_backend:  # nothing is kept of one without calls
+            self._since_answer[backend] = 0
+            self._answered_at[backend] = self._clock()
 
-        Free is what no backend's call holds: a call on its way to one is not
-        what makes a gateway full, and a wave of calls that arrive together
-        would refuse each other. `alone`: no other backend could take a call,
-        as far as the caller of this knows; one that has a call could.
+    def looks_hung(self, backend: str, ceiling: int) -> bool:
+        """Whether `backend` has taken many calls since it last answered, and that was a moment ago or never."""
+        if self._since_answer[backend] < ceiling * UNANSWERED_CALLS:
+            return False
+        return self._clock() - self._answered_at.get(backend, -math.inf) >= SILENT_FOR_S
+
+    def backend_full(self, backend: str, ceiling: int, *, alone: bool) -> bool:
+        """Whether `backend` has all the calls it may have of `ceiling` places, less those it may not count on.
+
+        Those are the calls at other backends that look hung, and at every
+        other when it looks hung itself. Only calls at a backend count: one
+        on its way there is not what makes a gateway full, and a wave of
+        calls that arrive together would refuse each other. `alone`: no other
+        backend could take a call, as far as the caller of this knows; one
+        that has such calls could.
         """
         share = settings.provider_in_flight_share
-        held, by_all = self._at_backend[backend], self._at_backend.total()
-        if share == 1 or (alone and held == by_all):
+        hung = self.looks_hung(backend, ceiling)
+        elsewhere = sum(calls for other, calls in self._at_backend.items()
+                        if other != backend and (hung or self.looks_hung(other, ceiling)))
+        if share == 1 or (alone and not elsewhere):
             return False
-        return held >= share / (1 - share) * (ceiling - by_all)
+        return self._at_backend[backend] >= share * (ceiling - elsewhere)
 
     def leave(self, scopes: Iterable[tuple[str, int]]) -> None:
         """The call that entered with these scopes has ended."""
@@ -228,3 +269,10 @@ def enter_backend(backend: str) -> Callable[[], None]:
     """InFlight.enter_backend() for the call this task serves. Ask backend_full() first, with no await between."""
     call = _this_call.get()
     return call.in_flight.enter_backend(backend) if call is not None else lambda: None
+
+
+def backend_answered(backend: str) -> None:
+    """InFlight.backend_answered() for the call this task serves."""
+    call = _this_call.get()
+    if call is not None:
+        call.in_flight.backend_answered(backend)
