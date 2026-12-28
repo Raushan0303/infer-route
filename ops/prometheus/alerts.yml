@@ -254,6 +254,7 @@ groups:
       - alert: InferRouteRestarting
         # Each return ends InferRouteDown's 2 minutes, so a process that is away a third of the time paged
         # nobody (RUN-R3). A process that never lives until a scrape is down all the time, which has that page.
+        # Four deploys of one instance in half an hour page too, on purpose: they cut off as many calls.
         expr: changes(process_start_time_seconds{job="inferroute"}[30m]) > 3
         labels:
           severity: page
@@ -262,14 +263,32 @@ groups:
           description: "{{ $value }} restarts in 30 minutes. Each cuts off the calls in flight, and refuses every call until the process is back."
           runbook: "OPERATIONS.md#inferrouterestarting"
 
+      - alert: InferRouteOftenAway
+        # Slower than the page above: away one minute in ten refused a tenth of the calls for as long as it
+        # went on, and a kill every 20 minutes passed unseen. Away over 3 of the last 60 minutes (for one that
+        # was there an hour ago: a new one misses its first scrapes), or started more than 5 times in 3 hours.
+        expr: |
+          (avg_over_time(up{job="inferroute"}[1h]) < 0.95 and up{job="inferroute"} offset 1h)
+          or on (instance, job)
+          changes(process_start_time_seconds{job="inferroute"}[3h]) > 5
+        for: 5m
+        labels:
+          severity: ticket
+        annotations:
+          summary: "InferRoute at {{ $labels.instance }} is away again and again"
+          description: "It missed more than 5% of the last hour's scrapes, or started more than 5 times in 3 hours. Calls sent to it meanwhile are refused, and those in flight are cut off."
+          runbook: "OPERATIONS.md#inferrouteoftenaway"
+
       - alert: InferRouteNotReady
-        expr: inferroute_dependency_up == 0
+        # Or down for the third time in 15 minutes (each time is two changes): one that comes back within
+        # the 2 minutes every time paged nobody.
+        expr: inferroute_dependency_up == 0 or changes(inferroute_dependency_up[15m]) > 4
         for: 2m
         labels:
           severity: page
         annotations:
           summary: "{{ $labels.dependency }} is down for InferRoute at {{ $labels.instance }}"
-          description: "Its check has failed for 2 minutes. While /v1/health/ready answers 503, the load balancer sends this instance no traffic. Without Postgres that is after about 10 minutes."
+          description: "Its check has failed for 2 minutes, or keeps failing and coming back. While /v1/health/ready answers 503, the load balancer sends this instance no traffic. Without Postgres that is after about 10 minutes."
           runbook: "OPERATIONS.md#inferroutenotready"
 
       - alert: InferRouteDependenciesUnchecked
@@ -462,12 +481,15 @@ groups:
 
       - alert: MCPReplicaDown
         # As the instance that sees it worst: one that alone cannot reach the replica has a network problem.
-        expr: min by (tool_name, replica_id) (inferroute_mcp_replica_health) == 0
+        # A replica's health is how its last call went, so it says nothing of a tool nobody called for an hour.
+        expr: |
+          min by (tool_name, replica_id) (inferroute_mcp_replica_health) == 0
+          and on (tool_name) sum by (tool_name) (increase(inferroute_mcp_tool_invoke_total[1h])) > 0
         for: 10m
         labels:
           severity: ticket
         annotations:
-          summary: "Replica {{ $labels.replica_id }} of the MCP tool {{ $labels.tool_name }} has been down for 10 minutes"
+          summary: "Replica {{ $labels.replica_id }} of the MCP tool {{ $labels.tool_name }} has answered no call for 10 minutes"
           description: "Its calls go to the tool's other replicas. Without one, they fail."
           runbook: "OPERATIONS.md#mcpreplicadown"
 
@@ -686,13 +708,14 @@ groups:
 
       - alert: InferRouteLateLoop
         # What callers feel of a full CPU, and of a CPU that others on the host take: up to 0.07 s with room
-        # left, and 0.27 to 1.3 s once a process is sent more than it can serve. 0.27 was with a connection
-        # for each call: those wait outside the process (OPERATIONS.md), so the callers waited 2.4 s then.
+        # left, and 0.18 to 1.3 s once a process is sent more than it can serve. At 0.18 one caller in 16 could
+        # not connect: with a connection for each call they wait outside the process, so its own delay says
+        # little of theirs. The table is in OPERATIONS.md.
         expr: |
           rate(inferroute_event_loop_delay_seconds_sum[5m])
             /
           rate(inferroute_event_loop_delay_seconds_count[5m])
-            > 0.25
+            > 0.1
         for: 5m
         labels:
           severity: page
@@ -733,9 +756,9 @@ groups:
           runbook: "OPERATIONS.md#inferroutememoryhigh"
 
       - alert: OutboxDiskLow
-        # Twice INFERROUTE_USAGE_OUTBOX_MIN_FREE_BYTES (256 MiB), below which rows that wait make the
-        # instance not ready. Raise both together.
-        expr: inferroute_usage_outbox_free_bytes < 512 * 1024 * 1024
+        # Twice INFERROUTE_USAGE_OUTBOX_MIN_FREE_BYTES as the instance has it (256 MiB), below which rows that
+        # wait make it not ready. A volume that cannot be asked counts as full.
+        expr: inferroute_usage_outbox_free_bytes < on (instance, job) 2 * inferroute_usage_outbox_min_free_bytes
         for: 2m
         labels:
           severity: page

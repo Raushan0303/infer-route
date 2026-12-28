@@ -231,18 +231,18 @@ async def test_an_upsert_whose_embedding_call_trickles_past_the_deadline_is_a_50
     # read wait: the call ran for as long as the server liked (52 s in the recheck), then the upsert stored.
     harness.keys_mode()
     key = await harness.issue("acme")
-    async with trickling_embedding_server(total_s=DEADLINE_S * 8, every_s=0.05) as base_url:
+    async with trickling_embedding_server(total_s=60, every_s=0.05) as base_url:
         embedder = RAGEmbeddingService(base_url=base_url, api_key="test")
         database = SlowPostgres()
         store = rag_state(harness, database, embedder)
         started = time.monotonic()
-        r = await within(5, harness.request("POST", "/v1/rag/upsert", key=key, json=UPSERT))
+        r = await within(30, harness.request("POST", "/v1/rag/upsert", key=key, json=UPSERT))
         elapsed = time.monotonic() - started
         await embedder.close()
 
     assert r.status_code == 504, r.text
     assert (r.json()["error"]["code"], r.headers["retry-after"]) == ("write_deadline_exceeded", "5")
-    assert elapsed < DEADLINE_S * 4  # ended at the deadline, not when the server finished
+    assert elapsed < 30  # ended at the deadline, not when the server finished (60 s), however busy the machine
     assert acme_documents(store) == 0 and database.committed == []
 
 

@@ -33,3 +33,9 @@ def test_every_link_to_the_repository_leads_somewhere(name):
 def test_readme_counts_no_tests():
     """A count was wrong within days, three different ones in one file. `make test` prints the true one."""
     assert re.findall(r"\b\d+ tests\b|badge/tests-\d+", (ROOT / "README.md").read_text()) == []
+
+
+@pytest.mark.parametrize("name", DOCS)
+def test_no_figure_waits_to_be_filled_in(name):
+    """`make figures` measures them on a quiet machine. This fails until its numbers stand where TO-FILL(...) does."""
+    assert re.findall(r"TO-FILL\([^)]*\)", (ROOT / name).read_text()) == []

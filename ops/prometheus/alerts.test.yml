@@ -53,7 +53,7 @@ tests:
           - exp_labels: {severity: page, dependency: postgres, instance: "gw-1:8070", job: inferroute}
             exp_annotations:
               summary: "postgres is down for InferRoute at gw-1:8070"
-              description: "Its check has failed for 2 minutes. While /v1/health/ready answers 503, the load balancer sends this instance no traffic. Without Postgres that is after about 10 minutes."
+              description: "Its check has failed for 2 minutes, or keeps failing and coming back. While /v1/health/ready answers 503, the load balancer sends this instance no traffic. Without Postgres that is after about 10 minutes."
               runbook: "OPERATIONS.md#inferroutenotready"
 
   # RUN-N6: gw-2 is up, and nothing on it says how its stores are. gw-3 is down, which has its own page.
@@ -1286,6 +1286,30 @@ tests:
               description: "10 restarts in 30 minutes. Each cuts off the calls in flight, and refuses every call until the process is back."
               runbook: "OPERATIONS.md#inferrouterestarting"
 
+  # Away one minute in ten: InferRouteDown wants two in a row, and InferRouteRestarting more than 3 starts in half an hour.
+  - name: a process is away again and again
+    interval: 1m
+    input_series:
+      - series: 'up{job="inferroute", instance="gw-1:8070"}'
+        values: '1x8 0 1x8 0 1x8 0 1x8 0 1x8 0 1x8 0 1x8 0 1x8 0 1x8 0 1x8 0 1x8 0 1x8 0'
+      - series: 'up{job="inferroute", instance="gw-2:8070"}'
+        values: '1x40 0 1x80'
+    alert_rule_test:
+      - eval_time: 110m
+        alertname: InferRouteDown
+        exp_alerts: []
+      - eval_time: 60m
+        alertname: InferRouteOftenAway
+        exp_alerts: []
+      - eval_time: 110m
+        alertname: InferRouteOftenAway
+        exp_alerts:
+          - exp_labels: {severity: ticket, job: inferroute, instance: "gw-1:8070"}
+            exp_annotations:
+              summary: "InferRoute at gw-1:8070 is away again and again"
+              description: "It missed more than 5% of the last hour's scrapes, or started more than 5 times in 3 hours. Calls sent to it meanwhile are refused, and those in flight are cut off."
+              runbook: "OPERATIONS.md#inferrouteoftenaway"
+
   # RUN-R1: what one process showed at 200 calls a second, with callers waiting for seconds. gw-2 has room.
   - name: a process is out of CPU
     interval: 1m
@@ -1302,6 +1326,11 @@ tests:
         values: '0+3x60'
       - series: 'inferroute_event_loop_delay_seconds_count{job="inferroute", instance="gw-2:8070"}'
         values: '0+115x60'
+      # Measured at 300 calls a second, a connection each: 2,935 of 21,000 callers could not connect. The page needed 0.25 s.
+      - series: 'inferroute_event_loop_delay_seconds_sum{job="inferroute", instance="gw-3:8070"}'
+        values: '0+18.5x60'
+      - series: 'inferroute_event_loop_delay_seconds_count{job="inferroute", instance="gw-3:8070"}'
+        values: '0+85x60'
     alert_rule_test:
       - eval_time: 4m
         alertname: InferRouteLateLoop
@@ -1312,6 +1341,11 @@ tests:
           - exp_labels: {severity: page, job: inferroute, instance: "gw-1:8070"}
             exp_annotations:
               summary: "Every call on gw-1:8070 waits 800ms or more for the CPU"
+              description: "The process has more work than one CPU can do, so all its tenants wait, and new connections wait longer still. Add an instance, or find who sends so much."
+              runbook: "OPERATIONS.md#inferroutelateloop"
+          - exp_labels: {severity: page, job: inferroute, instance: "gw-3:8070"}
+            exp_annotations:
+              summary: "Every call on gw-3:8070 waits 217.6ms or more for the CPU"
               description: "The process has more work than one CPU can do, so all its tenants wait, and new connections wait longer still. Add an instance, or find who sends so much."
               runbook: "OPERATIONS.md#inferroutelateloop"
       - eval_time: 9m
@@ -1387,6 +1421,10 @@ tests:
         values: '2147483648x5 402653184x30'
       - series: 'inferroute_usage_outbox_free_bytes{job="inferroute", instance="gw-2:8070"}'
         values: '2147483648x35'
+      - series: 'inferroute_usage_outbox_min_free_bytes{job="inferroute", instance="gw-1:8070"}'
+        values: '268435456x35'
+      - series: 'inferroute_usage_outbox_min_free_bytes{job="inferroute", instance="gw-2:8070"}'
+        values: '268435456x35'
       - series: 'node_filesystem_avail_bytes{device="/dev/sda1", mountpoint="/metrics", fstype="ext4", job="inferroute-backup", instance="backup-metrics:9100"}'
         values: '5368709120x30'
       - series: 'node_filesystem_size_bytes{device="/dev/sda1", mountpoint="/metrics", fstype="ext4", job="inferroute-backup", instance="backup-metrics:9100"}'
@@ -1446,6 +1484,8 @@ tests:
         values: '1x20'
       - series: 'inferroute_mcp_replica_health{tool_name="search", replica_id="r2", job="inferroute", instance="gw-1:8070"}'
         values: '0 0 0 1x20'
+      - series: 'inferroute_mcp_tool_invoke_total{tool_name="search", status="success", job="inferroute", instance="gw-1:8070"}'
+        values: '0+5x20'
     alert_rule_test:
       - eval_time: 9m
         alertname: MCPReplicaDown
@@ -1455,6 +1495,6 @@ tests:
         exp_alerts:
           - exp_labels: {severity: ticket, tool_name: search, replica_id: r1}
             exp_annotations:
-              summary: "Replica r1 of the MCP tool search has been down for 10 minutes"
+              summary: "Replica r1 of the MCP tool search has answered no call for 10 minutes"
               description: "Its calls go to the tool's other replicas. Without one, they fail."
               runbook: "OPERATIONS.md#mcpreplicadown"

@@ -611,13 +611,13 @@ tests:
         values: '0+31.8x60'
       - series: 'process_cpu_seconds_total{job="inferroute", instance="cpu-47"}'
         values: '0+28.2x60'
-      - series: 'inferroute_event_loop_delay_seconds_sum{job="inferroute", instance="late-0.27"}'
-        values: '0+27x60'
-      - series: 'inferroute_event_loop_delay_seconds_count{job="inferroute", instance="late-0.27"}'
+      - series: 'inferroute_event_loop_delay_seconds_sum{job="inferroute", instance="late-0.11"}'
+        values: '0+11x60'
+      - series: 'inferroute_event_loop_delay_seconds_count{job="inferroute", instance="late-0.11"}'
         values: '0+100x60'
-      - series: 'inferroute_event_loop_delay_seconds_sum{job="inferroute", instance="late-0.23"}'
-        values: '0+23x60'
-      - series: 'inferroute_event_loop_delay_seconds_count{job="inferroute", instance="late-0.23"}'
+      - series: 'inferroute_event_loop_delay_seconds_sum{job="inferroute", instance="late-0.09"}'
+        values: '0+9x60'
+      - series: 'inferroute_event_loop_delay_seconds_count{job="inferroute", instance="late-0.09"}'
         values: '0+100x60'
       - series: 'process_resident_memory_bytes{job="inferroute", instance="memory-92"}'
         values: '92x60'
@@ -663,6 +663,10 @@ tests:
         values: '513802240x60'
       - series: 'inferroute_usage_outbox_free_bytes{job="inferroute", instance="outbox-530"}'
         values: '555745280x60'
+      - series: 'inferroute_usage_outbox_min_free_bytes{job="inferroute", instance="outbox-490"}'
+        values: '268435456x60'
+      - series: 'inferroute_usage_outbox_min_free_bytes{job="inferroute", instance="outbox-530"}'
+        values: '268435456x60'
       - series: 'process_start_time_seconds{job="inferroute", instance="restarts-4"}'
         values: '1x10 2x5 3x5 4x5 5x35'
       - series: 'process_start_time_seconds{job="inferroute", instance="restarts-3"}'
@@ -691,21 +695,21 @@ tests:
           - {labels: '{alertname="OutboxDiskLow", instance="outbox-490"}', value: 1}
           - {labels: '{alertname="InferRouteMemoryAlmostOut", instance="memory-92"}', value: 1}
           - {labels: '{alertname="HostDiskAlmostFull", instance="disk-9"}', value: 1}
-          - {labels: '{alertname="InferRouteLateLoop", instance="late-0.27"}', value: 1}
+          - {labels: '{alertname="InferRouteLateLoop", instance="late-0.11"}', value: 1}
       - expr: 'count by (alertname, instance) (ALERTS{alertstate="firing", alertname=~"InferRouteCpuHigh|InferRouteLateLoop|InferRouteMemoryHigh|InferRouteMemoryAlmostOut|HostMemoryLow|OutboxDiskLow|HostDiskFilling|HostDiskAlmostFull|InferRouteRestarting"})'
         eval_time: 9m
         exp_samples:
           - {labels: '{alertname="OutboxDiskLow", instance="outbox-490"}', value: 1}
           - {labels: '{alertname="InferRouteMemoryAlmostOut", instance="memory-92"}', value: 1}
           - {labels: '{alertname="HostDiskAlmostFull", instance="disk-9"}', value: 1}
-          - {labels: '{alertname="InferRouteLateLoop", instance="late-0.27"}', value: 1}
+          - {labels: '{alertname="InferRouteLateLoop", instance="late-0.11"}', value: 1}
       - expr: 'count by (alertname, instance) (ALERTS{alertstate="firing", alertname=~"InferRouteCpuHigh|InferRouteLateLoop|InferRouteMemoryHigh|InferRouteMemoryAlmostOut|HostMemoryLow|OutboxDiskLow|HostDiskFilling|HostDiskAlmostFull|InferRouteRestarting"})'
         eval_time: 10m
         exp_samples:
           - {labels: '{alertname="OutboxDiskLow", instance="outbox-490"}', value: 1}
           - {labels: '{alertname="InferRouteMemoryAlmostOut", instance="memory-92"}', value: 1}
           - {labels: '{alertname="HostDiskAlmostFull", instance="disk-9"}', value: 1}
-          - {labels: '{alertname="InferRouteLateLoop", instance="late-0.27"}', value: 1}
+          - {labels: '{alertname="InferRouteLateLoop", instance="late-0.11"}', value: 1}
           - {labels: '{alertname="HostMemoryLow", instance="host-memory-9"}', value: 1}
       - expr: 'count by (alertname, instance) (ALERTS{alertstate="firing", alertname=~"InferRouteCpuHigh|InferRouteLateLoop|InferRouteMemoryHigh|InferRouteMemoryAlmostOut|HostMemoryLow|OutboxDiskLow|HostDiskFilling|HostDiskAlmostFull|InferRouteRestarting"})'
         eval_time: 14m
@@ -713,7 +717,7 @@ tests:
           - {labels: '{alertname="OutboxDiskLow", instance="outbox-490"}', value: 1}
           - {labels: '{alertname="InferRouteMemoryAlmostOut", instance="memory-92"}', value: 1}
           - {labels: '{alertname="HostDiskAlmostFull", instance="disk-9"}', value: 1}
-          - {labels: '{alertname="InferRouteLateLoop", instance="late-0.27"}', value: 1}
+          - {labels: '{alertname="InferRouteLateLoop", instance="late-0.11"}', value: 1}
           - {labels: '{alertname="HostMemoryLow", instance="host-memory-9"}', value: 1}
       - expr: 'count by (alertname, instance) (ALERTS{alertstate="firing", alertname=~"InferRouteCpuHigh|InferRouteLateLoop|InferRouteMemoryHigh|InferRouteMemoryAlmostOut|HostMemoryLow|OutboxDiskLow|HostDiskFilling|HostDiskAlmostFull|InferRouteRestarting"})'
         eval_time: 15m
@@ -721,7 +725,7 @@ tests:
           - {labels: '{alertname="OutboxDiskLow", instance="outbox-490"}', value: 1}
           - {labels: '{alertname="InferRouteMemoryAlmostOut", instance="memory-92"}', value: 1}
           - {labels: '{alertname="HostDiskAlmostFull", instance="disk-9"}', value: 1}
-          - {labels: '{alertname="InferRouteLateLoop", instance="late-0.27"}', value: 1}
+          - {labels: '{alertname="InferRouteLateLoop", instance="late-0.11"}', value: 1}
           - {labels: '{alertname="HostMemoryLow", instance="host-memory-9"}', value: 1}
           - {labels: '{alertname="InferRouteMemoryHigh", instance="memory-92"}', value: 1}
           - {labels: '{alertname="InferRouteMemoryHigh", instance="memory-88"}', value: 1}
@@ -735,7 +739,7 @@ tests:
           - {labels: '{alertname="OutboxDiskLow", instance="outbox-490"}', value: 1}
           - {labels: '{alertname="InferRouteMemoryAlmostOut", instance="memory-92"}', value: 1}
           - {labels: '{alertname="HostDiskAlmostFull", instance="disk-9"}', value: 1}
-          - {labels: '{alertname="InferRouteLateLoop", instance="late-0.27"}', value: 1}
+          - {labels: '{alertname="InferRouteLateLoop", instance="late-0.11"}', value: 1}
           - {labels: '{alertname="HostMemoryLow", instance="host-memory-9"}', value: 1}
           - {labels: '{alertname="InferRouteMemoryHigh", instance="memory-92"}', value: 1}
           - {labels: '{alertname="InferRouteMemoryHigh", instance="memory-88"}', value: 1}
@@ -749,7 +753,7 @@ tests:
           - {labels: '{alertname="OutboxDiskLow", instance="outbox-490"}', value: 1}
           - {labels: '{alertname="InferRouteMemoryAlmostOut", instance="memory-92"}', value: 1}
           - {labels: '{alertname="HostDiskAlmostFull", instance="disk-9"}', value: 1}
-          - {labels: '{alertname="InferRouteLateLoop", instance="late-0.27"}', value: 1}
+          - {labels: '{alertname="InferRouteLateLoop", instance="late-0.11"}', value: 1}
           - {labels: '{alertname="HostMemoryLow", instance="host-memory-9"}', value: 1}
           - {labels: '{alertname="InferRouteCpuHigh", instance="cpu-53"}', value: 1}
           - {labels: '{alertname="InferRouteMemoryHigh", instance="memory-92"}', value: 1}
@@ -759,3 +763,97 @@ tests:
           - {labels: '{alertname="HostDiskFilling", instance="disk-11"}', value: 1}
           - {labels: '{alertname="HostDiskFilling", instance="disk-19"}', value: 1}
           - {labels: '{alertname="InferRouteRestarting", instance="restarts-4"}', value: 1}
+
+  # Named for the minutes away in an hour: 6 refuse a tenth of the calls, 2 are a slow deploy, and "new" missed its first two
+  # scrapes. The page for restarts sees neither "away-6", whose process never stopped, nor a kill every 20 minutes.
+  - name: an instance that is away now and then, or starts again and again
+    interval: 1m
+    input_series:
+      - series: 'up{job="inferroute", instance="away-6"}'
+        values: '1x8 0 1x8 0 1x8 0 1x8 0 1x8 0 1x8 0 1x8 0 1x8 0 1x8 0 1x8 0 1x8 0 1x8 0 1x8 0 1x8 0'
+      - series: 'up{job="inferroute", instance="away-2"}'
+        values: '1x29 0 1x29 0 1x29 0 1x29 0 1x29'
+      - series: 'up{job="inferroute", instance="new"}'
+        values: '_x90 0 0 1x90'
+      - series: 'process_start_time_seconds{job="inferroute", instance="starts-6"}'
+        values: '1x19 2x19 3x19 4x19 5x19 6x19 7x80'
+      - series: 'process_start_time_seconds{job="inferroute", instance="starts-5"}'
+        values: '1x19 2x19 3x19 4x19 5x19 6x100'
+    promql_expr_test:
+      - expr: 'count by (alertname, instance) (ALERTS{alertstate="firing", alertname=~"InferRouteOftenAway|InferRouteRestarting|InferRouteDown"})'
+        eval_time: 64m
+        exp_samples: []
+      - expr: 'count by (alertname, instance) (ALERTS{alertstate="firing", alertname=~"InferRouteOftenAway|InferRouteRestarting|InferRouteDown"})'
+        eval_time: 105m
+        exp_samples:
+          - {labels: '{alertname="InferRouteOftenAway", instance="away-6"}', value: 1}
+      - expr: 'count by (alertname, instance) (ALERTS{alertstate="firing", alertname=~"InferRouteOftenAway|InferRouteRestarting|InferRouteDown"})'
+        eval_time: 114m
+        exp_samples:
+          - {labels: '{alertname="InferRouteOftenAway", instance="away-6"}', value: 1}
+      - expr: 'count by (alertname, instance) (ALERTS{alertstate="firing", alertname=~"InferRouteOftenAway|InferRouteRestarting|InferRouteDown"})'
+        eval_time: 126m
+        exp_samples:
+          - {labels: '{alertname="InferRouteOftenAway", instance="away-6"}', value: 1}
+          - {labels: '{alertname="InferRouteOftenAway", instance="starts-6"}', value: 1}
+
+  # "thrice" goes down for a minute three times in 9 minutes, "twice" two times; each is back within the page's 2 minutes.
+  - name: a dependency that comes and goes
+    interval: 1m
+    input_series:
+      - series: 'inferroute_dependency_up{dependency="thrice", job="inferroute", instance="gw-1:8070"}'
+        values: '1x2 0 1x2 0 1x2 0 1x40'
+      - series: 'inferroute_dependency_up{dependency="twice", job="inferroute", instance="gw-1:8070"}'
+        values: '1x2 0 1x2 0 1x45'
+    promql_expr_test:
+      - expr: 'count by (alertname, dependency) (ALERTS{alertstate="firing", alertname=~"InferRouteNotReady"})'
+        eval_time: 12m
+        exp_samples: []
+      - expr: 'count by (alertname, dependency) (ALERTS{alertstate="firing", alertname=~"InferRouteNotReady"})'
+        eval_time: 15m
+        exp_samples:
+          - {labels: '{alertname="InferRouteNotReady", dependency="thrice"}', value: 1}
+      - expr: 'count by (alertname, dependency) (ALERTS{alertstate="firing", alertname=~"InferRouteNotReady"})'
+        eval_time: 40m
+        exp_samples: []
+
+  # A small volume whose operator lowered the floor with it is healthy; one that cannot be asked reads 0.
+  - name: the outbox's floor is the instance's own
+    interval: 1m
+    input_series:
+      - series: 'inferroute_usage_outbox_free_bytes{job="inferroute", instance="small"}'
+        values: '262144000x20'
+      - series: 'inferroute_usage_outbox_min_free_bytes{job="inferroute", instance="small"}'
+        values: '67108864x20'
+      - series: 'inferroute_usage_outbox_free_bytes{job="inferroute", instance="unreadable"}'
+        values: '0x20'
+      - series: 'inferroute_usage_outbox_min_free_bytes{job="inferroute", instance="unreadable"}'
+        values: '67108864x20'
+    promql_expr_test:
+      - expr: 'count by (alertname, instance) (ALERTS{alertstate="firing", alertname=~"OutboxDiskLow"})'
+        eval_time: 10m
+        exp_samples:
+          - {labels: '{alertname="OutboxDiskLow", instance="unreadable"}', value: 1}
+
+  # "quiet" was called for the last time at 20 minutes: nobody can say whether its replica is back.
+  - name: a replica of a tool that is called, and of one that no longer is
+    interval: 1m
+    input_series:
+      - series: 'inferroute_mcp_replica_health{tool_name="busy", replica_id="r1", job="inferroute", instance="gw-1:8070"}'
+        values: '0x120'
+      - series: 'inferroute_mcp_replica_health{tool_name="quiet", replica_id="r1", job="inferroute", instance="gw-1:8070"}'
+        values: '0x120'
+      - series: 'inferroute_mcp_tool_invoke_total{tool_name="busy", status="success", job="inferroute", instance="gw-1:8070"}'
+        values: '0+1x120'
+      - series: 'inferroute_mcp_tool_invoke_total{tool_name="quiet", status="success", job="inferroute", instance="gw-1:8070"}'
+        values: '0+1x20 20x100'
+    promql_expr_test:
+      - expr: 'count by (alertname, tool_name) (ALERTS{alertstate="firing", alertname=~"MCPReplicaDown"})'
+        eval_time: 60m
+        exp_samples:
+          - {labels: '{alertname="MCPReplicaDown", tool_name="busy"}', value: 1}
+          - {labels: '{alertname="MCPReplicaDown", tool_name="quiet"}', value: 1}
+      - expr: 'count by (alertname, tool_name) (ALERTS{alertstate="firing", alertname=~"MCPReplicaDown"})'
+        eval_time: 90m
+        exp_samples:
+          - {labels: '{alertname="MCPReplicaDown", tool_name="busy"}', value: 1}

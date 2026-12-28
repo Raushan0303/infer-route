@@ -276,7 +276,7 @@ def test_several_billed_attempts_add_up_and_one_unknown_makes_the_total_unknown(
 async def test_a_gateway_failure_s_error_line_carries_the_request_id_the_caller_got(harness, log_lines):
     class BrokenRAG:
         async def query_with_usage(self, tenant_id, namespace, query, top_k=None):
-            raise ConnectionError("redis-rag.internal:6379 refused")
+            raise ConnectionRefusedError(61, "redis-rag.internal:6379 refused")
 
     harness.open_mode()
     harness.sonnet(reply())

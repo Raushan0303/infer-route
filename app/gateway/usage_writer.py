@@ -23,6 +23,7 @@ from app.gateway.models import InferRouteUsage
 from app.gateway.attempt_journal import OrphanJournal
 from app.gateway.usage_outbox import BatchCutShort, ReplayResult, UsageOutbox, Waiting
 from app.gateway.usage_row import OUTBOX_LINE_VERSION, LineFromNewerBuild, UsageRow, outbox_file
+from app.observability.log_words import told
 from app.observability.logs import start_outside_request
 from app.observability.metrics import (
     usage_attempts_interrupted_total,
@@ -150,7 +151,7 @@ class _RowsCutShort(Exception):
     """Postgres stopped answering after the first `done` rows of a batch went in (`added` of them new)."""
 
     def __init__(self, done: int, added: int, error: Exception):
-        super().__init__(str(error))
+        super().__init__(told(error))
         self.done, self.added, self.error = done, added, error
 
 
@@ -580,8 +581,8 @@ def _note_spooled(rows: list[tuple[UsageRow, datetime | None]], error: Exception
         return
     _spooled.update(row.row_id for row in new)
     usage_rows_spooled_total.inc(len(new))
-    logger.warning("Postgres is unavailable (%s): %d usage rows wait in %s (requests %s) and are written when it "
-                   "is back", error, len(new), _outbox.path, ", ".join(str(row.request_id) for row in new[:5]))
+    logger.warning("Postgres did not take %d usage rows (%s): they wait in %s (requests %s) and are written when it "
+                   "does", len(new), error, _outbox.path, ", ".join(str(row.request_id) for row in new[:5]))
 
 
 def _note_written(rows: list[tuple[UsageRow, datetime | None]], added: int) -> None:

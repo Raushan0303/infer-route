@@ -1,8 +1,10 @@
 """UsageOutbox: rows kept while Postgres is away are written later, in order, at least once."""
 import asyncio
+from types import SimpleNamespace
 
 import pytest
 
+from app.gateway import usage_outbox
 from app.gateway.usage_outbox import UsageOutbox
 
 
@@ -95,3 +97,16 @@ async def test_a_line_torn_by_a_crash_mid_append_is_dropped_and_the_rest_written
     assert await outbox.replay(postgres.write) == 2
     assert postgres.rows == ["a", "c"]
     assert "unreadable line" in caplog.text
+
+
+@pytest.mark.parametrize("free, writable, takes", [
+    (512, True, True), (511, True, False), (512, False, False), (511, False, False), (None, True, False)])
+def test_the_volume_takes_rows_with_its_floor_free_and_leave_to_write(monkeypatch, tmp_path, free, writable, takes):
+    def disk_usage(folder):
+        if free is None:
+            raise OSError(5, "Input/output error")
+        return SimpleNamespace(free=free)
+
+    monkeypatch.setattr(usage_outbox.shutil, "disk_usage", disk_usage)
+    monkeypatch.setattr(usage_outbox.os, "access", lambda folder, mode: writable)
+    assert usage_outbox.takes_rows(tmp_path / "outbox.jsonl", 512) is takes

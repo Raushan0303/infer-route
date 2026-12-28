@@ -11,6 +11,7 @@ from urllib.parse import urlsplit, urlunsplit
 
 import asyncpg
 from app.core.config import settings
+from app.observability.log_words import told
 from app.observability.logs import start_outside_request
 
 logger = logging.getLogger("inferroute")
@@ -535,7 +536,7 @@ async def schema_status(database: "Database | None" = None, *,
         async with asyncio.timeout(timeout_s):
             return await _status_in(await database.get_pool())
     except Exception as e:
-        return SchemaStatus(error=f"{type(e).__name__}: {e}" if str(e) else type(e).__name__)
+        return SchemaStatus(error=f"{type(e).__name__}: {told(e)}".removesuffix(": "))
 
 
 async def _status_in(pool: asyncpg.Pool) -> SchemaStatus:

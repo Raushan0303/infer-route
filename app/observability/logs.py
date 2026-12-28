@@ -15,20 +15,22 @@ request (bind_request_state). A line written outside any request has none.
 The ids are the gateway's own: the opaque tenant id (never a tenant's name)
 and a key id (never a key). No line carries prompt or answer text, unless the
 tenant is named in trace_content_tenants: the gateway's messages hold none, and
-an exception's text, which may quote it, is cut to known words when the line is
-written (app/observability/log_words.py). The names a caller chooses do stand
+the text of an exception or of a library's line, which may quote it, is cut to
+known words when the line is written (app/observability/log_words.py). Python's
+warnings, which it would print past every logger, are lines too. The names a caller chooses do stand
 in lines: the model, the path, a tool, a RAG namespace.
 """
 import asyncio
 import json
 import logging
 import sys
+import warnings
 from collections.abc import Coroutine
 from contextvars import Context, ContextVar, Token
 from datetime import datetime, timezone
 from typing import Any
 
-from app.observability.log_words import without_request_text
+from app.observability.log_words import without_foreign_text
 
 GATEWAY_LOGGER = "inferroute"
 LOG_FORMATS = ("json", "text")
@@ -95,8 +97,7 @@ class RequestContextFilter(logging.Filter):
 
 
 def _fit_to_write(record: logging.LogRecord) -> logging.LogRecord:
-    state = current_request_state()
-    return without_request_text(record, (state or {}).get("principal"), in_request=state is not None)
+    return without_foreign_text(record, (current_request_state() or {}).get("principal"), EVENT_FIELDS)
 
 
 class JsonFormatter(logging.Formatter):
@@ -152,6 +153,21 @@ class _StdoutHandler(logging.StreamHandler):
     def stream(self, value):  # StreamHandler.__init__ sets it; the property decides
         pass
 
+    def handleError(self, record: logging.LogRecord) -> None:
+        """Say which line could not be written. logging prints its message and arguments to stderr, uncut."""
+        kind = type(sys.exception()).__name__
+        try:
+            self.stream.write(json.dumps({"level": "ERROR", "logger": GATEWAY_LOGGER, "message":
+                                          f"A log line could not be written: {record.pathname}:{record.lineno} "
+                                          f"({record.name}): {kind}"}) + self.terminator)
+        except (OSError, ValueError):  # stdout is gone, and with it every line
+            pass
+
+
+def _log_warning(message, category, filename, lineno, file=None, line=None) -> None:
+    """warnings.showwarning. Python's own prints the text to stderr; as an exception it is cut like any other."""
+    logging.getLogger(GATEWAY_LOGGER).warning("%s at %s:%s: %s", category.__name__, filename, lineno, message)
+
 
 def configure_logging(level: str = "INFO", fmt: str = "json") -> logging.Handler:
     """Send every log line to stdout in `fmt`, with the gateway's lines from `level` up. Safe to call again.
@@ -183,4 +199,5 @@ def configure_logging(level: str = "INFO", fmt: str = "json") -> logging.Handler
     access.handlers.clear()
     access.propagate = False
     access.disabled = True
+    warnings.showwarning = _log_warning
     return handler

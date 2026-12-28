@@ -12,6 +12,7 @@ import pytest
 from mcp import Client, MCPError
 from mcp.server.lowlevel import Server
 from mcp.shared.exceptions import ConnectionClosedError, SessionNotFoundError
+from prometheus_client import REGISTRY
 
 from app.core.config import settings
 from app.mcp.gateway import MCPDeadline, MCPGateway, MCPNoAnswer, MCPToolError, MCPUnavailable
@@ -225,3 +226,81 @@ async def test_a_busy_replica_is_asked_after_an_idle_one():
     assert (busy.runs, idle.runs) == (1, 1)
     busy.release.set()
     assert await slow == OK
+
+
+class Clock:
+    """The registry's time.monotonic()."""
+
+    now = 1000.0
+
+    def monotonic(self) -> float:
+        return self.now
+
+
+@pytest.fixture
+def clock(monkeypatch):
+    clock = Clock()
+    monkeypatch.setattr("app.mcp.registry.time", clock)
+    monkeypatch.setattr(settings, "mcp_circuit_breaker_threshold", 1000)  # the breaker is another test's
+    return clock
+
+
+def health(replica: str) -> float | None:
+    return REGISTRY.get_sample_value("inferroute_mcp_replica_health", {"tool_name": "search", "replica_id": replica})
+
+
+@pytest.mark.asyncio
+async def test_a_replica_that_works_again_gets_its_calls_back_while_the_others_answer(clock):
+    """One refused connection kept it out for good: a call reached it only when every other replica failed too."""
+    back, other, down = Tool(), Tool(), [ConnectionError("refused")]
+    gateway = gateway_of(r1=lambda: down.pop() if down else Client(back.server), r2=lambda: Client(other.server))
+    assert await gateway.invoke("search", {}) == OK and health("r1") == 0
+    clock.now += settings.mcp_circuit_breaker_cooldown - 0.1
+    assert await gateway.invoke("search", {}) == OK and back.runs == 0
+    clock.now += 0.1
+    assert await gateway.invoke("search", {}) == OK and back.runs == 1 and health("r1") == 1
+    assert await gateway.invoke("search", {}) == OK and back.runs == 2  # as before it failed
+
+
+@pytest.mark.asyncio
+async def test_a_replica_that_stays_down_costs_few_calls_a_try_and_none_its_answer(clock):
+    tries = []
+
+    def refuse():
+        tries.append(clock.now)
+        return ConnectionError("refused")
+    other = Tool()
+    gateway = gateway_of(r1=refuse, r2=lambda: Client(other.server))
+    begun = clock.now
+    for _ in range(1500):
+        for _ in range(2):  # of two calls at one moment, one is the trial
+            assert await gateway.invoke("search", {}) == OK
+        clock.now += 1
+    waits = [b - a for a, b in zip(tries, tries[1:], strict=False)]
+    assert tries[0] == begun and waits == [10, 20, 40, 80, 160, 300, 300, 300]
+    assert other.runs == 3000 and health("r1") == 0
+
+
+@pytest.mark.asyncio
+async def test_a_call_with_little_time_is_no_trial(clock):
+    tries = []
+    gateway = gateway_of(r1=lambda: tries.append(1) or ConnectionError("refused"), r2=lambda: Client(Tool().server))
+    assert await gateway.invoke("search", {}) == OK
+    clock.now += 10_000
+    short = settings.request_deadline_s - 1
+    assert await gateway.invoke("search", {}, deadline_s=short) == OK and len(tries) == 1
+    assert await gateway.invoke("search", {}, deadline_s=settings.request_deadline_s) == OK and len(tries) == 2
+
+
+@pytest.mark.asyncio
+async def test_what_a_replica_that_failed_said_stands_in_no_exception_of_ours():
+    said = ConnectionError("no record found for PROMPTSECRET")
+    unreached = await fails(gateway_of(r1=lambda: said), MCPUnavailable)
+    assert "found for" in str(unreached) and "PROMPTSECRET" not in str(unreached)
+    refused = MCPGateway(gateway_of(r1=lambda: said)._registry, lambda *_: said)
+    refused._get_breaker("search", "r1").admit = _refuses
+    assert str(await fails(refused, MCPUnavailable)).endswith("Tried: []. Last error: None")
+
+
+async def _refuses(*_):
+    return None

@@ -138,7 +138,7 @@ async def test_a_down_database_never_fails_the_request(monkeypatch, caplog, outb
     await routes._log_usage("t_1", "p", "m", 1, 1, request_id="req_10")
     await usage_writer.flush_usage()
     warnings = [r.getMessage() for r in caplog.records if r.levelno == logging.WARNING
-                and "Postgres is unavailable" in r.getMessage()]
+                and "Postgres did not take" in r.getMessage()]
     # Changed on purpose: an outage used to drop the row with a DEBUG line;
     # then each row said so as it was made; now the writer says so once for
     # each row it could not write, the first time (req_10 waits behind req_9).

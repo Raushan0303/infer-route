@@ -17,10 +17,31 @@ text would not do: a provider may cut, escape or translate what it quotes.
 Two things follow. A caller can have words of the list written, never others.
 And a reason worded in none of them reads as "…": its code and type are left,
 and the tenant can be named in trace_content_tenants while one looks for it.
+
+The rule of a line (without_foreign_text), wherever the text stands in its
+record, during a request and outside one:
+
+  * An exception, in the message, its arguments, the fields or the traceback,
+    says what told() lets it. The gateway's own exceptions are written whole,
+    but for what they took over from an error they were raised for. One whose
+    words are somebody else's altogether says so: foreign_text = True.
+  * What the gateway's code writes itself is written as it is: a message, a
+    name, a number. So it hands the exception to the logger, never its text
+    (tests/observability/test_foreign_text_is_told.py reads the code for it).
+  * Of a library's line only known words are left; one that was given its
+    values as arguments keeps its own words and the numbers among them.
+    uvicorn's lines, which are about the process, are kept.
 """
 import logging
 import re
+import sys
 import traceback
+from collections.abc import Mapping
+from datetime import date
+from decimal import Decimal
+from enum import Enum
+from pathlib import PurePath
+from uuid import UUID
 
 from app.core.config import settings
 from app.core.foreign_text import shortened
@@ -31,39 +52,42 @@ _MOST_SAID = 300
 
 _WORDS = frozenset("""
 a about above accept accepted accepts access account active add additional admin after again against all allow allowed
-already also alternate an and another anthropic any api apply are argument arguments array as assistant at attempt
-attempts authentication authorization auto available average back bad balance base base64 be bearer because been before
-beginning below beta between bias billing block blocks body boolean both break breakpoint broken budget busy but by
-bytes ca cache cached call calls can cannot capacity cause caused certificate change channel character characters chat
-check choice choices choose claude client close closed cluster code codes column command completion completions
-concurrent config configured conflict connect connection connections constraint contact contain contains content
-context control conversation convert correct corrupt could count cpu create created credential credentials credit
-credits current currently data database day decode decrease default delta denied deprecated description details
-developer different disabled disconnected do document documentation documents does due duplicate during each effort
-either embedding embeddings empty enable enabled encoding end ended endpoint enforced engine enough enum error errors
-event exceed exceeded exceeds exist existing exists expected expired extra failed failure false feature few field
+already also alternate an and another answer anthropic any api apply are argument arguments array as assistant at
+attempt attempted attempts attribute authentication authorization auto available average back bad balance base base64
+batch be bearer because been before beginning below beta between bias billing block blocks body boolean both break
+breakpoint broken budget busy but by bytes ca cache cached call callback calls can cancel cannot capacity cause caused
+certificate change changed channel character characters charset chat check choice choices choose claude client close
+closed closing cluster code codes column command completion completions concurrent config configured conflict connect
+connection connections constraint contact contain contains content context control conversation convert correct corrupt
+could count cpu create created credential credentials credit credits current currently data database day decode
+decrease default delta denied deprecated description details developer dictionary different disabled disconnected do
+document documentation documents does due duplicate during each effort either embedding embeddings empty enable enabled
+encoding encountered end ended endpoint enforced engine enough entered enum error errors event exceed exceeded exceeds
+exception exist existing exists exit expected expired export exporting extra failed failure false feature few field
 fields file files final find finish first following for forbidden format found frequency from full function functions
-gateway gif go greater groq group had has have header headers high higher host however http https id identical ids if
-ignored image images immediately in inactive include included incorrect index inference inner input inputs instead
-insufficient integer internal into invalid ip is issue it items its jpeg json k kb key keys kind known large larger
-last later least length less level like limit limited limits list load loading local lock log logit logprobs long
-longer lookup low lower malformed match max maximal maximum maxmemory may mb memory message messages metadata method
-mime min minimum minute missing mode model models modify monthly more most multiple must n name names need needed
-network new next no node none not null number object of off on once one only oom open openai operation option options
-or order organization other out output over overloaded own p page parallel param parameter parameters parse part
-partial parts password path pdf penalty per permission permissions permitted plan please png pool positional possible
-prefix presence present previous private project prompt properties property protocol provide provided provider quota
+future gateway gif go greater groq group had has have header headers high higher host however html http https id
+identical ids if ignored image images immediately in inactive include included incorrect index inference inner input
+inputs instead insufficient integer internal into invalid ip is issue it items iteration its jpeg json k kb key keys
+kind known large larger last later least length less level like limit limited limits list load loading local lock log
+logit logprobs long longer lookup loop lost low lower malformed match max maximal maximum maxmemory may mb memory
+message messages metadata method middle mime min minimum minute missing mode model models modify monthly more most
+multiple must n name names need needed network never new next no node none nonetype not null number object of off on
+once one only oom open openai operand operation option options or order organization other out outbox output over
+overloaded own p page parallel param parameter parameters parse part partial parts password path pdf peer penalty per
+perform permission permissions permitted persist plain plan please png pool positional possible postgres prefix
+presence present previous private progress project prompt properties property protocol provide provided provider quota
 range rate raw reached read readonly reason reasoning receive received redis reduce refused region relation remote
-remove request requested requests require required requires reset resource response responses result resulted results
-retry return returned role roles route rpm run running s safe same schema script second seconds see seed self send sent
-server service set settings shorter should size slot small so some source space specified spend sse ssl standard start
-state status stop store stream streaming strict string strings structured style subscription such supported supports
-syntax system table take temperature temporarily terminated text than that the their them then there these they
-thinking this those tier time timed timeout tls to token tokens too tool tools top total tpm true try turn two type
-types unable unauthorized unavailable undefined understand unexpected unique unknown unprocessable unreachable
-unrecognized unsupported until up upgrade upstream uri url usage use used user uses using utf valid validation value
-values version via violates vllm wait was webp were when where which while will window with within without wo words
-write written wrong you your
+remove replica request requested requests require required requires reset resource response responses result resulted
+results retrieved retry retrying return returned role roles route row rows rpm run running s safe same schema scope
+script second seconds see seed self send sending sent server service session set settings shorter should size slot
+small so some source space span specified spend sse ssl standard start state status stop store stream streaming strict
+string strings structured style subscription such supported supports syntax system table take task temperature
+temporarily terminated text than that the their them then there these they thinking this those tier time timed timeout
+tls to token tokens too tool tools top total tpm traces transient true try turn two type types unable unauthorized
+unavailable undefined understand unexpected unique unknown unprocessable unreachable unrecognized unsupported until up
+upgrade upstream uri url usage use used user username uses using utf valid validation value values verify version via
+violates vllm wait was webp were when where which while will window with within without wo words write written wrong
+you your
 """.split())
 _NAME = r"[^\W\d_]+(?:[_'’-][^\W\d_]+)*"
 _TOKEN = re.compile(rf"{_NAME}|[.,:;]|[^\s\w.,:;]+|[\d_]+")
@@ -106,7 +130,7 @@ def _is_known(name: str) -> bool:
 
 def _unquoted(quoted: re.Match) -> str:
     inside = next((part for part in quoted.groupdict().values() if part is not None), "")
-    return f" {inside} " if re.fullmatch(_NAME, inside) and _is_known(inside) else " \0 "
+    return f" {inside} " if re.fullmatch(_NAME, inside) else " \0 "  # known_words() asks if it knows the name
 
 
 def reason(value: str | None) -> str | None:
@@ -124,23 +148,48 @@ def place(param: str | None) -> str | None:
 def told(error: BaseException, principal=None) -> str:
     """What a line written for `principal`'s request says of `error`: its own text, or the known words of it."""
     text = str(error)
-    if may_quote(principal) or not _may_hold_request_text(error):
+    if may_quote(principal):
         return text
+    if _is_foreign(error):
+        return _known_words_of(error)
+    for earlier in _raised_for(error):
+        if _is_foreign(earlier):
+            for theirs in filter(None, (repr(earlier), str(earlier))):
+                text = re.sub(rf"(?<!\w){re.escape(theirs)}(?!\w)", _known_words_of(earlier), text)
+    return text
+
+
+def _known_words_of(error: BaseException) -> str:
     sqlstate = getattr(error, "sqlstate", None)
-    return known_words(text) + (f" (SQLSTATE {sqlstate})" if sqlstate else "")
+    return known_words(str(error)) + (f" (SQLSTATE {sqlstate})" if sqlstate else "")
 
 
-def _may_hold_request_text(error: BaseException) -> bool:
+def _is_foreign(error: BaseException) -> bool:
     """Any text but the operating system's, the gateway's own, and a store's about itself."""
     if hasattr(error, "provider_text"):  # a ProviderError: see said_by_provider
         return said_by_provider(error)
-    if isinstance(error, OSError) or type(error).__module__.partition(".")[0] == "app":
-        return False
+    if type(error).__module__.partition(".")[0] == "app":
+        return getattr(error, "foreign_text", False)
+    if isinstance(error, OSError):  # without a number it is somebody's own words in a built-in class
+        return error.errno is None
     sqlstate = getattr(error, "sqlstate", None)
     if sqlstate:  # 22: a value it cannot take; 23: a constraint, with the row; P0: raised by a function
         return sqlstate[:2] in ("22", "23", "P0")
     import redis
     return not isinstance(error, (redis.ConnectionError, redis.TimeoutError))
+
+
+def _raised_for(error: BaseException) -> list[BaseException]:
+    """The errors `error` was raised for, the nearest first: Python keeps them, with `from None` too."""
+    found: list[BaseException] = []
+    waiting = [error]
+    while waiting:
+        last = waiting.pop(0)
+        for earlier in (last.__cause__, last.__context__, *getattr(last, "exceptions", ())):
+            if earlier is not None and earlier not in found:
+                found.append(earlier)
+                waiting.append(earlier)
+    return found
 
 
 def said_by_provider(error) -> bool:
@@ -156,53 +205,63 @@ def provider_said(error, principal=None) -> str:
     return known_words(error.message or "")
 
 
-def without_request_text(record: logging.LogRecord, principal, in_request: bool) -> logging.LogRecord:
-    """`record`, or a copy whose exceptions (the message's arguments, the traceback) say only what told() lets them.
+# The loggers whose lines are written by this code, or say only how the process is (uvicorn's).
+_OWN_LOGGERS = ("inferroute", "app", "uvicorn")
+_PLAIN = (str, int, float, Decimal, date, Enum, PurePath, UUID, type(None))  # what the gateway names and counts with
+_TRACEBACK = "Traceback (most recent call last):\n"
 
-    Outside a request, where the errors are the gateway's own start and upkeep,
-    only the libraries that read requests and replies are held to it.
-    """
+
+def without_foreign_text(record: logging.LogRecord, principal, fields: str) -> logging.LogRecord:
+    """A copy of `record` that says only what the rule above lets it. `fields`: the attribute with the line's fields."""
     if may_quote(principal):
         return record
-
-    def says(error: BaseException) -> str:
-        return told(error) if in_request or _reads_requests(error) else str(error)
-
-    args = record.args
-    if isinstance(args, tuple) and any(isinstance(arg, BaseException) for arg in args):
-        args = tuple(says(arg) if isinstance(arg, BaseException) else arg for arg in args)
+    own = record.name.partition(".")[0] in _OWN_LOGGERS
+    message, args = record.msg, record.args
+    if own and isinstance(message, str) and message.startswith(_TRACEBACK):
+        # The text of a start or stop that failed, which uvicorn is handed while the error is being handled.
+        failed = sys.exception()
+        message = "".join(_traceback(failed, set())).rstrip() if failed else known_words(message)
+    elif not isinstance(message, str) or not (own or args):
+        message = _fit(message, own)
     error = record.exc_info[1] if record.exc_info else None
-    if args is record.args and error is None:
-        return record
-    copy = logging.makeLogRecord(record.__dict__)
-    copy.args = args
-    if error is not None:
-        copy.exc_text = "".join(_traceback(error, says, set())).rstrip()
-    return copy
+    return logging.makeLogRecord({
+        **record.__dict__, "msg": message,
+        # logging unwraps a mapping that is the only argument: its keys are the message's names, or are written with it.
+        "args": ({name: _fit(arg, own) for name, arg in args.items()}
+                 if isinstance(args, Mapping) and "%(" in str(message) else _fit(args, own)),
+        "exc_text": "".join(_traceback(error, set())).rstrip() if error else None,
+        fields: _fit(getattr(record, fields, None), own=True)})
 
 
-def _reads_requests(error: BaseException) -> bool:
-    library = type(error).__module__.partition(".")[0]
-    return (library in ("anthropic", "asyncpg", "jsonschema", "openai", "pydantic", "pydantic_core")
-            or hasattr(error, "provider_text"))
+def _fit(value, own: bool):
+    """`value` as a line may hold it. `own`: the gateway's code chose it, so only exceptions and unknown objects are cut."""
+    if isinstance(value, BaseException):
+        return told(value)
+    if isinstance(value, Mapping):
+        return {_fit(key, own): _fit(inner, own) for key, inner in value.items()}
+    if isinstance(value, (list, tuple, set, frozenset)):
+        inside = [_fit(inner, own) for inner in value]
+        return inside if isinstance(value, list) else tuple(inside)
+    chosen = isinstance(value, _PLAIN) or type(value).__module__.partition(".")[0] == "app"
+    return value if chosen and own or isinstance(value, (int, float, type(None))) else known_words(str(value))
 
 
-def _traceback(error: BaseException, says, seen: set[int]) -> list[str]:
-    """traceback.format_exception(), with says(error) for each error's own text."""
+def _traceback(error: BaseException, seen: set[int]) -> list[str]:
+    """traceback.format_exception(), with told(error) for each error's own text."""
     seen.add(id(error))
     lines: list[str] = []
     before, link = error.__cause__, "The above exception was the direct cause of the following exception"
     if before is None and not error.__suppress_context__:
         before, link = error.__context__, "During handling of the above exception, another exception occurred"
     if before is not None and id(before) not in seen:
-        lines += [*_traceback(before, says, seen), f"\n{link}:\n\n"]
+        lines += [*_traceback(before, seen), f"\n{link}:\n\n"]
     if error.__traceback__ is not None:
-        lines += ["Traceback (most recent call last):\n", *traceback.format_tb(error.__traceback__)]
+        lines += [_TRACEBACK, *traceback.format_tb(error.__traceback__)]
     kind = type(error)
     name = kind.__qualname__ if kind.__module__ in ("builtins", "__main__") else f"{kind.__module__}.{kind.__qualname__}"
-    lines.append(f"{name}: {says(error)}\n")
+    lines.append(f"{name}: {told(error)}\n")
     if isinstance(error, BaseExceptionGroup):
         for number, inner in enumerate(error.exceptions, 1):
             if id(inner) not in seen:
-                lines += [f"\nException {number} of {name}:\n", *_traceback(inner, says, seen)]
+                lines += [f"\nException {number} of {name}:\n", *_traceback(inner, seen)]
     return lines

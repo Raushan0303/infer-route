@@ -7,7 +7,11 @@
   some bytes there; what tells a stuck outbox from a busy one is this age.
 - inferroute_usage_outbox_free_bytes: what its volume has left. The row that
   finds neither room there nor a Postgres that takes it is lost, and on one
-  host the two share a disk (RUN-R5). No series when the volume cannot be asked.
+  host the two share a disk (RUN-R5). 0 when the volume cannot be asked: it
+  takes no row either, and a series that is missing pages nobody.
+- inferroute_usage_outbox_min_free_bytes: the setting, below which rows that
+  wait make the instance not ready. The alert reads it, so a small volume needs
+  its number changed in one place.
 
 The outbox's counters (spooled, replayed, dropped) start again at zero with
 each process, while the files outlive restarts, so "spooled - replayed" says
@@ -25,15 +29,18 @@ from datetime import datetime, timezone
 from prometheus_client.core import GaugeMetricFamily
 from prometheus_client.registry import REGISTRY, Collector, CollectorRegistry
 
+from app.core.config import settings
 from app.gateway.usage_outbox import UsageOutbox, free_bytes
 
 PENDING_BYTES = "inferroute_usage_outbox_pending_bytes"
 OLDEST_ROW_AGE = "inferroute_usage_outbox_oldest_row_age_seconds"
 FREE_BYTES = "inferroute_usage_outbox_free_bytes"
+MIN_FREE_BYTES = "inferroute_usage_outbox_min_free_bytes"
 _PENDING_HELP = "Bytes of usage rows waiting in the local outbox for Postgres; measured on disk at each scrape"
 _AGE_HELP = ("Age of the oldest usage row waiting in the local outbox, 0 when none waits (minutes: Postgres is refusing "
              "rows, or the writer is stuck); measured on disk at each scrape")
-_FREE_HELP = "Bytes left on the volume of the local outbox; measured at each scrape"
+_FREE_HELP = "Bytes left on the volume of the local outbox, 0 when it cannot be asked; measured at each scrape"
+_MIN_FREE_HELP = "Bytes the outbox's volume must have left (INFERROUTE_USAGE_OUTBOX_MIN_FREE_BYTES)"
 
 
 class OutboxGauge(Collector):
@@ -47,6 +54,7 @@ class OutboxGauge(Collector):
         yield GaugeMetricFamily(PENDING_BYTES, _PENDING_HELP)
         yield GaugeMetricFamily(OLDEST_ROW_AGE, _AGE_HELP)
         yield GaugeMetricFamily(FREE_BYTES, _FREE_HELP)
+        yield GaugeMetricFamily(MIN_FREE_BYTES, _MIN_FREE_HELP)
 
     def collect(self) -> Iterator[GaugeMetricFamily]:
         outbox = self._outbox()
@@ -57,8 +65,9 @@ class OutboxGauge(Collector):
         try:
             free = free_bytes(outbox.path)
         except OSError:  # one bad volume must not fail the whole scrape
-            return
+            free = 0
         yield GaugeMetricFamily(FREE_BYTES, _FREE_HELP, value=free)
+        yield GaugeMetricFamily(MIN_FREE_BYTES, _MIN_FREE_HELP, value=settings.usage_outbox_min_free_bytes)
 
 
 def register_outbox_gauge(outbox: Callable[[], UsageOutbox], registry: CollectorRegistry = REGISTRY) -> OutboxGauge:

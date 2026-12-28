@@ -20,9 +20,10 @@ from prometheus_client.registry import CollectorRegistry
 import app.main  # noqa: F401 - registers the outbox gauge on the gateway's registry
 from app.adapters.errors import ProviderError
 from app.budget.ledger import BudgetLedger
+from app.core.config import settings
 from app.gateway import usage_writer
 from app.gateway.usage_outbox import UsageOutbox
-from app.observability.outbox_gauge import FREE_BYTES, OLDEST_ROW_AGE, PENDING_BYTES, register_outbox_gauge
+from app.observability.outbox_gauge import FREE_BYTES, MIN_FREE_BYTES, OLDEST_ROW_AGE, PENDING_BYTES, register_outbox_gauge
 from tests.budget.test_hold import DownRedis, hold_for
 
 
@@ -107,14 +108,15 @@ def test_the_free_bytes_are_the_outbox_volume_s_before_its_folder_is_made_too(tm
     assert set(asked) == {tmp_path}
 
 
-def test_a_volume_that_cannot_be_asked_costs_the_scrape_only_that_series(tmp_path, monkeypatch):
+def test_a_volume_that_cannot_be_asked_reads_as_full_and_the_scrape_goes_on(tmp_path, monkeypatch):
     def gone(folder):
         raise OSError(5, os.strerror(5))
 
     monkeypatch.setattr("app.gateway.usage_outbox.shutil.disk_usage", gone)
     registry = CollectorRegistry()
     register_outbox_gauge(lambda: UsageOutbox(tmp_path / "outbox.jsonl"), registry)
-    assert registry.get_sample_value(FREE_BYTES) is None
+    assert registry.get_sample_value(FREE_BYTES) == 0  # no series would page nobody
+    assert registry.get_sample_value(MIN_FREE_BYTES) == settings.usage_outbox_min_free_bytes
     assert _pending_bytes(registry) == 0 and registry.get_sample_value(OLDEST_ROW_AGE) == 0
 
 

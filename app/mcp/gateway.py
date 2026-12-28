@@ -34,6 +34,8 @@ replicas whose last call worked, and its circuit breaker alone stops calls
 to it (after mcp_circuit_breaker_threshold failures), then lets one through
 after mcp_circuit_breaker_cooldown seconds. One failed call used to mark it
 unhealthy for good, so one tenant's bad luck switched the tool off for all.
+While the others answer, a call now and then asks it first
+(MCPRegistry.in_call_order), so it gets its share back once it works.
 
 The tool server is told which tenant called, as an opaque ID in the call's
 _meta (CALLER_META_KEY): the same ID providers see (tenancy.upstream_id_for).
@@ -53,6 +55,7 @@ from pydantic import ValidationError
 from app.core.config import settings
 from app.mcp.connection import Exchange, HTTPFailure, NoRoomForResult, ResultRefused, tool_server
 from app.mcp.registry import MCPRegistry, MCPReplica
+from app.observability.log_words import told
 from app.observability.metrics import mcp_tool_invoke_total
 from app.resilience.breakers import BreakerBoard, Gate
 from app.resilience.circuit_breaker import CircuitBreaker
@@ -63,6 +66,8 @@ logger = logging.getLogger("inferroute")
 
 class MCPToolError(Exception):
     """The tool server answered the call with an error: the tool's own, or a refusal of the call."""
+
+    foreign_text = True  # its words are the tool server's, for the caller; a log line gets the known ones
 
 
 class MCPToolNotFound(LookupError):
@@ -215,13 +220,13 @@ class MCPGateway:
             mcp_tool_invoke_total.labels(tool_name=UNKNOWN_TOOL_LABEL, status="not_found").inc()
             raise MCPToolNotFound(tool_name)
 
-        replicas = self._registry.in_call_order(tool_name)
         # _meta is an open map (extra_items): any key under the caller's own prefix is allowed.
         meta = cast(RequestParamsMeta, {CALLER_META_KEY: caller}) if caller else None
         deadline_s = settings.request_deadline_s if deadline_s is None else deadline_s
         ends_at = anyio.current_time() + deadline_s
+        replicas = self._registry.in_call_order(tool_name, may_try=deadline_s >= settings.request_deadline_s)
         tried: list[str] = []
-        last_error: Exception | str | None = None
+        last_error: Exception | None = None
         breaker_waits: list[float] = []
         busy = False
 
@@ -262,13 +267,13 @@ class MCPGateway:
             else:
                 await gate.failed()
                 self._registry.mark_unhealthy(tool_name, replica.replica_id)
-            last_error = attempt.error or "no answer in time"
+            last_error = attempt.error or TimeoutError("no answer in time")
             mcp_tool_invoke_total.labels(tool_name=tool_name, status="no_answer" if attempt.may_have_run else "error").inc()
             logger.warning("MCP replica %s failed (the tool may have run: %s): %s", replica.replica_id,
                            attempt.may_have_run, last_error)
             if attempt.may_have_run:
                 raise MCPNoAnswer(f"Replica {replica.replica_id!r} of tool '{tool_name}' got the call and did not "
-                                  f"answer: {last_error}", timed_out=attempt.cut_off)
+                                  f"answer: {told(last_error)}", timed_out=attempt.cut_off)
             if out_of_time:
                 raise MCPDeadline(f"No replica of tool '{tool_name}' was reached in {deadline_s:g} s. Tried: {tried}")
 
@@ -276,7 +281,7 @@ class MCPGateway:
             mcp_tool_invoke_total.labels(tool_name=tool_name, status="busy" if busy else "no_replicas").inc()
             if busy:
                 raise MCPBusy(f"The servers of tool '{tool_name}' have all the calls they may have now", retry_after_s=1)
-        raise MCPUnavailable(f"All replicas for tool '{tool_name}' failed. Tried: {tried}. Last error: {last_error}",
+        raise MCPUnavailable(f"All replicas for tool '{tool_name}' failed. Tried: {tried}. Last error: {told(last_error) if last_error else None}",
                              retry_after_s=min(breaker_waits, default=None) if not tried else None)
 
     async def _attempt(self, replica: MCPReplica, arguments: dict, meta: RequestParamsMeta | None,

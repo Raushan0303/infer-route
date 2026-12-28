@@ -11,7 +11,6 @@ which run here when promtool is on PATH (or INFERROUTE_TEST_PROMTOOL names it).
 from __future__ import annotations
 
 import json
-import math
 import os
 import re
 import shutil
@@ -25,8 +24,8 @@ import yaml
 from prometheus_client import REGISTRY, CollectorRegistry, ProcessCollector
 
 import app.main  # noqa: F401 - registers every metric the gateway exports, the outbox gauge included
-from app.core.config import Settings
 from app.observability.access_log import CALLER_CAUSES, _routes_of, error_cause
+from app.observability.outbox_gauge import FREE_BYTES, MIN_FREE_BYTES
 
 REPO = Path(__file__).resolve().parents[2]
 RULES = REPO / "ops" / "prometheus" / "alerts.yml"
@@ -287,8 +286,7 @@ def test_the_cpu_ticket_and_the_sizing_text_name_the_same_number():
 
 def test_the_outbox_s_floor_pages_before_the_instance_is_not_ready():
     [rule] = [rule for rule in _alerts() if rule["alert"] == "OutboxDiskLow"]
-    factors = rule["expr"].rpartition("<")[2].split("*")
-    assert math.prod(map(int, factors)) >= 2 * Settings.model_fields["usage_outbox_min_free_bytes"].default
+    assert rule["expr"] == f"{FREE_BYTES} < on (instance, job) 2 * {MIN_FREE_BYTES}"
 
 
 def test_the_watchdog_beats_often_and_never_reads_as_resolved():

@@ -8,8 +8,10 @@ from pydantic import BaseModel, BeforeValidator, Field, ValidationError
 from starlette.exceptions import HTTPException as StarletteHTTPException
 
 from app.adapters.errors import ProviderError
+from app.budget.estimate import UnpricedModel
 from app.budget.ledger import BudgetExceeded, BudgetScope, BudgetStoreUnavailable
 from app.core.config import settings
+from app.core.connection_share import PoolBusy
 from app.gateway import errors
 from app.gateway.errors import GatewayError, from_routing_failure, from_validation_error
 from app.gateway.errors import STREAM_CUT_OFF_MAYBE_BILLED as CUT_OFF
@@ -57,6 +59,21 @@ async def test_a_route_parameter_that_cannot_be_read_is_a_400_that_names_it():
             error = r.json()["error"]
             assert (r.status_code, error["code"], error["param"]) == (400, "invalid_value", param)
             assert error["message"].startswith(f"Invalid value for {param}: ")
+
+
+@pytest.mark.asyncio
+async def test_a_busy_pool_is_a_503_that_says_nothing_was_stored_and_when_to_ask_again():
+    app = FastAPI()
+    errors.add_framework_error_handlers(app)
+
+    @app.get("/documents")
+    async def documents():
+        raise PoolBusy("two reads of this tenant's run")
+
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
+        r = await client.get("/documents")
+    assert (r.status_code, r.json()["error"]["code"], r.headers["retry-after"]) == (503, "gateway_overloaded", "1")
+    assert "nothing of this request was stored" in r.json()["error"]["message"] and "two reads" not in r.text
 
 
 # -- how long an error is, and what it may not repeat ---------------------------------------------------------
@@ -143,6 +160,18 @@ def test_a_402_says_what_is_left_and_never_less_than_nothing(spent, held, left):
     scope = BudgetScope("tenant", "month", 1.0, "k", "p", 60, 1_800_000_000)
     error = from_routing_failure(BudgetExceeded(scope, spent_usd=spent, reserved_usd=held, requested_usd=2.0))
     assert error.status == 402 and f"has {left} left" in error.message
+
+
+@pytest.mark.parametrize("refusal, own", [
+    (BudgetExceeded(BudgetScope("key", "month", 1.0, "k", "p", 60, 1_800_000_000), spent_usd=1.0, reserved_usd=0.0,
+                    requested_usd=0.1), True),
+    (BudgetStoreUnavailable("away", retry_after_s=5), True), (UnpricedModel("new-model", "a"), True),
+    (GatewayError(429, "no tokens left", code="quota_exceeded"), True),
+    (GatewayError(503, "full", code="gateway_overloaded"), False),
+    (ProviderError.from_status("a", 500, "broken"), False), (NoProviderAvailable("none"), False),
+])
+def test_only_a_refusal_for_the_callers_own_budget_or_quota_is_not_shared_with_callers_who_wait(refusal, own):
+    assert errors.refused_by_own_limits(refusal) is own
 
 
 # -- when to ask again ----------------------------------------------------------------------------------------

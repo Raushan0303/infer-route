@@ -1,10 +1,15 @@
 import logging
+import time
 from dataclasses import dataclass, field
 
+from app.core.config import settings
 from app.core.database import POOL_ACQUIRE_TIMEOUT_S, Database, UndefinedTableError
 from app.observability.metrics import mcp_replica_health
 
 logger = logging.getLogger("inferroute")
+
+# The longest an unhealthy replica waits for its next trial call, while the tool's others answer.
+_TRIAL_AT_LEAST_EVERY_S = 300.0
 
 
 @dataclass
@@ -14,6 +19,9 @@ class MCPReplica:
     endpoint: str
     healthy: bool = True
     in_flight: int = 0
+    # While it is unhealthy: when a call may try it before the healthy ones (time.monotonic()), and the wait before that.
+    trial_at: float = 0.0
+    trial_wait_s: float = 0.0
 
 
 _SAVE = """INSERT INTO mcp_replicas (tool_name, replica_id, endpoint) VALUES ($1, $2, $3)
@@ -146,16 +154,27 @@ class MCPRegistry:
             return []
         return [r for r in self._replicas[tool_name].values() if r.healthy]
 
-    def in_call_order(self, tool_name: str) -> list[MCPReplica]:
+    def in_call_order(self, tool_name: str, *, may_try: bool = True) -> list[MCPReplica]:
         """Every replica of the tool: those whose last call worked first, and of those the least busy first.
 
-        A replica marked unhealthy stays in the list, last: its circuit
-        breaker decides whether it is called, and lets it recover. The first
-        replica used to take every call, so one tenant's slow calls slowed
-        every other tenant's while the next replica stood idle.
+        The first replica used to take every call, so one tenant's slow calls
+        slowed every other tenant's while the next replica stood idle.
+
+        A replica marked unhealthy comes last, so while the others answer no
+        call would reach it, and after one failure it stayed out for good.
+        One call puts it first once the breakers' cooldown has passed, then
+        after twice that, and so on up to _TRIAL_AT_LEAST_EVERY_S. A replica
+        that is still down costs that call the wait for a connection, and the
+        next replica is asked. `may_try` is False for a call that has less
+        time than the gateway gives: it is no trial.
         """
         replicas = list(self._replicas.get(tool_name, {}).values())
-        return sorted(replicas, key=lambda r: (not r.healthy, r.in_flight))
+        now = time.monotonic()
+        trial = next((r for r in replicas if may_try and not r.healthy and now >= r.trial_at), None)
+        if trial is not None:
+            trial.trial_wait_s = min(2 * trial.trial_wait_s, _TRIAL_AT_LEAST_EVERY_S)
+            trial.trial_at = now + trial.trial_wait_s
+        return sorted(replicas, key=lambda r: (r is not trial, not r.healthy, r.in_flight))
 
     def select(self, tool_name: str) -> MCPReplica | None:
         healthy = self.get_healthy(tool_name)
@@ -168,7 +187,11 @@ class MCPRegistry:
 
     def mark_unhealthy(self, tool_name: str, replica_id: str):
         if tool_name in self._replicas and replica_id in self._replicas[tool_name]:
-            self._replicas[tool_name][replica_id].healthy = False
+            replica = self._replicas[tool_name][replica_id]
+            if replica.healthy:  # else its trials go on as they were
+                replica.trial_wait_s = float(settings.mcp_circuit_breaker_cooldown)
+                replica.trial_at = time.monotonic() + replica.trial_wait_s
+            replica.healthy = False
             mcp_replica_health.labels(tool_name=tool_name, replica_id=replica_id).set(0)
             logger.warning("MCP replica marked unhealthy: tool=%s replica=%s", tool_name, replica_id)
 

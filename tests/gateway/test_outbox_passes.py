@@ -28,6 +28,7 @@ from app.gateway import usage_writer
 from app.gateway.models import MAX_MODEL_CHARS
 from app.gateway.usage_outbox import BatchCutShort, ReplayResult, UsageOutbox, _LineCounter
 from app.gateway.usage_row import OUTBOX_LINE_VERSION, TEXT_COLUMN_WIDTHS, UsageRow
+from tests.virtual_time import run_in_virtual_time
 
 
 def _duplicate() -> asyncpg.UniqueViolationError:
@@ -230,6 +231,32 @@ async def test_a_row_that_comes_in_while_the_writer_waits_to_retry_wakes_it(monk
         assert time.monotonic() - started < 2.0, "the row waited out the retry"
         await asyncio.sleep(0.01)
     await usage_writer._writer.stop()
+
+
+def test_a_full_batch_starts_one_pass_and_the_next_waits_for_the_retry_when_postgres_is_away(monkeypatch):
+    monkeypatch.setattr(settings, "usage_batch_max_rows", 2)
+    monkeypatch.setattr(settings, "usage_batch_max_wait_ms", 1000)
+    monkeypatch.setattr(settings, "usage_writer_retry_s", 5.0)
+    passes = []
+
+    async def postgres_is_away() -> ReplayResult:
+        passes.append(asyncio.get_running_loop().time() - began)
+        return ReplayResult(written=0, finished=False)
+
+    async def scenario() -> None:
+        nonlocal began
+        began = asyncio.get_running_loop().time()
+        usage_writer._writer.notify()
+        await asyncio.sleep(0.5)  # the writer waits for its batch
+        usage_writer._writer.notify()
+        await asyncio.sleep(7)
+        await usage_writer._writer.stop()
+
+    began = 0.0
+    monkeypatch.setattr(usage_writer, "_replay_pass", postgres_is_away)
+    _keep_rows(2)
+    run_in_virtual_time(scenario())
+    assert passes == [0.5, 6.5]  # the full batch, then the retry after 5 s and its batch window of 1 s
 
 
 @pytest.mark.asyncio
