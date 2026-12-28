@@ -102,32 +102,32 @@ and run at least two behind the load balancer, so a deploy or a lost node never 
 down. An instance is one process on one CPU, and three things bound it. Which comes first depends on how
 long your providers take to answer, and on how much of it is streamed:
 
-- **CPU**, when replies take a few seconds. One process kept up with 150 calls a second of 1 s replies, only just
-  (p95 of the added wait 96 ms, against a limit of 100), and at 100 a second with room to spare (30 ms). With 3 s
-  replies and 400 calls in flight, 133 a second was just over that limit (109 ms). Every call was answered in all of
-  them, and at 200 a second too. Measured on an Apple M4 Pro with limits, budget and exact cache on (`make figures`,
-  `benchmarks/results/gateway_figures.json`); plan for half of what you measure on your own machines. A call cost 3.8 ms
-  of CPU at 150 a second and 15.7 ms at 17 a second, most likely because the laptop runs a mostly idle processor
-  slowly: measure near the load you plan for, not at a trickle. Long prompts cost more. Add instances when
+- **CPU**, when replies take a few seconds. One process kept up with 200 calls a second of 1 s replies (every call
+  answered, p95 of the added wait 17 ms), and no longer with 250 (381 to 592 ms, against a limit of 100). With 3 s
+  replies, 67 calls a second had 200 calls in flight and an added wait of 22 ms at p95. Measured on an Apple M4 Pro
+  with limits, budget and exact cache on (`make figures`, `benchmarks/results/gateway_figures.json`); plan for half of
+  what you measure on your own machines. A call cost 2.8 ms of CPU at 200 a second and 14 ms at 17 a second, most
+  likely because the laptop runs a mostly idle processor slowly: measure near the load you plan for, not at a trickle.
+  Long prompts cost more. Add instances when
   `process_cpu_seconds_total` rises by more than 0.5 a second ([InferRouteCpuHigh](#inferroutecpuhigh) says so): at
-  0.57 the figures above were at their limit. Past that the event loop falls behind and every call on the instance
+  0.55 all was well above, and at 0.8 it was past the limit. Then the event loop falls behind and every call on the instance
   waits, which `inferroute_event_loop_delay_seconds` measures and [InferRouteLateLoop](#inferroutelateloop) pages for.
 - **CPU again, for streams.** Every chunk is read, checked and written, so a stream costs CPU for as long as it
   lasts: live streams x chunks a second each x the CPU of a chunk. With 50 chunks a second each, one process kept
-  up with TO-FILL(streams.openai.one_process_keeps_up_with) live streams on the OpenAI path and
-  TO-FILL(streams.claude.one_process_keeps_up_with) on Claude's (every reply whole; the first chunk, and the delay of a
-  later one, under 100 ms at p95). A chunk cost TO-FILL(streams.openai.steps[0].cpu_us_per_chunk) and
-  TO-FILL(streams.claude.steps[0].cpu_us_per_chunk) microseconds with 50 streams (the steps in the result
+  up with 300 live streams, on the OpenAI path and on Claude's (every reply whole; the first chunk, and the delay of a
+  later one, under 100 ms at p95), at 0.6 and 0.7 of a CPU. Of 400, 360 were served, all that one provider may hold while
+  another can serve; on Claude's path their first chunks were 0.9 s late, so its CPU ends near 300 too. A chunk cost 110 and
+  148 microseconds with 50 streams, 55 and 66 with 300 (the steps in the result
   file have it for more). On a process that is behind, chunks that wait for one another leave together, so the caller
   gets the same text later and in larger pieces.
   Read your own rate from `process_cpu_seconds_total`, and keep to the same 0.5 a second.
   **A long reply from Claude costs CPU without streaming too**, since the gateway always streams from Claude: a reply
-  of 2,000 chunks took TO-FILL(long_reply.claude.cpu_ms_whole) ms of CPU whole and
-  TO-FILL(long_reply.claude.cpu_ms_streamed) ms streamed; on the OpenAI path
-  TO-FILL(long_reply.openai.cpu_ms_whole) ms and TO-FILL(long_reply.openai.cpu_ms_streamed) ms.
+  of 2,000 chunks took 236 ms of CPU whole and 265 ms streamed; on the OpenAI path 20 ms and 216 ms.
 - **Calls in flight**, when replies take longer than about 3 s and few of them are streamed (or, from Claude, long):
   `INFERROUTE_GATEWAY_MAX_IN_FLIGHT` (512 at once, then 503 `gateway_overloaded`). In flight = calls a second x
-  seconds a reply takes, so 30 s replies fill it at 17 calls a second. Add instances when
+  seconds a reply takes, so 30 s replies fill it at 17 calls a second. One provider gets at most 360 of them while another
+  can serve (`INFERROUTE_PROVIDER_IN_FLIGHT_SHARE`): with 400 sent to it at once, 126 of 1,333 calls got a 503. If nearly all your calls go to one, plan with 12 a second, or give
+  it a number of its own in `INFERROUTE_UPSTREAM_MAX_CONNECTIONS`. Add instances when
   `inferroute_gateway_calls_in_flight` stays near it or `inferroute_gateway_overloaded_total` rises. Raising it
   costs memory and open files, and helps only while there is CPU to spare. For streams the CPU above usually ends
   first: do not plan for 512 of them on one instance.
