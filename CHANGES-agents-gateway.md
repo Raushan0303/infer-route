@@ -3276,9 +3276,9 @@ An independent scoring found states that hurt callers or lose money while no ale
 
 - The usage writer takes its Postgres connection without a time limit of its own, but each of its writes, the wait for the pool included, has 5 s (`USAGE_INSERT_TIMEOUT_S`), and past them the rows stay in the outbox. A test for a pool with no connection free says so now. (`tests/gateway/test_usage_row_deadline.py`)
 
-**Left**
+**Started for real**
 
-- The compose file with Grafana and the new collectors was checked as text only: no container was started.
+- The whole one-host deployment, from the image at f204054 with a fake provider: every service up, both scrape targets answering, the rules all loaded with only Watchdog firing, the host's memory and disk and the container's own limit (1.5 GiB) read, and every query of the dashboard accepted. The alerts' receivers are still placeholders, so nothing was delivered.
 
 ## What an existing caller will notice (changed on purpose)
 
