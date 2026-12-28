@@ -101,6 +101,65 @@ async def test_a_model_the_probe_misses_is_not_vouched_for_by_calls_to_another()
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("flat_price, status", [(False, "HEALTHY"), (True, "UNHEALTHY")])
+async def test_a_hosted_provider_whose_list_hangs_is_vouched_for_by_calls_to_any_of_its_models(flat_price, status):
+    """Every call to another model was answered, and after three rounds they were refused (ROUTE-B3).
+
+    On a server of ours (flat_price) the default model may be what is gone, so there only its own calls count.
+    """
+    upstream = Upstream()
+    service, checker = _service(upstream)
+    service._registry.get_all()[0].flat_price = flat_price
+    await checker.check_once()
+    checker._timeout_s = 0.01
+
+    async def hangs():
+        await asyncio.sleep(60)
+
+    upstream.adapter.health_check = hangs
+    for _ in range(5):
+        if _status(service) == "HEALTHY":
+            await service.route(_ask("gpt-4o"))
+        await checker.check_once()
+    assert _status(service) == status
+    if status == "HEALTHY":  # and once nobody calls it, it leaves routing as before
+        for _ in range(4):
+            await checker.check_once()
+        assert _status(service) == "UNHEALTHY"
+
+
+@pytest.mark.asyncio
+async def test_after_an_outage_a_long_test_call_keeps_nobody_waiting():
+    """The provider was well again, and all other tenants got a 503 for as long as the one test call took (ROUTE-B2)."""
+    upstream = Upstream(chat=500)
+    service, _ = _service(upstream)
+    now = [0.0]
+    breaker = service._circuit_breakers["openai"] = CircuitBreaker("openai", clock=lambda: now[0])
+    for call in range(6):
+        with pytest.raises((ProvidersExhausted, NoProviderAvailable)):
+            await service.route(_ask(), {TENANT_HEADER: f"t{call % 3}"})
+    now[0] += breaker.cooldown_s
+    upstream.chat, long_answer = 200, asyncio.Event()
+    complete = upstream.adapter.complete
+
+    async def slow_for_the_long_one(request, extra_headers=None):
+        if request.messages[0].content == "long":
+            await long_answer.wait()
+        return await complete(request, extra_headers=extra_headers)
+
+    upstream.adapter.complete = slow_for_the_long_one
+    long = InferRouteRequest(model="gpt-4o-mini", messages=[{"role": "user", "content": "long"}])
+    tests = [asyncio.create_task(service.route(long, {TENANT_HEADER: "t9"})) for _ in range(3)]
+    await asyncio.sleep(0.01)
+    assert [task.done() for task in tests].count(True) == 1  # t9 has two of the three; the third is refused
+    for _ in range(3):
+        assert (await service.route(_ask(), {TENANT_HEADER: "t8"})).content == "ok"
+    long_answer.set()
+    answers = await asyncio.gather(*tests, return_exceptions=True)
+    assert [type(answer) for answer in answers].count(NoProviderAvailable) == 1
+
+
+@pytest.mark.asyncio
 async def test_a_provider_that_is_down_is_refused_by_its_breaker_which_says_when_to_come_back():
     upstream = Upstream(models=500, chat=500)
     service, checker = _service(upstream)

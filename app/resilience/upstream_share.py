@@ -23,10 +23,11 @@ unless it is given back because it never reached the provider (give_back).
 
 Provider limits are on tokens as well as requests, and a tenant with large
 prompts used up the account's tokens while well inside its share of the
-requests (WIRE-R7). So the same rules share out the account's input tokens a
-minute (AccountShare holds both). A call is counted at the size the budget
-hold uses, an upper bound (a token per byte), while it is out, and at what
-the provider counted once it has said so (settle).
+requests (WIRE-R7), as one with long answers does its output tokens. So the
+same rules share out the account's input and output tokens a minute
+(AccountShare holds all three). A call is counted at the size the budget hold
+uses, an upper bound (a token per byte, and the most the answer may have),
+while it is out, and at what the provider counted once it has said so (settle).
 """
 import logging
 import math
@@ -69,7 +70,7 @@ class _Tenant:
 
 
 class UpstreamShare:
-    """One limit of a provider account (requests, or input tokens, a minute), shared by weight among its tenants."""
+    """One limit of a provider account (requests, input or output tokens, a minute), shared by weight among its tenants."""
 
     def __init__(self, a_minute: int, *, clock: Callable[[], float] = time.monotonic):
         if a_minute < 1:
@@ -156,7 +157,8 @@ class AccountPlace:
     """One call's places in each limit its account has."""
 
     requests: Place | None
-    tokens: Place | None
+    tokens: Place | None  # input tokens
+    output_tokens: Place | None = None
 
 
 @dataclass(frozen=True)
@@ -166,40 +168,51 @@ class ShareRefusal:
 
 
 class AccountShare:
-    """A provider account's limits, each shared out: a call needs a place in both."""
+    """A provider account's limits, each shared out: a call needs a place in every one."""
 
-    def __init__(self, requests_per_minute: int | None = None, input_tokens_per_minute: int | None = None, *,
-                 clock: Callable[[], float] = time.monotonic):
-        self._requests = UpstreamShare(requests_per_minute, clock=clock) if requests_per_minute else None
-        self._tokens = UpstreamShare(input_tokens_per_minute, clock=clock) if input_tokens_per_minute else None
+    def __init__(self, requests_per_minute: int | None = None, input_tokens_per_minute: int | None = None,
+                 output_tokens_per_minute: int | None = None, *, clock: Callable[[], float] = time.monotonic):
+        self._requests, self._tokens, self._output = (
+            UpstreamShare(a_minute, clock=clock) if a_minute else None
+            for a_minute in (requests_per_minute, input_tokens_per_minute, output_tokens_per_minute))
 
-    def take(self, tenant: str, weight: float, input_tokens: Callable[[], int]) -> AccountPlace | ShareRefusal:
+    def take(self, tenant: str, weight: float, input_tokens: Callable[[], int],
+             output_tokens: Callable[[], int] = lambda: 0) -> AccountPlace | ShareRefusal:
         """`input_tokens` is worked out only where the account has a token limit: it reads the whole prompt."""
-        request = self._requests.take(tenant, weight) if self._requests is not None else None
-        if isinstance(request, float):
-            return ShareRefusal("requests a minute", request)
-        tokens = self._tokens.take(tenant, weight, input_tokens()) if self._tokens is not None else None
-        if isinstance(tokens, float):
-            if self._requests is not None and request is not None:
-                self._requests.give_back(request)
-            return ShareRefusal("input tokens a minute", tokens)
-        return AccountPlace(request, tokens)
+        taken: list[tuple[UpstreamShare, Place] | None] = []
+        for name, share, amount in (("requests", self._requests, lambda: 1),
+                                    ("input tokens", self._tokens, input_tokens),
+                                    ("output tokens", self._output, output_tokens)):
+            place = share.take(tenant, weight, amount()) if share is not None else None
+            if isinstance(place, float):
+                for given in taken:
+                    if given is not None:
+                        given[0].give_back(given[1])
+                return ShareRefusal(f"{name} a minute", place)
+            taken.append(None if share is None or place is None else (share, place))
+        return AccountPlace(*(None if given is None else given[1] for given in taken))
 
     def give_back(self, place: AccountPlace) -> None:
-        for share, held in ((self._requests, place.requests), (self._tokens, place.tokens)):
+        for share, held in ((self._requests, place.requests), (self._tokens, place.tokens),
+                            (self._output, place.output_tokens)):
             if share is not None and held is not None:
                 share.give_back(held)
 
-    def settle(self, place: AccountPlace, input_tokens: int) -> None:
-        if self._tokens is not None and place.tokens is not None:
-            self._tokens.settle(place.tokens, input_tokens)
+    def settle(self, place: AccountPlace, input_tokens: int | None = None, output_tokens: int | None = None) -> None:
+        """What the provider counted; None for what it has not said."""
+        for share, held, counted in ((self._tokens, place.tokens, input_tokens),
+                                     (self._output, place.output_tokens, output_tokens)):
+            if share is not None and held is not None and counted is not None:
+                share.settle(held, counted)
 
 
-def account_shares(requests_setting: str, tokens_setting: str) -> dict[str, AccountShare]:
-    """The share of each account either setting names."""
+def account_shares(requests_setting: str, tokens_setting: str, output_setting: str = "") -> dict[str, AccountShare]:
+    """The share of each account any of the settings names."""
     requests = parse_upstream_limits(requests_setting)
     tokens = parse_upstream_limits(tokens_setting, "INFERROUTE_UPSTREAM_INPUT_TOKENS_PER_MINUTE")
-    return {name: AccountShare(requests.get(name), tokens.get(name)) for name in {*requests, *tokens}}
+    output = parse_upstream_limits(output_setting, "INFERROUTE_UPSTREAM_OUTPUT_TOKENS_PER_MINUTE")
+    return {name: AccountShare(requests.get(name), tokens.get(name), output.get(name))
+            for name in {*requests, *tokens, *output}}
 
 
 def warn_of_unshared_accounts(shared: Iterable[str], hosted: Iterable[str], known: Iterable[str]) -> None:
@@ -207,7 +220,8 @@ def warn_of_unshared_accounts(shared: Iterable[str], hosted: Iterable[str], know
     for account in sorted(set(hosted) - set(shared)):
         logger.warning("No rate limit is set for the %s account: one busy tenant can use up what the provider allows "
                        "all of them. Set INFERROUTE_UPSTREAM_REQUESTS_PER_MINUTE and "
-                       "INFERROUTE_UPSTREAM_INPUT_TOKENS_PER_MINUTE to the account's own limits", account)
+                       "INFERROUTE_UPSTREAM_INPUT_TOKENS_PER_MINUTE (and _OUTPUT_TOKENS_) to the account's own limits",
+                       account)
     for name in sorted(set(shared) - set(known)):
         logger.warning("A rate limit is set for %r, which is no provider of this gateway: it limits nothing", name)
 

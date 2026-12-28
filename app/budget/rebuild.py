@@ -26,6 +26,7 @@ from typing import Any, TypeVar
 
 from app.budget.ledger import NANOS_PER_USD, BudgetLedger, BudgetScope, budget_scopes, to_usd
 from app.core.config import settings
+from app.core.connection_share import none_free, shared_connection
 from app.core.database import QueryCanceledError, db
 from app.gateway.usage_outbox import ReplayResult
 from app.observability.logs import start_outside_request
@@ -93,8 +94,7 @@ def _no_answer(what: str) -> TimeoutError:
 
     What waits for a connection while every one the pool may open is in use has learned nothing of Postgres.
     """
-    pool = db._pool  # as it is: get_pool() would connect, and wait for that
-    if pool is not None and pool.get_idle_size() == 0 and pool.get_size() >= pool.get_max_size():
+    if none_free(db):
         return NoConnectionFree(f"{what}: every Postgres connection was in use")
     return TimeoutError(what)
 
@@ -254,8 +254,7 @@ async def _spent_by_window(tenant_id: str, windows: list[Window]) -> dict[Window
 
 async def _spent_rows(sql: str, *args) -> list:
     async def rows() -> list:
-        pool = await db.get_pool()
-        async with pool.acquire() as conn:
+        async with shared_connection(db, within_s=None) as conn:
             return await conn.fetch(sql.replace("{cost}", _counted_cost()), *args)
 
     return await _answered_within(REBUILD_QUERY_TIMEOUT_S, rows())
@@ -301,8 +300,7 @@ async def _token_rows(within_s: float, sql: str, *args) -> list:
 
     async def rows() -> list:
         nonlocal asked
-        pool = await db.get_pool()
-        async with pool.acquire() as conn, conn.transaction(readonly=True):
+        async with shared_connection(db, within_s=None) as conn, conn.transaction(readonly=True):
             asked = True
             limit_ms = max(1, int((deadline - loop.time()) * _SUM_TIME_SHARE * 1000))
             await conn.execute(f"SET LOCAL statement_timeout = {limit_ms}")  # for this transaction alone
@@ -375,8 +373,7 @@ async def _logged_by_scope(now: datetime, cutoff: datetime) -> list[tuple[Budget
     month_start = datetime(now.year, now.month, 1, tzinfo=timezone.utc)
     day_start = datetime(now.year, now.month, now.day, tzinfo=timezone.utc)
     async with asyncio.timeout(RECONCILE_QUERY_TIMEOUT_S):
-        pool = await db.get_pool()
-        async with pool.acquire() as conn:
+        async with shared_connection(db, within_s=None) as conn:
             rows = await conn.fetch(_RECONCILE_SQL.format(cost=_counted_cost()), month_start, day_start, cutoff, timeout=RECONCILE_QUERY_TIMEOUT_S)
     totals: dict[str, _Logged] = defaultdict(_Logged)
     scopes: dict[str, BudgetScope] = {}

@@ -26,6 +26,8 @@ class EmbeddingService:
             base_url=base_url,
             headers={"Authorization": f"Bearer {api_key}"} if api_key else {},
             timeout=httpx.Timeout(timeout_s),
+            # One for every call in flight, as app/rag/embeddings.py has.
+            limits=httpx.Limits(max_connections=settings.gateway_max_in_flight, max_keepalive_connections=20),
             transport=transport,
         )
 

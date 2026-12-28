@@ -50,13 +50,21 @@ async def test_a_tenant_whose_test_failed_waits_its_whole_turn():
 
 
 @pytest.mark.asyncio
-async def test_a_tenant_may_make_every_test_call_of_its_round():
+async def test_a_tenant_makes_every_test_call_of_its_round_but_the_last():
+    """A lone tenant need not wait for one long call; and its long calls never keep every other tenant waiting."""
     clock = FakeClock()
-    breaker = await _opened(clock, half_open_max_calls=2)
+    breaker = await _opened(clock, half_open_max_calls=3)
     clock.advance(15)
     assert await breaker.admit("a") and breaker.seconds_until_admitted("a") == 0
-    assert await breaker.admit("a")
-    assert await breaker.admit("a") is None
+    second = await breaker.admit("a")
+    assert second and await breaker.admit("a") is None and breaker.seconds_until_admitted("a") == 1
+    await breaker.record_no_verdict(second)  # handed back: it may make another
+    assert await breaker.admit("a") and await breaker.admit("a") is None
+    assert breaker.seconds_until_admitted("b") == 0
+    others = await breaker.admit("b")
+    assert others and await breaker.admit("c") is None
+    await breaker.record_success(others, "b")
+    assert breaker.state is CLOSED
 
 
 @pytest.mark.asyncio

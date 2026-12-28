@@ -128,9 +128,15 @@ class HealthChecker:
             logger.debug("Health check failed for %s: %s", provider.provider_id, e)
         return False
 
-    def _served_since(self, provider: ProviderHealth) -> bool:
-        """Whether a call to it succeeded since the round before this one began."""
-        return provider.last_served_at is not None and provider.last_served_at >= self._round_before
+    def _served_since(self, provider: ProviderHealth, verdict: Verdict) -> bool:
+        """Whether a call to it succeeded since the round before this one began: one to the model the probe asks after.
+
+        A hosted provider whose probe was not answered: one to any of its
+        models. What hangs there is the list, and the provider is up
+        (ROUTE-B3). On a server of ours it may be the default model's.
+        """
+        served_at = provider.proved_at if verdict is False and not provider.flat_price else provider.last_served_at
+        return served_at is not None and served_at >= self._round_before
 
     def _record(self, provider: ProviderHealth, verdict: Verdict) -> None:
         provider_id = provider.provider_id
@@ -139,7 +145,7 @@ class HealthChecker:
             return
         provider.last_check_time = time.time()
         healthy = verdict is True
-        if not healthy and self._served_since(provider):
+        if not healthy and self._served_since(provider, verdict):
             logger.info("Health check failed for %s, which has served a call since the check before: it stays in "
                         "routing", provider_id)
             healthy = True

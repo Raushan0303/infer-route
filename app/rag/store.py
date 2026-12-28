@@ -1,14 +1,19 @@
+import asyncio
 import hashlib
 import logging
 import json
 import math
 import sys
 import time
+from array import array
 from collections import Counter, OrderedDict
+from collections.abc import Sequence
 from dataclasses import dataclass, field
 from itertools import chain
+from weakref import WeakValueDictionary
 
 from app.core.config import settings
+from app.core.connection_share import PoolBusy, tenant_connection
 from app.core.database import POOL_ACQUIRE_TIMEOUT_S, Database, UndefinedColumnError, UndefinedTableError, db
 from app.observability.metrics import rag_documents_forgotten_total
 from app.rag.degraded import note_degraded_search
@@ -20,7 +25,7 @@ logger = logging.getLogger("inferroute")
 class Document:
     id: str
     content: str
-    embedding: list[float] = field(default_factory=list)
+    embedding: Sequence[float] = field(default_factory=list)
     namespace: str = ""
     metadata: dict = field(default_factory=dict)
     # The model `embedding` was made with: the store's, set when it is stored.
@@ -30,11 +35,11 @@ class Document:
 
 @dataclass(frozen=True)
 class UpsertResult:
-    count: int
+    count: int  # how many of the documents are held: with persisted False, those memory had room for
     # False: Postgres could not be reached, or refused the batch (a write
     # failed, and the whole batch was rolled back), so the documents live in
-    # this process's memory only: gone at the next restart, and never seen by
-    # the gateway's other instances.
+    # this process's memory only: gone at the next restart, or when memory is
+    # full, and never seen by the gateway's other instances.
     persisted: bool
 
 
@@ -60,20 +65,27 @@ class DocumentIdTaken(Exception):
 # until the background step moves it. ON CONFLICT (tenant_id, namespace, id)
 # needs a valid unique index on exactly those columns, so on such a table it
 # failed every upsert until the step finished, which on a large table takes a while.
-_UPDATE_DOCUMENT = """UPDATE rag_documents SET content = $4, embedding = $5::vector, metadata = $6
-    WHERE id = $1 AND tenant_id = $2 AND namespace = $3"""
-_INSERT_DOCUMENT = """INSERT INTO rag_documents (id, tenant_id, namespace, content, embedding, metadata)
-    VALUES ($1, $2, $3, $4, $5::vector, $6)
-    ON CONFLICT DO NOTHING"""
-# The same, with the model the vector was made with ($7), once the table has
-# the column (migration 5). Until then a row stores none, and takes the
-# column's default, the model configured when it is added, which is the one
-# that made it.
-_UPDATE_DOCUMENT_WITH_MODEL = """UPDATE rag_documents SET content = $4, embedding = $5::vector, metadata = $6,
-    embedding_model = $7 WHERE id = $1 AND tenant_id = $2 AND namespace = $3"""
-_INSERT_DOCUMENT_WITH_MODEL = """INSERT INTO rag_documents (id, tenant_id, namespace, content, embedding, metadata,
-    embedding_model) VALUES ($1, $2, $3, $4, $5::vector, $6, $7)
-    ON CONFLICT DO NOTHING"""
+# Many documents a statement: with one or two of its own for each of 2,048
+# documents, an upsert held its connection for seconds (SEC-S1).
+# {column} and {value} are the model the vectors were made with ($7), once the
+# table has the column (migration 5). Until then a row stores none, and takes
+# the column's default, the model configured when it is added, which is the
+# one that made it.
+# COLLATE "C" is the order Python sorts the ids in (_in_id_order), whatever the database's own is.
+_GIVEN = """unnest($3::text[], $4::text[], $5::text[], $6::text[]) AS given(id, content, embedding, metadata)"""
+_INSERT_DOCUMENTS = f"""INSERT INTO rag_documents (id, tenant_id, namespace, content, embedding, metadata{{column}})
+    SELECT given.id, $1, $2, given.content, given.embedding::vector, given.metadata::jsonb{{value}} FROM {_GIVEN}
+    ORDER BY given.id COLLATE "C" ON CONFLICT DO NOTHING RETURNING id"""
+_LOCK_DOCUMENTS = """SELECT id FROM rag_documents WHERE tenant_id = $1 AND namespace = $2 AND id = ANY($3::text[])
+    ORDER BY id COLLATE "C" FOR UPDATE"""
+_UPDATE_DOCUMENTS = f"""UPDATE rag_documents d SET content = given.content, embedding = given.embedding::vector,
+    metadata = given.metadata::jsonb{{column}} FROM {_GIVEN}
+    WHERE d.tenant_id = $1 AND d.namespace = $2 AND d.id = given.id"""
+# How many documents a statement writes: a hundred with vectors are 2 MB of text, made on the event loop.
+_DOCUMENTS_PER_STATEMENT = 100
+# The event loop is let go this often while documents are made ready for Postgres or indexed: a full batch is 0.3 s
+# of work for each, in which no other tenant's call moves.
+_STEP_S = 0.005
 _HAS_MODEL_COLUMN = """SELECT EXISTS (SELECT FROM pg_attribute WHERE attrelid = to_regclass('rag_documents')
     AND attname = 'embedding_model' AND NOT attisdropped)"""
 # Each tenant's newest documents, as many as memory keeps (the keyword index's start, warm()),
@@ -83,7 +95,9 @@ _NEWEST_DOCUMENTS = """SELECT tenant_id, namespace, id, content, metadata FROM (
            row_number() OVER (PARTITION BY tenant_id ORDER BY created_at DESC, id) AS newest
     FROM rag_documents) d
     WHERE newest <= $1 ORDER BY created_at DESC, id"""
-# Rows read from Postgres per round trip while warm() loads: only a batch is held besides what it keeps.
+_NEWEST_OF_TENANT = """SELECT tenant_id, namespace, id, content, metadata FROM rag_documents
+    WHERE tenant_id = $2 ORDER BY created_at DESC, id LIMIT $1"""
+# Rows read from Postgres per round trip while documents are loaded: only a batch is held besides what is kept.
 _WARM_BATCH_ROWS = 200
 
 
@@ -99,33 +113,72 @@ def _md5(text: str) -> str:
     return hashlib.md5(text.encode("utf-8", "surrogatepass"), usedforsecurity=False).hexdigest()
 
 
-def _vector(embedding: list[float]) -> str | None:
+def _vector(embedding: Sequence[float]) -> str | None:
     return f"[{','.join(str(x) for x in embedding)}]" if embedding else None
 
 
-async def _write_document(conn, tenant_id: str, namespace: str, doc: Document, *, model_column: bool = False) -> bool:
-    """Insert `doc`, or replace this tenant's and namespace's document with its id.
+class _Pauses:
+    """Lets the event loop go when a long piece of work on it has gone on for _STEP_S."""
 
-    False when the id is held by another tenant or namespace under the old
-    id-only key. Runs inside the batch's transaction. ON CONFLICT DO NOTHING
-    with no target checks every unique index the table has, the new key's
-    too while its build runs, so a duplicate inserts nothing under either
-    key. Of two upserts of one new document at the same instant, the later
-    inserts nothing and then replaces what the earlier one wrote
-    (tests/rag/test_store_postgres.py has the race on a real Postgres).
+    def __init__(self) -> None:
+        self._since = time.monotonic()
+
+    async def point(self) -> None:
+        if time.monotonic() - self._since >= _STEP_S:
+            await asyncio.sleep(0)
+            self._since = time.monotonic()
+
+
+async def _write_documents(conn, tenant_id: str, namespace: str, documents: list[Document], *,
+                           model: str | None = None) -> str | None:
+    """Insert `documents` (_in_id_order), or replace those the tenant's namespace holds with their ids.
+
+    Returns the first id that is held by another tenant or namespace under
+    the old id-only key, or None when all are written. `model`: the one the
+    vectors were made with, when the table has a column for it. Runs inside
+    the batch's transaction, in two passes over the whole batch:
+
+    1. What is new goes in. ON CONFLICT DO NOTHING with no target checks every
+       unique index the table has, the new key's too while its build runs, so
+       a duplicate inserts nothing under either key. A row another upsert has
+       inserted and not committed is waited for.
+    2. What was there (or has just been written by that other upsert) is
+       locked, then replaced.
+
+    Each pass goes in id order, and nobody in the second pass waits for a row
+    of somebody in the first, whose rows it would have met in its own first
+    pass. So two batches with the same ids never wait for each other: a
+    deadlock, which Postgres ends by refusing one of them.
+    tests/rag/test_store_postgres.py has the races on a real Postgres.
     """
-    args: tuple = (doc.id, tenant_id, namespace, doc.content, _vector(doc.embedding), json.dumps(doc.metadata))
-    update, insert = _UPDATE_DOCUMENT, _INSERT_DOCUMENT
-    if model_column:
-        args, update, insert = (*args, doc.embedding_model), _UPDATE_DOCUMENT_WITH_MODEL, _INSERT_DOCUMENT_WITH_MODEL
-    if await conn.execute(update, *args) != "UPDATE 0":
-        return True
-    if await conn.execute(insert, *args) != "INSERT 0 0":
-        return True
-    # A row with a key this one conflicts with is there: this very document, if
-    # a concurrent upsert of it just went in (the UPDATE now finds it), or else
-    # another tenant's or namespace's, under the old key.
-    return await conn.execute(update, *args) != "UPDATE 0"
+    pauses = _Pauses()
+    column, value, models = ("", "", []) if model is None else (", embedding_model", ", $7", [model])
+    there = []
+    for start in range(0, len(documents), _DOCUMENTS_PER_STATEMENT):
+        part = documents[start:start + _DOCUMENTS_PER_STATEMENT]
+        inserted = {row["id"] for row in await conn.fetch(
+            _INSERT_DOCUMENTS.format(column=column, value=value), tenant_id, namespace, *await _columns(part, pauses),
+            *models)}
+        there += [doc for doc in part if doc.id not in inserted]
+    for start in range(0, len(there), _DOCUMENTS_PER_STATEMENT):
+        part = there[start:start + _DOCUMENTS_PER_STATEMENT]
+        own = {row["id"] for row in await conn.fetch(_LOCK_DOCUMENTS, tenant_id, namespace, [doc.id for doc in part])}
+        taken = next((doc.id for doc in part if doc.id not in own), None)
+        if taken is not None:
+            return taken
+        await conn.execute(_UPDATE_DOCUMENTS.format(column=", embedding_model = $7" if models else ""),
+                           tenant_id, namespace, *await _columns(part, pauses), *models)
+    return None
+
+
+async def _columns(documents: list[Document], pauses: _Pauses) -> tuple[list, list, list, list]:
+    """The documents' ids, texts, vectors and metadata, as the statements' unnest() takes them."""
+    vectors = []
+    for doc in documents:
+        vectors.append(_vector(doc.embedding))
+        await pauses.point()
+    return ([doc.id for doc in documents], [doc.content for doc in documents], vectors,
+            [json.dumps(doc.metadata) for doc in documents])
 
 
 def _in_id_order(documents: list[Document]) -> list[Document]:
@@ -134,9 +187,9 @@ def _in_id_order(documents: list[Document]) -> list[Document]:
     Each write locks its row, or waits on a row another upsert has written
     and not committed yet, until the whole batch commits. Written in the
     order the client gave, two batches holding the same ids in opposite
-    orders could each hold a row the other waits for: a deadlock, which
-    Postgres ends by refusing one batch. In one shared order, the later
-    batch waits for the earlier one to commit, then goes on. A repeated id
+    orders could each hold a row the other waits for. In one shared order,
+    the later batch waits for the earlier one to commit, then goes on
+    (_write_documents). A repeated id
     would only overwrite itself, so its last version is the one written,
     as in memory (_remember).
     """
@@ -166,14 +219,6 @@ def _keyword_entry(doc: Document) -> dict:
     return {"id": doc.id, "counts": Counter(tokens), "length": len(tokens), "content": doc.content}
 
 
-@dataclass
-class _Room:
-    """What a tenant's memory caps leave for warm() to fill."""
-
-    documents: int
-    bytes: int
-
-
 def _memory_cost(doc: Document, keyword_entry: dict) -> int:
     """The bytes of this process's memory `doc` and its keyword-index entry hold, sized object by object.
 
@@ -188,8 +233,18 @@ def _memory_cost(doc: Document, keyword_entry: dict) -> int:
     return (_MEMORY_BYTES_PER_DOCUMENT
             + sys.getsizeof(doc.id) + sys.getsizeof(doc.content)
             + sys.getsizeof(counts) + sum(map(sys.getsizeof, counts))
-            + sys.getsizeof(doc.embedding) + sum(map(sys.getsizeof, doc.embedding))
+            + sys.getsizeof(doc.embedding)  # an array: its numbers are in it (_as_remembered)
             + _parsed_json_size(doc.metadata))
+
+
+def _as_remembered(doc: Document) -> None:
+    """Leave `doc` the vector memory keeps of it: none once Postgres has it, else 4 bytes a number.
+
+    Dense search asks Postgres. Kept as Python floats, the vectors were 49 KiB
+    a document, and 16 tenants' ordinary documents took 2 GiB. While Postgres
+    is away, what it has stored is found by its words, as after a restart.
+    """
+    doc.embedding = array("f", () if doc.persisted else doc.embedding)
 
 
 def _parsed_json_size(value: object) -> int:
@@ -223,27 +278,44 @@ class VectorStore:
     Memory holds at most `max_documents` documents and about `max_bytes` per
     tenant; past either, the tenant's oldest leave memory (Postgres keeps
     them). Uncapped, one tenant's upserts grew the process until it was
-    killed, taking every tenant down with it. Per tenant, so no tenant's
-    upserts push another's documents out.
+    killed, taking every tenant down with it. And it holds about
+    `max_total_bytes` of all tenants' together: past it, the oldest documents
+    of the tenants that have gone longest without a search or an upsert
+    leave. Such a tenant's next keyword search loads them back from Postgres,
+    so it finds the same as before, a little later (_fill).
     """
 
     def __init__(self, database: Database | None = None, *, max_documents: int | None = None,
-                 max_bytes: int | None = None, embedding_model: str | None = None):
+                 max_bytes: int | None = None, max_total_bytes: int | None = None,
+                 embedding_model: str | None = None):
         # "tenant:namespace" -> document id -> the document, and its BM25 entry.
         self._store: dict[str, dict[str, Document]] = {}
         self._bm25_index: dict[str, dict[str, dict]] = {}
         self._db = database or db
-        # Per tenant, oldest first: ("tenant:namespace", document id) -> its memory cost.
-        self._remembered: dict[str, OrderedDict[tuple[str, str], int]] = {}
-        self._remembered_bytes: dict[str, int] = {}
+        # Per tenant, the one that used its documents longest ago first; and of each, its oldest document
+        # first: ("tenant:namespace", document id) -> its memory cost.
+        self._remembered: OrderedDict[str, OrderedDict[tuple[str, str], int]] = OrderedDict()
+        self._remembered_bytes: Counter[str] = Counter()
+        self._total_bytes = 0  # of all tenants
+        self._max_total_bytes = max_total_bytes or settings.rag_memory_max_bytes
         self._max_documents = max_documents or settings.rag_memory_max_documents_per_tenant
-        self._max_bytes = max_bytes or settings.rag_memory_max_bytes_per_tenant
+        # Never more than a full memory is cut back to: a tenant alone in it would push out its own, and load them
+        # again, at each search.
+        self._max_bytes = min(max_bytes or settings.rag_memory_max_bytes_per_tenant, self._cut_back_to)
+        # The tenants whose documents are all here, up to their own caps. The others' are loaded when they search.
+        self._whole: set[str] = set()
+        self._filling: WeakValueDictionary[str, asyncio.Lock] = WeakValueDictionary()  # tenants being loaded now
+        self._pushed_out = 0  # documents that left for want of room for all tenants', ever
         # Dense search compares a query only with vectors of this model: another
         # model's, even of the same size, cannot be compared with it.
         self._embedding_model = embedding_model or settings.rag_embedding_model
-        self._loading = False  # warm() has started and not finished: the keyword index is missing documents
         self._rechecked_at: dict[str, float] = {}  # "tenant:namespace" -> when recheck_unpersisted last asked
         self._model_column = False  # whether rag_documents has embedding_model yet (_has_model_column)
+
+    @property
+    def _cut_back_to(self) -> int:
+        """What a full memory is cut back to: a tenth of it at a time, so that not every upsert has to look for room."""
+        return self._max_total_bytes * 9 // 10
 
     def _ns_key(self, tenant_id: str, namespace: str) -> str:
         return f"{tenant_id}:{namespace}"
@@ -257,9 +329,10 @@ class VectorStore:
         """Store `documents` in this tenant's namespace, each replacing the one with its id there.
 
         Postgres first, all of the batch or none of it; then this process's
-        memory, which BM25 search reads. Raises DocumentIdTaken, storing
-        nothing, when the table's earlier key gives a document's id to
-        another tenant or namespace.
+        memory, which BM25 search reads. Raises, storing nothing:
+        DocumentIdTaken when the table's earlier key gives a document's id to
+        another tenant or namespace, and PoolBusy when Postgres had no
+        connection to spare in time.
         """
         for doc in documents:
             doc.namespace = namespace
@@ -267,9 +340,13 @@ class VectorStore:
         persisted = await self._persist(tenant_id, namespace, documents)
         for doc in documents:
             doc.persisted = persisted
-        self._remember(tenant_id, namespace, documents)
-        logger.info("Upserted %d documents into namespace '%s'", len(documents), self._ns_key(tenant_id, namespace))
-        return UpsertResult(count=len(documents), persisted=persisted)
+            _as_remembered(doc)
+        await self._remember(tenant_id, namespace, documents)
+        ns_key = self._ns_key(tenant_id, namespace)
+        held = self._store.get(ns_key, {})
+        count = len(documents) if persisted else sum(doc.id in held for doc in documents)
+        logger.info("Upserted %d documents into namespace '%s'", count, ns_key)
+        return UpsertResult(count=count, persisted=persisted)
 
     async def warm(self, max_bytes: int | None = None) -> int:
         """Fill this process's memory, and so its keyword index, from rag_documents: how many documents it loaded.
@@ -279,68 +356,79 @@ class VectorStore:
         Postgres held (OP-04). The newest documents come in first, whoever
         wrote them, without their vectors (dense search asks Postgres), each
         tenant's up to its caps, and all of them together up to `max_bytes`
-        (INFERROUTE_RAG_WARM_MAX_BYTES; 0 loads none). Without that budget
-        every start filled memory for every tenant at once, tenants x 64 MiB:
-        enough tenants and each start ran out of memory. They are read in
-        batches, so only one batch is held besides what is kept. A document
-        already in memory is newer (an upsert since the start) and is kept.
-        Raises when Postgres cannot be asked, so the caller tries again; 0
-        when it has no RAG table.
+        (INFERROUTE_RAG_WARM_MAX_BYTES; 0 loads none) and to the room there is.
+        A tenant that did not get all of its own in has them loaded when it
+        searches (_fill). They are read in batches, so only one batch is held
+        besides what is kept. Raises when Postgres cannot be asked, so the
+        caller tries again; 0 when it has no RAG table.
         """
-        budget = settings.rag_warm_max_bytes if max_bytes is None else max_bytes
+        budget = min(settings.rag_warm_max_bytes if max_bytes is None else max_bytes,
+                     self._cut_back_to - self._total_bytes)
         if budget <= 0:
             return 0
-        self._loading = True  # until it succeeds: a failure is tried again, and the index stays short till then
+        pushed_out = self._pushed_out
         pool = await self._db.get_pool()
-        picked: dict[str, list[tuple[str, Document, dict, int]]] = {}  # tenant -> its documents, newest first
-        rooms: dict[str, _Room] = {}
-        total = 0
-        try:
-            async with pool.acquire(timeout=POOL_ACQUIRE_TIMEOUT_S) as conn, conn.transaction(readonly=True):
-                async for row in conn.cursor(_NEWEST_DOCUMENTS, self._max_documents, prefetch=_WARM_BATCH_ROWS):
-                    tenant_id, ns_key = row["tenant_id"], self._ns_key(row["tenant_id"], row["namespace"])
-                    doc = Document(id=row["id"], content=row["content"], namespace=row["namespace"],
-                                   metadata=json.loads(row["metadata"]) if row["metadata"] else {})
-                    entry = _keyword_entry(doc)
-                    cost = _memory_cost(doc, entry)
-                    if total + cost > budget:
-                        break
-                    room = rooms.setdefault(tenant_id, self._room_of(tenant_id))
-                    if room.documents < 1 or cost > room.bytes:
-                        continue  # this tenant's caps leave no room for it
-                    room.documents, room.bytes, total = room.documents - 1, room.bytes - cost, total + cost
-                    picked.setdefault(tenant_id, []).append((ns_key, doc, entry, cost))
-        except UndefinedTableError:
-            self._loading = False
-            return 0
-        loaded = sum(self._remember_older(tenant_id, reversed(documents)) for tenant_id, documents in picked.items())
-        self._loading = False
+        async with pool.acquire(timeout=POOL_ACQUIRE_TIMEOUT_S) as conn:
+            loaded, tenants, all_read = await self._load(conn, budget, _NEWEST_DOCUMENTS, self._max_documents)
+        if all_read and self._pushed_out == pushed_out:
+            self._whole |= tenants
         return loaded
 
-    def _room_of(self, tenant_id: str) -> _Room:
-        return _Room(self._max_documents - len(self._remembered.get(tenant_id, ())),
-                     self._max_bytes - self._remembered_bytes.get(tenant_id, 0))
+    async def _fill(self, tenant_id: str) -> None:
+        """Load the tenant's documents that are not in memory, up to its caps. Raises when Postgres cannot be asked.
 
-    def _remember_older(self, tenant_id: str, documents) -> int:
-        """Remember `documents` (oldest first) as older than every one the tenant has in memory: how many.
-
-        They came from Postgres, so what an upsert put in memory since is
-        newer: it is kept, and a cap pushes these out before it.
+        Once for all the tenant's searches that wait for it. A search used to
+        find only what this process happened to hold: all tenants' documents
+        together have a limit, and the start loads only so many.
         """
-        order = self._remembered.setdefault(tenant_id, OrderedDict())
-        added = []
-        for ns_key, doc, entry, cost in documents:
-            if doc.id in self._store.get(ns_key, {}):
-                continue
-            self._store.setdefault(ns_key, {})[doc.id] = doc
-            self._bm25_index.setdefault(ns_key, {})[doc.id] = entry
-            added.append(((ns_key, doc.id), cost))
-        for key, cost in reversed(added):  # the newest of them first, each put in front of the others
-            order[key] = cost
-            order.move_to_end(key, last=False)
-            self._remembered_bytes[tenant_id] = self._remembered_bytes.get(tenant_id, 0) + cost
-        self._forget_oldest_past_caps(tenant_id)
-        return len(added)
+        filling = self._filling.setdefault(tenant_id, asyncio.Lock())
+        async with filling:
+            if tenant_id in self._whole:
+                return
+            self._whole.add(tenant_id)  # now, so that whatever is pushed out while this loads takes it back
+            try:
+                async with tenant_connection(self._db, tenant_id) as conn:
+                    await self._load(conn, self._max_bytes, _NEWEST_OF_TENANT, self._max_documents, tenant_id)
+            except BaseException:
+                self._whole.discard(tenant_id)
+                raise
+
+    async def _load(self, conn, budget: int, newest_first: str, *args) -> tuple[int, set[str], bool]:
+        """Remember what `newest_first` reads, up to `budget` bytes: how many documents, whose, and whether all were read.
+
+        Each goes in as older than every one its tenant has in memory, so the
+        tenant's caps push it out before them, and an upsert's, which is
+        newer, is never replaced. What a tenant's caps have no room for is
+        left out.
+        """
+        loaded, tenants, pauses = 0, set(), _Pauses()
+        try:
+            async with conn.transaction(readonly=True):
+                async for row in conn.cursor(newest_first, *args, prefetch=_WARM_BATCH_ROWS):
+                    await pauses.point()
+                    tenant_id, ns_key = row["tenant_id"], self._ns_key(row["tenant_id"], row["namespace"])
+                    tenants.add(tenant_id)
+                    if row["id"] in self._store.get(ns_key, {}):
+                        continue
+                    doc = Document(id=row["id"], content=row["content"], namespace=row["namespace"],
+                                   metadata=json.loads(row["metadata"]) if row["metadata"] else {})
+                    _as_remembered(doc)
+                    entry = _keyword_entry(doc)
+                    cost = _memory_cost(doc, entry)
+                    if cost > budget:
+                        return loaded, tenants, False
+                    if (len(self._remembered.get(tenant_id, ())) >= self._max_documents
+                            or self._remembered_bytes[tenant_id] + cost > self._max_bytes):
+                        continue
+                    self._store.setdefault(ns_key, {})[doc.id] = doc
+                    self._bm25_index.setdefault(ns_key, {})[doc.id] = entry
+                    self._count_in(tenant_id, ns_key, doc.id, cost)
+                    self._remembered[tenant_id].move_to_end((ns_key, doc.id), last=False)
+                    self._push_out_past_the_total()
+                    loaded, budget = loaded + 1, budget - cost
+        except UndefinedTableError:
+            pass
+        return loaded, tenants, True
 
     async def other_embedding_models(self) -> dict[str, int]:
         """The models other than this store's that rag_documents holds vectors of, with how many each.
@@ -372,56 +460,97 @@ class VectorStore:
     async def _persist(self, tenant_id: str, namespace: str, documents: list[Document]) -> bool:
         """Write the batch to Postgres in one transaction. False when Postgres was not reached or refused it.
 
+        PoolBusy when no connection came free: Postgres is well, so the
+        documents must not be left in this process's memory, gone at its next
+        restart (SEC-S1). The caller hears that nothing was stored.
+
         One transaction, so a write cancelled part way (its request's deadline,
         app/gateway/write_deadline.py) never sends its COMMIT and leaves nothing.
         A cancellation is not caught here: it is no Postgres failure, and the
         batch must not then be kept in memory either.
         """
         try:
-            pool = await self._db.get_pool()
-            async with pool.acquire(timeout=POOL_ACQUIRE_TIMEOUT_S) as conn, conn.transaction():
-                model_column = await self._has_model_column(conn)
-                for doc in _in_id_order(documents):
-                    if not await _write_document(conn, tenant_id, namespace, doc, model_column=model_column):
-                        raise DocumentIdTaken(doc.id)  # rolls the whole batch back
-        except DocumentIdTaken:
+            async with tenant_connection(self._db, tenant_id, many_rows=True) as conn, conn.transaction():
+                model = self._embedding_model if await self._has_model_column(conn) else None
+                taken = await _write_documents(conn, tenant_id, namespace, _in_id_order(documents), model=model)
+                if taken is not None:
+                    raise DocumentIdTaken(taken)  # rolls the whole batch back
+        except (DocumentIdTaken, PoolBusy):
             raise
         except Exception as e:
             logger.warning("Failed to persist RAG documents to Postgres (kept in this process's memory only): %s", e)
             return False
         return True
 
-    def _remember(self, tenant_id: str, namespace: str, documents: list[Document]) -> None:
+    async def _remember(self, tenant_id: str, namespace: str, documents: list[Document]) -> None:
         ns_key = self._ns_key(tenant_id, namespace)
-        store = self._store.setdefault(ns_key, {})
-        bm25_index = self._bm25_index.setdefault(ns_key, {})
-        for doc in documents:
-            store[doc.id] = doc
-            # Replaces the entry of an earlier upsert of this id: its old text
-            # must not keep matching queries.
-            keyword_entry = bm25_index[doc.id] = _keyword_entry(doc)
-            self._count_in(tenant_id, ns_key, doc.id, _memory_cost(doc, keyword_entry))
-        self._forget_oldest_past_caps(tenant_id)
+        pauses = _Pauses()
+        try:
+            for doc in documents:
+                await pauses.point()
+                # Looked up for each: a namespace that is emptied during a pause leaves the maps.
+                self._store.setdefault(ns_key, {})[doc.id] = doc
+                # Replaces the entry of an earlier upsert of this id: its old text
+                # must not keep matching queries.
+                keyword_entry = self._bm25_index.setdefault(ns_key, {})[doc.id] = _keyword_entry(doc)
+                self._count_in(tenant_id, ns_key, doc.id, _memory_cost(doc, keyword_entry))
+        finally:  # the request's deadline can end it in a pause: what is in by then counts all the same
+            self._forget_oldest_past_caps(tenant_id)
 
     def _count_in(self, tenant_id: str, ns_key: str, doc_id: str, cost: int) -> None:
         """Record the document as the tenant's newest remembered one (an upsert of its id replaces the old count)."""
         order = self._remembered.setdefault(tenant_id, OrderedDict())
         replaced = order.pop((ns_key, doc_id), 0)
         order[(ns_key, doc_id)] = cost
-        self._remembered_bytes[tenant_id] = self._remembered_bytes.get(tenant_id, 0) - replaced + cost
+        self._remembered_bytes[tenant_id] += cost - replaced
+        self._total_bytes += cost - replaced
+        self._remembered.move_to_end(tenant_id)
 
     def _forget_oldest_past_caps(self, tenant_id: str) -> None:
+        """Past its own caps the tenant's oldest documents leave memory, and past the limit for all, the oldest there."""
         order = self._remembered.get(tenant_id)
         forgotten = 0
         while order and (len(order) > self._max_documents or self._remembered_bytes[tenant_id] > self._max_bytes):
-            (ns_key, doc_id), cost = order.popitem(last=False)
-            self._remembered_bytes[tenant_id] -= cost
-            self._forget(ns_key, doc_id)
+            self._forget(tenant_id, *next(iter(order)))
             forgotten += 1
         if forgotten:
             rag_documents_forgotten_total.labels(tenant_id=tenant_id).inc(forgotten)
             logger.warning("RAG memory cap: %d of tenant %s's oldest documents left this process's memory "
                            "(Postgres keeps those it has)", forgotten, tenant_id)
+        self._push_out_past_the_total()
+
+    def _push_out_past_the_total(self) -> None:
+        """Make room when all tenants' documents together hold more than they may.
+
+        What Postgres has goes first: its tenant's next search loads it back.
+        What is nowhere else goes only when that was not enough.
+        """
+        excess = self._total_bytes - self._max_total_bytes
+        if excess <= 0:
+            return
+        excess += self._max_total_bytes - self._cut_back_to
+        forgotten: Counter[str] = Counter()
+        lost = 0
+        for stored_ones in (True, False):
+            leaving = []
+            for tenant_id, order in self._remembered.items():
+                for (ns_key, doc_id), cost in order.items():
+                    if excess <= 0:
+                        break
+                    if self._store[ns_key][doc_id].persisted is stored_ones:
+                        leaving.append((tenant_id, ns_key, doc_id))
+                        excess -= cost
+            for tenant_id, ns_key, doc_id in leaving:
+                self._forget(tenant_id, ns_key, doc_id)
+                forgotten[tenant_id] += 1
+            lost += 0 if stored_ones else len(leaving)
+        self._whole -= forgotten.keys()
+        self._pushed_out += forgotten.total()
+        for tenant_id, documents in forgotten.items():
+            rag_documents_forgotten_total.labels(tenant_id=tenant_id).inc(documents)
+        logger.warning("RAG memory is full (INFERROUTE_RAG_MEMORY_MAX_BYTES): %d documents of %d tenants left it, "
+                       "%d of them held nowhere else; the others are loaded back when their tenant searches",
+                       forgotten.total(), len(forgotten), lost)
 
     def forget_tenant(self, tenant_id: str) -> int:
         """Drop every document `tenant_id` has in this process's memory (a deleted tenant): how many went."""
@@ -432,11 +561,18 @@ class VectorStore:
             self._store.pop(ns_key, None)
             self._bm25_index.pop(ns_key, None)
         self._remembered.pop(tenant_id, None)
-        self._remembered_bytes.pop(tenant_id, None)
+        self._total_bytes -= self._remembered_bytes.pop(tenant_id, 0)
+        self._whole.discard(tenant_id)
         self._rechecked_at = {k: at for k, at in self._rechecked_at.items() if not k.startswith(prefix)}
         return forgotten
 
-    def _forget(self, ns_key: str, doc_id: str) -> None:
+    def _forget(self, tenant_id: str, ns_key: str, doc_id: str) -> None:
+        order = self._remembered[tenant_id]
+        cost = order.pop((ns_key, doc_id))
+        self._remembered_bytes[tenant_id] -= cost
+        self._total_bytes -= cost
+        if not order:
+            del self._remembered[tenant_id], self._remembered_bytes[tenant_id]
         for documents in (self._store, self._bm25_index):
             namespace = documents.get(ns_key, {})
             namespace.pop(doc_id, None)
@@ -463,11 +599,14 @@ class VectorStore:
         if not unpersisted or now - self._rechecked_at.get(ns_key, -math.inf) < _RECHECK_EVERY_S:
             return
         self._rechecked_at[ns_key] = now
+        digests, pauses = [], _Pauses()
+        for doc in unpersisted:
+            digests.append(_md5(doc.content))
+            await pauses.point()
         try:
-            pool = await self._db.get_pool()
-            async with pool.acquire(timeout=POOL_ACQUIRE_TIMEOUT_S) as conn:
-                rows = await conn.fetch(_STORED_AS_GIVEN, tenant_id, namespace,
-                                        [doc.id for doc in unpersisted], [_md5(doc.content) for doc in unpersisted])
+            async with tenant_connection(self._db, tenant_id) as conn:
+                rows = await conn.fetch(_STORED_AS_GIVEN, tenant_id, namespace, [doc.id for doc in unpersisted],
+                                        digests)
         except Exception as e:
             logger.debug("Could not ask Postgres about unpersisted RAG documents: %s", e)
             return
@@ -486,8 +625,7 @@ class VectorStore:
     ) -> list[tuple[str, float]]:
         # Try Postgres + pgvector first
         try:
-            pool = await self._db.get_pool()
-            async with pool.acquire() as conn:
+            async with tenant_connection(self._db, tenant_id) as conn:
                 embedding_str = f"[{','.join(str(x) for x in query_embedding)}]"
                 # Only vectors of this store's model: another's cannot be compared with
                 # the query's. Without the column every row is of the model configured
@@ -517,8 +655,10 @@ class VectorStore:
 
         top_k = top_k or settings.rag_top_k
         scores = []
+        pauses = _Pauses()
 
-        for doc_id, doc in self._store[ns_key].items():
+        for doc_id, doc in list(self._store[ns_key].items()):  # a copy: an upsert may come in during a pause
+            await pauses.point()
             if not doc.embedding or doc.embedding_model != self._embedding_model:
                 continue
             score = self._cosine_similarity(query_embedding, doc.embedding)
@@ -534,8 +674,14 @@ class VectorStore:
         query: str,
         top_k: int = None,
     ) -> list[tuple[str, float]]:
-        if self._loading:
-            note_degraded_search()
+        if tenant_id not in self._whole or tenant_id in self._filling:
+            try:
+                await self._fill(tenant_id)
+            except Exception as e:
+                note_degraded_search()
+                logger.debug("Could not load the tenant's documents, so keyword search has those in memory: %s", e)
+        if tenant_id in self._remembered:
+            self._remembered.move_to_end(tenant_id)
         ns_key = self._ns_key(tenant_id, namespace)
         if ns_key not in self._bm25_index:
             return []
@@ -554,13 +700,17 @@ class VectorStore:
         b = 0.75
 
         # The query's words each document holds. A set operation walks the smaller side, in C.
-        matches = [d["counts"].keys() & query_tokens for d in entries]
+        matches, pauses = [], _Pauses()
+        for d in entries:
+            matches.append(d["counts"].keys() & query_tokens)
+            await pauses.point()
         doc_freq = Counter(chain.from_iterable(matches))
         N = len(entries)
         idf = {token: max(0, ((N - df + 0.5) / (df + 0.5) + 1)) for token, df in doc_freq.items()}
         scores = []
 
         for d, matched in zip(entries, matches):
+            await pauses.point()
             score = 0.0
             length_norm = k1 * (1 - b + b * d["length"] / avg_doc_len) if matched else 0.0
             for token in matched:
@@ -575,8 +725,7 @@ class VectorStore:
     async def get_document(self, tenant_id: str, namespace: str, doc_id: str) -> Document | None:
         # Try Postgres first
         try:
-            pool = await self._db.get_pool()
-            async with pool.acquire() as conn:
+            async with tenant_connection(self._db, tenant_id) as conn:
                 row = await conn.fetchrow(
                     "SELECT id, content, namespace, metadata FROM rag_documents WHERE id = $1 AND tenant_id = $2 AND namespace = $3",
                     doc_id, tenant_id, namespace,
@@ -600,8 +749,7 @@ class VectorStore:
     async def list_namespaces(self, tenant_id: str) -> list[str]:
         # Try Postgres first
         try:
-            pool = await self._db.get_pool()
-            async with pool.acquire() as conn:
+            async with tenant_connection(self._db, tenant_id) as conn:
                 rows = await conn.fetch(
                     "SELECT DISTINCT namespace FROM rag_documents WHERE tenant_id = $1",
                     tenant_id,
@@ -617,7 +765,7 @@ class VectorStore:
             if k.startswith(f"{tenant_id}:")
         ]
 
-    def _cosine_similarity(self, a: list[float], b: list[float]) -> float:
+    def _cosine_similarity(self, a: Sequence[float], b: Sequence[float]) -> float:
         dot = sum(x * y for x, y in zip(a, b))
         norm_a = sum(x * x for x in a) ** 0.5
         norm_b = sum(x * x for x in b) ** 0.5

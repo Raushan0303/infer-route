@@ -144,7 +144,7 @@ async def test_a_postgres_without_a_rag_table_is_not_away(redis):
 
 @pytest.mark.asyncio
 async def test_a_search_of_a_keyword_index_still_being_filled_is_not_cached(redis):
-    """A start while Postgres is away: the loader tries again later, and what was searched before was missing it all."""
+    """A start while Postgres is away: what is searched then is missing it all. Once it is back a search loads it."""
     table = DocumentTable()
     await Instance(redis, table).take("much 10")
     started = Instance(redis, table)
@@ -152,9 +152,8 @@ async def test_a_search_of_a_keyword_index_still_being_filled_is_not_cached(redi
     started.link.cut = True
     with pytest.raises(DatabaseUnavailable):
         await started.store.warm()
-    started.link.cut = False
     assert await started.search() == []
-    assert await started.store.warm() == 1
+    started.link.cut = False
     results = [key for key in await redis.keys("*") if ":version:" not in key]
     assert results == []
     assert await started.search() == ["much 10"]

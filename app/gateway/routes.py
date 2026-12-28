@@ -76,7 +76,7 @@ from app.gateway.models import (
     message_text,
 )
 from app.gateway.openai_format import chat_completion, routing_block
-from app.gateway.body import let_others_run, read_chat_body, read_json_object
+from app.gateway.body import hold_vectors, let_others_run, read_chat_body, read_json_object
 from app.gateway.request_caps import check_chat_counts
 from app.gateway.streaming import ChatCompletionStream, EventStreamResponse, StreamResult
 from app.gateway.tenancy import upstream_id_for
@@ -109,7 +109,7 @@ from app.observability.trace_context import TraceContext
 from app.observability.usage_metrics import record_billed_usage
 from app.core.database import db
 from app.core.config import settings
-from app.rag.embeddings import EmbeddingCall
+from app.rag.embeddings import HELD_BYTES_PER_NUMBER, HELD_BYTES_PER_NUMBER_SENT_ON, EmbeddingCall
 from app.rag.fencing import context_prefix, fenced_documents
 from app.rag.store import DocumentIdTaken
 from app.ratelimit.outage import LimitsUnavailable, outage_mode
@@ -1734,6 +1734,10 @@ async def create_embeddings(request: Request):
         raise GatewayError(503, "The embeddings service is not available on this gateway", error_type="server_error",
                            code="embeddings_unavailable")
 
+    known = EMBEDDING_MODELS.get(asked.model)  # any other is the configured one
+    size = asked.dimensions or (known.dimensions if known else settings.rag_embedding_dim)
+    hold_vectors(request, len(texts) * size, HELD_BYTES_PER_NUMBER_SENT_ON)
+
     def embed():
         return _embed_texts(rag_embedding, texts, model=asked.model, dimensions=asked.dimensions,
                             user=upstream_id_for(principal.tenant_id))  # the tenant's upstream ID, as on chat
@@ -1807,6 +1811,7 @@ async def rag_upsert(request: Request):
     rag_embedding = getattr(request.app.state, "rag_embedding", None)
     embeddings = None
     if rag_embedding:
+        hold_vectors(request, len(texts) * settings.rag_embedding_dim, HELD_BYTES_PER_NUMBER)
         embeddings = await _metered_embedding(request, principal, rag_embedding.model, texts,
                                               purpose="rag:upsert",
                                               embed=lambda: deadline.run(lambda: _embed_texts(

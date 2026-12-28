@@ -29,6 +29,10 @@ _PROVIDER = "openai"
 VECTORS_PER_STEP = 16
 # A reply this large is read in steps. Below it a parse holds the loop for a few milliseconds.
 _LARGE_REPLY_BYTES = 1024 * 1024
+# What a call holds in memory for each number of its reply: about 20 bytes of the reply's text and 8 of the vector...
+HELD_BYTES_PER_NUMBER = 30
+# ...and the text once more when it is written out for the client (/v1/embeddings).
+HELD_BYTES_PER_NUMBER_SENT_ON = 50
 _LONG_VECTOR = re.compile(rb"\[[-+.0-9eE,\s]{1024,}\]")
 
 
@@ -55,6 +59,9 @@ class RAGEmbeddingService:
                 base_url=self._base_url,
                 headers={"Authorization": f"Bearer {self._api_key}"},
                 timeout=httpx.Timeout(connect=5.0, read=30.0, write=5.0, pool=5.0),
+                # One for every call in flight, whose limits keep any one tenant from having them all: of httpx's
+                # own 100 a tenant with a large plan could, and the others' calls waited 5 s for a 504.
+                limits=httpx.Limits(max_connections=settings.gateway_max_in_flight, max_keepalive_connections=20),
                 transport=self._transport,
             ))
         return self._client
@@ -69,7 +76,7 @@ class RAGEmbeddingService:
         data = resp.json()
         return data["data"][0]["embedding"]
 
-    async def embed_batch(self, texts: list[str]) -> list[list[float]]:
+    async def embed_batch(self, texts: list[str]) -> list[array]:
         embeddings, _ = await self.embed_with_usage(texts)
         return embeddings
 
@@ -78,7 +85,7 @@ class RAGEmbeddingService:
         return self._model
 
     async def embed_with_usage(self, texts: Sequence[str | list[int]], *, model: str | None = None, dimensions: int | None = None,
-                               user: str | None = None) -> tuple[list[list[float]], int | None]:
+                               user: str | None = None) -> tuple[list[array], int | None]:
         """The embeddings, in input order, and the tokens the provider billed (None when it does not say).
 
         Each of `texts` is a text, or its token ids (/v1/embeddings takes both).
@@ -161,25 +168,25 @@ async def _parsed(raw: bytes) -> Any:
     if len(raw) < _LARGE_REPLY_BYTES:
         return json.loads(raw)
     mark = f"0.{secrets.randbits(128)}"
-    lifted: dict[str, list[float]] = {}
+    lifted: dict[str, array] = {}  # 8 bytes a number: as Python floats a full reply's took 100 to 200 MiB
     rest, end = [], 0
 
-    def vector_or_number(literal: str) -> list[float] | float:
+    def vector_or_number(literal: str) -> array | float:
         vector = lifted.pop(literal, None)
         return float(literal) if vector is None else vector
 
     try:
         for number, found in enumerate(_LONG_VECTOR.finditer(raw)):
             name = f"{mark}e{number}"
-            lifted[name] = json.loads(found[0])
+            lifted[name] = array("d", json.loads(found[0]))
             rest += [raw[end:found.start()], name.encode()]
             end = found.end()
             if number % VECTORS_PER_STEP == 0:
                 await asyncio.sleep(0)
         rest.append(raw[end:])
         data = json.loads(b"".join(rest), parse_float=vector_or_number)
-    except ValueError:
-        return json.loads(raw)  # not JSON: said of the reply as it came
+    except (ValueError, OverflowError):
+        return json.loads(raw)  # not JSON, or no vector: said of the reply as it came
     return json.loads(raw) if lifted else data  # left over: it stood inside a text, which is no vector
 
 
@@ -196,7 +203,7 @@ def _billed_tokens(data: dict) -> int | None:
         return None
 
 
-async def _vectors(data: dict, count: int) -> list[list[float]] | None:
+async def _vectors(data: dict, count: int) -> list[array] | None:
     """The reply's `count` vectors in input order, or None when it does not hold one for each input."""
     try:
         entries = sorted(data["data"], key=lambda entry: entry["index"])
@@ -206,15 +213,17 @@ async def _vectors(data: dict, count: int) -> list[list[float]] | None:
     if [entry["index"] for entry in entries] != list(range(count)):
         return None
     for start in range(0, count, VECTORS_PER_STEP):
-        if not all(map(_is_vector, vectors[start:start + VECTORS_PER_STEP])):
+        some = slice(start, start + VECTORS_PER_STEP)
+        if not all(map(_is_vector, vectors[some])):
             return None
+        vectors[some] = [array("d", vector) for vector in vectors[some]]
         await asyncio.sleep(0)
     return vectors
 
 
 def _is_vector(value: object) -> bool:
     """A list of numbers that fit float32, which a vector is made of. In C: a reply can hold six million of them."""
-    if not isinstance(value, list) or not value:
+    if not isinstance(value, list | array) or not value:
         return False
     try:
         return math.isfinite(sum(array("f", value)))  # one NaN or Infinity in it makes the sum one

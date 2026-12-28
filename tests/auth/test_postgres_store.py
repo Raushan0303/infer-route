@@ -8,6 +8,7 @@ import pytest
 from app.auth.audit import AuditEntry
 from app.auth.keys import KeyRecord, Limits, TenantPolicy
 from app.auth.store import JsonFileKeyStore, KeyStoreError, PostgresKeyStore, TenantDeleted, build_key_store
+from app.core.database import POOL_ACQUIRE_TIMEOUT_S
 
 CREATED = datetime(2026, 12, 25, 9, 30, tzinfo=timezone.utc)
 AUDIT = AuditEntry(CREATED, "admin", "test.change", tenant="acme")
@@ -47,13 +48,15 @@ class FakeConnection:
 class FakeDatabase:
     def __init__(self, conn: FakeConnection):
         self.conn = conn
+        self.waits: list[float | None] = []  # how long each caller waits for a connection at most
 
     async def get_pool(self):
-        conn = self.conn
+        conn, waits = self.conn, self.waits
 
         class Pool:
             @asynccontextmanager
-            async def acquire(self):
+            async def acquire(self, timeout: float | None = None):  # noqa: ASYNC109 - as asyncpg's
+                waits.append(timeout)
                 yield conn
         return Pool()
 
@@ -160,3 +163,13 @@ def test_the_setting_picks_the_backend(tmp_path):
     assert isinstance(build_key_store(Settings(), FakeDatabase(FakeConnection())), PostgresKeyStore)
     Settings.key_store = "json"
     assert isinstance(build_key_store(Settings()), JsonFileKeyStore)
+
+
+@pytest.mark.asyncio
+async def test_a_key_lookup_and_a_key_change_wait_a_bounded_time_for_a_connection():
+    """With every connection in use, a caller's first request waited for as long as they were (SEC-S1)."""
+    database = FakeDatabase(FakeConnection())
+    store = PostgresKeyStore(database)
+    await store.add_key(record(), AUDIT)
+    await store.find_by_hash("a" * 64)
+    assert database.waits == [POOL_ACQUIRE_TIMEOUT_S] * 2

@@ -122,17 +122,17 @@ def test_the_look_finds_the_numbers_the_regex_did():
 # -- the keyword search of RAG ----------------------------------------------------
 
 
-def _store_with(contents: list[str]) -> VectorStore:
+async def _store_with(contents: list[str]) -> VectorStore:
     store = VectorStore()
-    store._remember("t", "docs", [Document(id=f"d{i}", content=content, namespace="docs")
-                                  for i, content in enumerate(contents)])
+    await store._remember("t", "docs", [Document(id=f"d{i}", content=content, namespace="docs")
+                                        for i, content in enumerate(contents)])
     return store
 
 
 @pytest.mark.asyncio
 async def test_a_long_query_over_long_documents_does_not_hold_the_loop():
     words = " ".join(f"w{number:x}" for number in range(6000))[:32 * 1024]
-    store = _store_with([words] * 50)
+    store = await _store_with([words] * 50)
     began = time.thread_time()
     found = await store.query_bm25("t", "docs", words, top_k=5)
     assert time.thread_time() - began < HELD_AT_MOST_S
@@ -142,7 +142,7 @@ async def test_a_long_query_over_long_documents_does_not_hold_the_loop():
 @pytest.mark.asyncio
 async def test_a_keyword_search_reads_both_ends_of_a_query_of_any_length():
     """A chat's message is the query, up to 28 MiB of it: 25 MiB of different words held the loop for 0.9 s."""
-    store = _store_with(["first", "middle", "last", "w7"])
+    store = await _store_with(["first", "middle", "last", "w7"])
     padding = " ".join(f"p{number:x}" for number in range(SEARCHED_CHARS // 4))
     found = await store.query_bm25("t", "docs", f"first {padding} middle {padding} last", top_k=10)
     assert {name for name, _ in found} == {"d0", "d2"}
@@ -169,7 +169,7 @@ async def test_the_keyword_scores_are_bm25s():
         return total
 
     expected = {f"d{i}": score(document) for i, document in enumerate(documents) if score(document) > 0}
-    found = dict(await _store_with(contents).query_bm25("t", "docs", query, top_k=100))
+    found = dict(await (await _store_with(contents)).query_bm25("t", "docs", query, top_k=100))
     assert found == pytest.approx(expected)
 
 
@@ -188,7 +188,7 @@ async def test_the_loop_is_let_go_while_a_replys_vectors_are_checked():
 
     other = asyncio.create_task(another_call())
     data = {"data": [{"index": i, "embedding": [0.5]} for i in range(4 * VECTORS_PER_STEP)]}
-    assert await _vectors(data, 4 * VECTORS_PER_STEP) == [[0.5]] * (4 * VECTORS_PER_STEP)
+    assert list(map(list, await _vectors(data, 4 * VECTORS_PER_STEP))) == [[0.5]] * (4 * VECTORS_PER_STEP)
     other.cancel()
     assert turns >= 4
 
@@ -230,7 +230,7 @@ async def test_a_large_provider_reply_is_read_in_steps(steps):
     await steps.begin()
     vectors, tokens = await _embeddings_from(raw).embed_with_usage(["x"] * 2048, model="text-embedding-3-large")
     assert await steps.longest_s() < 0.3  # 0.6 s and more at once
-    assert tokens == 2048 and vectors == [entry["embedding"] for entry in json.loads(raw)["data"]]
+    assert tokens == 2048 and list(map(list, vectors)) == [entry["embedding"] for entry in json.loads(raw)["data"]]
 
 
 @pytest.mark.asyncio
@@ -244,7 +244,8 @@ async def test_what_a_large_reply_says_is_read_as_it_stands(change):
 
     raw = change(_provider_reply(200, 1536))
     assert len(raw) > MIB
-    assert await embeddings._parsed(raw) == json.loads(raw)
+    read = json.dumps(await embeddings._parsed(raw), default=list)  # a vector is an array there
+    assert json.loads(read) == json.loads(raw)
 
 
 @pytest.mark.asyncio

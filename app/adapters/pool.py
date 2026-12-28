@@ -8,7 +8,10 @@ INFERROUTE_UPSTREAM_MAX_CONNECTIONS sets it per provider, comma-separated:
 
     anthropic=800,vllm=64
 
-A provider not listed has INFERROUTE_GATEWAY_MAX_IN_FLIGHT connections. Each
+A provider not listed has INFERROUTE_GATEWAY_MAX_IN_FLIGHT connections, and
+while another provider can serve, its calls take no more than
+INFERROUTE_PROVIDER_IN_FLIGHT_SHARE of the gateway's places (ROUTE-B1,
+app/routing/routing_service.py). Each
 vLLM replica has a pool of its own, of vllm's size: 4 replicas hold 256. A
 smaller number is allowed, to protect a small self-hosted server: calls past
 it wait 5 s for a connection, then get a 503 gateway_overloaded.

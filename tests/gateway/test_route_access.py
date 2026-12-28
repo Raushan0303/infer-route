@@ -231,7 +231,7 @@ class TenantRowsDatabase:
         return self
 
     @asynccontextmanager
-    async def acquire(self):
+    async def acquire(self, **_):
         yield self
 
     @asynccontextmanager

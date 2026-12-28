@@ -325,3 +325,49 @@ async def test_a_tenants_large_prompts_are_held_back_and_a_call_never_sent_uses_
             await service.route(_asking("m", 6_000), {TENANT_HEADER: "a"})
         assert refused.value.held_back[0].code == "gateway_overloaded"
     assert _tokens_used(service) == 0
+
+
+# -- output tokens -----------------------------------------------------------------
+
+
+def test_the_output_tokens_are_a_limit_of_their_own_and_a_refusal_keeps_no_place():
+    account = account_shares("p=5", "p=1000", "p=500")["p"]
+    first = account.take("a", 1.0, lambda: 10, lambda: 300)
+    assert isinstance(first, AccountPlace)
+    for _ in range(6):
+        refused = account.take("a", 1.0, lambda: 10, lambda: 300)
+        assert isinstance(refused, ShareRefusal) and refused.limit == "output tokens a minute"
+    account.settle(first, 10)  # its input only: the answer still runs
+    assert isinstance(account.take("a", 1.0, lambda: 10, lambda: 300), ShareRefusal)
+    account.settle(first, output_tokens=20)
+    assert isinstance(account.take("a", 1.0, lambda: 10, lambda: 300), AccountPlace)
+    with pytest.raises(ValueError, match="INFERROUTE_UPSTREAM_OUTPUT_TOKENS_PER_MINUTE"):
+        account_shares("", "", "openai")
+
+
+@pytest.mark.asyncio
+async def test_one_tenants_long_answers_leave_the_accounts_output_tokens_to_the_others(monkeypatch):
+    monkeypatch.setattr(settings, "upstream_output_tokens_per_minute", "p=10000")
+    service = _service(monkeypatch, Counts(InferRouteUsage(input_tokens=5, output_tokens=3_000)), limit=10_000_000)
+
+    async def ask(tenant: str, cap: int = 3_500) -> str:
+        request = _asking("m", 10).model_copy(update={"max_completion_tokens": cap})
+        try:
+            await service.route(request, {TENANT_HEADER: tenant})
+        except ProvidersExhausted as refused:
+            return refused.held_back[0].message
+        return "ok"
+
+    assert [await ask("a"), await ask("a")] == ["ok", "ok"]  # 6,000 of the 8,000 that tenants share, as counted
+    assert "output tokens a minute" in await ask("a")
+    assert await ask("b", cap=2_000) == "ok"
+
+    share = service._upstream_shares["p"]._output
+    before = share._used()
+    opened = await service.open_stream(_asking("m", 10).model_copy(update={"max_completion_tokens": 100}),
+                                       {TENANT_HEADER: "c"})
+    assert share._used() == before + 100  # while it runs, the most it may write
+    async for _ in opened:
+        pass
+    await opened.aclose()
+    assert share._used() == before + 3_000

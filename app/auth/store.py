@@ -38,6 +38,7 @@ from typing import Callable, Protocol
 from app.auth.audit import AuditEntry
 from app.auth.keys import KeyRecord, Limits, ProvisioningToken, TenantPolicy
 from app.auth.tenant_data import delete_tenant_rows, has_usage_rows
+from app.core.database import POOL_ACQUIRE_TIMEOUT_S
 
 logger = logging.getLogger("inferroute")
 
@@ -671,7 +672,7 @@ class PostgresKeyStore:
         """`work(conn)` inside one transaction: the change and its audit entry are kept together or not at all."""
         try:
             pool = await self._db.get_pool()
-            async with pool.acquire() as conn:
+            async with pool.acquire(timeout=POOL_ACQUIRE_TIMEOUT_S) as conn:
                 async with conn.transaction():
                     return await work(conn)
         except TenantDeleted:  # the caller's mistake, refused with nothing changed
@@ -688,7 +689,7 @@ class PostgresKeyStore:
     async def _run(self, method: str, sql: str, *args):
         try:
             pool = await self._db.get_pool()
-            async with pool.acquire() as conn:
+            async with pool.acquire(timeout=POOL_ACQUIRE_TIMEOUT_S) as conn:
                 return await getattr(conn, method)(sql, *args)
         except Exception as e:  # asyncpg, connection and backoff errors alike
             raise KeyStoreError(f"key registry query failed: {type(e).__name__}: {e}") from None

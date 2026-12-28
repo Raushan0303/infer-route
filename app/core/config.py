@@ -420,7 +420,10 @@ class Settings(BaseSettings):
 
     circuit_breaker_failure_threshold: int = Field(default=5, gt=0)
     circuit_breaker_cooldown_seconds: int = Field(default=15, gt=0)
-    circuit_breaker_half_open_max_calls: int = Field(default=1, gt=0)
+    # Test calls out at once after a cooldown (one tenant never has them all, above 1): the first to succeed closes
+    # the breaker, and every other call is refused meanwhile. With 1 a finished outage goes on for as long as that call
+    # takes; more also send a provider that still hangs more calls, which it may bill.
+    circuit_breaker_half_open_max_calls: int = Field(default=3, gt=0)
     # A half-open test call with no verdict for this long reopens the breaker,
     # for a new test after the cooldown. It bounds a lost test call (one that
     # ended on a path that records nothing), not the longest call: Claude's
@@ -495,6 +498,11 @@ class Settings(BaseSettings):
     # "anthropic=800,vllm=64" (app/adapters/pool.py), for vLLM on each
     # replica. A provider not listed has gateway_max_in_flight, so every call let in finds one.
     upstream_max_connections: str = ""
+    # The most of gateway_max_in_flight that one provider account's calls take while another account can serve: one
+    # that hangs, until its breaker opens (upstream_read_timeout_s), otherwise fills the gateway for the tenants of
+    # the others. Past it a call goes to its next provider, or gets a 503 gateway_overloaded at once. A provider in
+    # upstream_max_connections has that number instead, and 1 turns this off.
+    provider_in_flight_share: float = Field(default=0.75, gt=0, le=1)
     # A provider that answers 429 or "overloaded" with a Retry-After gets no
     # more calls of that tenant for that model on that account until it has
     # passed, for at most this long, and no tenant's once a second one has
@@ -547,6 +555,11 @@ class Settings(BaseSettings):
     # four times too much for English text) until the provider has counted
     # it, then at that count.
     upstream_input_tokens_per_minute: str = ""
+    # The same for its output tokens a minute, "anthropic=400000". A call counts
+    # at the most its answer may have (its max_tokens, or the default sent for
+    # it) until the answer is done, so where this is set clients should send a
+    # max_tokens near what they need.
+    upstream_output_tokens_per_minute: str = ""
 
     # Off by default: an experiment silently moves traffic to another model.
     experiments_enabled: bool = False
@@ -593,17 +606,23 @@ class Settings(BaseSettings):
     # and 8192 tokens per input; 32 KiB is about that many tokens.
     embedding_max_inputs: int = Field(default=2048, gt=0)
     embedding_max_input_bytes: int = Field(default=32 * 1024, gt=0)
-    # What one tenant's documents may hold of this process's memory (the
-    # keyword index, and dense search while Postgres is away). Past either
+    # What all tenants' documents together may hold of this process's memory
+    # (the keyword index). Past it the oldest leave, of the tenants that used
+    # theirs longest ago first; a keyword search loads its tenant's back.
+    # More tenants searching at once than fit here load theirs over and over.
+    # 128 MiB is some 80,000 documents of 300 letters, and what the 1 GiB an
+    # instance is advised has left beside the bodies in flight (above).
+    rag_memory_max_bytes: int = Field(default=128 * 1024 * 1024, gt=0)
+    # What one tenant's may hold of it, never more than nine tenths. Past either
     # cap the tenant's oldest documents leave memory; Postgres keeps them.
     # Bytes are what each document's objects hold, sized one by one: its id,
     # text, keyword-index tokens, embedding and metadata (app/rag/store.py).
     rag_memory_max_documents_per_tenant: int = Field(default=2000, gt=0)
     rag_memory_max_bytes_per_tenant: int = Field(default=64 * 1024 * 1024, gt=0)
     # What the start loads from Postgres into that memory, for all tenants
-    # together (the newest documents first; 0 loads none, and keyword search
-    # then finds only what is upserted after the start).
-    rag_warm_max_bytes: int = Field(default=256 * 1024 * 1024, ge=0)
+    # together (the newest documents first; 0 loads none, and each tenant's
+    # are loaded when it first searches).
+    rag_warm_max_bytes: int = Field(default=128 * 1024 * 1024, ge=0)
 
     @field_validator("rag_embedding_dim")
     @classmethod

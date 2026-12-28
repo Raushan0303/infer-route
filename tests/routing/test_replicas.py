@@ -417,7 +417,8 @@ async def _shut(p: ReplicaPool, replica: Replica) -> list[float]:
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("stream", [False, True])
-async def test_a_shut_replica_gets_one_test_call_and_serves_again_once_it_answers(stream):
+async def test_a_shut_replica_gets_its_test_call_and_serves_again_once_it_answers(stream, monkeypatch):
+    monkeypatch.setattr(settings, "circuit_breaker_half_open_max_calls", 1)
     answers = asyncio.Event()
 
     class Recovering(Server):
@@ -468,7 +469,8 @@ async def test_a_shut_replica_that_refuses_its_test_call_as_bad_is_answering_and
 
 
 @pytest.mark.asyncio
-async def test_a_replica_whose_test_call_is_out_is_not_one_left_to_serve_with():
+async def test_a_replica_whose_test_call_is_out_is_not_one_left_to_serve_with(monkeypatch):
+    monkeypatch.setattr(settings, "circuit_breaker_half_open_max_calls", 1)
     p = pool(2)
     now = await _shut(p, p.replicas[1])
     gate = p.gate(p.replicas[1], None)

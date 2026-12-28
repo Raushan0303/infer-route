@@ -6,8 +6,9 @@ from dataclasses import dataclass, field
 import anyio
 
 from app.adapters.errors import FailureKind, ProviderError, ProviderUnreachable
+from app.adapters.pool import parse_max_connections
 from app.adapters.stream_events import StreamEnd, StreamEvent, StreamStart
-from app.budget.estimate import InputBound, measure_input
+from app.budget.estimate import InputBound, measure_input, output_token_bound
 from app.gateway.billing_context import journaled
 from app.gateway.models import InferRouteRequest, InferRouteResponse, InferRouteUsage
 from app.routing.provider_registry import ProviderRegistry, routable
@@ -234,8 +235,10 @@ class RoutingService:
         self._breakers = BreakerBoard(self._circuit_breakers)
         self._retry_budget = RetryBudget(max_concurrent=settings.retry_budget_max_concurrent)
         self._failover_chain = FailoverChain(self._breakers, self._retry_budget)
+        self._own_ceilings = parse_max_connections(settings.upstream_max_connections)  # the operator's numbers
         self._upstream_shares = account_shares(settings.upstream_requests_per_minute,
-                                               settings.upstream_input_tokens_per_minute)
+                                               settings.upstream_input_tokens_per_minute,
+                                               settings.upstream_output_tokens_per_minute)
 
     def register_circuit_breaker(self, provider_id: str, breaker: CircuitBreaker):
         self._circuit_breakers[provider_id] = breaker
@@ -441,6 +444,21 @@ class RoutingService:
                 provider.provider_id, 503, "the provider's health check fails, and it gets no more calls until one of "
                 "those it has succeeds", code="no_provider_available", retry_after_s=1)
 
+    def _refuse_past_its_share(self, provider: ProviderHealth) -> None:
+        """Hold the call back when its provider's calls have their share of the gateway, and others may need the rest.
+
+        A provider that hung took every place until its breaker could open,
+        after the first read timeout (120 s), and the tenants of a healthy one
+        were refused (ROUTE-B1). At once, not after the wait for a connection:
+        the call that waits holds a place too. A lone provider has them all.
+        """
+        if provider.provider_id in self._own_ceilings:
+            return
+        ceiling = max(1, int(settings.gateway_max_in_flight * settings.provider_in_flight_share))
+        if (self._registry.account_in_flight(provider.account) >= ceiling
+                and self._registry.another_may_serve(provider.account)):
+            raise ProviderError.share_full(provider.provider_id)
+
     def _enter(self, provider_id: str) -> None:
         self._registry.increment_in_flight(provider_id)
         provider_in_flight.labels(provider=provider_id).inc()
@@ -470,7 +488,9 @@ class RoutingService:
         if share is None or tenant is None:
             return None
         place = share.take(tenant, float((extra_headers or {}).get(WEIGHT_HEADER) or 1),
-                           lambda: plan.input_tokens_at(provider))
+                           lambda: plan.input_tokens_at(provider),
+                           lambda: output_token_bound(plan.request, provider.adapter,
+                                                      settings.budget_assumed_output_tokens))
         if not isinstance(place, AccountPlace):
             provider_id = provider.provider_id
             upstream_share_refused_total.labels(provider=provider_id).inc()
@@ -480,17 +500,19 @@ class RoutingService:
                 retry_after_s=place.retry_after_s)
         return place
 
-    def _settle_share(self, provider: ProviderHealth, place: AccountPlace | None, usage: InferRouteUsage) -> None:
+    def _settle_share(self, provider: ProviderHealth, place: AccountPlace | None, usage: InferRouteUsage, *,
+                      ended: bool = True) -> None:
         """The provider has counted the call's input: that is what it takes of the account's token limit.
 
-        A reply that counts no input (a server that leaves usage out) says
-        nothing, and the call keeps the bound it was let through at. Taken as
-        a count of zero, it made the limit hold nothing back.
+        And its output, once the reply has `ended`. A reply that counts no
+        input (a server that leaves usage out) says nothing, and the call
+        keeps the bound it was let through at. Taken as a count of zero, it
+        made the limit hold nothing back.
         """
         share = self._share_of(provider)
         if place is not None and share is not None and usage.input_tokens:
             free = 0 if provider.limit_counts_cache_reads else usage.cache_read_tokens
-            share.settle(place, max(0, usage.input_tokens - free))
+            share.settle(place, max(0, usage.input_tokens - free), usage.output_tokens if ended else None)
 
     def _give_back_if_unsent(self, provider: ProviderHealth, place: AccountPlace | None,
                              error: BaseException) -> None:
@@ -523,6 +545,7 @@ class RoutingService:
         """Execute request with failover chain across ordered providers."""
         async def action(provider):
             self._refuse_past_the_unproven(provider)
+            self._refuse_past_its_share(provider)
             place = self._take_upstream_share(provider, plan, extra_headers)
             self._enter(provider.provider_id)
             try:
@@ -563,6 +586,7 @@ class RoutingService:
         provider_id = provider.provider_id
         request = plan.request_for(provider)
         self._refuse_past_the_unproven(provider)
+        self._refuse_past_its_share(provider)
         place = self._take_upstream_share(provider, plan, extra_headers)
         self._enter(provider_id)
         events = provider.adapter.stream(request, extra_headers=extra_headers)
@@ -592,7 +616,7 @@ class RoutingService:
             self._settle_share(provider, place, usage)
 
         if first.usage is not None:  # Claude counts the input before it replies
-            self._settle_share(provider, place, first.usage)
+            self._settle_share(provider, place, first.usage, ended=False)
         return OpenedStream(provider_id, first, events, on_close, tier=provider.tier, on_usage=on_end)
 
     def get_provider_status(self) -> list[dict]:

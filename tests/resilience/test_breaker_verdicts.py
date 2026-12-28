@@ -46,7 +46,7 @@ def _reply() -> InferRouteResponse:
 
 
 def _breaker(clock: Clock) -> CircuitBreaker:
-    return CircuitBreaker("a", failure_threshold=1, cooldown_seconds=COOLDOWN_S,
+    return CircuitBreaker("a", failure_threshold=1, cooldown_seconds=COOLDOWN_S, half_open_max_calls=1,
                           half_open_timeout_s=HALF_OPEN_TIMEOUT_S, clock=clock)
 
 
