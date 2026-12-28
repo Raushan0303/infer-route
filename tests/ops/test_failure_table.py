@@ -48,7 +48,20 @@ PROOFS: dict[str, tuple[str, ...]] = {
         f"{OUTAGES}::test_a_provider_cutting_a_stream_off"),
     "The outbox disk full": (
         "tests/gateway/test_usage_log.py::"
-        "test_a_row_the_outbox_cannot_keep_while_postgres_is_away_counts_as_dropped",),
+        "test_a_row_the_outbox_cannot_keep_while_postgres_is_away_counts_as_dropped",
+        "alert:OutboxDiskLow", "alert:UsageRowsDropped",
+        "tests/gateway/test_health_ready.py::"
+        "test_rows_that_postgres_does_not_take_and_the_disk_has_no_room_for_are_not_ready"),
+    "The host's disk filling": (
+        "tests/gateway/test_health_ready.py::"
+        "test_rows_that_postgres_does_not_take_and_the_disk_has_no_room_for_are_not_ready",
+        "alert:HostDiskFilling", "alert:HostDiskAlmostFull", "alert:OutboxDiskLow"),
+    "The gateway out of CPU": (
+        "tests/core/test_late_loop.py::"
+        "test_the_operator_s_metric_says_how_late_the_loop_is_and_nothing_of_an_idle_one",
+        "alert:InferRouteCpuHigh", "alert:InferRouteLateLoop"),
+    "The gateway out of memory": ("alert:InferRouteMemoryHigh", "alert:InferRouteMemoryAlmostOut",
+                                  "alert:InferRouteRestarting"),
     "Postgres refusing rows": (
         "tests/gateway/test_usage_log.py::test_a_row_postgres_rejects_is_dropped_loudly_not_kept_to_fail_again",),
     "An instance killed with SIGKILL": (
@@ -76,7 +89,11 @@ SAYS: dict[str, tuple[str, ...]] = {
     "The key store down": ("503 `key_registry_unavailable`",),
     "One provider down": ("Failover to the next provider",),
     "Every provider for a model down": ("502 or 503 with Retry-After",),
-    "The outbox disk full": ("Calls still served", "usage rows are lost while Postgres is also away"),
+    "The outbox disk full": ("Calls still served", "usage rows are lost while Postgres is also away",
+                             "until the instance is unready", "where nothing reads readiness, for as long as it lasts"),
+    "The host's disk filling": ("Nothing until it is full", "calls go on and are not billed"),
+    "The gateway out of CPU": ("Every call on the instance waits", "InferRouteLateLoop"),
+    "The gateway out of memory": ("The kernel kills it", "calls in flight are cut off"),
     "Postgres refusing rows": ("UsageRowsDropped", "LOST"),
     "An instance killed with SIGKILL": (
         "Requests in flight on it are cut off", "`inferroute_usage_attempts_interrupted_total`",

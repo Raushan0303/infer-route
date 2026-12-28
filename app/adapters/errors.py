@@ -235,9 +235,10 @@ class ProviderError(Exception):
     """An upstream call failed.
 
     `message` is free of the adapter's key. When the provider wrote it
-    (`provider_text`, set by from_status), it goes to the gateway's log and
-    the caller reads a fixed text instead (app/gateway/errors.py, SEC-G18):
-    a provider's error can name internal hosts, org ids or other secrets.
+    (`provider_text`, set by from_status), the caller reads a fixed text
+    instead (app/gateway/errors.py, SEC-G18) and the log holds its known words
+    (app/observability/log_words.py): a provider's error can quote the request,
+    and name internal hosts, org ids or other secrets.
     `caller_text` is the exception: what a hosted provider said about the
     request itself, redacted, which the caller needs to correct it (WIRE-P6).
     Every other message is the gateway's own words.

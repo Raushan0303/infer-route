@@ -242,8 +242,15 @@ redis_late_loop_timeouts_total = Counter(
     "instance has more work than one CPU can do",
 )
 
+event_loop_delay = Histogram(
+    "inferroute_event_loop_delay_seconds",
+    "What 50 turns of this process's event loop took, measured twice a second: about what each call on the instance "
+    "waited for the CPU (milliseconds: there is room; a quarter of a second or more: it has more work than one CPU can do)",
+    buckets=[0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0, 2.5, 5.0, 10.0],
+)
+
 # Set by each readiness check: every 15 s by the gateway itself, and whenever a load balancer asks
-# (app/gateway/readiness.py). Dependencies: postgres, schema, redis, key_store.
+# (app/gateway/readiness.py). Dependencies: postgres, schema, usage_rows, redis, key_store.
 dependency_up = Gauge(
     "inferroute_dependency_up",
     "1 when the dependency answered the last readiness check, 0 when it failed or timed out",

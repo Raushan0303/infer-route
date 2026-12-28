@@ -105,9 +105,9 @@ test-nightly: ## The nightly tests: two gateway processes on shared stores, load
 	@$(load_test_env); export INFERROUTE_TEST_NIGHTLY=1 INFERROUTE_TEST_REQUIRE_SERVICES=1; \
 	$(PYTHON) -m pytest tests/smoke -q -rs
 
-test-load: ## The load tests alone (full pools, a stopped disk, 400 in flight, CPU per call); LOAD_TEST_RECORD=1 records the CPU figure
+test-load: ## The load tests alone (full pools, a stopped disk, 400 in flight, streams, CPU per call and chunk); LOAD_TEST_RECORD=1 records the CPU figures
 	@$(load_test_env); export INFERROUTE_TEST_NIGHTLY=1 INFERROUTE_TEST_REQUIRE_SERVICES=1; \
-	$(PYTHON) -m pytest tests/smoke/test_load.py tests/smoke/test_busy_gateway.py -q -rs
+	$(PYTHON) -m pytest tests/smoke/test_load.py tests/smoke/test_busy_gateway.py tests/smoke/test_stream_load.py -q -rs
 
 figures: ## The latency and capacity figures README and OPERATIONS.md publish, on a quiet machine (benchmarks/gateway_figures.py)
 	@$(load_test_env); $(PYTHON) -m benchmarks.gateway_figures

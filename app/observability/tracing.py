@@ -300,7 +300,7 @@ def _caller_flags(trace_id: str | None) -> str:
     return trace_context.flags
 
 
-# Message text: on the span only for a tenant that opted in (routes.py _traces_content).
+# Message text: on the span only for a tenant that opted in (log_words.py may_quote).
 _CONTENT_FIELDS = ("prompt", "completion")
 # The route, and the retrieval details a chat call records.
 _ROUTING_ATTRIBUTES = {"http_route": genai.HTTP_ROUTE, "rag_namespace": "inferroute.rag.namespace",

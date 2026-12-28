@@ -310,3 +310,65 @@ def test_the_end_of_a_stream_waits_fifteen_seconds_for_books_that_hang():
 
     assert run_in_virtual_time(books_that_take(14.0)) == (["finished"], pytest.approx(14.0))
     assert run_in_virtual_time(books_that_take(20.0)) == ([], pytest.approx(15.0))
+
+
+# --- Chunks that wait are written together ------------------------------------------------------------
+
+LONG = [TextDelta(f"w{n} ") for n in range(150)] + [  # more than the queue holds
+    ToolCallDelta(0, id="c", name="f"), *(ToolCallDelta(0, arguments=part) for part in ('{"a"', ":1", "}")),
+    TextDelta("half \ud83d"), TextDelta("\ude00 whole"), RefusalDelta("no")]
+
+
+async def _written(monkeypatch, *, behind: bool, last=None) -> tuple[list[str], streaming.StreamResult]:
+    """What the body writes when each event finds it waiting, or (behind) when it finds many of them there."""
+    monkeypatch.setattr(streaming.time, "time", lambda: 1_800_000_000.0)
+
+    async def provider():
+        for event in LONG:
+            yield event
+            if not behind:
+                await asyncio.sleep(0.001)
+        yield last or StreamEnd(InferRouteResponse(content="x", model="m", provider="p", usage=USAGE))
+
+    async def on_close(error):
+        pass
+
+    async def events():
+        async for event in provider():
+            if isinstance(event, Exception):
+                raise event
+            yield event
+
+    stream = ChatCompletionStream(OpenedStream("p", StreamStart("r", "m"), events(), on_close), Books(),
+                                  include_usage=True, started_at=time.monotonic())
+    writes = [part async for part in stream.body()]
+    await stream.close()
+    return writes, stream.result
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("last", [None, ProviderError.unavailable("p", "the provider's stream broke off")],
+                         ids=["finished", "broke-off"])
+async def test_a_stream_that_fell_behind_sends_the_same_bytes_in_fewer_writes(monkeypatch, last):
+    """PERF-R3-STREAMS: a write for every chunk kept a process that was behind behind."""
+    on_time, told = await _written(monkeypatch, behind=False, last=last)
+    behind, told_behind = await _written(monkeypatch, behind=True, last=last)
+    assert "".join(behind) == "".join(on_time)
+    assert len(on_time) > len(LONG) and len(behind) < 10
+    assert told.usage == told_behind.usage and told.relayed_bytes == told_behind.relayed_bytes > 0
+    assert (told.outcome, told.finish_reason) == (told_behind.outcome, told_behind.finish_reason)
+
+
+@pytest.mark.asyncio
+async def test_what_came_before_an_event_the_gateway_cannot_write_still_goes_out(monkeypatch):
+    written = ChatCompletionStream._content_chunk
+
+    def breaks_at_w7(self, event):
+        if event == TextDelta("w7 "):
+            raise RuntimeError("a bug")
+        return written(self, event)
+
+    monkeypatch.setattr(ChatCompletionStream, "_content_chunk", breaks_at_w7)
+    writes, result = await _written(monkeypatch, behind=True)
+    assert "w6 " in "".join(writes) and "w8 " not in "".join(writes) and '"error"' in writes[-1]
+    assert result.outcome == "upstream_error" and isinstance(result.error, RuntimeError)

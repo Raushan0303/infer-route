@@ -5,7 +5,8 @@ from pathlib import Path
 import pytest
 
 from benchmarks import load
-from benchmarks.gateway_figures import KEEPS_UP_BELOW_MS, RATES, Figures, sustained
+from benchmarks.gateway_figures import KEEPS_UP_BELOW_MS, RATES, STREAMS, Figures, Streams, on_time, sustained
+from benchmarks.slow_provider import MODEL, SlowProvider
 
 
 @pytest.mark.parametrize("answers,added_p95_ms,keeps_up", [
@@ -71,3 +72,35 @@ def test_calls_go_on_arriving_while_none_is_answered():
 def test_what_was_refused_is_told_apart_from_what_was_answered():
     answers = [load.Answer(200, None, 0.1), load.Answer(503, "limits_unavailable", 0.1), load.Answer(0, "ConnectError", 0.1)]
     assert load.outcomes(answers) == {"200": 1, "503 limits_unavailable": 1, "0 ConnectError": 1}
+
+
+@pytest.mark.parametrize("whole,first_p95_ms,late_p95_ms,keeps_up", [
+    (100, KEEPS_UP_BELOW_MS - 1, KEEPS_UP_BELOW_MS - 1, True),
+    (100, 5.0, KEEPS_UP_BELOW_MS, False),
+    (100, KEEPS_UP_BELOW_MS, 5.0, False),  # smooth once it has begun, and callers wait for it to begin
+    (99, 5.0, 5.0, False)])
+def test_a_process_keeps_up_with_its_streams_when_each_comes_whole_and_on_time(whole, first_p95_ms, late_p95_ms,
+                                                                               keeps_up):
+    assert on_time({"streams": 100, "whole": whole, "first_chunk_p95_ms": first_p95_ms,
+                    "chunk_late_p95_ms": late_p95_ms}) is keeps_up
+
+
+def test_the_first_number_of_streams_that_fails_twice_ends_the_curve(monkeypatch):
+    async def step(self, path: str, streams: int) -> dict:
+        return {"streams": streams, "whole": streams, "first_chunk_p95_ms": 5.0,
+                "chunk_late_p95_ms": 5.0 if streams < STREAMS[2] else 9999.0}
+
+    monkeypatch.setattr(Streams, "step", step)
+    curve = asyncio.run(Streams(None, "", Path()).curve("claude"))  # type: ignore[arg-type]
+    assert (curve["one_process_keeps_up_with"], len(curve["steps"])) == (STREAMS[1], 4)
+
+
+@pytest.mark.parametrize("stream", [True, False], ids=["streamed", "whole"])
+def test_a_written_reply_is_read_whole_and_a_late_piece_shows(stream):
+    """The provider's stream read straight, with nobody between: what the figures compare a gateway's with."""
+    with SlowProvider() as provider:
+        port = int(provider.url.split(":")[2].split("/")[0])
+        reply = asyncio.run(load.write(port, "", MODEL, pieces=20, gap_ms=5, stream=stream, number="1"))
+    assert (reply.status, reply.whole) == (200, True)
+    assert len(reply.late_s) == (20 if stream else 0) and min(reply.late_s, default=0) == 0
+    assert reply.first_piece_s < 0.095 if stream else reply.first_piece_s >= 0.095

@@ -336,10 +336,11 @@ def _scope(spec_version: str, headers: list[tuple[bytes, bytes]]) -> dict:
 
 
 async def leave_after(body: dict, chunks: int, *, spec_version: str, headers=()) -> list[bytes]:
-    """Drive the app by hand, as uvicorn does, and leave once `chunks` body chunks have arrived.
+    """Drive the app by hand, as uvicorn does, and leave once `chunks` SSE chunks have arrived.
 
     spec_version 2.3 (what uvicorn reports): the server sends http.disconnect.
-    2.4: the next send to the gone client raises OSError. Either way the
+    2.4: the next send to the gone client raises OSError, and while the
+    provider is silent the next one is a keep-alive. Either way the
     request must end then, not when something times out.
     """
     payload, received, gone = json.dumps(body).encode(), [], asyncio.Event()
@@ -358,7 +359,7 @@ async def leave_after(body: dict, chunks: int, *, spec_version: str, headers=())
             raise OSError("the client went away")
         if message["type"] == "http.response.body" and message.get("body"):
             received.append(message["body"])
-            if len(received) >= chunks:
+            if b"".join(received).count(b"data: ") >= chunks:  # chunks that waited come in one write
                 gone.set()
 
     try:
@@ -377,6 +378,7 @@ async def test_a_client_that_leaves_mid_stream_settles_the_stream(harness, spec_
     # With finish_after_client_leaves off (package 6), as every stream was before: the provider's stream is
     # closed when the client leaves, and the call is charged an estimate.
     monkeypatch.setattr(settings, "finish_after_client_leaves", False)
+    monkeypatch.setattr(settings, "stream_keepalive_s", 0.1)
     still_writing = asyncio.Event()  # never set: the provider is still generating when the client leaves
     adapter = harness.sonnet([StreamStart("msg_y", "claude-sonnet-5-5",
                                           usage=InferRouteUsage(input_tokens=700, output_tokens=0)),
@@ -404,9 +406,10 @@ async def test_a_client_that_leaves_mid_stream_settles_the_stream(harness, spec_
 @pytest.mark.parametrize("shape", STREAM_SHAPES)
 @pytest.mark.parametrize("spec_version", ["2.3", "2.4"])
 async def test_a_stream_whose_client_left_is_finished_and_billed_from_the_providers_usage(harness, spec_version,
-                                                                                         shape):
+                                                                                         shape, monkeypatch):
     # Package 6: the provider had the request and bills the whole reply whether anyone reads it, so the
     # gateway reads it to the end and bills what the provider reports, not an estimate from what was relayed.
+    monkeypatch.setattr(settings, "stream_keepalive_s", 0.1)
     still_writing = asyncio.Event()
     finished = reply(content="Hello world", usage=InferRouteUsage(input_tokens=700, output_tokens=900))
     adapter = harness.sonnet([StreamStart("msg_y", "claude-sonnet-5-5",

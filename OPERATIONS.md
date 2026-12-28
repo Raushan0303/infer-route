@@ -41,10 +41,13 @@ and in `/v1/health` for the admin token. During a roll-out, split any rate by bu
 `sum by (commit) (rate(inferroute_http_responses_total[5m]) * on (instance) group_left (commit) inferroute_build_info)`.
 
 **One host.** `ops/deploy/compose.yml` is a whole deployment on one machine: the gateway, two Redis
-servers, Postgres, the nightly backup, Prometheus and Alertmanager. Its header says which settings it
+servers, Postgres, the nightly backup, Prometheus, Alertmanager and Grafana with the dashboard (on
+`127.0.0.1:3000`: use an SSH tunnel). Its header says which settings it
 takes. It is the file the smoke test starts. One host is one point of failure, and a deploy there has a
 gap of a drain and a start; two or more instances run the same image under an orchestrator, each with
-an outbox volume of its own.
+an outbox volume of its own. The volumes there share the host's disk, and its rules watch that disk and
+the host's memory ([OutboxDiskLow](#outboxdisklow), [InferRouteMemoryHigh](#inferroutememoryhigh)).
+Elsewhere, watch the stores' disks where the stores are: nothing here can see them.
 
 **Settings.** Pass them in the environment (README, "Configuration", lists every one). Keys mode
 (the default) needs at least `INFERROUTE_TENANT_ID_SECRET` (long and random, set once, never
@@ -94,10 +97,10 @@ readinessProbe:
   failureThreshold: 2
 ```
 
-**Sizing.** Default taken 2026-12-26, owner to confirm: start each instance at 1 vCPU and 1 GiB,
+**Sizing.** Default taken 2026-12-28, owner to confirm: start each instance at 1 vCPU and 1.5 GiB (it was 1 GiB),
 and run at least two behind the load balancer, so a deploy or a lost node never takes the gateway
 down. An instance is one process on one CPU, and three things bound it. Which comes first depends on how
-long your providers take to answer:
+long your providers take to answer, and on how much of it is streamed:
 
 - **CPU**, when replies take a few seconds. One process kept up with 150 calls a second of 1 s replies, only just
   (p95 of the added wait 96 ms, against a limit of 100), and at 100 a second with room to spare (30 ms). With 3 s
@@ -105,15 +108,29 @@ long your providers take to answer:
   them, and at 200 a second too. Measured on an Apple M4 Pro with limits, budget and exact cache on (`make figures`,
   `benchmarks/results/gateway_figures.json`); plan for half of what you measure on your own machines. A call cost 3.8 ms
   of CPU at 150 a second and 15.7 ms at 17 a second, most likely because the laptop runs a mostly idle processor
-  slowly: measure near the load you plan for, not at a trickle. Streams and long prompts cost more. Add instances when
-  `process_cpu_seconds_total` rises by more than 0.5 a second: at 0.57 the figures above were at their limit. Past
-  that the event loop falls behind and every call on the instance waits:
-  `inferroute_redis_late_loop_timeouts_total` rises when it is late by a quarter of a second or more.
-- **Calls in flight**, when replies take longer than about 3 s:
+  slowly: measure near the load you plan for, not at a trickle. Long prompts cost more. Add instances when
+  `process_cpu_seconds_total` rises by more than 0.5 a second ([InferRouteCpuHigh](#inferroutecpuhigh) says so): at
+  0.57 the figures above were at their limit. Past that the event loop falls behind and every call on the instance
+  waits, which `inferroute_event_loop_delay_seconds` measures and [InferRouteLateLoop](#inferroutelateloop) pages for.
+- **CPU again, for streams.** Every chunk is read, checked and written, so a stream costs CPU for as long as it
+  lasts: live streams x chunks a second each x the CPU of a chunk. With 50 chunks a second each, one process kept
+  up with TO-FILL(streams.openai.one_process_keeps_up_with) live streams on the OpenAI path and
+  TO-FILL(streams.claude.one_process_keeps_up_with) on Claude's (every reply whole; the first chunk, and the delay of a
+  later one, under 100 ms at p95). A chunk cost TO-FILL(streams.openai.steps[0].cpu_us_per_chunk) and
+  TO-FILL(streams.claude.steps[0].cpu_us_per_chunk) microseconds with 50 streams (the steps in the result
+  file have it for more). On a process that is behind, chunks that wait for one another leave together, so the caller
+  gets the same text later and in larger pieces.
+  Read your own rate from `process_cpu_seconds_total`, and keep to the same 0.5 a second.
+  **A long reply from Claude costs CPU without streaming too**, since the gateway always streams from Claude: a reply
+  of 2,000 chunks took TO-FILL(long_reply.claude.cpu_ms_whole) ms of CPU whole and
+  TO-FILL(long_reply.claude.cpu_ms_streamed) ms streamed; on the OpenAI path
+  TO-FILL(long_reply.openai.cpu_ms_whole) ms and TO-FILL(long_reply.openai.cpu_ms_streamed) ms.
+- **Calls in flight**, when replies take longer than about 3 s and few of them are streamed (or, from Claude, long):
   `INFERROUTE_GATEWAY_MAX_IN_FLIGHT` (512 at once, then 503 `gateway_overloaded`). In flight = calls a second x
   seconds a reply takes, so 30 s replies fill it at 17 calls a second. Add instances when
   `inferroute_gateway_calls_in_flight` stays near it or `inferroute_gateway_overloaded_total` rises. Raising it
-  costs memory and open files, and helps only while there is CPU to spare.
+  costs memory and open files, and helps only while there is CPU to spare. For streams the CPU above usually ends
+  first: do not plan for 512 of them on one instance.
 - **Large request bodies**, below.
 
 One tenant cannot take all of the 512. Its limit is one call per 20 requests a minute of its plan, up to
@@ -121,10 +138,15 @@ One tenant cannot take all of the 512. Its limit is one call per 20 requests a m
 a ceiling of 16) is kept for tenants with at most one call in flight. A plan with a higher `max_in_flight` of
 its own gets it: the admin API's reply and the log warn, with the places left for everyone else. Give such a tenant instances of its own, or raise the ceiling.
 
-Of the 1 GiB, the process takes about 200 MiB and the bodies in flight up to `INFERROUTE_MAX_BODY_BYTES_IN_FLIGHT`
-(320 MiB in memory, which is about five prompts or three images of 28 MiB at once); past it, large bodies get the same 503,
-counted under `cause="body_bytes"`. The rest is for small bodies and for the call being written to its
-provider. With more memory, raise the setting by as much. One event loop serves every tenant of an
+Of the 1.5 GiB, the process takes about 200 MiB and the bodies and embedding vectors in flight up to
+`INFERROUTE_MAX_BODY_BYTES_IN_FLIGHT` (320 MiB in memory, which is about five prompts or three images of 28 MiB at
+once); past it, large bodies get the same 503, counted under `cause="body_bytes"`. Small bodies take at most 128 MiB,
+all tenants' RAG documents at most 128 MiB (`INFERROUTE_RAG_MEMORY_MAX_BYTES`), and the call being written to its
+provider about 250 MiB for a moment. All of it at once is about 1 GiB: a sum, not a measurement (16 tenants with
+1,300 documents each were measured at 262 MiB for the whole process, 173 at start). The rest is room, so
+[InferRouteMemoryHigh](#inferroutememoryhigh), at 80% of the limit (1.2 GiB), fires for what this sum does not hold,
+and before the limit is reached.
+With more memory, raise the settings by as much. One event loop serves every tenant of an
 instance: the largest legal request holds it for up to about 0.3 s of CPU (a 28 MiB text with an
 emoji, or a RAG upsert full of metadata; CHANGES-agents-gateway.md, SEC-R1), so a tenant that sends such
 requests one after the other slows the others' calls on that instance. Size the stores from the instance count:
@@ -164,6 +186,7 @@ Readiness runs these checks at once, each cut off after `INFERROUTE_READY_CHECK_
 | `postgres` | always | `SELECT 1` on a pooled connection; when none frees within half the timeout (the pool is busy), on a connection of the check's own | usage rows spool to the local outbox; `/v1/usage` and the admin API fail |
 | `redis` | when a budget, quota or rate limit is on | `PING` to the ledger Redis | with the default settings, every tenant's model calls get 503 `limits_unavailable`: the token quota cannot be checked, and it refuses unless told to count locally (Failure modes, the ledger Redis) |
 | `key_store` | keys mode | the Postgres store: a lookup in `api_keys`, asked as the `postgres` check is (a missing table is down); the JSON store: a lookup in its file | keys the instance knows keep working for `INFERROUTE_KEY_CACHE_STALE_S` (10 minutes); every other keyed request gets 503 `key_registry_unavailable` |
+| `usage_rows` | always | no question to Postgres: is the oldest row in the outbox 30 s old, or was a row lost in the last minute, while the outbox's disk has less than `INFERROUTE_USAGE_OUTBOX_MIN_FREE_BYTES` free or cannot be written? | billing rows are being lost, or will be: Postgres does not take them, though it may answer `SELECT 1` (its own disk is full), and they have nowhere to wait |
 | `schema` | always | reads `schema_migrations`, asked as the `postgres` check is | this build needs a migration Postgres lacks: it is still being applied, it failed, or migrations are off here (run `python -m app.migrate`) |
 
 A verdict is reused for 1 s, and callers that arrive while one is being worked out wait for it, so
@@ -191,8 +214,12 @@ To add a check, add one `ReadyCheck` line to `standard_checks()` in `app/gateway
 can serve the keys it knows and keep their usage rows in its outbox. That holds while all of these
 do: Postgres has answered since the instance started; with the Postgres key store, less than
 `INFERROUTE_KEY_CACHE_STALE_S` less `INFERROUTE_KEY_CACHE_TTL_S` (570 s) has passed since it last did;
-and the outbox's disk has `INFERROUTE_USAGE_OUTBOX_MIN_FREE_BYTES` (256 MiB) free. The operator's view
-still shows the check as down, and `inferroute_dependency_up` is 0.
+and the outbox's disk has `INFERROUTE_USAGE_OUTBOX_MIN_FREE_BYTES` (256 MiB) free and can be written. The operator's view
+still shows the check as down, and `inferroute_dependency_up` is 0. The `usage_rows` check is never waived: a disk that
+is low while no row waits leaves the instance ready, and rows that wait with no room for the next one do not.
+Refusing calls then is the point (default taken 2026-12-28, owner to confirm): each call served would be one nobody is
+billed for. It helps only where a load balancer asks: with `ops/deploy/compose.yml` nothing reads readiness, so calls go
+on, and what you get is the page.
 
 What readiness cannot tell you: Postgres and Redis are shared, so when Redis is down (or Postgres,
 for longer than above), every instance is unready together, and the load balancer has nowhere to send traffic. That is the
@@ -355,7 +382,10 @@ are floors, not a restore time objective: time the drill on a copy of production
 | The key store down (keys mode) | As the row on Postgres: known keys keep working for 10 minutes, every other keyed call is a 503 `key_registry_unavailable` | [KeyStoreUnavailable](#keystoreunavailable), InferRouteNotReady (key_store) | With the Postgres store, this is Postgres: as above |
 | One provider down | Failover to the next provider; a little latency | [ProviderErrorRatioHigh](#providererrorratiohigh), [ProviderRateLimiting](#providerratelimiting), [ProviderRefusesCallers](#providerrefusescallers), [CircuitBreakerOpen](#circuitbreakeropen), [ProviderOutOfRouting](#provideroutofrouting) | Check the provider's status page. Nothing to do on the gateway unless it is a key problem (401s): rotate the key |
 | Every provider for a model down | 502 or 503 with Retry-After; meshloop retries twice | [CallerRequestsFailing](#callerrequestsfailing), ProviderErrorRatioHigh and CircuitBreakerOpen for each | As above; tell the tenants |
-| The outbox disk full, or not writable | Calls still served, but their usage rows are lost while Postgres is also away | [UsageRowsDropped](#usagerowsdropped) | Free the volume; find out why Postgres refuses rows |
+| The outbox disk full, or not writable | Calls still served while Postgres takes the rows. When it does not, usage rows are lost while Postgres is also away or refuses them, until the instance is unready (about 30 s) and its load balancer stops sending; where nothing reads readiness, for as long as it lasts | [OutboxDiskLow](#outboxdisklow) before it is full, InferRouteNotReady (usage_rows), [UsageRowsDropped](#usagerowsdropped) | Free the volume; find out why Postgres refuses rows |
+| The host's disk filling (one host: `ops/deploy/compose.yml`) | Nothing until it is full. Then Postgres takes no rows and the outbox has no room for them, both at once: calls go on and are not billed, until Postgres or the ledger Redis stops and they are refused | [HostDiskFilling and HostDiskAlmostFull](#outboxdisklow), OutboxDiskLow | Free space before it is full: old images, old backups, Prometheus's history |
+| The gateway out of CPU | Every call on the instance waits, for seconds; new connections wait longest, and some fail | [InferRouteCpuHigh](#inferroutecpuhigh), [InferRouteLateLoop](#inferroutelateloop) | Add instances; find a tenant that sends far more than before |
+| The gateway out of memory | The kernel kills it: calls in flight are cut off, and the next ones are refused until it is back | [InferRouteMemoryHigh](#inferroutememoryhigh), then [CallsInterrupted](#callsinterrupted) and, if it goes on, [InferRouteRestarting](#inferrouterestarting) | Give it more, or lower what it may hold |
 | Postgres refusing rows (not away: a bad row) | Nothing | UsageRowsDropped, the log line "Usage row for request ... LOST" or "refused" | The log names the request and the reason; fix the cause, then re-insert from the log if needed |
 | An instance killed with SIGKILL (no drain) | Requests in flight on it are cut off | [CallsInterrupted](#callsinterrupted), from `inferroute_usage_attempts_interrupted_total`: each call a provider had is billed at its bound, as an `attempt:interrupted` row with `cost_status` `unconfirmed`, from the attempt journal on the outbox volume, once a gateway runs on that volume again | Give the container its stop grace period (above), and start the next one on the same volume |
 | The gateway full | 503 `gateway_overloaded` with Retry-After | [GatewayOverloaded](#gatewayoverloaded), CallerRequestsFailing | Add instances; find what got slow |
@@ -378,7 +408,11 @@ section below. `prometheus.yml` loads the rules and sends alerts to Alertmanager
 (`ops/alertmanager/alertmanager.yml`), whose three receivers (`on-call`, `tickets` and `watchdog`, the
 dead man's switch) are placeholders for the owner to fill in: until then, alerts show in Alertmanager
 and Prometheus and reach nobody. The dashboard is `ops/grafana/dashboards/inferroute.json`,
-provisioned with its data source by docker-compose.
+provisioned with its data source by both compose files (`ops/deploy/compose.yml` and the development one).
+In a Grafana of your own, import that file, with a Prometheus data source whose uid is `prometheus`.
+
+Two metrics have no alert. `inferroute_drift_alert_total` cannot rise: nothing in the gateway gives the drift
+detector scores yet. `inferroute_redis_late_loop_timeouts_total` is a detail of InferRouteLateLoop.
 
 `severity: page` means money or the bill is being lost, or callers' requests fail: someone acts
 now. `severity: ticket` is for working hours. `severity: none` is the watchdog's. Thresholds are
@@ -460,7 +494,7 @@ Two more alerts catch a hang that is less than half of the route:
 2. `inferroute_provider_attempt_duration_seconds` by provider. One that got slow is the cause: its
    breaker does not open for a slow answer, so take it out of the routing or lower its timeout.
 3. No provider is slow: the wait is in the gateway. Look at Redis and Postgres
-   ([InferRouteNotReady](#inferroutenotready)) and at the instance's CPU, then
+   ([InferRouteNotReady](#inferroutenotready)) and at the instance's CPU ([InferRouteLateLoop](#inferroutelateloop)), then
    [roll back](#upgrade-and-rollback) the last deploy.
 4. One client with a very short timeout can do this alone on a quiet deployment: `client` and
    `tenant_id` in the access log.
@@ -521,8 +555,50 @@ those the client gave up on are in). Compare
 `inferroute_provider_attempt_duration_seconds` by provider: when it rose too, the provider is slow
 (or callers ask for longer replies: compare output tokens per call). When it did not, the time goes
 in the gateway: Redis or Postgres slow, or the instance out of CPU
-(`inferroute_redis_late_loop_timeouts_total` rises then: Sizing). Long plan calls are normal for
+([InferRouteLateLoop](#inferroutelateloop) pages for that long before this fires). Long plan calls are normal for
 some deployments: tune the 120 s to yours.
+
+### InferRouteCpuHigh
+
+An instance has used more than half of its CPU for 10 minutes, on average. One process uses one CPU and no
+more, so there is little left for a burst: past about 80% every call waits
+([InferRouteLateLoop](#inferroutelateloop)). Add an instance ([Sizing](#deploy-and-sizing)). If the traffic did not
+grow, look for what did: streams and long replies (`inferroute_gateway_calls_in_flight`), large prompts, one tenant
+(`sum by (tenant_id) (rate(inferroute_request_total[10m]))`), or the last deploy.
+
+### InferRouteLateLoop
+
+For 5 minutes, every step of every call on this instance has waited for the CPU, and a whole call for a quarter of
+a second or more on top of what its provider took. Twice a second the gateway times 50 turns of its event loop, about
+what one call takes, and `inferroute_event_loop_delay_seconds` holds the result: up to about 0.07 s in our tests with
+room left, and 0.27 to 1.3 s with callers waiting for seconds. A caller can wait much longer than it says: the process
+takes one new connection a turn, so callers who open one for each call queue outside it, where no metric of the
+gateway's sees them. That is why the page comes at a quarter of a second (default taken 2026-12-28, owner to confirm).
+
+1. CPU near its limit (the dashboard's last row)? The instance has more work than it can do: add instances now, then
+   find who sends it, as under [InferRouteCpuHigh](#inferroutecpuhigh).
+2. CPU well under it? Somebody else has the CPU: a neighbour on the host, or a container limit below 1 CPU
+   (`container_cpu_cfs_throttled_seconds_total`, where cAdvisor runs).
+3. One instance of several: the load balancer sends it more than its share, or one tenant's very large requests
+   hold it ([Sizing](#deploy-and-sizing)).
+
+### InferRouteMemoryHigh
+
+The process uses more than 80% of the memory it may have, for 15 minutes. **InferRouteMemoryAlmostOut** pages at 90%
+for 5 minutes. At 100% the kernel kills it, and every call in flight is cut off. The limit is
+`inferroute_memory_limit_bytes`: the gateway reads it from its own container (or the machine's memory, when the
+container has no limit), so the rule is right for every size and there is no setting to keep in step. A
+process that shares a machine with others and has no limit of its own can be killed long before 80%: give it one.
+
+1. Up with the traffic and down with it: the bodies in flight and the calls. Lower
+   `INFERROUTE_MAX_BODY_BYTES_IN_FLIGHT`, `INFERROUTE_RAG_MEMORY_MAX_BYTES` or `INFERROUTE_GATEWAY_MAX_IN_FLIGHT`, or give the container more
+   ([Sizing](#deploy-and-sizing)).
+2. Up for days and never down: what the process keeps (RAG documents in memory, caches), or a leak. A restart
+   with a drain gives the memory back; compare builds by `inferroute_build_info` before you call it a leak.
+
+**HostMemoryLow** is the page for the machine of the one-host deployment: under 10% left for 10 minutes. Postgres and the
+Redis servers have no limit of their own there, so the kernel may kill one of them instead of the gateway. `docker
+stats` says who has it.
 
 ### InferRouteDown
 
@@ -532,6 +608,14 @@ liveness answers; check Prometheus's target page for the error. A 401 means the 
 Prometheus's credentials file is not the gateway's `INFERROUTE_METRICS_TOKEN`. Alertmanager holds
 back every other alert from that instance while this one fires.
 
+### InferRouteRestarting
+
+The process started more than 3 times in 30 minutes: it crashes and comes back, and is never away for the 2
+minutes InferRouteDown waits for. Every restart cuts off the calls in flight. Read the end of the log of
+the process before (`docker compose logs gateway`) and the container's exit code: 137 is a kill, most often
+out of memory ([InferRouteMemoryHigh](#inferroutememoryhigh)); 1 with a traceback is a crash, and the last deploy is
+the first suspect ([rollback](#upgrade-and-rollback)). More than 3 deploys of one instance in half an hour fire it too.
+
 ### InferRouteNotReady
 
 A dependency has failed its check for 2 minutes. `/v1/health/ready` says whether the instance still
@@ -540,7 +624,9 @@ Postgres (`postgres`, `key_store` with the Postgres store, `schema`) a running i
 serving the keys it knows, for `INFERROUTE_KEY_CACHE_STALE_S` (10 minutes) less the 30 s key cache at
 most: bring Postgres back before then.
 
-The `dependency` label says which: `postgres`, `redis` (the ledger Redis) or `key_store`. Ask
+The `dependency` label says which: `postgres`, `redis` (the ledger Redis), `key_store`, `schema` or `usage_rows`. The last
+means that billing rows wait, or one was just lost, and the outbox's disk has no room: look at the disk
+([OutboxDiskLow](#outboxdisklow)) and at why Postgres refuses rows (the log says; its own disk may be full). Ask
 `/v1/health/ready` with the admin token for the error type; the log has a "Dependency down: ..."
 line with the full error. Usually the dependency is down for every instance (then fix the
 dependency); when only one instance is unready, look at that instance's network path to it, then
@@ -589,6 +675,10 @@ A provider refuses more than 20% of calls as invalid (400, 404, 413, 422), from 
 more at once, or more than 90% whoever sends them. One client with a bug does not do that, so look
 on our side: the provider account's credit (some providers word it as a 400: read the attempt
 lines' `detail` in the log), a model the provider retired, or a request a new release builds wrong.
+A provider's message can quote the request, so the log holds only the words of it that are in a fixed list
+(`app/observability/log_words.py`), with "…" for the rest, beside its `status`, `code` and `type`. If that does not
+say why, name one tenant it happens to in `INFERROUTE_TRACE_CONTENT_TENANTS`, with that tenant's consent, since its
+prompts and answers then go to the traces too: its lines carry the message whole.
 These failures do not open a breaker and do not fail over for a named model. When only one tenant is
 behind it (`inferroute_provider_caller_errors_total` by `tenant_id`), tell that tenant.
 
@@ -615,6 +705,12 @@ does not pass `/models`, or a key that may not read it. When it gets no calls, t
 key by hand; a 401 is the key ([rotate it](#provider-api-keys)). A provider taken away for good stops
 the alert after a week. One that has never been healthy raises nothing: vLLM is always registered.
 
+### MCPReplicaDown
+
+A replica of an MCP tool has failed its health check for 10 minutes, as at least one instance sees it. Its calls go
+to the tool's other replicas; with none left they fail, and count in CallerRequestsFailing. Check the
+replica. If `inferroute_mcp_replica_health` is 0 on one instance only, look at that instance's network.
+
 ### UsageRowsDropped
 
 Billing rows were lost: Postgres refused them as invalid even after their text was made storable,
@@ -640,6 +736,24 @@ cannot read, or the gateway's user may not open, is in neither: look for `cannot
 log, and make the file readable and writable for that user. The next pass bills it, and on an
 instance with nothing else to write no pass runs by itself: make one call through it, or restart it.
 Before replacing the instance, make sure the new one mounts the same volume.
+
+### OutboxDiskLow
+
+The disk that keeps usage rows Postgres has not taken has less than 512 MiB left. Nothing is lost yet: below
+256 MiB (`INFERROUTE_USAGE_OUTBOX_MIN_FREE_BYTES`) an instance whose rows wait is not ready, and at 0, with a
+Postgres that does not take rows, each call is served and its row is lost. An outbox volume smaller than about 1 GiB
+fires this for good: give it more.
+
+**HostDiskFilling** (a ticket, under 20% left for 15 minutes) and **HostDiskAlmostFull** (a page, under 10% for 5) say
+the same of the whole disk of the one-host deployment, where the outbox, Postgres, the ledger Redis, the backups,
+Prometheus and the logs lie together. They read node_exporter, and no other deployment has them.
+
+1. `df -h` and `docker system df -v` on the host: what grew.
+2. Safe to remove: images no container runs (`docker image prune -a`), and nightly dumps that a copy elsewhere has.
+   Prometheus's history can go too, if you can do without it.
+3. Never delete the outbox's files, or anything in the Postgres and ledger volumes, to make room.
+4. When Postgres could not write, its rows wait in the outbox and go in by themselves afterwards. For rows that
+   were lost, see [UsageRowsDropped](#usagerowsdropped).
 
 ### CallsInterrupted
 

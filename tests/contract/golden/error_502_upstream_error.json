@@ -24,12 +24,12 @@
     },
     "body": {
       "error": {
-        "message": "All providers failed. Last: anthropic returned 500: the provider failed (HTTP 500). Its own message is kept in the gateway's log under this response's X-Request-Id",
+        "message": "All providers failed. Last: anthropic returned 500: the provider failed (HTTP 500). The gateway's log says more under this response's X-Request-Id",
         "type": "server_error",
         "param": null,
         "code": "upstream_error"
       },
-      "detail": "All providers failed. Last: anthropic returned 500: the provider failed (HTTP 500). Its own message is kept in the gateway's log under this response's X-Request-Id",
+      "detail": "All providers failed. Last: anthropic returned 500: the provider failed (HTTP 500). The gateway's log says more under this response's X-Request-Id",
       "x_routing": {
         "attempts": [
           {

@@ -11,11 +11,15 @@ and the exact cache on, on a real Redis and Postgres, and measures
 - an exact cache hit through the whole gateway;
 - calls in flight: replies that take 3 s, more and more of them at once;
 - calls a second: replies that take 1 s, arriving faster and faster until
-  one process no longer keeps up, twice in a row (sustained()).
+  one process no longer keeps up, twice in a row (sustained());
+- live streams, each of 50 chunks a second for 15 s, 50 of them begun a
+  second, more and more of them at once, on the OpenAI path and on Claude's,
+  until one process no longer keeps up (on_time());
+- a long reply (2,000 chunks): the CPU it costs whole and streamed, on both.
 
 Everything runs on one machine, so run it on a quiet one: the load average
 before and after is in the result, with the machine, the date and the commit.
-It takes about four minutes. Writes benchmarks/results/gateway_figures.json
+It takes about twelve minutes. Writes benchmarks/results/gateway_figures.json
 """
 import argparse
 import asyncio
@@ -25,16 +29,19 @@ import platform
 import statistics
 import subprocess
 import tempfile
+import time
+from collections import Counter
 from collections.abc import Iterator
 from contextlib import contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
 
 import redis.asyncio as aioredis
+import uvloop
 
 from benchmarks import load
 from benchmarks.gateway_overhead import percentile
-from benchmarks.slow_provider import SlowProvider
+from benchmarks.slow_provider import CLAUDE_MODEL, MODEL, SlowProvider
 from tests.postgres_server import create_database, drop_database
 from tests.redis_server import delete_money_keys
 from tests.smoke import gateways as harness
@@ -49,6 +56,10 @@ IN_FLIGHT, HELD_S = (50, 100, 200, 400), 3.0
 RATES, REPLY_S = (50, 100, 150, 200, 250, 300, 350, 400), 1.0
 STEP_S = 10.0  # how long calls arrive in each step of the two curves
 KEEPS_UP_BELOW_MS = 100.0
+STREAMS, CHUNKS_A_SECOND, STREAM_S = (50, 100, 150, 200, 300, 400), 50, 15
+STARTS_A_SECOND = 50  # all at once would measure how fast calls begin, which RATES does; the most still overlap for 7 s
+LONG_REPLY_CHUNKS, LONG_REPLIES = 2000, 20
+MODELS = {"openai": MODEL, "claude": CLAUDE_MODEL}  # the two ways a reply comes in: app/adapters/openai.py, anthropic.py
 CACHES = {"INFERROUTE_CACHE_ENABLED": "true", "INFERROUTE_CACHE_TTL_SECONDS": "3600"}
 # A cap of every kind, so that each is checked, and none that a run could reach.
 PLAN = {"requests_per_minute": 10**6, "max_in_flight": 480, "daily_tokens": 10**9, "monthly_tokens": 10**9,
@@ -62,6 +73,88 @@ def spread(seconds: list[float]) -> dict[str, float]:
 def sustained(step: dict) -> bool:
     """One process keeps up: every call was answered, and 95 in 100 waited less than KEEPS_UP_BELOW_MS for it."""
     return set(step["answers"]) == {"200"} and step["added_p95_ms"] < KEEPS_UP_BELOW_MS
+
+
+def on_time(step: dict) -> bool:
+    """One process keeps up: every stream came whole, and of its first chunks, and of all the later ones, 95 in 100
+    came within KEEPS_UP_BELOW_MS."""
+    return (step["whole"] == step["streams"]
+            and max(step["first_chunk_p95_ms"], step["chunk_late_p95_ms"]) < KEEPS_UP_BELOW_MS)
+
+
+class Streams:
+    """Replies written over many seconds, as their callers get them, and what each chunk costs the gateway."""
+
+    def __init__(self, gateway: GatewayProcess, key: str, shared: Path) -> None:
+        self._gateway, self._key, self._shared = gateway, key, shared
+        self._steps = 0
+
+    async def _together(self, path: str, replies: int, *, pieces: int, gap_ms: float, stream: bool,
+                        spread_s: float) -> tuple[list[load.Written], float, float]:
+        """The replies, begun over `spread_s`; the CPU seconds they cost, and the seconds they took."""
+        self._steps += 1
+        started, before = time.perf_counter(), load.cpu_seconds(self._gateway.process.pid, self._shared)
+
+        async def one(number: int) -> load.Written:
+            await asyncio.sleep(number * spread_s / replies)
+            return await load.write(self._gateway.port, self._key, MODELS[path], pieces=pieces, gap_ms=gap_ms,
+                                    stream=stream, number=f"step {self._steps} reply {number}")
+
+        written = await asyncio.gather(*(one(number) for number in range(replies)))
+        cpu_s = load.cpu_seconds(self._gateway.process.pid, self._shared) - before
+        return written, cpu_s, time.perf_counter() - started
+
+    async def step(self, path: str, streams: int) -> dict:
+        written, cpu_s, took_s = await self._together(
+            path, streams, pieces=CHUNKS_A_SECOND * STREAM_S, gap_ms=1000 / CHUNKS_A_SECOND, stream=True,
+            spread_s=streams / STARTS_A_SECOND)
+        late = [seconds for reply in written for seconds in reply.late_s] or [0.0]
+        row = {"streams": streams, "whole": sum(reply.whole for reply in written),
+               "statuses": dict(Counter(str(reply.status) for reply in written)),
+               "cpus_used": round(cpu_s / took_s, 2),
+               "cpu_us_per_chunk": round(cpu_s * 1e6 / (streams * CHUNKS_A_SECOND * STREAM_S), 1),
+               "chunk_late_p50_ms": round(percentile(late, 0.50) * 1000, 1),
+               "chunk_late_p95_ms": round(percentile(late, 0.95) * 1000, 1),
+               "first_chunk_p95_ms": round(percentile([reply.first_piece_s for reply in written], 0.95) * 1000, 1)}
+        print(f"{path}, {streams} live streams: {row['cpus_used']} of a CPU, {row['cpu_us_per_chunk']} us a chunk, "
+              f"first {row['first_chunk_p95_ms']} ms and chunks {row['chunk_late_p95_ms']} ms late p95, "
+              f"{row['whole']} whole", flush=True)
+        await asyncio.sleep(2)
+        return row
+
+    async def curve(self, path: str) -> dict:
+        steps: list[dict] = []
+        for streams in STREAMS:
+            for _ in range(2):  # as for calls a second
+                steps.append(await self.step(path, streams))
+                if on_time(steps[-1]):
+                    break
+            else:
+                break
+        return {"keeps_up_means": f"every stream whole, p95 of the first chunk's wait and of a later chunk's delay under "
+                                f"{KEEPS_UP_BELOW_MS:g} ms",
+                "chunks_a_second_each": CHUNKS_A_SECOND,
+                "one_process_keeps_up_with": max((step["streams"] for step in steps if on_time(step)), default=0),
+                "steps": steps}
+
+    async def long_reply(self, path: str) -> dict:
+        costs = {}
+        for name, stream in (("cpu_ms_whole", False), ("cpu_ms_streamed", True)):
+            written, cpu_s, _ = await self._together(path, LONG_REPLIES, pieces=LONG_REPLY_CHUNKS, gap_ms=5,
+                                                     stream=stream, spread_s=1)
+            assert all(reply.whole for reply in written), Counter(reply.status for reply in written)
+            costs[name] = round(cpu_s * 1000 / LONG_REPLIES, 1)
+        print(f"{path}, a reply of {LONG_REPLY_CHUNKS} chunks: {costs}", flush=True)
+        return {"chunks": LONG_REPLY_CHUNKS, **costs}
+
+    async def measure(self) -> dict:
+        for path, model in MODELS.items():
+            for number in range(20):  # imports, connections, caches
+                reply = await load.write(self._gateway.port, self._key, model, pieces=5, gap_ms=1, stream=True,
+                                         number=f"warm {number}")
+                assert reply.whole, (path, reply.status)
+        return {"streams": {path: await self.curve(path) for path in MODELS},
+                "long_reply": {path: await self.long_reply(path) for path in MODELS}}
 
 
 class Figures:
@@ -172,7 +265,8 @@ SETUP = {
 def _one_gateway(home: Path, provider: SlowProvider, dsn: str) -> Iterator[tuple[GatewayProcess, str]]:
     """The gateway, and a key of a tenant with PLAN."""
     with gateways(home, 1, entry=[load.ENTRY], dsn=dsn, redis_url=smoke_redis_url(), provider_url=provider.url,
-                  LOAD_TEST_DIR=str(home), **CACHES) as (gateway,):
+                  LOAD_TEST_DIR=str(home), LOAD_TEST_CLAUDE_URL=provider.url,
+                  INFERROUTE_ANTHROPIC_API_KEY="sk-ant-figures", **CACHES) as (gateway,):
         status, reply, _ = harness.call(gateway, "PUT", "/v1/admin/tenants/figures", key=ADMIN_TOKEN,
                                         body={"limits": PLAN})
         assert status == 200, reply
@@ -203,7 +297,10 @@ def main() -> None:
     parser = argparse.ArgumentParser(description=(__doc__ or "").splitlines()[0])
     parser.add_argument("--rounds", type=int, default=3, help="of the added latency; the median is reported")
     parser.add_argument("--out", type=Path, default=RESULT)
+    parser.add_argument("--streams-only", action="store_true", help="only the streams and long replies; needs --out")
     options = parser.parse_args()
+    if options.streams_only and options.out == RESULT:
+        parser.error("--streams-only would write over the published figures: name another file with --out")
     for variable in ("INFERROUTE_TEST_REDIS_URL", "INFERROUTE_TEST_POSTGRES_DSN"):
         if not os.environ.get(variable):
             parser.error(f"{variable} is not set: name a throwaway server, or use make figures TEST_ENV=<file>")
@@ -216,7 +313,10 @@ def main() -> None:
     try:
         with tempfile.TemporaryDirectory(prefix="inferroute-figures-") as home, \
                 SlowProvider(PROVIDER_LATENCY_MS) as provider, _one_gateway(Path(home), provider, dsn) as (gateway, key):
-            measured = asyncio.run(_measure(gateway, key, provider, Path(home), options.rounds))
+            measured = {} if options.streams_only else asyncio.run(
+                _measure(gateway, key, provider, Path(home), options.rounds))
+            # uvloop, so that the callers of 400 streams take less of a CPU than the gateway does.
+            measured |= uvloop.run(Streams(gateway, key, Path(home)).measure())
     finally:
         asyncio.run(drop_database(postgres, dsn))
         asyncio.run(_clear_redis())

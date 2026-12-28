@@ -103,6 +103,24 @@ class BatchCutShort(Exception):
         self.done = done
 
 
+def free_bytes(outbox_path: Path) -> int:
+    """What may still be written to the volume of the outbox at `outbox_path`. Raises OSError when it cannot be asked."""
+    return shutil.disk_usage(_folder_of(outbox_path)).free
+
+
+def takes_rows(outbox_path: Path, min_free_bytes: int) -> bool:
+    """Whether the volume has `min_free_bytes` left and lets this process write (a disk with errors turns read-only)."""
+    try:
+        return free_bytes(outbox_path) >= min_free_bytes and os.access(_folder_of(outbox_path), os.W_OK)
+    except OSError:
+        return False
+
+
+def _folder_of(outbox_path: Path) -> Path:
+    """The outbox's folder; it is made with the first row, so until then the nearest one above it."""
+    return next(parent for parent in outbox_path.absolute().parents if parent.exists())
+
+
 class UsageOutbox:
 
     def __init__(self, path: str | Path, *, earlier: Iterable[str | Path] = ()):

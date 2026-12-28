@@ -47,6 +47,8 @@ from app.gateway import models as gateway_models
 from app.gateway.billing_signal import BILLED_HEADER, Billed, most
 from app.gateway.models import UnsupportedValue
 from app.observability.access_log import TOLD_TO_WAIT, note
+from app.observability.log_words import place, provider_said, reason, told
+from app.observability.logs import current_request_state
 from app.ratelimit.outage import LimitsUnavailable
 from app.resilience.failover import NoProviderAvailable, ProvidersExhausted
 from app.routing.config_registry import ConfigLookupFailed, RoutingConfigNotFound, RoutingConfigUnusable
@@ -107,7 +109,7 @@ class GatewayError(Exception):
 
 
 async def gateway_error_handler(request: Request, exc: GatewayError) -> JSONResponse:
-    request.state.error_code = exc.code  # the span's error.type (app/gateway/middleware.py tracing_middleware)
+    request.state.error_code = reason(exc.code)  # the span's error.type (app/gateway/middleware.py TracingMiddleware)
     # BilledHeaderMiddleware keeps the larger of this and what the request recorded.
     return JSONResponse(status_code=exc.status, content=exc.body(), headers={**exc.headers, BILLED_HEADER: exc.billed})
 
@@ -318,11 +320,11 @@ def from_validation_error(exc: ValidationError) -> GatewayError:
                         code="invalid_value", param=loc or None)
 
 
-# The most of a provider's own words the log keeps: it can quote the whole request back.
+# The most of a provider's own words the log keeps, for a tenant whose text may stand there (log_words.py).
 _MAX_LOGGED_CHARS = 4000
 
 # What a caller reads in place of a provider's own error text (SEC-G18), by
-# the provider's status. The text itself is logged, under the request's id.
+# the provider's status. What may be logged of the text itself is, under the request's id.
 _PROVIDER_STATUS_WORDS = {
     400: "refused the request as invalid",
     401: "refused the gateway's credentials",
@@ -336,6 +338,11 @@ _PROVIDER_STATUS_WORDS = {
     429: "is rate-limiting the gateway",
     529: "is overloaded",
 }
+
+
+def _caller():
+    """Whose request is being served, for what the log may say (app/observability/log_words.py)."""
+    return (current_request_state() or {}).get("principal")
 
 
 def _provider_words(e: ProviderError) -> str:
@@ -352,15 +359,15 @@ def _provider_words(e: ProviderError) -> str:
     if not e.provider_text:
         return _safe(e.message)
     logger.warning("Provider %s answered %s (type %s, code %s, param %s): %s", e.provider_id, e.status,
-                   e.error_type, e.code, e.param, shortened(_safe(e.message), _MAX_LOGGED_CHARS))
+                   reason(e.error_type), reason(e.code), place(e.param),
+                   shortened(_safe(provider_said(e, _caller())), _MAX_LOGGED_CHARS))
     if e.code == CONTEXT_LENGTH_EXCEEDED:
         return "the prompt is longer than the model's context window"
     if e.caller_text:
         return f"{e.provider_id} refused the request: {_safe(e.caller_text)}"
     words = _PROVIDER_STATUS_WORDS.get(e.status) or (
         "is unavailable" if e.status in (502, 503, 504) else f"failed (HTTP {e.status})")
-    return (f"the provider {words}. Its own message is kept in the gateway's log under this response's "
-            "X-Request-Id")
+    return (f"the provider {words}. The gateway's log says more under this response's X-Request-Id")
 
 
 def _from_provider_error(e: ProviderError) -> GatewayError:
@@ -439,7 +446,8 @@ def internal_error(exc: Exception) -> GatewayError:
     hosts, ports and library details, and none of it helps the caller. The
     log keeps the detail, under the request id the response carries.
     """
-    logger.error("Request failed inside the gateway: %s: %s", type(exc).__name__, _safe(str(exc)), exc_info=exc)
+    logger.error("Request failed inside the gateway: %s: %s", type(exc).__name__, _safe(told(exc, _caller())),
+                 exc_info=exc)
     return GatewayError(500, "The gateway failed to serve this request", error_type="server_error",
                         code="internal_error")
 

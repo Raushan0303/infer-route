@@ -5,6 +5,9 @@
   them has waited. Every usage row goes through the outbox
   (app/gateway/routes.py UsageWriter), so a busy gateway nearly always has
   some bytes there; what tells a stuck outbox from a busy one is this age.
+- inferroute_usage_outbox_free_bytes: what its volume has left. The row that
+  finds neither room there nor a Postgres that takes it is lost, and on one
+  host the two share a disk (RUN-R5). No series when the volume cannot be asked.
 
 The outbox's counters (spooled, replayed, dropped) start again at zero with
 each process, while the files outlive restarts, so "spooled - replayed" says
@@ -22,13 +25,15 @@ from datetime import datetime, timezone
 from prometheus_client.core import GaugeMetricFamily
 from prometheus_client.registry import REGISTRY, Collector, CollectorRegistry
 
-from app.gateway.usage_outbox import UsageOutbox
+from app.gateway.usage_outbox import UsageOutbox, free_bytes
 
 PENDING_BYTES = "inferroute_usage_outbox_pending_bytes"
 OLDEST_ROW_AGE = "inferroute_usage_outbox_oldest_row_age_seconds"
+FREE_BYTES = "inferroute_usage_outbox_free_bytes"
 _PENDING_HELP = "Bytes of usage rows waiting in the local outbox for Postgres; measured on disk at each scrape"
 _AGE_HELP = ("Age of the oldest usage row waiting in the local outbox, 0 when none waits (minutes: Postgres is refusing "
              "rows, or the writer is stuck); measured on disk at each scrape")
+_FREE_HELP = "Bytes left on the volume of the local outbox; measured at each scrape"
 
 
 class OutboxGauge(Collector):
@@ -41,6 +46,7 @@ class OutboxGauge(Collector):
         # Their names, so registering it does not measure the disk (REGISTRY would collect() to find out).
         yield GaugeMetricFamily(PENDING_BYTES, _PENDING_HELP)
         yield GaugeMetricFamily(OLDEST_ROW_AGE, _AGE_HELP)
+        yield GaugeMetricFamily(FREE_BYTES, _FREE_HELP)
 
     def collect(self) -> Iterator[GaugeMetricFamily]:
         outbox = self._outbox()
@@ -48,6 +54,11 @@ class OutboxGauge(Collector):
         oldest = outbox.oldest_row_at()
         age = (datetime.now(timezone.utc) - oldest).total_seconds() if oldest else 0.0
         yield GaugeMetricFamily(OLDEST_ROW_AGE, _AGE_HELP, value=max(0.0, age))
+        try:
+            free = free_bytes(outbox.path)
+        except OSError:  # one bad volume must not fail the whole scrape
+            return
+        yield GaugeMetricFamily(FREE_BYTES, _FREE_HELP, value=free)
 
 
 def register_outbox_gauge(outbox: Callable[[], UsageOutbox], registry: CollectorRegistry = REGISTRY) -> OutboxGauge:

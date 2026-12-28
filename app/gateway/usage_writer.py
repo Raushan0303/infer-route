@@ -8,6 +8,7 @@ _kept_in_one_write(); app/main.py starts and stops the replay.
 import asyncio
 import json
 import logging
+import time
 from collections.abc import AsyncIterator
 from contextvars import ContextVar
 from datetime import datetime, timezone
@@ -90,6 +91,11 @@ _outbox = usage_outbox_at(settings.usage_outbox_path)
 # Rows a write to usage_log failed for, so far (their row ids): written later,
 # they count as replayed (inferroute_usage_rows_replayed_total).
 _spooled: set[str] = set()
+# time.monotonic() when a row last found no place at all (_insert_now); None once a later one was kept.
+_lost_at: float | None = None
+# How long a lost row says that the next one would be lost too. Then calls may come and try again: with nothing
+# waiting on disk, only a new row can show that Postgres takes them.
+LOST_COUNTS_FOR_S = 60.0
 
 
 async def _insert_usage(row: UsageRow, created_at: datetime | None = None) -> bool:
@@ -276,6 +282,7 @@ async def _keep(*rows: UsageRow) -> None:
     none was kept. Ending the attempt with the first of several rows left a
     moment in which a crash lost the others.
     """
+    global _lost_at
     made = datetime.now(timezone.utc).isoformat()
     try:
         await on_disk(_outbox.append_soon(
@@ -284,6 +291,7 @@ async def _keep(*rows: UsageRow) -> None:
         for row in rows:
             await _insert_now(row, disk_error)
     else:
+        _lost_at = None
         _writer.notify(len(rows))
     # Only now: a crash from here on finds the rows, not an open attempt.
     for row in rows:
@@ -292,6 +300,7 @@ async def _keep(*rows: UsageRow) -> None:
 
 async def _insert_now(row: UsageRow, disk_error: OSError) -> None:
     """The outbox could not keep `row`: write it at once, on the request's path, as before the outbox came first."""
+    global _lost_at
     logger.error("The usage outbox %s could not keep the row for request %s (%s): writing it to Postgres "
                  "directly", _outbox.path, row.request_id, disk_error)
     try:
@@ -299,11 +308,13 @@ async def _insert_now(row: UsageRow, disk_error: OSError) -> None:
             added = await _insert_storable(row)
     except BaseException as error:
         usage_rows_dropped_total.inc()
+        _lost_at = time.monotonic()
         logger.error("Usage row for request %s LOST: the outbox %s could not keep it (%s) and Postgres did not "
                      "take it (%s)", row.request_id, _outbox.path, disk_error, error)
         if not isinstance(error, Exception):
             raise
         return
+    _lost_at = None
     usage_rows_written_total.inc(added)
 
 
@@ -344,6 +355,18 @@ async def _keep_for_newer_build(kept: dict, version: int) -> None:
 def usage_outbox_waiting() -> tuple[Path, Waiting]:
     """Where this build keeps usage rows, and how many wait there. Blocking file reads: call it off the event loop."""
     return _outbox.path, _outbox.waiting()
+
+
+def usage_rows_stuck(waited_s: float) -> bool:
+    """Whether Postgres is not taking usage rows: one has waited `waited_s`, or one was lost just now.
+
+    Every row waits a moment for its batch, so that one waits says nothing.
+    Blocking file reads: call it off the event loop.
+    """
+    if _lost_at is not None and time.monotonic() - _lost_at < LOST_COUNTS_FOR_S:
+        return True
+    oldest = _outbox.oldest_row_at()
+    return oldest is not None and (datetime.now(timezone.utc) - oldest).total_seconds() >= waited_s
 
 
 def _drop_unreadable(kept, error: Exception) -> None:

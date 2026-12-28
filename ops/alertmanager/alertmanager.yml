@@ -54,3 +54,10 @@ inhibit_rules:
   - source_matchers: ['alertname="CallersMostlyRefused"']
     target_matchers: ['alertname="CallersMostlyRefusedByInstance"']
     equal: [route, cause]
+  # Nearly gone says all that running low does.
+  - source_matchers: ['alertname="InferRouteMemoryAlmostOut"']
+    target_matchers: ['alertname="InferRouteMemoryHigh"']
+    equal: [instance]
+  - source_matchers: ['alertname="HostDiskAlmostFull"']
+    target_matchers: ['alertname="HostDiskFilling"']
+    equal: [instance, device]

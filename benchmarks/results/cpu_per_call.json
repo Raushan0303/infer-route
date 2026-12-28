@@ -1,7 +1,13 @@
 {
   "arm64": {
+    "claude_chunk_recorded_at": "2026-12-28",
     "cpu_ms_per_call_there": 3.44,
+    "cpu_ms_per_claude_chunk_there": 0.138,
+    "cpu_ms_per_openai_chunk_there": 0.1365,
     "cpu_per_call_in_reference_units": 0.3676,
+    "cpu_per_claude_chunk_in_reference_units": 0.009797,
+    "cpu_per_openai_chunk_in_reference_units": 0.007927,
+    "openai_chunk_recorded_at": "2026-12-28",
     "python": "3.14.6",
     "recorded_at": "2026-12-26"
   }

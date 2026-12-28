@@ -314,15 +314,15 @@ class ChatCompletionStream:
                     yield KEEPALIVE
                     last_write = time.monotonic()
                     continue
-                if isinstance(item, _Ended):
-                    self._body_ended = True
-                    if item.error is not None:
-                        raise item.error
-                    break
-                chunk = self._content_chunk(self._letters.in_event(item))
-                if chunk is not None:
-                    yield chunk
+                chunks, ended = self._ready_chunks(item)
+                if chunks:
+                    yield chunks
                     last_write = time.monotonic()
+                if ended is not None:
+                    self._body_ended = True
+                    if ended.error is not None:
+                        raise ended.error
+                    break
             yield "".join(self._content_chunk(event) or "" for event in self._letters.left_over()) + self._closing_chunks()
             self.result.outcome = "finished"  # the last chunk went out
         except Exception as exc:
@@ -334,6 +334,23 @@ class ChatCompletionStream:
                 # Finished and billed, and not to be used: the provider said what it cost.
                 self.result.unusable, self.result.usage_reported = exc.billed, exc.billed.usage.reported
             yield self._chunks.error(from_stream_failure(exc))
+
+    def _ready_chunks(self, item: StreamEvent | _Ended) -> tuple[str, _Ended | None]:
+        """The chunks of `item` and of every event waiting behind it, for one write; and the stream's end, once it is there.
+
+        Chunks wait only when the process or the client is behind. Written one by one they cost
+        most of what they cost on time, so a process that fell behind stayed behind (PERF-R3-STREAMS).
+        """
+        chunks: list[str] = []
+        while not isinstance(item, _Ended):
+            try:
+                chunks.append(self._content_chunk(self._letters.in_event(item)) or "")
+            except Exception as exc:  # what came before it still goes out
+                return "".join(chunks), _Ended(exc)
+            if self._events.empty():
+                return "".join(chunks), None
+            item = self._events.get_nowait()
+        return "".join(chunks), item
 
     def _content_chunk(self, event: StreamEvent | None) -> str | None:
         """The chunk for one content event, counted as sent; None when there is nothing to send."""

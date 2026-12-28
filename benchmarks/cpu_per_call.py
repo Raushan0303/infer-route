@@ -8,10 +8,12 @@ caches. So a fixed task runs in a process of its own while the calls are made
 took in the same seconds. Run before the calls instead, it had quiet moments
 that the calls did not: the same code read 1.7 times as dear on a busy laptop.
 
-results/cpu_per_call.json holds one figure for each kind of processor, since
-the two tasks do not speed up alike from one to another. The nightly load test
-(tests/smoke/test_load.py) compares with the one for its own; where there is
-none it records what it measured, says so and passes (judged). Record a new
+results/cpu_per_call.json holds the figures of each kind of processor, since
+the two tasks do not speed up alike from one to another: what a call costs,
+and a chunk of a stream on the OpenAI path and on Claude's. The nightly load
+tests (tests/smoke/test_load.py, test_stream_load.py) compare with the ones for
+their own; where there is none they record what they measured, say so and pass
+(judged). Record a new
 one, on a quiet machine, when a change is meant to cost CPU:
 
     LOAD_TEST_RECORD=1 make test-load TEST_ENV=<file naming the test services>
@@ -102,23 +104,24 @@ def _figures() -> dict[str, dict]:
     return json.loads(RESULT.read_text()) if RESULT.exists() else {}
 
 
-def recorded(machine: str | None = None) -> float | None:
+def recorded(machine: str | None = None, *, of: str = "call") -> float | None:
     """The figure for this kind of processor (or `machine`), or None when nobody has recorded one."""
-    figure = _figures().get(machine or platform.machine())
-    return figure["cpu_per_call_in_reference_units"] if figure else None
+    return _figures().get(machine or platform.machine(), {}).get(f"cpu_per_{of}_in_reference_units")
 
 
-def record(units: float, cpu_ms_per_call: float) -> None:
-    """Replace this kind of processor's figure; the others stay."""
+def record(units: float, cpu_ms: float, *, of: str = "call") -> None:
+    """Replace this kind of processor's figure `of` one thing; the others stay."""
     figures = _figures()
     figures[platform.machine()] = {
-        "cpu_per_call_in_reference_units": round(units, 4), "cpu_ms_per_call_there": round(cpu_ms_per_call, 2),
-        "python": platform.python_version(), "recorded_at": datetime.now(timezone.utc).date().isoformat()}
+        **figures.get(platform.machine(), {}),
+        f"cpu_per_{of}_in_reference_units": round(units, 6), f"cpu_ms_per_{of}_there": round(cpu_ms, 4),
+        "python": platform.python_version(),
+        "recorded_at" if of == "call" else f"{of}_recorded_at": datetime.now(timezone.utc).date().isoformat()}
     RESULT.write_text(json.dumps(figures, indent=2, sort_keys=True) + "\n")
 
 
-def judged(units: float, cpu_ms_per_call: float) -> tuple[bool, str]:
-    """Whether a call's cost is still about the recorded one, and what to tell whoever reads the run.
+def judged(units: float, cpu_ms: float, *, of: str = "call") -> tuple[bool, str]:
+    """Whether the cost `of` a call (or a chunk) is still about the recorded one, and what to tell whoever reads the run.
 
     On a kind of processor nobody has a figure for, nothing can be compared:
     this run's figure is recorded, for somebody to commit, and it passes. It
@@ -126,10 +129,10 @@ def judged(units: float, cpu_ms_per_call: float) -> tuple[bool, str]:
     change to the code could mend, and a red job hides the next failure
     (CACHE-SK8).
     """
-    measured = f"a call costs {units:.4f} reference units of CPU ({cpu_ms_per_call:.2f} ms)"
-    figure = recorded()
+    measured = f"one {of.replace('_', ' ')} costs {units:.4f} reference units of CPU ({cpu_ms:.3f} ms)"
+    figure = recorded(of=of)
     if figure is None:
-        record(units, cpu_ms_per_call)
+        record(units, cpu_ms, of=of)
         return True, (f"NOTHING COMPARED: {measured} on {platform.machine()}, which had no figure. "
                       f"It is now in {RESULT}: commit that file, and later runs are held to it")
     return not too_dear(units, figure), f"{measured}, against {figure:.4f} recorded in {RESULT}"

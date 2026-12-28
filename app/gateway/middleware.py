@@ -37,7 +37,7 @@ PUBLIC_PATHS = frozenset({"/v1/health", "/v1/health/live", "/v1/health/ready"})
 # The Prometheus scrape: every tenant's spend, so in keys mode it needs the
 # metrics token or the admin token, never a tenant's key.
 METRICS_PATH = "/metrics"
-# A model call: its span is a Langfuse "generation" (tracing_middleware).
+# A model call: its span is a Langfuse "generation" (TracingMiddleware).
 CHAT_PATH = "/v1/chat/completions"
 # Headers a reverse proxy or a tunnel (nginx, ngrok, cloudflared) adds: a
 # request carrying one did not start on this machine.
@@ -189,8 +189,8 @@ class BodySizeLimitMiddleware:
         try:
             await self.app(scope, counted_receive, watched_send)
         except Exception:
-            # Each http middleware (BaseHTTPMiddleware) reads the body in a task group, which wraps the
-            # refusal in an exception group. A route that does not unwrap it (body.py does) ends up here.
+            # A layer or a route that reads the body in a task group wraps the refusal in an exception
+            # group, and one that does not unwrap it (body.py does) ends up here.
             if started or body.refusal is None:
                 raise
             await _answer(body.refusal)(scope, receive, send)
@@ -296,7 +296,7 @@ class TraceContextMiddleware:
     starts a new trace (app/observability/trace_context.py). Pure ASGI, and
     outside auth and rate limiting, so their 401s and 429s carry the trace id
     too, with tracing on or off: the id is also the usage row's trace_id.
-    tracing_middleware adds the span when tracing is on.
+    TracingMiddleware adds the span when tracing is on.
     """
 
     def __init__(self, app: ASGIApp):
@@ -320,7 +320,7 @@ class TraceContextMiddleware:
             if message["type"] == "http.response.start":
                 response_headers = MutableHeaders(scope=message)
                 response_headers[TRACE_ID_HEADER] = trace.trace_id
-                response_headers[SPAN_ID_HEADER] = trace.span_id  # the span tracing_middleware recorded, if any
+                response_headers[SPAN_ID_HEADER] = trace.span_id  # the span TracingMiddleware recorded, if any
             await send(message)
 
         await self.app(scope, receive, send_with_trace)
@@ -491,19 +491,33 @@ def _api_doc_paths(app) -> set[str]:
     return paths - {None}
 
 
-async def auth_middleware(request: Request, call_next):
-    """Set request.state.principal and request.state.tenant_id, or answer 401/403/429/503 here."""
-    if request.method == "OPTIONS" or route_path(request) in PUBLIC_PATHS:
-        return await call_next(request)
-    mark_admitted(request)  # before the key is checked: a write's deadline counts from here
-    try:
-        principal = await _authorize(request)
-    except GatewayError as e:
-        return JSONResponse(status_code=e.status, content=e.body(), headers=e.headers)
-    if principal is not None:
-        request.state.principal = principal
-        request.state.tenant_id = principal.tenant_id
-    return await call_next(request)
+class AuthMiddleware:
+    """Sets request.state.principal and request.state.tenant_id, or answers 401/403/429/503 here.
+
+    Pure ASGI, as every layer here is: Starlette's BaseHTTPMiddleware runs the app in a task of its own and
+    hands each chunk of a stream over between the two. Three layers of it were a third to a half of what a
+    streamed chunk cost the gateway (PERF-R3-STREAMS).
+    """
+
+    def __init__(self, app: ASGIApp):
+        self.app = app
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        if scope["type"] != "http":
+            await self.app(scope, receive, send)
+            return
+        request = Request(scope)
+        if request.method != "OPTIONS" and route_path(request) not in PUBLIC_PATHS:
+            mark_admitted(request)  # before the key is checked: a write's deadline counts from here
+            try:
+                principal = await _authorize(request)
+            except GatewayError as error:
+                await _answer(error)(scope, receive, send)
+                return
+            if principal is not None:
+                request.state.principal = principal
+                request.state.tenant_id = principal.tenant_id
+        await self.app(scope, receive, send)
 
 
 def _buckets(principal: Principal) -> list[tuple[str, BucketSize | None]]:
@@ -528,13 +542,35 @@ def _rate_limited(principal: Principal, result) -> JSONResponse:
     )
 
 
-async def rate_limit_middleware(request: Request, call_next):
-    principal = getattr(request.state, "principal", None)
-    rate_limiter = getattr(request.app.state, "rate_limiter", None)
-    # No principal: a public path. The admin is the operator, not a tenant.
-    if rate_limiter is None or principal is None or principal.is_admin:
-        return await call_next(request)
+class RateLimitMiddleware:
+    """Takes a token from the tenant's bucket and its key's, or answers 429 (or 503) here."""
 
+    def __init__(self, app: ASGIApp):
+        self.app = app
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        state = scope.get("state") or {}
+        principal = state.get("principal")
+        rate_limiter = getattr(scope["app"].state, "rate_limiter", None) if scope["type"] == "http" else None
+        # No principal: a public path. The admin is the operator, not a tenant.
+        if rate_limiter is None or principal is None or principal.is_admin:
+            await self.app(scope, receive, send)
+            return
+        refusal, remaining = await _take_token(rate_limiter, principal)
+        if refusal is not None:
+            await refusal(scope, receive, send)
+            return
+
+        async def send_with_remaining(message: Message) -> None:
+            if message["type"] == "http.response.start" and remaining is not None:
+                MutableHeaders(scope=message)["X-RateLimit-Remaining"] = str(remaining)
+            await send(message)
+
+        await self.app(scope, receive, send_with_remaining)
+
+
+async def _take_token(rate_limiter, principal: Principal) -> tuple[JSONResponse | None, int | None]:
+    """(the refusal, or None; what the tenant has left, or None when the limiter does not know)."""
     remaining, known = None, True
     # The plan's choice for a Redis outage, if it made one; None leaves it to the setting.
     on_outage = outage_mode("rate_limit_on_outage", None, principal.key_limits, principal.tenant_limits)
@@ -544,34 +580,70 @@ async def rate_limit_middleware(request: Request, call_next):
         try:
             result = await rate_limiter.check(bucket, **options)
         except LimitsUnavailable as e:
-            error = limits_unavailable(e)
-            return JSONResponse(status_code=error.status, content=error.body(), headers=error.headers)
+            return _answer(limits_unavailable(e)), None
         if not result.allowed:
-            return _rate_limited(principal, result)
+            return _rate_limited(principal, result), None
         # A limiter that could not reach Redis does not know what the tenant has left.
         known = known and not getattr(result, "failed_open", False) and not getattr(result, "counted_locally", False)
         remaining = result.remaining if remaining is None else min(remaining, result.remaining)
-
-    response = await call_next(request)
-    if known:  # a limiter that could not reach Redis does not know what is left
-        response.headers["X-RateLimit-Remaining"] = str(remaining)
-    return response
+    return None, remaining if known else None
 
 
-async def tracing_middleware(request: Request, call_next):
-    """Record the request as a span in the trace TraceContextMiddleware placed it in.
+class TracingMiddleware:
+    """Records the request as a span in the trace TraceContextMiddleware placed it in.
 
-    A streamed reply is still running when call_next returns, and its cost is
-    known only at its end, so a stream ends its span itself (after it has
+    The span ends when the response starts. A streamed reply's cost is known
+    only at its end, so a stream ends its span itself (after it has
     recorded its usage) through request.state.end_trace_span.
 
     A probe or a scrape gets none: nobody looks one up, and its failure is on its access line.
     """
-    tracing_ctx = getattr(request.app.state, "tracing_ctx", None)
-    trace: TraceContext | None = getattr(request.state, "trace", None)
-    if tracing_ctx is None or trace is None or route_path(request) in PROBES_AND_SCRAPES:
-        return await call_next(request)
 
+    def __init__(self, app: ASGIApp):
+        self.app = app
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        tracing_ctx = getattr(scope["app"].state, "tracing_ctx", None) if scope["type"] == "http" else None
+        trace: TraceContext | None = (scope.get("state") or {}).get("trace")
+        if tracing_ctx is None or trace is None or get_route_path(scope) in PROBES_AND_SCRAPES:
+            await self.app(scope, receive, send)
+            return
+        request = Request(scope)
+        span = _start_span(tracing_ctx, trace, request)
+        ended = started = False
+
+        def end_span() -> None:
+            nonlocal ended
+            if not ended:
+                ended = True
+                tracing_ctx.end_span(span)
+
+        def end_unless_the_stream_does() -> None:
+            if not getattr(request.state, "stream_ends_trace_span", False):
+                end_span()
+
+        async def watched_send(message: Message) -> None:
+            nonlocal started
+            if message["type"] == "http.response.start":
+                started = True
+                _record_response(tracing_ctx, span, request, message["status"])
+                end_unless_the_stream_does()
+            await send(message)
+
+        request.state.end_trace_span = end_span
+        try:
+            with tracing_ctx.active(span):  # each provider attempt is a child span of this one
+                await self.app(scope, receive, watched_send)
+        except Exception:
+            if not started:
+                tracing_ctx.set_llm_attributes(span, status_code=500, error_type="internal_error",
+                                               error_cause="internal")
+            raise
+        finally:
+            end_unless_the_stream_does()
+
+
+def _start_span(tracing_ctx, trace: TraceContext, request: Request):
     span = tracing_ctx.start_span(
         name=f"{request.method} {request.url.path}",
         trace_id=trace.trace_id,
@@ -590,27 +662,7 @@ async def tracing_middleware(request: Request, call_next):
     # Upstream calls are children of this span, and X-Span-Id names it.
     trace.span_id = span.span_id
     request.state.trace_span = span
-
-    ended = False
-
-    def end_span() -> None:
-        nonlocal ended
-        if not ended:
-            ended = True
-            tracing_ctx.end_span(span)
-
-    request.state.end_trace_span = end_span
-    try:
-        with tracing_ctx.active(span):  # each provider attempt is a child span of this one
-            response = await call_next(request)
-        _record_response(tracing_ctx, span, request, response.status_code)
-        return response
-    except Exception:
-        tracing_ctx.set_llm_attributes(span, status_code=500, error_type="internal_error", error_cause="internal")
-        raise
-    finally:
-        if not getattr(request.state, "stream_ends_trace_span", False):
-            end_span()
+    return span
 
 
 def _record_response(tracing_ctx, span, request: Request, status: int) -> None:

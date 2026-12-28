@@ -251,6 +251,17 @@ groups:
           description: "The gateway process is gone, not listening, or refusing the metrics token."
           runbook: "OPERATIONS.md#inferroutedown"
 
+      - alert: InferRouteRestarting
+        # Each return ends InferRouteDown's 2 minutes, so a process that is away a third of the time paged
+        # nobody (RUN-R3). A process that never lives until a scrape is down all the time, which has that page.
+        expr: changes(process_start_time_seconds{job="inferroute"}[30m]) > 3
+        labels:
+          severity: page
+        annotations:
+          summary: "InferRoute at {{ $labels.instance }} keeps restarting"
+          description: "{{ $value }} restarts in 30 minutes. Each cuts off the calls in flight, and refuses every call until the process is back."
+          runbook: "OPERATIONS.md#inferrouterestarting"
+
       - alert: InferRouteNotReady
         expr: inferroute_dependency_up == 0
         for: 2m
@@ -449,6 +460,17 @@ groups:
           description: "Its models list fails, and no call to its default model has succeeded lately. Calls go to the other providers. When its list answers with an error, it gets those no healthy one can take; when it does not answer, none."
           runbook: "OPERATIONS.md#provideroutofrouting"
 
+      - alert: MCPReplicaDown
+        # As the instance that sees it worst: one that alone cannot reach the replica has a network problem.
+        expr: min by (tool_name, replica_id) (inferroute_mcp_replica_health) == 0
+        for: 10m
+        labels:
+          severity: ticket
+        annotations:
+          summary: "Replica {{ $labels.replica_id }} of the MCP tool {{ $labels.tool_name }} has been down for 10 minutes"
+          description: "Its calls go to the tool's other replicas. Without one, they fail."
+          runbook: "OPERATIONS.md#mcpreplicadown"
+
   - name: inferroute-billing
     rules:
       - alert: UsageRowsDropped
@@ -645,3 +667,99 @@ groups:
           summary: "Postgres has had no good backup for over 26 hours, or none is reported"
           description: "The bill of record is in Postgres. The nightly backup failed, did not run, or its metric is not scraped."
           runbook: "OPERATIONS.md#backupstale"
+
+  # What stops a process that has no bug: the CPU, the memory and the disk it runs on (RUN-R1, RUN-R5).
+  # The node_ series are the one-host deployment's (ops/deploy/), whose node_exporter sees Docker's own
+  # disk. A deployment with managed stores watches those disks where they are.
+  - name: inferroute-resources
+    rules:
+      - alert: InferRouteCpuHigh
+        # The number OPERATIONS.md, "Sizing", says to add instances at. One process uses one CPU at most.
+        expr: rate(process_cpu_seconds_total{job="inferroute"}[10m]) > 0.5
+        for: 10m
+        labels:
+          severity: ticket
+        annotations:
+          summary: "InferRoute at {{ $labels.instance }} uses {{ $value | humanizePercentage }} of its CPU"
+          description: "Above 50% there is little left for a burst, and past about 80% every call on the instance waits. Add an instance."
+          runbook: "OPERATIONS.md#inferroutecpuhigh"
+
+      - alert: InferRouteLateLoop
+        # What callers feel of a full CPU, and of a CPU that others on the host take: up to 0.07 s with room
+        # left, and 0.27 to 1.3 s once a process is sent more than it can serve. 0.27 was with a connection
+        # for each call: those wait outside the process (OPERATIONS.md), so the callers waited 2.4 s then.
+        expr: |
+          rate(inferroute_event_loop_delay_seconds_sum[5m])
+            /
+          rate(inferroute_event_loop_delay_seconds_count[5m])
+            > 0.25
+        for: 5m
+        labels:
+          severity: page
+        annotations:
+          summary: "Every call on {{ $labels.instance }} waits {{ $value | humanizeDuration }} or more for the CPU"
+          description: "The process has more work than one CPU can do, so all its tenants wait, and new connections wait longer still. Add an instance, or find who sends so much."
+          runbook: "OPERATIONS.md#inferroutelateloop"
+
+      - alert: InferRouteMemoryHigh
+        expr: process_resident_memory_bytes{job="inferroute"} / on (instance, job) inferroute_memory_limit_bytes > 0.8
+        for: 15m
+        labels:
+          severity: ticket
+        annotations:
+          summary: "InferRoute at {{ $labels.instance }} uses {{ $value | humanizePercentage }} of the memory it may have"
+          description: "At 100% the kernel kills the process, and every call in flight on it is cut off."
+          runbook: "OPERATIONS.md#inferroutememoryhigh"
+
+      - alert: InferRouteMemoryAlmostOut
+        expr: process_resident_memory_bytes{job="inferroute"} / on (instance, job) inferroute_memory_limit_bytes > 0.9
+        for: 5m
+        labels:
+          severity: page
+        annotations:
+          summary: "InferRoute at {{ $labels.instance }} is about to be killed: {{ $value | humanizePercentage }} of its memory is used"
+          description: "At 100% the kernel kills the process, and every call in flight on it is cut off."
+          runbook: "OPERATIONS.md#inferroutememoryhigh"
+
+      - alert: HostMemoryLow
+        # The stores have no limit of their own there: the kernel kills whichever is largest.
+        expr: node_memory_MemAvailable_bytes{job="inferroute-backup"} / node_memory_MemTotal_bytes{job="inferroute-backup"} < 0.1
+        for: 10m
+        labels:
+          severity: page
+        annotations:
+          summary: "The host that {{ $labels.instance }} runs on has {{ $value | humanizePercentage }} of its memory left"
+          description: "When it runs out, the kernel kills a process of its choice: the gateway, Postgres or a Redis."
+          runbook: "OPERATIONS.md#inferroutememoryhigh"
+
+      - alert: OutboxDiskLow
+        # Twice INFERROUTE_USAGE_OUTBOX_MIN_FREE_BYTES (256 MiB), below which rows that wait make the
+        # instance not ready. Raise both together.
+        expr: inferroute_usage_outbox_free_bytes < 512 * 1024 * 1024
+        for: 2m
+        labels:
+          severity: page
+        annotations:
+          summary: "The disk of the usage outbox on {{ $labels.instance }} has {{ $value | humanize1024 }}B left"
+          description: "When it is full and Postgres does not take rows either, calls are served and their billing rows are lost."
+          runbook: "OPERATIONS.md#outboxdisklow"
+
+      - alert: HostDiskFilling
+        expr: node_filesystem_avail_bytes{job="inferroute-backup"} / node_filesystem_size_bytes{job="inferroute-backup"} < 0.2
+        for: 15m
+        labels:
+          severity: ticket
+        annotations:
+          summary: "{{ $labels.device }} of the host has {{ $value | humanizePercentage }} of its space left"
+          description: "The outbox, Postgres, the ledger Redis, the backups and Prometheus share it."
+          runbook: "OPERATIONS.md#outboxdisklow"
+
+      - alert: HostDiskAlmostFull
+        expr: node_filesystem_avail_bytes{job="inferroute-backup"} / node_filesystem_size_bytes{job="inferroute-backup"} < 0.1
+        for: 5m
+        labels:
+          severity: page
+        annotations:
+          summary: "{{ $labels.device }} of the host is almost full: {{ $value | humanizePercentage }} of its space is left"
+          description: "The outbox, Postgres, the ledger Redis, the backups and Prometheus share it: when it is full, billing rows are lost and the stores stop."
+          runbook: "OPERATIONS.md#outboxdisklow"

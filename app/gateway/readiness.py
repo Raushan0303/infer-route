@@ -34,7 +34,6 @@ from __future__ import annotations
 
 import asyncio
 import logging
-import shutil
 import time
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
@@ -44,6 +43,8 @@ import asyncpg  # type: ignore[import-untyped]  # no stubs; ci/mypy-baseline.txt
 
 from app.auth.store import PostgresKeyStore
 from app.core.database import refuse_schema_behind
+from app.gateway.usage_outbox import takes_rows
+from app.gateway.usage_writer import usage_rows_stuck
 from app.observability.metrics import dependency_up
 
 logger = logging.getLogger("inferroute")
@@ -56,6 +57,8 @@ WATCH_EVERY_S = 15.0  # Prometheus's scrape interval (prometheus.yml): each scra
 # A key hash no key can have (hash_api_key gives 64 hex digits): the key store's
 # probe looks it up as a request's key lookup does.
 _NO_SUCH_KEY_HASH = "readiness-probe-" + "0" * 48
+# Rows that have waited this long are not waiting for their batch, nor for one retry: Postgres does not take them.
+ROWS_STUCK_AFTER_S = 30.0
 
 
 @dataclass(frozen=True)
@@ -87,8 +90,9 @@ class PostgresRideOut:
       would refuse every call it was sent;
     - the outage is shorter than `limit_s`, after which the keys it knows
       stop working (None: keys are not kept in Postgres);
-    - the volume of the usage outbox has room: every call's usage row waits
-      there, and a row that cannot be kept is a call nobody is billed for.
+    - the volume of the usage outbox has room and can be written: every
+      call's usage row waits there, and a row that cannot be kept is a call
+      nobody is billed for.
     """
 
     def __init__(self, *, outbox_path: str | Path, min_free_bytes: int, limit_s: float | None,
@@ -107,12 +111,7 @@ class PostgresRideOut:
             return False
         if self._limit_s is not None and self._clock() - self._answered_at >= self._limit_s:
             return False
-        return await asyncio.to_thread(self._has_room)
-
-    def _has_room(self) -> bool:
-        # The outbox's directory is made with its first row: until then, its nearest parent's volume.
-        folder = next((parent for parent in self._outbox_path.absolute().parents if parent.exists()), None)
-        return folder is not None and shutil.disk_usage(folder).free >= self._min_free_bytes
+        return await asyncio.to_thread(takes_rows, self._outbox_path, self._min_free_bytes)
 
 
 class Readiness:
@@ -202,13 +201,16 @@ def standard_checks(config, *, db, limits_redis, key_registry) -> list[ReadyChec
       Postgres store is asked as the postgres check is (its own query, so a
       missing api_keys table is down), not through the store's own path,
       which waits for a pooled connection for as long as the pool is busy.
+    - usage_rows: the next call's usage row has somewhere to go
+      (UsageRowsCheck). A Postgres with a full disk answers every query above.
     """
     # Half the timeout for a pooled connection, the rest for a connection of the probe's own.
     acquire_s = config.ready_check_timeout_s / 2
     dsn = config.postgres_dsn
     checks = [ReadyCheck("postgres", PostgresCheck(db, dsn, acquire_s=acquire_s), on_postgres=True),
               ReadyCheck("schema", PostgresCheck(db, dsn, acquire_s=acquire_s, ask=refuse_schema_behind),
-                         on_postgres=True)]
+                         on_postgres=True),
+              ReadyCheck("usage_rows", UsageRowsCheck(config.usage_outbox_path, config.usage_outbox_min_free_bytes))]
     if config.budget_enabled or config.quota_enabled or config.rate_limit_enabled:
         checks.append(ReadyCheck("redis", lambda: limits_redis.ping()))
     if config.auth_mode == "keys":
@@ -229,6 +231,33 @@ def postgres_ride_out(config, key_registry) -> PostgresRideOut:
         limit_s = max(0.0, config.key_cache_stale_s - config.key_cache_ttl_s)
     return PostgresRideOut(outbox_path=config.usage_outbox_path, min_free_bytes=config.usage_outbox_min_free_bytes,
                            limit_s=limit_s)
+
+
+class NoRoomForUsageRows(Exception):
+    """Postgres takes no usage rows, and the outbox's volume has no room for more."""
+
+
+class UsageRowsCheck:
+    """Whether a usage row that Postgres does not take can wait on disk (RUN-R5).
+
+    Down only when both ways are shut: rows are stuck (usage_rows_stuck) and
+    the outbox's volume is under its minimum or cannot be written. With the
+    stores on one host they shut together, when its disk fills: Postgres
+    still answers SELECT 1, and each call served from then on is one nobody
+    is billed for.
+    """
+
+    def __init__(self, outbox_path: str | Path, min_free_bytes: int):
+        self._outbox_path = Path(outbox_path)
+        self._min_free_bytes = min_free_bytes
+
+    async def __call__(self) -> None:
+        if await asyncio.to_thread(self._nowhere_to_go):
+            raise NoRoomForUsageRows(f"usage rows do not reach Postgres, and the volume of {self._outbox_path} has "
+                                     f"under {self._min_free_bytes} bytes free or cannot be written")
+
+    def _nowhere_to_go(self) -> bool:
+        return not takes_rows(self._outbox_path, self._min_free_bytes) and usage_rows_stuck(ROWS_STUCK_AFTER_S)
 
 
 class PostgresCheck:

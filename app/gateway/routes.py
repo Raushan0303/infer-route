@@ -95,6 +95,7 @@ from app.observability.build import build_details
 from app.gateway import usage_writer
 from app.gateway.usage_writer import _kept_in_one_write, _log_usage
 from app.gateway.write_deadline import WriteDeadline
+from app.observability.log_words import may_quote
 from app.observability.metrics import (
     quota_exceeded_total,
     request_total,
@@ -190,24 +191,13 @@ def _record_llm_trace(request: Request, response, provider: str, cache_hit: bool
         attributes["rag_retrieved"] = rag_metadata.get("retrieved", 0)
         attributes["rag_context_tokens"] = rag_metadata.get("context_tokens", 0)
 
-    if _traces_content(current_principal(request)):
+    if may_quote(current_principal(request)):
         internal_request = getattr(request.state, "internal_request", None)
         prompt_text = " ".join(message_text(m) for m in internal_request.messages) if internal_request else ""
         attributes["prompt"] = prompt_text[:2000]
         attributes["completion"] = (getattr(response, "content", None) or "")[:2000]
 
     tracing_ctx.set_llm_attributes(span, **attributes)
-
-
-def _traces_content(principal: Principal) -> bool:
-    """True when this caller's tenant opted in to prompt and answer text on its traces.
-
-    Off unless the deployer names the tenant (or "*") in
-    trace_content_tenants: message text holds the tenant's customers' data,
-    and the trace store is shared by every tenant.
-    """
-    opted_in = {name.strip() for name in settings.trace_content_tenants.split(",") if name.strip()}
-    return "*" in opted_in or (principal.tenant is not None and principal.tenant in opted_in)
 
 
 def _build_trace_headers(request: Request) -> dict | None:

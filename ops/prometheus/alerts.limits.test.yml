@@ -15,6 +15,7 @@ group_eval_order:
   - inferroute-limits
   - inferroute-tracing
   - inferroute-backups
+  - inferroute-resources
 
 tests:
   - name: clients that leave
@@ -600,3 +601,161 @@ tests:
         eval_time: 2h
         exp_samples:
           - {labels: '{alertname="CallersGivingUpOnInstance", route="/gw-1-left-53"}', value: 1}
+
+  # CPU and lateness are read over a window, so they fire some minutes after their wait: at 18 minutes the CPU has not. Named for what
+  # each has: "memory-92" uses 92% of its limit, "disk-9" has 9% left, "outbox-490" has 490 MiB.
+  - name: what the process runs on
+    interval: 1m
+    input_series:
+      - series: 'process_cpu_seconds_total{job="inferroute", instance="cpu-53"}'
+        values: '0+31.8x60'
+      - series: 'process_cpu_seconds_total{job="inferroute", instance="cpu-47"}'
+        values: '0+28.2x60'
+      - series: 'inferroute_event_loop_delay_seconds_sum{job="inferroute", instance="late-0.27"}'
+        values: '0+27x60'
+      - series: 'inferroute_event_loop_delay_seconds_count{job="inferroute", instance="late-0.27"}'
+        values: '0+100x60'
+      - series: 'inferroute_event_loop_delay_seconds_sum{job="inferroute", instance="late-0.23"}'
+        values: '0+23x60'
+      - series: 'inferroute_event_loop_delay_seconds_count{job="inferroute", instance="late-0.23"}'
+        values: '0+100x60'
+      - series: 'process_resident_memory_bytes{job="inferroute", instance="memory-92"}'
+        values: '92x60'
+      - series: 'inferroute_memory_limit_bytes{job="inferroute", instance="memory-92"}'
+        values: '100x60'
+      - series: 'process_resident_memory_bytes{job="inferroute", instance="memory-88"}'
+        values: '88x60'
+      - series: 'inferroute_memory_limit_bytes{job="inferroute", instance="memory-88"}'
+        values: '100x60'
+      - series: 'process_resident_memory_bytes{job="inferroute", instance="memory-82"}'
+        values: '82x60'
+      - series: 'inferroute_memory_limit_bytes{job="inferroute", instance="memory-82"}'
+        values: '100x60'
+      - series: 'process_resident_memory_bytes{job="inferroute", instance="memory-78"}'
+        values: '78x60'
+      - series: 'inferroute_memory_limit_bytes{job="inferroute", instance="memory-78"}'
+        values: '100x60'
+      - series: 'node_memory_MemAvailable_bytes{job="inferroute-backup", instance="host-memory-9"}'
+        values: '9x60'
+      - series: 'node_memory_MemTotal_bytes{job="inferroute-backup", instance="host-memory-9"}'
+        values: '100x60'
+      - series: 'node_memory_MemAvailable_bytes{job="inferroute-backup", instance="host-memory-11"}'
+        values: '11x60'
+      - series: 'node_memory_MemTotal_bytes{job="inferroute-backup", instance="host-memory-11"}'
+        values: '100x60'
+      - series: 'node_filesystem_avail_bytes{device="/dev/sda1", job="inferroute-backup", instance="disk-9"}'
+        values: '9x60'
+      - series: 'node_filesystem_size_bytes{device="/dev/sda1", job="inferroute-backup", instance="disk-9"}'
+        values: '100x60'
+      - series: 'node_filesystem_avail_bytes{device="/dev/sda1", job="inferroute-backup", instance="disk-11"}'
+        values: '11x60'
+      - series: 'node_filesystem_size_bytes{device="/dev/sda1", job="inferroute-backup", instance="disk-11"}'
+        values: '100x60'
+      - series: 'node_filesystem_avail_bytes{device="/dev/sda1", job="inferroute-backup", instance="disk-19"}'
+        values: '19x60'
+      - series: 'node_filesystem_size_bytes{device="/dev/sda1", job="inferroute-backup", instance="disk-19"}'
+        values: '100x60'
+      - series: 'node_filesystem_avail_bytes{device="/dev/sda1", job="inferroute-backup", instance="disk-21"}'
+        values: '21x60'
+      - series: 'node_filesystem_size_bytes{device="/dev/sda1", job="inferroute-backup", instance="disk-21"}'
+        values: '100x60'
+      - series: 'inferroute_usage_outbox_free_bytes{job="inferroute", instance="outbox-490"}'
+        values: '513802240x60'
+      - series: 'inferroute_usage_outbox_free_bytes{job="inferroute", instance="outbox-530"}'
+        values: '555745280x60'
+      - series: 'process_start_time_seconds{job="inferroute", instance="restarts-4"}'
+        values: '1x10 2x5 3x5 4x5 5x35'
+      - series: 'process_start_time_seconds{job="inferroute", instance="restarts-3"}'
+        values: '1x10 2x5 3x5 4x40'
+    promql_expr_test:
+      - expr: 'count by (alertname, instance) (ALERTS{alertstate="firing", alertname=~"InferRouteCpuHigh|InferRouteLateLoop|InferRouteMemoryHigh|InferRouteMemoryAlmostOut|HostMemoryLow|OutboxDiskLow|HostDiskFilling|HostDiskAlmostFull|InferRouteRestarting"})'
+        eval_time: 1m
+        exp_samples: []
+      - expr: 'count by (alertname, instance) (ALERTS{alertstate="firing", alertname=~"InferRouteCpuHigh|InferRouteLateLoop|InferRouteMemoryHigh|InferRouteMemoryAlmostOut|HostMemoryLow|OutboxDiskLow|HostDiskFilling|HostDiskAlmostFull|InferRouteRestarting"})'
+        eval_time: 2m
+        exp_samples:
+          - {labels: '{alertname="OutboxDiskLow", instance="outbox-490"}', value: 1}
+      - expr: 'count by (alertname, instance) (ALERTS{alertstate="firing", alertname=~"InferRouteCpuHigh|InferRouteLateLoop|InferRouteMemoryHigh|InferRouteMemoryAlmostOut|HostMemoryLow|OutboxDiskLow|HostDiskFilling|HostDiskAlmostFull|InferRouteRestarting"})'
+        eval_time: 4m
+        exp_samples:
+          - {labels: '{alertname="OutboxDiskLow", instance="outbox-490"}', value: 1}
+      - expr: 'count by (alertname, instance) (ALERTS{alertstate="firing", alertname=~"InferRouteCpuHigh|InferRouteLateLoop|InferRouteMemoryHigh|InferRouteMemoryAlmostOut|HostMemoryLow|OutboxDiskLow|HostDiskFilling|HostDiskAlmostFull|InferRouteRestarting"})'
+        eval_time: 5m
+        exp_samples:
+          - {labels: '{alertname="OutboxDiskLow", instance="outbox-490"}', value: 1}
+          - {labels: '{alertname="InferRouteMemoryAlmostOut", instance="memory-92"}', value: 1}
+          - {labels: '{alertname="HostDiskAlmostFull", instance="disk-9"}', value: 1}
+      - expr: 'count by (alertname, instance) (ALERTS{alertstate="firing", alertname=~"InferRouteCpuHigh|InferRouteLateLoop|InferRouteMemoryHigh|InferRouteMemoryAlmostOut|HostMemoryLow|OutboxDiskLow|HostDiskFilling|HostDiskAlmostFull|InferRouteRestarting"})'
+        eval_time: 7m
+        exp_samples:
+          - {labels: '{alertname="OutboxDiskLow", instance="outbox-490"}', value: 1}
+          - {labels: '{alertname="InferRouteMemoryAlmostOut", instance="memory-92"}', value: 1}
+          - {labels: '{alertname="HostDiskAlmostFull", instance="disk-9"}', value: 1}
+          - {labels: '{alertname="InferRouteLateLoop", instance="late-0.27"}', value: 1}
+      - expr: 'count by (alertname, instance) (ALERTS{alertstate="firing", alertname=~"InferRouteCpuHigh|InferRouteLateLoop|InferRouteMemoryHigh|InferRouteMemoryAlmostOut|HostMemoryLow|OutboxDiskLow|HostDiskFilling|HostDiskAlmostFull|InferRouteRestarting"})'
+        eval_time: 9m
+        exp_samples:
+          - {labels: '{alertname="OutboxDiskLow", instance="outbox-490"}', value: 1}
+          - {labels: '{alertname="InferRouteMemoryAlmostOut", instance="memory-92"}', value: 1}
+          - {labels: '{alertname="HostDiskAlmostFull", instance="disk-9"}', value: 1}
+          - {labels: '{alertname="InferRouteLateLoop", instance="late-0.27"}', value: 1}
+      - expr: 'count by (alertname, instance) (ALERTS{alertstate="firing", alertname=~"InferRouteCpuHigh|InferRouteLateLoop|InferRouteMemoryHigh|InferRouteMemoryAlmostOut|HostMemoryLow|OutboxDiskLow|HostDiskFilling|HostDiskAlmostFull|InferRouteRestarting"})'
+        eval_time: 10m
+        exp_samples:
+          - {labels: '{alertname="OutboxDiskLow", instance="outbox-490"}', value: 1}
+          - {labels: '{alertname="InferRouteMemoryAlmostOut", instance="memory-92"}', value: 1}
+          - {labels: '{alertname="HostDiskAlmostFull", instance="disk-9"}', value: 1}
+          - {labels: '{alertname="InferRouteLateLoop", instance="late-0.27"}', value: 1}
+          - {labels: '{alertname="HostMemoryLow", instance="host-memory-9"}', value: 1}
+      - expr: 'count by (alertname, instance) (ALERTS{alertstate="firing", alertname=~"InferRouteCpuHigh|InferRouteLateLoop|InferRouteMemoryHigh|InferRouteMemoryAlmostOut|HostMemoryLow|OutboxDiskLow|HostDiskFilling|HostDiskAlmostFull|InferRouteRestarting"})'
+        eval_time: 14m
+        exp_samples:
+          - {labels: '{alertname="OutboxDiskLow", instance="outbox-490"}', value: 1}
+          - {labels: '{alertname="InferRouteMemoryAlmostOut", instance="memory-92"}', value: 1}
+          - {labels: '{alertname="HostDiskAlmostFull", instance="disk-9"}', value: 1}
+          - {labels: '{alertname="InferRouteLateLoop", instance="late-0.27"}', value: 1}
+          - {labels: '{alertname="HostMemoryLow", instance="host-memory-9"}', value: 1}
+      - expr: 'count by (alertname, instance) (ALERTS{alertstate="firing", alertname=~"InferRouteCpuHigh|InferRouteLateLoop|InferRouteMemoryHigh|InferRouteMemoryAlmostOut|HostMemoryLow|OutboxDiskLow|HostDiskFilling|HostDiskAlmostFull|InferRouteRestarting"})'
+        eval_time: 15m
+        exp_samples:
+          - {labels: '{alertname="OutboxDiskLow", instance="outbox-490"}', value: 1}
+          - {labels: '{alertname="InferRouteMemoryAlmostOut", instance="memory-92"}', value: 1}
+          - {labels: '{alertname="HostDiskAlmostFull", instance="disk-9"}', value: 1}
+          - {labels: '{alertname="InferRouteLateLoop", instance="late-0.27"}', value: 1}
+          - {labels: '{alertname="HostMemoryLow", instance="host-memory-9"}', value: 1}
+          - {labels: '{alertname="InferRouteMemoryHigh", instance="memory-92"}', value: 1}
+          - {labels: '{alertname="InferRouteMemoryHigh", instance="memory-88"}', value: 1}
+          - {labels: '{alertname="InferRouteMemoryHigh", instance="memory-82"}', value: 1}
+          - {labels: '{alertname="HostDiskFilling", instance="disk-9"}', value: 1}
+          - {labels: '{alertname="HostDiskFilling", instance="disk-11"}', value: 1}
+          - {labels: '{alertname="HostDiskFilling", instance="disk-19"}', value: 1}
+      - expr: 'count by (alertname, instance) (ALERTS{alertstate="firing", alertname=~"InferRouteCpuHigh|InferRouteLateLoop|InferRouteMemoryHigh|InferRouteMemoryAlmostOut|HostMemoryLow|OutboxDiskLow|HostDiskFilling|HostDiskAlmostFull|InferRouteRestarting"})'
+        eval_time: 18m
+        exp_samples:
+          - {labels: '{alertname="OutboxDiskLow", instance="outbox-490"}', value: 1}
+          - {labels: '{alertname="InferRouteMemoryAlmostOut", instance="memory-92"}', value: 1}
+          - {labels: '{alertname="HostDiskAlmostFull", instance="disk-9"}', value: 1}
+          - {labels: '{alertname="InferRouteLateLoop", instance="late-0.27"}', value: 1}
+          - {labels: '{alertname="HostMemoryLow", instance="host-memory-9"}', value: 1}
+          - {labels: '{alertname="InferRouteMemoryHigh", instance="memory-92"}', value: 1}
+          - {labels: '{alertname="InferRouteMemoryHigh", instance="memory-88"}', value: 1}
+          - {labels: '{alertname="InferRouteMemoryHigh", instance="memory-82"}', value: 1}
+          - {labels: '{alertname="HostDiskFilling", instance="disk-9"}', value: 1}
+          - {labels: '{alertname="HostDiskFilling", instance="disk-11"}', value: 1}
+          - {labels: '{alertname="HostDiskFilling", instance="disk-19"}', value: 1}
+      - expr: 'count by (alertname, instance) (ALERTS{alertstate="firing", alertname=~"InferRouteCpuHigh|InferRouteLateLoop|InferRouteMemoryHigh|InferRouteMemoryAlmostOut|HostMemoryLow|OutboxDiskLow|HostDiskFilling|HostDiskAlmostFull|InferRouteRestarting"})'
+        eval_time: 30m
+        exp_samples:
+          - {labels: '{alertname="OutboxDiskLow", instance="outbox-490"}', value: 1}
+          - {labels: '{alertname="InferRouteMemoryAlmostOut", instance="memory-92"}', value: 1}
+          - {labels: '{alertname="HostDiskAlmostFull", instance="disk-9"}', value: 1}
+          - {labels: '{alertname="InferRouteLateLoop", instance="late-0.27"}', value: 1}
+          - {labels: '{alertname="HostMemoryLow", instance="host-memory-9"}', value: 1}
+          - {labels: '{alertname="InferRouteCpuHigh", instance="cpu-53"}', value: 1}
+          - {labels: '{alertname="InferRouteMemoryHigh", instance="memory-92"}', value: 1}
+          - {labels: '{alertname="InferRouteMemoryHigh", instance="memory-88"}', value: 1}
+          - {labels: '{alertname="InferRouteMemoryHigh", instance="memory-82"}', value: 1}
+          - {labels: '{alertname="HostDiskFilling", instance="disk-9"}', value: 1}
+          - {labels: '{alertname="HostDiskFilling", instance="disk-11"}', value: 1}
+          - {labels: '{alertname="HostDiskFilling", instance="disk-19"}', value: 1}
+          - {labels: '{alertname="InferRouteRestarting", instance="restarts-4"}', value: 1}

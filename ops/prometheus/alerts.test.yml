@@ -16,6 +16,7 @@ group_eval_order:
   - inferroute-limits
   - inferroute-tracing
   - inferroute-backups
+  - inferroute-resources
 
 tests:
   - name: the scrape is down
@@ -1258,3 +1259,202 @@ tests:
       - eval_time: 90m
         alertname: BackupStale
         exp_alerts: *backup_stale
+
+  # RUN-R3: a third of the time away, and each return ends InferRouteDown's 2 minutes. gw-2 was deployed once.
+  - name: a process keeps crashing and coming back
+    interval: 1m
+    input_series:
+      - series: 'up{job="inferroute", instance="gw-1:8070"}'
+        values: '0 1 0 1 1 0 1 1 0 1 1 0 1 1 0 1 1 0 1 1 0 1 1 0 1 1 0 1 1 0 1 1 0 1 1 0 1 1 0 1 1 0 1 1 0 1 1 0 1 1 0 1 1 0 1 1 0 1 1 0 1 1'
+      - series: 'process_start_time_seconds{job="inferroute", instance="gw-1:8070"}'
+        values: '_ 1000 1000 _ 1180 1180 _ 1360 1360 _ 1540 1540 _ 1720 1720 _ 1900 1900 _ 2080 2080 _ 2260 2260 _ 2440 2440 _ 2620 2620 _ 2800 2800 _ 2980 2980 _ 3160 3160 _ 3340 3340 _ 3520 3520 _ 3700 3700 _ 3880 3880 _ 4060 4060 _ 4240 4240 _ 4420 4420'
+      - series: 'process_start_time_seconds{job="inferroute", instance="gw-2:8070"}'
+        values: '1000x20 5000x30'
+    alert_rule_test:
+      - eval_time: 6m
+        alertname: InferRouteRestarting
+        exp_alerts: []
+      - eval_time: 40m
+        alertname: InferRouteDown
+        exp_alerts: []
+      - eval_time: 40m
+        alertname: InferRouteRestarting
+        exp_alerts:
+          - exp_labels: {severity: page, job: inferroute, instance: "gw-1:8070"}
+            exp_annotations:
+              summary: "InferRoute at gw-1:8070 keeps restarting"
+              description: "10 restarts in 30 minutes. Each cuts off the calls in flight, and refuses every call until the process is back."
+              runbook: "OPERATIONS.md#inferrouterestarting"
+
+  # RUN-R1: what one process showed at 200 calls a second, with callers waiting for seconds. gw-2 has room.
+  - name: a process is out of CPU
+    interval: 1m
+    input_series:
+      - series: 'process_cpu_seconds_total{job="inferroute", instance="gw-1:8070"}'
+        values: '0+48x60'
+      - series: 'process_cpu_seconds_total{job="inferroute", instance="gw-2:8070"}'
+        values: '0+15x60'
+      - series: 'inferroute_event_loop_delay_seconds_sum{job="inferroute", instance="gw-1:8070"}'
+        values: '0+40x60'
+      - series: 'inferroute_event_loop_delay_seconds_count{job="inferroute", instance="gw-1:8070"}'
+        values: '0+50x60'
+      - series: 'inferroute_event_loop_delay_seconds_sum{job="inferroute", instance="gw-2:8070"}'
+        values: '0+3x60'
+      - series: 'inferroute_event_loop_delay_seconds_count{job="inferroute", instance="gw-2:8070"}'
+        values: '0+115x60'
+    alert_rule_test:
+      - eval_time: 4m
+        alertname: InferRouteLateLoop
+        exp_alerts: []
+      - eval_time: 15m
+        alertname: InferRouteLateLoop
+        exp_alerts:
+          - exp_labels: {severity: page, job: inferroute, instance: "gw-1:8070"}
+            exp_annotations:
+              summary: "Every call on gw-1:8070 waits 800ms or more for the CPU"
+              description: "The process has more work than one CPU can do, so all its tenants wait, and new connections wait longer still. Add an instance, or find who sends so much."
+              runbook: "OPERATIONS.md#inferroutelateloop"
+      - eval_time: 9m
+        alertname: InferRouteCpuHigh
+        exp_alerts: []
+      - eval_time: 25m
+        alertname: InferRouteCpuHigh
+        exp_alerts:
+          - exp_labels: {severity: ticket, job: inferroute, instance: "gw-1:8070"}
+            exp_annotations:
+              summary: "InferRoute at gw-1:8070 uses 80% of its CPU"
+              description: "Above 50% there is little left for a burst, and past about 80% every call on the instance waits. Add an instance."
+              runbook: "OPERATIONS.md#inferroutecpuhigh"
+
+  - name: memory runs out
+    interval: 1m
+    input_series:
+      - series: 'process_resident_memory_bytes{job="inferroute", instance="gw-1:8070"}'
+        values: '1020054732x30'
+      - series: 'inferroute_memory_limit_bytes{job="inferroute", instance="gw-1:8070"}'
+        values: '1073741824x30'
+      - series: 'process_resident_memory_bytes{job="inferroute", instance="gw-2:8070"}'
+        values: '912680550x30'
+      - series: 'inferroute_memory_limit_bytes{job="inferroute", instance="gw-2:8070"}'
+        values: '1073741824x30'
+      - series: 'process_resident_memory_bytes{job="inferroute", instance="gw-3:8070"}'
+        values: '536870912x30'
+      - series: 'inferroute_memory_limit_bytes{job="inferroute", instance="gw-3:8070"}'
+        values: '1073741824x30'
+      - series: 'node_memory_MemAvailable_bytes{job="inferroute-backup", instance="backup-metrics:9100"}'
+        values: '429496729x30'
+      - series: 'node_memory_MemTotal_bytes{job="inferroute-backup", instance="backup-metrics:9100"}'
+        values: '8589934592x30'
+    alert_rule_test:
+      - eval_time: 4m
+        alertname: InferRouteMemoryAlmostOut
+        exp_alerts: []
+      - eval_time: 6m
+        alertname: InferRouteMemoryAlmostOut
+        exp_alerts:
+          - exp_labels: {severity: page, job: inferroute, instance: "gw-1:8070"}
+            exp_annotations:
+              summary: "InferRoute at gw-1:8070 is about to be killed: 95% of its memory is used"
+              description: "At 100% the kernel kills the process, and every call in flight on it is cut off."
+              runbook: "OPERATIONS.md#inferroutememoryhigh"
+      - eval_time: 16m
+        alertname: InferRouteMemoryHigh
+        exp_alerts:
+          - exp_labels: {severity: ticket, job: inferroute, instance: "gw-1:8070"}
+            exp_annotations:
+              summary: "InferRoute at gw-1:8070 uses 95% of the memory it may have"
+              description: "At 100% the kernel kills the process, and every call in flight on it is cut off."
+              runbook: "OPERATIONS.md#inferroutememoryhigh"
+          - exp_labels: {severity: ticket, job: inferroute, instance: "gw-2:8070"}
+            exp_annotations:
+              summary: "InferRoute at gw-2:8070 uses 85% of the memory it may have"
+              description: "At 100% the kernel kills the process, and every call in flight on it is cut off."
+              runbook: "OPERATIONS.md#inferroutememoryhigh"
+      - eval_time: 11m
+        alertname: HostMemoryLow
+        exp_alerts:
+          - exp_labels: {severity: page, job: inferroute-backup, instance: "backup-metrics:9100"}
+            exp_annotations:
+              summary: "The host that backup-metrics:9100 runs on has 5% of its memory left"
+              description: "When it runs out, the kernel kills a process of its choice: the gateway, Postgres or a Redis."
+              runbook: "OPERATIONS.md#inferroutememoryhigh"
+
+  # RUN-R5: on one host the outbox, the stores and the backups fill the same disk.
+  - name: a disk fills
+    interval: 1m
+    input_series:
+      - series: 'inferroute_usage_outbox_free_bytes{job="inferroute", instance="gw-1:8070"}'
+        values: '2147483648x5 402653184x30'
+      - series: 'inferroute_usage_outbox_free_bytes{job="inferroute", instance="gw-2:8070"}'
+        values: '2147483648x35'
+      - series: 'node_filesystem_avail_bytes{device="/dev/sda1", mountpoint="/metrics", fstype="ext4", job="inferroute-backup", instance="backup-metrics:9100"}'
+        values: '5368709120x30'
+      - series: 'node_filesystem_size_bytes{device="/dev/sda1", mountpoint="/metrics", fstype="ext4", job="inferroute-backup", instance="backup-metrics:9100"}'
+        values: '107374182400x30'
+      - series: 'node_filesystem_avail_bytes{device="/dev/sdb1", mountpoint="/metrics", fstype="ext4", job="inferroute-backup", instance="backup-metrics:9100"}'
+        values: '16106127360x30'
+      - series: 'node_filesystem_size_bytes{device="/dev/sdb1", mountpoint="/metrics", fstype="ext4", job="inferroute-backup", instance="backup-metrics:9100"}'
+        values: '107374182400x30'
+      - series: 'node_filesystem_avail_bytes{device="/dev/sdc1", mountpoint="/metrics", fstype="ext4", job="inferroute-backup", instance="backup-metrics:9100"}'
+        values: '53687091200x30'
+      - series: 'node_filesystem_size_bytes{device="/dev/sdc1", mountpoint="/metrics", fstype="ext4", job="inferroute-backup", instance="backup-metrics:9100"}'
+        values: '107374182400x30'
+    alert_rule_test:
+      - eval_time: 5m
+        alertname: OutboxDiskLow
+        exp_alerts: []
+      - eval_time: 9m
+        alertname: OutboxDiskLow
+        exp_alerts:
+          - exp_labels: {severity: page, job: inferroute, instance: "gw-1:8070"}
+            exp_annotations:
+              summary: "The disk of the usage outbox on gw-1:8070 has 384MiB left"
+              description: "When it is full and Postgres does not take rows either, calls are served and their billing rows are lost."
+              runbook: "OPERATIONS.md#outboxdisklow"
+      - eval_time: 6m
+        alertname: HostDiskAlmostFull
+        exp_alerts:
+          - exp_labels: {severity: page, job: inferroute-backup, instance: "backup-metrics:9100", device: /dev/sda1, mountpoint: /metrics, fstype: ext4}
+            exp_annotations:
+              summary: "/dev/sda1 of the host is almost full: 5% of its space is left"
+              description: "The outbox, Postgres, the ledger Redis, the backups and Prometheus share it: when it is full, billing rows are lost and the stores stop."
+              runbook: "OPERATIONS.md#outboxdisklow"
+      - eval_time: 14m
+        alertname: HostDiskFilling
+        exp_alerts: []
+      - eval_time: 16m
+        alertname: HostDiskFilling
+        exp_alerts:
+          - exp_labels: {severity: ticket, job: inferroute-backup, instance: "backup-metrics:9100", device: /dev/sda1, mountpoint: /metrics, fstype: ext4}
+            exp_annotations:
+              summary: "/dev/sda1 of the host has 5% of its space left"
+              description: "The outbox, Postgres, the ledger Redis, the backups and Prometheus share it."
+              runbook: "OPERATIONS.md#outboxdisklow"
+          - exp_labels: {severity: ticket, job: inferroute-backup, instance: "backup-metrics:9100", device: /dev/sdb1, mountpoint: /metrics, fstype: ext4}
+            exp_annotations:
+              summary: "/dev/sdb1 of the host has 15% of its space left"
+              description: "The outbox, Postgres, the ledger Redis, the backups and Prometheus share it."
+              runbook: "OPERATIONS.md#outboxdisklow"
+
+  # RUN-R4: one instance that cannot reach it is enough.
+  - name: an MCP replica is down
+    interval: 1m
+    input_series:
+      - series: 'inferroute_mcp_replica_health{tool_name="search", replica_id="r1", job="inferroute", instance="gw-1:8070"}'
+        values: '0x20'
+      - series: 'inferroute_mcp_replica_health{tool_name="search", replica_id="r1", job="inferroute", instance="gw-2:8070"}'
+        values: '1x20'
+      - series: 'inferroute_mcp_replica_health{tool_name="search", replica_id="r2", job="inferroute", instance="gw-1:8070"}'
+        values: '0 0 0 1x20'
+    alert_rule_test:
+      - eval_time: 9m
+        alertname: MCPReplicaDown
+        exp_alerts: []
+      - eval_time: 11m
+        alertname: MCPReplicaDown
+        exp_alerts:
+          - exp_labels: {severity: ticket, tool_name: search, replica_id: r1}
+            exp_annotations:
+              summary: "Replica r1 of the MCP tool search has been down for 10 minutes"
+              description: "Its calls go to the tool's other replicas. Without one, they fail."
+              runbook: "OPERATIONS.md#mcpreplicadown"

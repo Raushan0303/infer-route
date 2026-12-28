@@ -86,6 +86,29 @@ async def test_a_stalled_insert_keeps_the_row_in_the_outbox_at_its_deadline(monk
 
 
 @pytest.mark.asyncio
+async def test_a_pool_with_no_connection_free_keeps_the_row_in_the_outbox_too(monkeypatch, outbox):
+    """acquire() is given no time of its own: the deadline of the write holds the wait for the pool as well."""
+    class FullPool(StalledDB):
+        async def get_pool(self):
+            db = self
+
+            class Pool:
+                @asynccontextmanager
+                async def acquire(self):
+                    db.inserts_started += 1
+                    await asyncio.Event().wait()
+                    yield
+            return Pool()
+
+    db = FullPool()
+    monkeypatch.setattr(usage_writer, "db", db)
+    monkeypatch.setattr(usage_writer, "USAGE_INSERT_TIMEOUT_S", 0.05)
+    await routes._log_usage("t_1", "anthropic", "claude-sonnet-5-5", 100, 10, cost_usd=0.0003, request_id="req_waits")
+    await asyncio.wait_for(usage_writer.flush_usage(), 5)
+    assert db.inserts_started and _lines(outbox) == ["req_waits"]
+
+
+@pytest.mark.asyncio
 async def test_a_row_whose_insert_is_cancelled_is_kept_before_the_cancel_goes_on(monkeypatch, outbox):
     # The stream close's own deadline (move_on_after, shielded), cut short.
     monkeypatch.setattr(usage_writer, "db", StalledDB())

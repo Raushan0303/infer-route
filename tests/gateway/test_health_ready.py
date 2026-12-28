@@ -11,7 +11,9 @@ import asyncio
 import json
 import logging
 import os
+from datetime import datetime, timedelta, timezone
 
+import asyncpg
 import pytest
 from fastapi.testclient import TestClient
 from prometheus_client import REGISTRY
@@ -21,14 +23,17 @@ from app.auth.store import JsonFileKeyStore, PostgresKeyStore
 from app.core.config import Settings
 from app.core.database import Database
 from app.core.redis_store import redis_client
+from app.gateway import usage_writer
 from app.gateway.readiness import (
     PostgresCheck,
     PostgresRideOut,
     Readiness,
     ReadyCheck,
+    UsageRowsCheck,
     postgres_ride_out,
     standard_checks,
 )
+from app.gateway.usage_outbox import UsageOutbox
 from tests.gateway.app_harness import ADMIN_TOKEN
 from tests.postgres_server import migrated
 
@@ -154,11 +159,12 @@ class _Registry:
 
 
 @pytest.mark.parametrize("fields, names", [
-    ({"auth_mode": "keys"}, ["postgres", "schema", "redis", "key_store"]),
-    ({"auth_mode": "open"}, ["postgres", "schema", "redis"]),
+    ({"auth_mode": "keys"}, ["postgres", "schema", "usage_rows", "redis", "key_store"]),
+    ({"auth_mode": "open"}, ["postgres", "schema", "usage_rows", "redis"]),
     ({"auth_mode": "open", "budget_enabled": False, "quota_enabled": False, "rate_limit_enabled": False},
-     ["postgres", "schema"]),
-    ({"auth_mode": "open", "budget_enabled": False, "quota_enabled": False}, ["postgres", "schema", "redis"]),
+     ["postgres", "schema", "usage_rows"]),
+    ({"auth_mode": "open", "budget_enabled": False, "quota_enabled": False},
+     ["postgres", "schema", "usage_rows", "redis"]),
 ])
 def test_the_checks_follow_the_settings(fields, names):
     checks = standard_checks(Settings(**fields), db=Database(), limits_redis=object(), key_registry=_Registry())
@@ -338,7 +344,7 @@ async def test_a_saturated_pool_on_the_real_postgres_stays_ready_and_the_key_sto
             verdict = await Readiness(checks, timeout_s=1.0).verdict()
         finally:
             await asyncio.gather(*holders)
-        assert verdict.checks == {"postgres": "ok", "schema": "ok", "key_store": "ok"}
+        assert verdict.checks == {"postgres": "ok", "schema": "ok", "usage_rows": "ok", "key_store": "ok"}
     finally:
         await db.close()
 
@@ -528,3 +534,96 @@ async def test_a_schema_that_was_behind_does_not_become_ready_by_losing_postgres
 ])
 def test_how_long_it_is_ridden_out_follows_the_keys(fields, store, limit_s):
     assert postgres_ride_out(Settings(**fields), KeyRegistry(store))._limit_s == limit_s
+
+
+# -- a full disk under Postgres and the outbox (RUN-R5) ----------------------------------
+
+
+NO_DISK_HAS_THIS_FREE = 2**62
+
+
+@pytest.fixture
+def rows(monkeypatch, tmp_path):
+    """The gateway's outbox, in a folder of this test, and a Postgres that answers reads and refuses every usage row."""
+    monkeypatch.setattr(usage_writer, "_outbox", UsageOutbox(tmp_path / "outbox.jsonl"))
+    monkeypatch.setattr(usage_writer, "_lost_at", None)
+
+    class FullPostgres:
+        async def get_pool(self):
+            raise asyncpg.DiskFullError("could not extend file: No space left on device")
+
+    monkeypatch.setattr(usage_writer, "db", FullPostgres())
+    yield usage_writer._outbox
+    tmp_path.chmod(0o700)
+
+
+def _waiting_since(seconds: float) -> dict:
+    return {"row": {"request_id": "req_1"},
+            "created_at": (datetime.now(timezone.utc) - timedelta(seconds=seconds)).isoformat()}
+
+
+async def _usage_rows(tmp_path, *, min_free_bytes: int) -> str:
+    return await _outcome(ReadyCheck("usage_rows", UsageRowsCheck(tmp_path / "outbox.jsonl", min_free_bytes)))
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("waited_s, min_free_bytes, outcome", [
+    (40, NO_DISK_HAS_THIS_FREE, "down: NoRoomForUsageRows"),
+    (20, NO_DISK_HAS_THIS_FREE, "ok"),  # a batch, or one retry: Postgres may well take it
+    (40, 0, "ok"),  # the outbox has room: it is what it is for
+])
+async def test_rows_that_postgres_does_not_take_and_the_disk_has_no_room_for_are_not_ready(rows, tmp_path, waited_s,
+                                                                                          min_free_bytes, outcome):
+    rows.append(_waiting_since(waited_s))
+    assert await _usage_rows(tmp_path, min_free_bytes=min_free_bytes) == outcome
+    assert _up("usage_rows") == (1 if outcome == "ok" else 0)
+
+
+@pytest.mark.asyncio
+async def test_a_low_disk_alone_is_ready_while_postgres_takes_the_rows(rows, tmp_path):
+    assert await _usage_rows(tmp_path, min_free_bytes=NO_DISK_HAS_THIS_FREE) == "ok"
+
+
+@pytest.mark.asyncio
+async def test_an_outbox_that_cannot_be_written_has_no_room_however_much_is_free(rows, tmp_path):
+    if os.geteuid() == 0:
+        pytest.skip("root may write to any folder")
+    rows.append(_waiting_since(40))
+    tmp_path.chmod(0o500)
+    assert await _usage_rows(tmp_path, min_free_bytes=0) == "down: NoRoomForUsageRows"
+
+
+@pytest.mark.asyncio
+async def test_a_row_just_lost_is_not_ready_though_none_waits_until_one_is_kept_or_a_minute_passed(rows, tmp_path,
+                                                                                                 monkeypatch):
+    """Both on one disk: it fills under both at once, the row is lost, and nothing is left waiting to show it."""
+    def full_disk(lines):
+        raise OSError(28, "No space left on device")
+
+    async def bill() -> None:
+        await usage_writer._log_usage("t_1", "p", "m", 1, 1, request_id="req_1")
+
+    with monkeypatch.context() as full:
+        full.setattr(rows, "_append_lines", full_disk)
+        await bill()
+        assert not rows.pending()
+        assert await _usage_rows(tmp_path, min_free_bytes=NO_DISK_HAS_THIS_FREE) == "down: NoRoomForUsageRows"
+        with monkeypatch.context() as later:
+            later.setattr(usage_writer.time, "monotonic", lambda at=usage_writer._lost_at + 61: at)
+            assert await asyncio.to_thread(usage_writer.usage_rows_stuck, 30) is False  # calls may come and try
+    await bill()  # the disk takes it again
+    await usage_writer._writer.stop()
+    assert await _usage_rows(tmp_path, min_free_bytes=NO_DISK_HAS_THIS_FREE) == "ok"
+
+
+@pytest.mark.asyncio
+async def test_no_room_for_usage_rows_is_never_ridden_out(rows, tmp_path):
+    """The ride-out lets an instance go on without Postgres because the outbox keeps the rows. Here it does not."""
+    rows.append(_waiting_since(40))
+    ride_out = PostgresRideOut(outbox_path=rows.path, min_free_bytes=0, limit_s=None)
+    ride_out.postgres_answered()
+    readiness = Readiness([ReadyCheck("postgres", _refused, on_postgres=True),
+                           ReadyCheck("usage_rows", UsageRowsCheck(rows.path, NO_DISK_HAS_THIS_FREE))],
+                          timeout_s=1, ride_out=ride_out)
+    verdict = await readiness.verdict()
+    assert verdict.ridden_out == {"postgres"} and not verdict.ready

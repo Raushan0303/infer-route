@@ -880,7 +880,7 @@ A failed call is now as visible as a good one. Each item was reproduced first at
 - A WARNING line for every failed provider attempt (`app/observability/attempts.py`): `provider`, `model`, `outcome`, `status`, `code`, `duration_ms` and `detail` (the start of the provider's error message, the caller-safe text; for a gateway bug only the exception's class). An attempt refused before it was sent (`unsupported`) is INFO; a cancelled one writes nothing.
 - The 500 `internal_error` line now carries the request id the caller got, as README's error table promised ("its `X-Request-Id` finds the detail in the logs").
 - The usage-outbox replay and the late migration `get_pool()` can start each run outside any request (`start_outside_request` in `app/observability/logs.py`): started by whichever request found Postgres back, they would otherwise have stamped every line they wrote, for as long as they ran (a late migration retries for minutes), with that one request's and tenant's ids.
-- No line carries prompt or answer text, at any level. Turning INFO on made one such line live: `IntelligenceAware`, the strategy every `model="auto"` call goes through, logged the first 60 characters of the first message (often the tenant's system prompt) with the request's ids. That line now has only the complexity and its source, at DEBUG (`app/routing/strategies.py`). Tested with a prompt holding an email address, on a pinned model and on `auto` through the production strategy with every level on.
+- No line carries prompt or answer text, at any level. (Not true of a provider's or a library's error that quoted it, until 2026-12-28: lane watch, RUN-R2.) Turning INFO on made one such line live: `IntelligenceAware`, the strategy every `model="auto"` call goes through, logged the first 60 characters of the first message (often the tenant's system prompt) with the request's ids. That line now has only the complexity and its source, at DEBUG (`app/routing/strategies.py`). Tested with a prompt holding an email address, on a pinned model and on `auto` through the production strategy with every level on.
 - A billed attempt the caller got only an error from (a reply that broke a strict schema, an attempt that got no answer) puts its charge on the access line: `cost_usd` and `cost_status` as its usage row has them (`priced` with the amount, or `unknown`), added up when there are several, and unknown if any of them is. They said `null` before, while the tenant was charged.
 
 **Spans: an error says so, and each provider attempt is a span (OBS-03)**
@@ -1544,7 +1544,7 @@ This package closes the places where one tenant could reach another tenant, the 
 
 **Provider error text kept from tenants (SEC-G18)**
 
-- A provider's own error message can name internal hosts, org or project ids, and keys the gateway does not know to redact (a vLLM server's, a proxy's). Now a caller reads a fixed text chosen by the provider's status, such as "the provider refused the request as invalid. Its own message is kept in the gateway's log under this response's X-Request-Id". A context overflow reads "the prompt is longer than the model's context window". The status, `type`, `code`, `param` and `provider` stay as they were, so a client acts on the same fields. The provider's text goes into a warning log line, redacted, under the request's id. The gateway's own messages (for example, a model not configured) are unchanged. `ProviderError.provider_text` marks which messages came from a provider.
+- A provider's own error message can name internal hosts, org or project ids, and keys the gateway does not know to redact (a vLLM server's, a proxy's). Now a caller reads a fixed text chosen by the provider's status, such as "the provider refused the request as invalid. Its own message is kept in the gateway's log under this response's X-Request-Id". A context overflow reads "the prompt is longer than the model's context window". The status, `type`, `code`, `param` and `provider` stay as they were, so a client acts on the same fields. The provider's text goes into a warning log line, redacted, under the request's id (since 2026-12-28 only its known words do, unless the tenant opted in: lane watch, RUN-R2). The gateway's own messages (for example, a model not configured) are unchanged. `ProviderError.provider_text` marks which messages came from a provider.
 - Redaction now covers every setting whose name ends in `_key`, `_token` or `_secret` (8 characters or more), not only the three provider keys. The semantic cache's embedding key and the gateway's own tokens and secrets were missed before.
 
 **Claude's prompt cache as a side channel (X-PROMPTCACHE-SIDECHANNEL)**
@@ -2942,7 +2942,7 @@ At 150 calls a second, in the same runs, the quiet tenant's slowest call went fr
 - What timed out were connects to Redis (0.5 s): each takes a few rounds of the event loop, and the loop was late. Three in a row opened the breaker that the limits share, and every capped tenant got 503 `limits_unavailable` for 5 s.
 - `app/core/loop_lateness.py` notes when the loop could not run a timer on time. A timeout counts against Redis only when the loop was on time for at least half of it. A Redis that is slow or hung does not make the loop late, so it still opens the breaker, on a loop that is a third busy too.
 - The call whose check timed out is treated as before: a USD cap and a token quota refuse it (503, `Retry-After: 1`), a rate limit counts in the process, and what Redis may have counted meanwhile is given back as for any lost reply (MONEY-N2). No capped tenant passes a limit because of this. The next call asks Redis again, where it used to be refused for a cooldown.
-- `inferroute_redis_late_loop_timeouts_total` counts them, and a warning says the instance has more work than one CPU can do. No alert of its own: LatencyP95High and the CPU show it first.
+- `inferroute_redis_late_loop_timeouts_total` counts them, and a warning says the instance has more work than one CPU can do. It has no alert of its own. (This said that LatencyP95High and the CPU show it first. No rule watched the CPU, and LatencyP95High counts from the moment the process takes a call up, so neither did: InferRouteCpuHigh and InferRouteLateLoop do since 2026-12-28, lane watch.)
 
 **One plan could hold every place in the process (PERF-N2)**
 
@@ -3072,6 +3072,64 @@ httpx reads a body before it hands over the response, and raises when it cannot.
 - Default taken 2026-12-28, owner to confirm: the body of an error is waited for 2 s and read up to 64 KiB, whichever comes first. (`ERROR_BODY_LIMIT_S` and `ERROR_BODY_LIMIT_BYTES` in `app/adapters/exchange.py`; no setting)
 - Default taken 2026-12-28, owner to confirm: a vLLM server whose models list cannot be read is used as a last resort, not left out.
 
+## Lane watch (2026-12-28): what changed and why
+
+An independent scoring found states that hurt callers or lose money while no alert fires, no figure for streams, and prompt text in the logs. The ids are its own.
+
+**A full disk (RUN-R5)**
+
+- On the one-host deployment Postgres and the outbox share a disk. When it filled, Postgres refused the usage rows, the outbox had no room for them, and the calls went on: each row was logged as lost. `SELECT 1` still worked, so the instance said it was ready.
+- The readiness check `usage_rows` now fails when the outbox's volume is under its floor or cannot be written, and rows do not get into Postgres either (one has waited 30 s, or one was lost in the last 60 s), whatever Postgres answers to `SELECT 1`. It is not ridden out as a store that is away is: here nothing is left that keeps the rows. It ends by itself when there is room. (`app/gateway/readiness.py`, `app/gateway/usage_writer.py`)
+- `inferroute_usage_outbox_free_bytes` is the room on the outbox's volume, read at each scrape. OutboxDiskLow pages under 512 MiB. The shipped node-exporter reads filesystems: HostDiskFilling (a ticket under 20%) and HostDiskAlmostFull (a page under 10%).
+- What it does not do: with one instance and no load balancer nobody acts on "not ready" but the page. Calls are not refused.
+
+**A process out of CPU, or out of memory (RUN-R1, PERF-R3-NO-SATURATION-ALERT, and memory from the final scoring)**
+
+- One process has one CPU. Past it callers waited for seconds, no rule fired, and the gateway's own latency looked fine: it starts to count when the process takes a call up, and the wait was before that.
+- `inferroute_event_loop_delay_seconds`: twice a second the process times a timer and 50 turns of its event loop, about what a call needs. A timer alone is not enough: it is late by one turn, 5 to 30 ms, while callers wait for seconds. (`observe_delay` in `app/core/loop_lateness.py`)
+- InferRouteLateLoop pages when the average is over 0.25 s for 5 minutes. InferRouteCpuHigh is a ticket over 0.5 s of CPU a second for 10 minutes, the figure in OPERATIONS.md's Sizing.
+- `inferroute_memory_limit_bytes` is the smallest memory limit of the process's control groups, else the machine's memory. The rules divide by it: InferRouteMemoryHigh (a ticket over 80%), InferRouteMemoryAlmostOut (a page over 90%). A gauge, since the limit is set where the container is started: a setting, or a number in the rule, would be a second copy that nobody changes with the first. HostMemoryLow pages when the host has less than 10% left. (`app/observability/memory_gauge.py`)
+- The one-host deployment gives the gateway 1.5 GiB, where it was 1 GiB: with the RAG documents' new total (128 MiB) the most that everything together can take is about 1 GiB, a sum in OPERATIONS.md's Sizing. The ticket at 80% (1.2 GiB) is above that sum and under the limit.
+- Each has a runbook section, and the dashboard has a row "CPU, memory and disk". The CPU and memory of a process need `process_*` series, which only Linux has.
+- Not changed: the event loop takes one new connection each turn (libuv's rule), so callers that connect anew for each call feel a late loop first. Listening on a second copy of the socket did not help in a trial on a busy machine.
+
+**Streams (PERF-R3-STREAMS, QUAL-R3-NO-STREAM-LOAD)**
+
+- Every chunk of a stream passed through three layers built on Starlette's `BaseHTTPMiddleware`, each of which hands it to another task. That was a third to a half of a chunk's CPU. Auth, rate limiting and tracing are plain ASGI classes now, with the same order and the same answers. (`app/gateway/middleware.py`)
+- Chunks that already wait for one another leave in one write, at most 64 events. The bytes, their order and the usage are the same; a client that counts network reads, not events, sees fewer. On an idle process each chunk still leaves alone. (`_ready_chunks` in `app/gateway/streaming.py`)
+- `make figures` measures live streams at 50 chunks a second and a reply of 2,000 chunks, on the OpenAI path and on Claude's. A step counts as kept up only when the first chunk is on time too. The sizing rule said that calls in flight bound long replies. For streams it is CPU, and Sizing says so.
+- `tests/smoke/test_stream_load.py` runs nightly: the CPU of a chunk on both paths against the recorded figure (it fails above 1.5 times), and 300 streams that must all come whole while a quiet tenant is served. With the old layers put back it read 1.5 and 1.7 times the figure, and failed. The figures in `benchmarks/results/cpu_per_call.json` for a chunk were recorded on a busy laptop.
+
+**Prompt text in the logs (RUN-R2)**
+
+- A provider that quoted the request in its error put the prompt into two WARNING lines, and an exception that quotes it would have put it into a traceback. The code and this file said that no line ever holds it.
+- Now the choice a tenant makes for its traces (`INFERROUTE_TRACE_CONTENT_TENANTS`) holds for the log. For everybody else a provider's message is written with only the words of a fixed list, the ones in which APIs say what is wrong, and "…" for the rest: "your credit balance is too low", "maximum context length is … tokens". What is in quotes goes, and every number. The status, `code` and `type` stand beside it (`type` is new on the attempt's line); a code or type that is no short name is "…" there, on the access line and on the span. (`app/observability/log_words.py`)
+- The same is done to exceptions, in one place, as a line is written: the frames and types stay, and so does the text of the system's, Redis's connection and the gateway's own errors, and of Postgres's except those about a value or a row. Outside a request only the libraries that read requests are held to it.
+- What it cannot do: a caller can have words of the list written, never others. Names a caller chooses still stand in lines: the model, the path, a tool, a RAG namespace, a routing config.
+- The fixed text a caller reads ends in "The gateway's log says more under this response's X-Request-Id". It said that the provider's message was kept there.
+
+**Small ones**
+
+- RUN-R3: InferRouteRestarting pages when an instance started more than three times in 30 minutes. A crash loop that answered a scrape between two crashes fired nothing.
+- RUN-R4: MCPReplicaDown is a ticket after 10 minutes. The two drift detector metrics have no alert, and OPERATIONS.md says why: nothing in the gateway feeds the detector scores yet, so they cannot rise.
+- RUN-R6: the one-host deployment runs Grafana with the dashboard, on 127.0.0.1:3000. It needs `GRAFANA_ADMIN_PASSWORD`.
+
+**Defaults taken**
+
+- Default taken 2026-12-28, owner to confirm: the thresholds and waits of the ten new alerts, as above; each is one number in `ops/prometheus/alerts.yml`.
+- Default taken 2026-12-28, owner to confirm: an instance that has no place for its usage rows is not ready.
+- Default taken 2026-12-28, owner to confirm: error texts in the log are cut to known words for every tenant that has not opted in to trace content.
+- Default taken 2026-12-28, owner to confirm: 1.5 GiB of memory for an instance.
+- Default taken 2026-12-28, owner to confirm: Grafana is part of the one-host deployment.
+
+**Looked at and left as it was**
+
+- The usage writer takes its Postgres connection without a time limit of its own, but each of its writes, the wait for the pool included, has 5 s (`USAGE_INSERT_TIMEOUT_S`), and past them the rows stay in the outbox. A test for a pool with no connection free says so now. (`tests/gateway/test_usage_row_deadline.py`)
+
+**Left**
+
+- The compose file with Grafana and the new collectors was checked as text only: no container was started.
+
 ## What an existing caller will notice (changed on purpose)
 
 1. A call without an `ir_` key gets a 401. For local use, `INFERROUTE_AUTH_MODE=open`.
@@ -3171,6 +3229,9 @@ httpx reads a body before it hands over the response, and raises when it cannot.
 95. An error status whose body is corrupt, cut off or stalled is that status, billed `no`, and goes to the next provider when that status does. Before, an OpenAI-compatible provider's was a 502 billed `maybe`, and when the connection dropped in the body the call was charged at its bound. An embeddings 429 like that is a 429, where it was a 500 or a 502. A chat, or a `/v1/rag/upsert`, whose deadline passes while such a body is still on its way is billed `no`, where it was charged at its bound.
 96. A redirect from a provider is billed `no` always. One that answered an OpenAI-compatible stream, and most whose body could not be read, were charged at the call's bound.
 97. The body of a provider's error is waited for 2 s and read up to 64 KiB. Past either, the error keeps its status and `Retry-After` and loses the provider's own message.
+98. The fixed text for a provider's refusal ends in "The gateway's log says more under this response's X-Request-Id". Its status, `code`, `type` and `param` are as they were.
+99. On a busy instance several events of a stream can come in one network read. The events are the same.
+100. For the operator: `/v1/health/ready` answers 503 while usage rows have no place to go, with the check `usage_rows`. The one-host deployment needs `GRAFANA_ADMIN_PASSWORD`. The log no longer holds a provider's message whole.
 
 ## Found and left for later
 

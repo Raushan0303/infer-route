@@ -38,6 +38,16 @@ def test_a_processor_without_a_figure_gets_this_run_s_and_the_next_run_is_held_t
     assert cpu_per_call.recorded() == 0.4  # a dearer run never becomes the figure
 
 
+def test_a_call_and_a_chunk_have_figures_of_their_own(tmp_path, monkeypatch):
+    monkeypatch.setattr(cpu_per_call, "RESULT", tmp_path / "cpu.json")
+    cpu_per_call.record(0.4, 3.4)
+    assert cpu_per_call.recorded(of="claude_chunk") is None
+    passed, told = cpu_per_call.judged(0.008, 0.08, of="claude_chunk")
+    assert passed and "NOTHING COMPARED: one claude chunk costs" in told
+    assert (cpu_per_call.recorded(), cpu_per_call.recorded(of="claude_chunk")) == (0.4, 0.008)
+    assert not cpu_per_call.judged(0.016, 0.16, of="claude_chunk")[0]
+
+
 def test_a_round_is_compared_with_the_reference_of_its_own_seconds():
     # The lowest of each side alone would be 4 against 8: a quiet reference beside busy calls.
     assert cpu_per_call.in_reference_units([(9.0, 10.0), (4.0, 5.0), (6.0, 8.0)]) == pytest.approx(0.75)
