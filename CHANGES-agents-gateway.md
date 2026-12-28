@@ -3812,6 +3812,12 @@ A deploy, and the small faults around it. Measured with real processes, a slow f
 - The first step of the shutdown waits for the calls' books, at most `INFERROUTE_SHUTDOWN_STEP_TIMEOUT_S`, before the usage writer and the pools close.
 - OPERATIONS.md says to run a gateway once more on an outbox volume before deleting it.
 
+**One provider call got two usage rows** (older than this lane; a stop made it show at once)
+
+- A call ended by its deadline, or by a stop, after its provider had answered and while the reply was being cached (Redis hangs) got a row with an id of its own. Its attempt's line stayed open, and the next start billed it again at its bound: 0.0000045 and 0.000345 USD in a run with real processes. The row has the id of the attempt that answered now (`row_id_for_failure` in `app/gateway/billing_context.py`). An id is given out once, so no real second row is lost.
+- The paid, whole reply was also thrown away there. The write to the cache is held to 2 s, and neither the deadline nor a stop lands in it, as in the bookkeeping of the failover chain: the caller gets its reply and one row at the true cost, at most 2 s after its deadline. Only the server's own cancel, at the very end of a stop, can still land there.
+- A chat with a `namespace` ended during its retrieval was told "nothing was billed", though its embedding was. It says now that only the search was, on a stop and on a deadline. The header stays `no`: it speaks of the model call.
+
 **What an operator can set was not said**
 
 - A deploy ends what needs over about 35 s, while a call may run 300 s. OPERATIONS.md, "A deploy ends long calls", has what each caller gets, what new calls get (served for 5 s, then refused, and safe to repeat), and the numbers to let every plain call finish: 300 s, with a grace period of 345 s for compose or Kubernetes.
@@ -3845,6 +3851,7 @@ A deploy, and the small faults around it. Measured with real processes, a slow f
 **Defaults taken**
 
 - Default taken 2026-12-29, owner to confirm: 5 s for the replies and books of the calls a stop ends (`ENDING_S`), and 10 s until a process that does not end is ended (`LEAVE_WITHIN_S`); constants in `app/serve.py`, no settings.
+- Default taken 2026-12-29, owner to confirm: a paid reply waits at most 2 s to be cached (`CACHE_WRITE_S` in `app/cache/pipeline.py`, no setting), also past its call's deadline. A write that takes longer is given up: the reply is not cached.
 - Default taken 2026-12-29, owner to confirm: 30 s for calls and a 75 s grace period stay the shipped values, so a deploy ends calls over about 35 s. The other choice is 300 and 345.
 - Default taken 2026-12-29, owner to confirm: the statuses and codes above (503 `gateway_stopping`, 504 `gateway_stopped_maybe_billed`, 504 `gateway_stopped`), and the cause `stopping` in the access log.
 - Default taken 2026-12-29, owner to confirm: the $50 of SpendPerHourHigh is for the tenants' calls and the gateway's own together.

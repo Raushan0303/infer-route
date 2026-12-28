@@ -20,10 +20,15 @@ from app.adapters.anthropic import AnthropicAdapter
 from app.adapters.openai import OpenAIAdapter
 from app.auth.keys import Limits
 from app.budget.ledger import budget_scopes
+from app.cache import pipeline
 from app.cache.coalescer import RequestCoalescer
 from app.cache.exact_cache import ExactMatchCache
 from app.cache.pipeline import CachePipeline
+from app.core.config import Settings
+from app.gateway import routes, usage_writer
 from app.gateway.tenancy import tenant_id_for_name
+from app.main import app
+from app.serve import ENDING_S
 from tests.adapters.loopback_server import Held, loopback
 from tests.gateway.app_harness import reply
 
@@ -242,6 +247,58 @@ async def test_a_call_cancelled_after_its_reply_arrived_is_charged_and_shared(ha
     spent, reserved = await _month(harness)
     assert spent > 0 and reserved == 0  # the cancelled call paid its reply's cost
     assert sorted(row["routing_decision"] for row in harness.usage_rows) == ["attempt:unusable", "cache:coalesced"]
+
+
+@pytest.mark.asyncio
+async def test_a_call_cancelled_after_its_reply_arrived_has_one_row_after_the_next_start_too(harness, monkeypatch):
+    """Its row had another id than its attempt's line, which stayed open: the next start billed it again, at the bound."""
+    real, kept = usage_writer._log_usage, []
+
+    async def log(*args, **kwargs):
+        kept.append(kwargs["row_id"])
+        await real(*args, **kwargs)
+
+    monkeypatch.setattr(routes, "_log_usage", log)
+    begun = []
+    begin = usage_writer._outbox.attempts.begin_soon
+    monkeypatch.setattr(usage_writer._outbox.attempts, "begin_soon",
+                        lambda line: (begun.append(line["row_id"]), begin(line))[1])
+    await _replied_then_cancelled(harness)
+    assert len(begun) == 1 and begun[0] in kept
+    assert not usage_writer._outbox.attempts.is_open(begun[0])
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("ended_by", ["deadline", "stop"])
+async def test_a_paid_reply_is_served_when_the_cache_is_slow_and_the_calls_time_is_over(harness, monkeypatch, ended_by):
+    """It was thrown away, and its caller told to pay again, because Redis hung."""
+    monkeypatch.setattr(pipeline, "CACHE_WRITE_S", 0.5)
+    adapter = _Answers()
+    exact = _StalledFirstWrite(harness.redis)
+    service = harness.providers(anthropic=("claude-sonnet-5-5", ("claude-*",), adapter))
+    harness.set_state(cache_pipeline=CachePipeline(exact, None, RequestCoalescer(), service))
+    key = await _capped_key(harness)
+    call = asyncio.create_task(harness.chat(key, max_tokens=1000, headers={
+        "X-Request-Timeout": "0.2" if ended_by == "deadline" else "60"}))
+    await asyncio.wait_for(exact.stalled.wait(), 30)
+    if ended_by == "stop":
+        app.state.open_calls.end()
+    try:
+        r = await asyncio.wait_for(call, 30)
+    finally:
+        app.state.open_calls.begin()
+    assert (r.status_code, r.json()["x_routing"]["cache_status"], adapter.calls) == (200, "upstream", 1)
+    [row] = harness.usage_rows
+    assert (row["routing_decision"], row["cost_status"]) == ("cache:upstream", "priced")
+    spent, reserved = await _month(harness)
+    assert spent > 0 and reserved == 0
+
+
+def test_the_cache_writes_limit_leaves_redis_its_timeouts_and_a_stop_its_books():
+    limits = {name: field.default for name, field in Settings.model_fields.items()}
+    assert limits["redis_connect_timeout_s"] + limits["redis_socket_timeout_s"] < pipeline.CACHE_WRITE_S
+    # After it the hold and the quota are settled, each at most one command on the same Redis.
+    assert pipeline.CACHE_WRITE_S + 2 * limits["redis_socket_timeout_s"] < ENDING_S
 
 
 @pytest.mark.asyncio

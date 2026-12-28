@@ -3,6 +3,8 @@ import hashlib
 import logging
 from typing import TYPE_CHECKING
 
+import anyio
+
 from app.adapters.errors import ProviderError
 from app.gateway.errors import refused_by_own_limits
 from app.gateway.models import InferRouteRequest, InferRouteResponse
@@ -24,6 +26,10 @@ if TYPE_CHECKING:
     from app.routing.routing_service import RouteInputs
 
 logger = logging.getLogger("inferroute")
+
+# The longest a paid reply waits to be cached. More than a connect and a command may take (0.5 s and 1 s by default), so
+# a Redis that hangs still counts on its breaker; a stop's time for the books (app/serve.py ENDING_S) is longer.
+CACHE_WRITE_S = 2.0
 
 
 def route_choice(preferred_provider: str | None, config: "RoutingConfig | None") -> str:
@@ -117,10 +123,13 @@ class CachePipeline:
 
     async def _keep(self, tenant_id: str, request: InferRouteRequest, response: InferRouteResponse,
                     policy: CachePolicy, question: QuestionEmbedding | None) -> None:
-        """Cache a reply that has just come from the provider. A cancel landing here does not lose its bill.
+        """Cache a reply that has just come from the provider. Neither the reply nor its bill is lost here.
 
-        The provider has billed the reply, and the cancelled caller will never
-        get it. It used to give its whole hold back and leave no row
+        The provider has billed the reply, so the write does not hold it for
+        longer than CACHE_WRITE_S, and the call's deadline or a stop of the
+        gateway does not land in it (as in FailoverChain): the reply is
+        served, a moment late. Only the server's own cancel does, and that
+        caller will never get it. It used to give its whole hold back and leave no row
         (SK-P2-3); now it is handed to the request's accounting as a billed
         reply that was not used (app/resilience/billable_attempts.py), and
         charged its true cost with an attempt:unusable row.
@@ -131,7 +140,8 @@ class CachePipeline:
         if not policy.write or response.finish_reason == "content_filter" or response.unfinished:
             return
         try:
-            await self._exact.set(tenant_id, request, response)
+            with anyio.move_on_after(CACHE_WRITE_S, shield=True):
+                await self._exact.set(tenant_id, request, response)
         except asyncio.CancelledError:
             report_billable_attempt(ProviderError.unusable_reply(
                 response.provider, "the request was cancelled after its reply arrived",

@@ -47,6 +47,7 @@ from app.core.config import settings
 from app.core.open_calls import cancelled_by_stop, stop_has_ended_calls
 from app.gateway.billing_signal import Billed, billed_so_far, mark_billed, most
 from app.gateway.errors import UPSTREAM_TIMEOUT_MAYBE_BILLED, GatewayError, ended_by_stop
+from app.observability.access_log import noted
 from app.observability.metrics import client_disconnects_total, request_deadline_exceeded_total
 from app.resilience.billable_attempts import collected_attempts
 from app.resilience.call_progress import CallProgress, tracking_progress
@@ -109,7 +110,7 @@ async def bounded_call(request: Request, seconds: float, *, what: str = "call") 
     if _cancelled_for_the_client(watcher):
         raise _client_left_error(progress)
     if stop.fired:
-        raise ended_by_stop(what, _billed_by_the_cut(progress))
+        raise ended_by_stop(what, _billed_by_the_cut(progress), said=_what_no_call_cost())
     raise _deadline_error(seconds, what, progress)
 
 
@@ -163,10 +164,18 @@ def _billed_by_the_cut(progress: CallProgress) -> Billed:
     return recorded
 
 
+def _what_no_call_cost() -> str:
+    """What the bill has of a call no provider ran: nothing, or a chat's retrieval. That is a call of its own, booked by
+    now, of which X-InferRoute-Billed does not speak (app/gateway/routes.py _retrieval_failed)."""
+    if noted().get("cost_status") is None:
+        return "nothing was billed"
+    return "only the search of its namespace (one embedding) was billed"
+
+
 def _client_left_error(progress: CallProgress) -> GatewayError:
     # Nobody reads it: the access line and the metrics do.
     billed = _billed_by_the_cut(progress)
-    said = ("nothing was billed" if billed == "no"
+    said = (_what_no_call_cost() if billed == "no"
             else "the provider already had the request and may bill it (finish_after_client_leaves is off)")
     return GatewayError(CLIENT_CLOSED_STATUS, f"The client closed the request, so it was cancelled: {said}",
                         error_type="invalid_request_error", code="client_closed_request", billed=billed)
@@ -183,7 +192,7 @@ def _deadline_error(seconds: float, what: str, progress: CallProgress) -> Gatewa
                                  "(seconds), or stream.", error_type="server_error",
                             code=UPSTREAM_TIMEOUT_MAYBE_BILLED, billed=billed)
     return GatewayError(504, f"The {what} got no reply within its deadline of {seconds:g} s; no provider ran it, "
-                             "so nothing was billed.", error_type="server_error",
+                             f"so {_what_no_call_cost()}.", error_type="server_error",
                         code="request_deadline_exceeded")
 
 

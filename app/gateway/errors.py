@@ -426,11 +426,12 @@ GATEWAY_STOPPED_MAYBE_BILLED = "gateway_stopped_maybe_billed"  # 504: a provider
 GATEWAY_STOPPED = "gateway_stopped"  # 504: part of it may have been done
 
 
-def ended_by_stop(what: str, billed: Billed) -> GatewayError:
-    """The reply of a call the gateway ended to stop. Another instance, or this one once it is back, can take it again."""
+def ended_by_stop(what: str, billed: Billed, *, said: str = "nothing was billed") -> GatewayError:
+    """The reply of a call the gateway ended to stop. Another instance, or this one once it is back, can take it again.
+    `said`: what a call that no provider had cost all the same."""
     if billed == "no":
         return GatewayError(503, f"The gateway is stopping (a deploy or a restart) and ended the {what} before anything "
-                                 "ran it, so nothing was billed. Send it again", error_type="server_error",
+                                 f"ran it, so {said}. Send it again", error_type="server_error",
                             code=GATEWAY_STOPPING, headers={"Retry-After": "1"})
     return GatewayError(504, f"The gateway stopped (a deploy or a restart) before the {what} was finished. The provider "
                              "had the request and may still run it and bill it, so asking again may be billed again",
