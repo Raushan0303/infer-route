@@ -52,10 +52,6 @@
   "why": "The default is never used: _scope(), the only maker of a BudgetScope, always passes starts_at."
  },
  {
-  "id": "app/budget/ledger.py::Balance.remaining_usd::constant::'9'->'10'#1",
-  "why": "spent, reserved and the cap are each whole nano-dollars, so the difference has at most nine decimals: rounding to ten changes nothing a caller sees."
- },
- {
   "id": "app/budget/ledger.py::BudgetStoreUnavailable.__init__::drop-call::'super().__init__(message)'->'pass'#1",
   "why": "BaseException.__new__ stores the message in args whether or not __init__ passes it on, so str(error) is the message either way (tests/budget/test_ledger_edges.py checks it)."
  },
@@ -68,32 +64,12 @@
   "why": "held_here only lets the script look for the member in that scope's sets, where a reservation not held there is never found: nothing is given back either way."
  },
  {
-  "id": "app/budget/ledger.py::<module>::constant::'10.0'->'20.0'#1",
-  "why": "Tuning: how long one call waits for a ledger's rebuild before it is refused with a Retry-After (tests/budget/test_ledger_rebuild.py checks that it stops waiting, with a short time). The rebuild goes on either way."
- },
- {
-  "id": "app/budget/rebuild.py::<module>::constant::'5.0'->'10.0'#1",
-  "why": "Tuning: how long a rebuild on the request's path waits for usage_log. Tests that need it to fire set a shorter value."
- },
- {
-  "id": "app/budget/rebuild.py::<module>::constant::'300.0'->'600.0'#1",
-  "why": "Tuning: how long the nightly reconcile's month-wide query may run."
- },
- {
   "id": "app/budget/rebuild.py::_reconcile_tenant::constant::'True'->'False'#1",
   "why": "zip(strict=...) only matters when the lengths differ; charge_expired returns one spend per scope it is given."
  },
  {
   "id": "app/budget/rebuild.py::_reconcile_tenant::constant::'True'->'False'#2",
   "why": "zip(strict=...) only matters when the lengths differ; raise_to_log returns one value per scope it is given."
- },
- {
-  "id": "app/budget/rebuild.py::_reconcile_tenant::boolean::'and'->'or'#1",
-  "why": "raise_to_log without rebuild=True never returns None, and below holds only scopes the ledger was under a moment before: was < nanos unless a settle landed in between."
- },
- {
-  "id": "app/budget/rebuild.py::_reconcile_tenant::compare::'>'->'>='#2",
-  "why": "raise_to_log without rebuild=True never returns None, and below holds only scopes the ledger was under a moment before: was < nanos unless a settle landed in between."
  },
  {
   "id": "app/budget/rebuild.py::NightlyReconcile.run_once::constant::'2'->'3'#1",
@@ -126,10 +102,6 @@
  {
   "id": "app/cache/semantic_cache.py::semantic_partition::constant::'32'->'33'#1",
   "why": "The length of the hash kept: 128 bits already never collide, and nothing reads the length."
- },
- {
-  "id": "app/cache/semantic_cache.py::semantic_partition::constant::'True'->'False'#1",
-  "why": "Only a logit_bias comes in the caller's own order (every other field in the model's), and unsorted the worst is a miss for one written in another order."
  },
  {
   "id": "app/rag/versions.py::<module>::constant::'7'->'8'#1",
@@ -193,7 +165,7 @@
  },
  {
   "id": "app/gateway/group_commit.py::GroupCommit.flush::drop-call::'waiting.exception()'->'pass'#1",
-  "why": "The line after it waits behind the thread, which stops only when nothing is left to write."
+  "why": "The line after it waits behind the pass that writes what was handed over. It could come first only if another thread handed a line over at that moment, and the event loop alone does; only close() and tests flush."
  },
  {
   "id": "app/gateway/group_commit.py::GroupCommit.submit::constant::'True'->'False'#1",
@@ -202,10 +174,6 @@
  {
   "id": "app/ratelimit/quota.py::QuotaResult::constant::'False'->'True'#1",
   "why": "Every refusal sets exceeds_limit itself (_refusal); the default is left only on a held call's result, whose exceeds_limit nothing reads."
- },
- {
-  "id": "app/ratelimit/quota.py::<module>::constant::'15'->'16'#1",
-  "why": "Tuning: how long a call refused only for the calls in flight is told to wait. tests/ratelimit/test_quota_edges.py checks that Retry-After is this constant; its value is a judgment (about one long call; meshloop's two retries then wait 30 s)."
  },
  {
   "id": "app/ratelimit/quota.py::<module>::constant::'2'->'3'#2",
@@ -308,14 +276,6 @@
   "why": "zip(strict=...) only matters when the lengths differ; every one of these is the pair (daily, monthly)."
  },
  {
-  "id": "app/ratelimit/quota.py::<module>::constant::'5.0'->'10.0'#1",
-  "why": "Tuning: how long one call waits for a counter's rebuild before it is counted from what Redis has (tests/ratelimit/test_quota_rebuild.py checks that it stops waiting, with a short time). The rebuild goes on either way."
- },
- {
-  "id": "app/ratelimit/quota.py::<module>::constant::'1.0'->'2.0'#1",
-  "why": "Tuning: how long a hand-in waits for the row of a call that has just settled to reach the outbox (tests/ratelimit/test_outage_use_and_rebuild.py checks that it waits this long). Longer is as safe: this process counts the tokens itself until then."
- },
- {
   "id": "app/ratelimit/quota.py::<module>::lua::' > '->' >= '#1",
   "why": "A lost counter with no hold left would be set to 0 instead of left out: Redis counts both as 0, and the record says it is not whole either way."
  },
@@ -328,16 +288,8 @@
   "why": "zip(strict=...) only matters when the lengths differ; read and logged are both built from counters, one each."
  },
  {
-  "id": "app/budget/reset.py::Planned._shown::constant::'9'->'10'#1",
-  "why": "What the operator reads: a whole number of nano-dollars, so the tenth decimal is zero (checked on 300,000 amounts under $100,000)."
- },
- {
   "id": "app/budget/late_closes.py::<module>::constant::'10_000'->'10001'#1",
   "why": "Tuning: how many closes one process keeps while Redis is away (tests/budget/test_late_closes.py checks the bound with a small value)."
- },
- {
-  "id": "app/budget/rebuild.py::<module>::constant::'0.02'->'0.04'#1",
-  "why": "Tuning: how often a rebuild looks again whether another pass has written the outbox's rows. It delays one call by 20 ms at most."
  },
  {
   "id": "app/budget/rebuild.py::_token_rows.rows::constant::'True'->'False'#1",
@@ -346,14 +298,6 @@
  {
   "id": "app/budget/rebuild.py::_token_rows.rows::constant::'1000'->'1001'#1",
   "why": "0.1% more of a limit that keeps a tenth of the time in hand."
- },
- {
-  "id": "app/budget/shared_runs.py::<module>::constant::'0.25'->'0.5'#1",
-  "why": "Tuning: how long a sum may take before it starts again among the slow ones (tests/budget/test_shared_runs.py checks that it does, with a short time)."
- },
- {
-  "id": "app/budget/shared_runs.py::SharedRuns.__init__::constant::'1'->'2'#1",
-  "why": "Only read with one place for all rebuilds, and a slow one takes that place too: however many may be slow, one runs."
  },
  {
   "id": "app/ratelimit/quota.py::QuotaEnforcer._complete_from_log::constant::'True'->'False'#1",
@@ -408,8 +352,8 @@
   "why": "True makes _write_claims look for claims once more, then `claimed` ends the loop. This process holds the replay lock, so no other replay's claim can be there."
  },
  {
-  "id": "app/gateway/usage_outbox.py::_LineCounter::constant::'256'->'257'#1",
-  "why": "How much of a file's start tells it from another one with the same inode: 256 bytes hold the first row's time and most of its fields, and a byte more tells no two apart."
+  "id": "app/gateway/usage_outbox.py::_LineCounter::constant::'1024'->'1025'#1",
+  "why": "How much of a file's start tells it from another one with the same inode. The first line's request id, which no two files share, ends before byte 1,000 with every text before it as long as it may be (tests/gateway/test_outbox_passes.py), so one byte more tells no two apart."
  },
  {
   "id": "app/gateway/usage_outbox.py::_LineCounter._count_one::constant::'1'->'2'#1",
@@ -425,11 +369,11 @@
  },
  {
   "id": "app/gateway/usage_outbox.py::_LineCounter._count_one::constant::'0'->'1'#3",
-  "why": "Counting from byte 1 skips the first byte of a line, which is never a newline, and the end of what was read comes out the same."
+  "why": "Counting from byte 1 skips the first byte of the file: the brace its first row begins with, never a newline (nothing writes a blank line). The end of what was read comes out the same."
  },
  {
   "id": "app/gateway/usage_outbox.py::_LineCounter._count_one::constant::'0'->'1'#5",
-  "why": "Counting from byte 1 skips the first byte of a line, which is never a newline, and the end of what was read comes out the same."
+  "why": "Counting from byte 1 skips the first byte of the file: the brace its first row begins with, never a newline (nothing writes a blank line). The end of what was read comes out the same."
  },
  {
   "id": "app/gateway/usage_outbox.py::_LineCounter._count_one::constant::'1'->'2'#2",
@@ -440,12 +384,8 @@
   "why": "The size of one read (1 MiB). Another size reads the same bytes and counts the same lines."
  },
  {
-  "id": "app/gateway/usage_outbox.py::_has_rows::constant::'0'->'1'#1",
-  "why": "A file of one byte holds no row: the shortest line, {} and its newline, is three bytes. An empty file and one with a row are told apart as before."
- },
- {
   "id": "app/gateway/usage_outbox.py::_keep_from::constant::'0'->'1'#1",
-  "why": "The offset is where a line starts, so it is 0 or past a whole line, which is longer than one byte: 1 never comes."
+  "why": "1 comes only when the claim's first line is blank. That one newline then stays in the claim, and the next pass skips it (_next_batch)."
  },
  {
   "id": "app/gateway/usage_outbox.py::_keep_from::constant::'1'->'2'#1",
@@ -454,10 +394,6 @@
  {
   "id": "app/gateway/usage_outbox.py::_keep_from::constant::'20'->'21'#1",
   "why": "The size of one read while copying (1 MiB). Another size copies the same bytes."
- },
- {
-  "id": "app/gateway/usage_writer.py::<module>::constant::'5.0'->'10.0'#1",
-  "why": "Tuning: how long one write waits for a Postgres that hangs before its rows wait for the next pass. No row is lost or written twice at another value."
  },
  {
   "id": "app/gateway/usage_writer.py::_RowsCutShort.__init__::drop-call::'super().__init__(str(error))'->'pass'#1",
@@ -480,10 +416,6 @@
   "why": "Tuning: how many events are read ahead of a slow client. One more changes nothing a client or a bill can see."
  },
  {
-  "id": "app/gateway/streaming.py::<module>::constant::'15.0'->'30.0'#1",
-  "why": "Tuning: how long a closed stream waits for a store that hangs. At another value the same books are written, or given up, later."
- },
- {
   "id": "app/gateway/streaming.py::StreamResult::constant::'False'->'True'#1",
   "why": "usage_reported is read only beside a finished reply (_reported, _settle_quota, _closing_chunks), and whoever sets the reply sets it too."
  },
@@ -494,10 +426,6 @@
  {
   "id": "app/gateway/streaming.py::StreamResult.usage::constant::'0'->'1'#2",
   "why": "StreamResult.usage without a finished reply reaches only the trace, and _record_trace puts the estimate it was given over it."
- },
- {
-  "id": "app/gateway/streaming.py::_content_bytes::constant::'0'->'1'#1",
-  "why": "The one event that gets here is Claude's thinking, which goes out with the finished reply: from then on the bill is from the reported usage, not from the bytes sent."
  },
  {
   "id": "app/gateway/streaming.py::ChatCompletionStream._content_chunk::boolean::'or'->'and'#1",
@@ -536,20 +464,16 @@
   "why": "The two are set together: a gate has an admission of a breaker only when it has the breaker, and no_verdict comes only after admit() let the call through both."
  },
  {
-  "id": "app/resilience/circuit_breaker.py::<module>::constant::'10'->'11'#1",
-  "why": "Tuning: in how many slices the window is counted. The window stays window_s long, and a failure leaves it at most a tenth of that apart."
- },
- {
   "id": "app/resilience/circuit_breaker.py::<module>::constant::'1024'->'1025'#1",
   "why": "Tuning: how many tenants one slice tells apart. The bound itself is tested; one more tenant past a thousand changes no verdict."
  },
  {
   "id": "app/resilience/circuit_breaker.py::FailureWindow.add::arithmetic::'//'->'/'#1",
-  "why": "int() cuts the quotient of two positive numbers down as // does."
+  "why": "For a float clock int(a / b) can be one more than a // b, only in the instant before a slice begins and only when a tenth of the window is not exact in binary (a window of 1 s; not the default 60, nor any whole number of seconds that ten divides evenly). A failure then counts one slice, a tenth of the window, sooner or later."
  },
  {
   "id": "app/resilience/circuit_breaker.py::FailureWindow._live::arithmetic::'//'->'/'#1",
-  "why": "int() cuts the quotient of two positive numbers down as // does."
+  "why": "For a float clock int(a / b) can be one more than a // b, only in the instant before a slice begins and only when a tenth of the window is not exact in binary (a window of 1 s; not the default 60, nor any whole number of seconds that ten divides evenly). A failure then counts one slice, a tenth of the window, sooner or later."
  },
  {
   "id": "app/resilience/circuit_breaker.py::CircuitBreaker.__init__::constant::'0.0'->'1.0'#1",
@@ -614,30 +538,6 @@
  {
   "id": "app/adapters/openai.py::build_payload::constant::'True'->'False'#4",
   "why": "Only the list fields are written this way (tools, stop, modalities, ...), and none of them has a field whose name on the wire is another one."
- },
- {
-  "id": "app/adapters/openai.py::OpenAIAdapter._timeout::constant::'30'->'31'#1",
-  "why": "Tuning: how long one write of the request may take. At another value a server that stops reading is given up a second later."
- },
- {
-  "id": "app/adapters/openai.py::OpenAIAdapter.complete::constant::'1000'->'1001'#1",
-  "why": "Seconds to milliseconds, for a latency that ranks providers and shows on a trace: a thousandth more changes no choice."
- },
- {
-  "id": "app/adapters/openai.py::OpenAIAdapter.stream::constant::'1000'->'1001'#1",
-  "why": "Seconds to milliseconds, for a latency that ranks providers and shows on a trace: a thousandth more changes no choice."
- },
- {
-  "id": "app/adapters/anthropic.py::<module>::constant::'5.0'->'10.0'#1",
-  "why": "Tuning: how long a stream that will not close is waited for. The wait being bounded is tested with a short one."
- },
- {
-  "id": "app/adapters/anthropic.py::AnthropicAdapter._timeout::constant::'30'->'31'#1",
-  "why": "Tuning: how long one write of the request may take. At another value a server that stops reading is given up a second later."
- },
- {
-  "id": "app/adapters/anthropic.py::AnthropicAdapter._translated::constant::'1000'->'1001'#1",
-  "why": "Seconds to milliseconds, for a latency that ranks providers and shows on a trace: a thousandth more changes no choice."
  },
  {
   "id": "app/adapters/anthropic.py::AnthropicAdapter._message_stream::drop-call::'_EXCHANGE.reset(token)'->'pass'#1",

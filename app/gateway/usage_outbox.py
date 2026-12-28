@@ -400,7 +400,9 @@ class _LineCounter:
     reads the rows that came in since the last one, not the hour that waits.
     """
 
-    _HEAD_BYTES = 256
+    # Enough for the first row's request id, which no other file starts with, after a tenant, a model and a routing
+    # decision as long as they may be.
+    _HEAD_BYTES = 1024
 
     def __init__(self) -> None:
         self._seen: dict[Path, tuple[int, bytes, int, int]] = {}  # path -> (inode, head, bytes counted, lines)

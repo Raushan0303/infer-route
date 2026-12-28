@@ -251,6 +251,18 @@ def test_the_window_keeps_one_slice_for_all_the_calls_in_it_and_drops_it_whole()
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("apart_s, opens", [(54.0, True), (54.25, False)])
+async def test_the_window_moves_on_by_tenths(apart_s, opens):
+    # The nine failed at the end of a slice of 6 s. The tenth slice after it begins 54.25 s later, and lets them go.
+    breaker = _breaker(clock := FakeClock(1_798_400_040.0 + 5.75), failure_threshold=100)
+    for _ in range(9):
+        await breaker.record_failure()
+    clock.advance(apart_s)
+    await breaker.record_failure()
+    assert (breaker.state is OPEN) is opens
+
+
+@pytest.mark.asyncio
 async def test_what_failed_before_an_opening_does_not_open_the_breaker_again():
     breaker = _breaker(clock := FakeClock())
     for _ in range(5):

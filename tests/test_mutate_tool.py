@@ -150,6 +150,130 @@ def test_a_kill_names_the_test_that_failed(tmp_path):
     assert (outcome, killed_by) == ("killed", "test_x.py::test_broken")
 
 
+@pytest.fixture
+def suite(tmp_path):
+    """A folder whose first test may be slow, and in it the closest file; every test writes that it ran."""
+    folder = tmp_path / "tests" / "near"
+    folder.mkdir(parents=True)
+    (tmp_path / "helper.py").write_text(textwrap.dedent('''\
+        import json, pathlib, time
+        HERE = pathlib.Path(__file__).parent
+        SAID = json.loads((HERE / "said.json").read_text())
+        def ran(name):
+            with (HERE / "ran").open("a") as file:
+                file.write(name + " ")
+        '''))
+    (tmp_path / "conftest.py").write_text("")  # puts the root on sys.path
+    (folder / "test_a_slow.py").write_text(
+        "import helper\ndef test_slow():\n    helper.ran('slow')\n    helper.time.sleep(helper.SAID['sleep'])\n")
+    (folder / "test_close.py").write_text(
+        "import helper\ndef test_close():\n    helper.ran('close')\n    assert helper.SAID['fits']\n")
+
+    def run(*, sleep: float, fits: bool, timeout_s: float = 60.0) -> tuple[str, str, str]:
+        (tmp_path / "said.json").write_text(json.dumps({"sleep": sleep, "fits": fits}))
+        (tmp_path / "ran").write_text("")
+        outcome, _, killed_by = mutate._run_tests(tmp_path, ["tests/near/test_close.py", "tests/near"],
+                                                  {"PATH": "", "PYTHONDONTWRITEBYTECODE": "1"}, timeout_s)
+        return outcome, killed_by, (tmp_path / "ran").read_text().strip()
+
+    return run
+
+
+def test_the_closest_file_runs_before_the_folder_it_is_in(suite):
+    # Named in one pytest call with its folder, it ran in the folder's order: behind the slow test, to the timeout.
+    assert suite(sleep=300, fits=False) == ("killed", "tests/near/test_close.py::test_close", "close")
+    assert suite(sleep=0, fits=True) == ("survived", "", "close slow")  # and each file once
+
+
+def test_the_time_a_mutant_gets_is_for_all_its_tests_together(monkeypatch):
+    given = []
+
+    def takes_40_s(tree, tests, env, timeout_s):
+        given.append(timeout_s)
+        return "survived", 40.0, ""
+
+    monkeypatch.setattr(mutate, "_pytest", takes_40_s)
+    assert mutate._run_tests(Path(), ["a/test_1.py", "a"], {}, 60.0) == ("survived", 80.0, "")
+    assert given == [60.0, 20.0]
+
+
+def test_every_test_of_a_target_runs_and_only_a_folder_makes_a_second_call():
+    for tests in mutate.TARGETS.values():
+        calls = mutate._calls(tests)
+        assert [test for call in calls for test in call if not test.startswith("--ignore=")] == tests
+    assert mutate._calls(["a/test_1.py", "b/test_2.py"]) == [["a/test_1.py", "b/test_2.py"]]
+
+
+def test_a_run_with_no_mutants_fails(tmp_path, monkeypatch):
+    # "Killed: 100.0%", and a green job, was the answer to a shard with no module in it.
+    monkeypatch.setattr(mutate, "check_uncalled", lambda: None)
+    monkeypatch.setattr(mutate, "run", lambda *args: [])
+    assert not mutate.verdict([], {})[0]
+    parts = len(mutate.TARGETS) + 1
+    with pytest.raises(SystemExit, match="nothing was checked"):
+        mutate.main(["--shard", f"{parts}/{parts}"])
+    report = tmp_path / "report.json"
+    report.write_text("[]")
+    with pytest.raises(SystemExit, match="nothing was checked"):
+        mutate.main(["--only", "app/budget/reset.py", "--again", str(report)])
+
+
+@pytest.fixture
+def again(tmp_path, monkeypatch):
+    """Runs --again on a report of (id, outcome) pairs: the ids it plants, or its exit code when it plants none."""
+    monkeypatch.setattr(mutate, "check_uncalled", lambda: None)
+    planted: list[str] = []
+
+    def run(mutants, *_):
+        planted.extend(mutant.id for mutant in mutants)
+        return [mutate.Result(m.id, m.path, m.line, m.kind, m.original, m.replacement, "killed", 0.1) for m in mutants]
+
+    monkeypatch.setattr(mutate, "run", run)
+
+    def again(*results: tuple[str, str], only: str | None = RESET) -> list[str] | int:
+        report = tmp_path / "report.json"
+        report.write_text(json.dumps([{"id": id, "outcome": outcome} for id, outcome in results]))
+        planted.clear()
+        code = mutate.main([*(["--only", only] if only else []), "--again", str(report)])
+        return list(planted) if planted and code == 0 else code
+
+    return again
+
+
+RESET = "app/budget/reset.py"
+FIRST, SECOND, *_ = [mutant.id for mutant in mutate.mutants_of(RESET)]
+ELSEWHERE = mutate.mutants_of("app/budget/hold.py")[0].id
+
+
+@pytest.mark.parametrize("outcome", ["killed", "timeout", "equivalent"])
+def test_running_again_with_no_survivor_left_says_so_and_passes(again, capsys, outcome):
+    assert again((FIRST, outcome)) == 0
+    assert "Nothing left to run" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("only", [RESET, None])
+def test_running_again_plants_what_no_test_killed_and_nothing_else(again, only):
+    assert again((FIRST, "killed"), (SECOND, "survived"), only=only) == [SECOND]
+    assert again((FIRST, "no-tests"), (SECOND, "killed"), only=only) == [FIRST]  # it passed: "none survived"
+
+
+def test_running_again_leaves_out_the_modules_not_asked_for(again):
+    assert again((FIRST, "survived"), (ELSEWHERE, "survived")) == [FIRST]
+    assert sorted(again((FIRST, "survived"), (ELSEWHERE, "survived"), only=None)) == sorted([FIRST, ELSEWHERE])
+
+
+def test_running_again_on_a_report_that_cannot_tell_fails(again):
+    # Each of these was "Nothing left to run", and exit 0, with a survivor nobody had killed.
+    with pytest.raises(SystemExit, match=f"nothing was checked.*no result for {RESET}"):
+        again((ELSEWHERE, "killed"))
+    with pytest.raises(SystemExit, match="no longer in the code.*reset.py::gone"):
+        again((f"{RESET}::gone", "survived"), (FIRST, "killed"))
+    with pytest.raises(SystemExit, match="no longer in the code"):
+        again((f"{RESET}::gone", "survived"), (FIRST, "survived"))  # with another to run, too
+    with pytest.raises(SystemExit, match="nothing was checked"):
+        again(only=None)
+
+
 @pytest.mark.parametrize("url, first, second", [
     ("redis://127.0.0.1:6390/10", "redis://127.0.0.1:6390/11", "redis://127.0.0.1:6390/12"),
     ("redis://127.0.0.1:6390", "redis://127.0.0.1:6390/1", "redis://127.0.0.1:6390/2"),

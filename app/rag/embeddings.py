@@ -12,10 +12,12 @@ from typing import Any
 import httpx
 
 from app.adapters.errors import ProviderError, ProviderUnreachable
+from app.adapters.exchange import Refusal, compression_cut_short, error_status_decides
 from app.adapters.openai import status_error
 from app.adapters.token_counts import token_count
 from app.core.config import settings
 from app.gateway.models import InferRouteResponse, InferRouteUsage
+from app.resilience.billable_attempts import report_cancelled_attempt
 
 logger = logging.getLogger("inferroute")
 
@@ -49,12 +51,12 @@ class RAGEmbeddingService:
 
     def _get_client(self):
         if self._client is None:
-            self._client = httpx.AsyncClient(
+            self._client = error_status_decides(httpx.AsyncClient(
                 base_url=self._base_url,
                 headers={"Authorization": f"Bearer {self._api_key}"},
                 timeout=httpx.Timeout(connect=5.0, read=30.0, write=5.0, pool=5.0),
                 transport=self._transport,
-            )
+            ))
         return self._client
 
     async def embed(self, text: str) -> list[float]:
@@ -83,23 +85,33 @@ class RAGEmbeddingService:
         `model` defaults to the RAG model: RAG's stored vectors are all of it.
         A failure is a ProviderError, so the caller gets the status it stands
         for: a 429 with its Retry-After, the caller's own 400, a 502 for an outage.
+
+        A call cancelled while it waits (a RAG upsert's write deadline, a shutdown) is reported as one that got no
+        answer, as an adapter reports a chat call: the provider may run it, and bill it. Not once an error status
+        is in. One still connecting counts too: a rare one, charged at its small bound, never a paid call given away.
         """
         body: dict = {"input": list(texts), "model": model or self._model}
         if dimensions is not None:
             body["dimensions"] = dimensions
         if user is not None:
             body["user"] = user
-        data = await self._post_embeddings(body)
-        tokens = _billed_tokens(data)
-        embeddings = await _vectors(data, len(texts))
+        answer = Refusal()
+        try:
+            data = await self._post_embeddings(body, answer)
+            tokens = _billed_tokens(data)
+            embeddings = await _vectors(data, len(texts))
+        except asyncio.CancelledError:
+            if not answer.refused:
+                report_cancelled_attempt(_PROVIDER, body["model"])
+            raise
         if embeddings is None:
             raise _unusable(data, tokens, body["model"])
         return embeddings, tokens
 
-    async def _post_embeddings(self, body: dict) -> dict:
+    async def _post_embeddings(self, body: dict, answer: Refusal) -> dict:
         """The embeddings API's JSON reply to `body`; any failure to get one, as a ProviderError."""
         try:
-            resp = await self._get_client().post("/embeddings", json=body)
+            resp = await self._get_client().post("/embeddings", json=body, extensions=answer.extensions)
         except (httpx.ConnectError, httpx.ConnectTimeout):
             raise ProviderUnreachable(_PROVIDER) from None
         except httpx.ReadTimeout:
@@ -110,15 +122,19 @@ class RAGEmbeddingService:
         except (httpx.ReadError, httpx.RemoteProtocolError):
             raise ProviderError.no_answer(_PROVIDER, "the connection to the embeddings API dropped before it "
                                           "answered", model=body.get("model"), status=502) from None
+        except httpx.DecodingError:  # a 200 with broken compression: accepted, so it may be billed
+            raise _not_unpacked(body) from None
         except httpx.TimeoutException:
             raise ProviderError.unavailable(_PROVIDER, "timed out waiting for the embeddings API", status=504) from None
         except httpx.TransportError:
             raise ProviderError.unavailable(_PROVIDER, "could not reach the embeddings API") from None
-        if resp.status_code >= 400:
+        if resp.status_code >= 300:
             raise status_error(_PROVIDER, resp, self._api_key, overflow_param="input")
         try:
             data = await _parsed(resp.content)
         except (ValueError, RecursionError):  # not JSON, or nested past what the stack holds
+            if compression_cut_short(resp):
+                raise _not_unpacked(body) from None
             raise ProviderError.unavailable(_PROVIDER, "unreadable reply from the embeddings API") from None
         if not isinstance(data, dict):
             raise ProviderError.unavailable(_PROVIDER, "unreadable reply from the embeddings API")
@@ -128,6 +144,11 @@ class RAGEmbeddingService:
         if self._client:
             await self._client.aclose()
             self._client = None
+
+
+def _not_unpacked(body: dict) -> ProviderError:
+    return ProviderError.no_answer(_PROVIDER, "the embeddings API's answer could not be unpacked",
+                                   model=body.get("model"), status=502)
 
 
 async def _parsed(raw: bytes) -> Any:

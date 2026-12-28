@@ -56,9 +56,10 @@ def _fails(request: httpx.Request) -> httpx.Response:
     return httpx.Response(500, json={"error": {"message": "overloaded", "type": "server_error"}})
 
 
-def _embeddings_from(harness, server, store: VectorStore | None = None) -> None:
-    client = ObservedEmbeddings(RAGEmbeddingService(base_url="https://api.openai.test/v1", api_key="k",
-                                                    transport=httpx.MockTransport(server)))
+def _embeddings_from(harness, server, store: VectorStore | None = None, *, base_url: str | None = None) -> None:
+    """The app's embeddings, answered by `server`, or, with `base_url`, by the real server there."""
+    client = ObservedEmbeddings(RAGEmbeddingService(base_url=base_url or "https://api.openai.test/v1", api_key="k",
+                                                    transport=None if base_url else httpx.MockTransport(server)))
     store = store or VectorStore(database=_NoPostgres())
     harness.set_state(rag_embedding=client, rag_service=RAGService(store, HybridRetriever(store, client), redis=None))
 

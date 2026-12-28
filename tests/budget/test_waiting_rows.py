@@ -51,7 +51,7 @@ async def test_another_pass_is_waited_for(monkeypatch):
     monkeypatch.setattr(asyncio, "sleep", sleep)
     outbox = Outbox(BUSY, BUSY, WROTE)
     await written(outbox)
-    assert outbox.results == [] and slept == [rebuild._BUSY_WAIT_S] * 2
+    assert outbox.results == [] and slept == [0.02] * 2
 
 
 async def test_rows_that_cannot_be_written_are_an_error_not_a_short_sum():

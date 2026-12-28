@@ -217,3 +217,10 @@ async def test_a_tenants_scopes_are_its_own_and_each_keys_once():
     scopes = spend_scopes("t1", ["key_a", "key_b"])
     assert [(scope.key_id, scope.period) for scope in scopes] == [
         (key, period) for key in (None, "key_a", "key_b") for period in ("month", "day")]
+
+
+async def test_the_operator_reads_whole_nano_dollars_however_large_the_amount(redis):
+    book = Dollars(redis)
+    book.logged = 335850.576915355
+    [plan] = await plan_reset([book.counter()], wait_s=0)
+    assert plan.to_dict()["usage_log"] == 335850.576915355  # not 335850.5769153551

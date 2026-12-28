@@ -6,6 +6,7 @@ while the USD caps beside them were rebuilt.
 import asyncio
 from datetime import datetime, timezone
 
+import fakeredis
 import pytest
 
 from app.budget import shared_runs
@@ -14,6 +15,7 @@ from app.ratelimit import quota as quota_module
 from app.ratelimit.quota import QuotaEnforcer, TokenSumTooSlow, _epoch_key, quota_counters
 from tests.budget.test_lost_replies import LateRedis
 from tests.budget.test_shared_runs import once_so_many_wait
+from tests.virtual_time import run_in_virtual_time
 
 pytestmark = pytest.mark.asyncio
 
@@ -489,6 +491,21 @@ async def test_a_call_waits_so_long_and_the_rebuild_goes_on_without_it(redis, mo
     refused, _ = await reserve(quota, 100)
     assert not refused.allowed
     assert await quota.used("t1") == (920, 920)
+
+
+async def test_a_call_waits_five_seconds_for_its_counters_to_be_rebuilt():
+    async def the_wait_of_one_call() -> float:
+        async def never(*_args) -> int:
+            await asyncio.Event().wait()
+
+        loop = asyncio.get_running_loop()
+        quota = QuotaEnforcer(fakeredis.FakeAsyncRedis(decode_responses=True), token_log=never, clock=loop.time)
+        began = loop.time()
+        assert (await reserve(quota, 10))[0].allowed
+        return loop.time() - began
+
+    # On a loop whose time only a wait moves (tests/virtual_time.py).
+    assert await asyncio.to_thread(run_in_virtual_time, the_wait_of_one_call()) == pytest.approx(5.0)
 
 
 async def test_a_rebuild_that_waited_for_its_turn_asks_no_log_found_away_meanwhile(redis, clock):

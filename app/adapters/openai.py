@@ -32,7 +32,14 @@ from app.adapters.errors import (
     parse_retry_after,
     redact,
 )
-from app.adapters.exchange import Exchange, note_resent, note_unread, observe_answer_bytes
+from app.adapters.exchange import (
+    Exchange,
+    compression_cut_short,
+    error_status_decides,
+    note_resent,
+    note_unread,
+    observe_answer_bytes,
+)
 from app.adapters.pool import DEFAULT_MAX_CONNECTIONS, PROBE_CONNECTIONS, PROBE_POOL_WAIT_S
 from app.adapters.sse import sse_lines
 from app.adapters.token_counts import is_count, token_count, total_count
@@ -95,6 +102,7 @@ OUTPUT_CAP_FIELDS = ("max_tokens", "max_completion_tokens")
 # (Exchange.closed_unread), and an answer whose head is not HTTP (unreadable,
 # not still running). A 200 whose compression is broken (DecodingError, which
 # httpx does not count among its transport errors) breaks off like a dropped one.
+# An error status is none of these, whatever becomes of its body (error_status_decides).
 _UNANSWERED = (httpx.ReadTimeout, httpx.ReadError, httpx.RemoteProtocolError, httpx.DecodingError)
 _CLOSED = (httpx.ReadError, httpx.RemoteProtocolError)  # the connection closed under the request
 
@@ -228,8 +236,11 @@ def status_error(provider_id: str, resp: httpx.Response, api_key: str, *,
 
     Shared with the embeddings client (app/rag/embeddings.py), so a 429 there
     is a 429 to the caller too, not a crash. A too-long request that names no
-    param is blamed on `overflow_param`, the field that held the text.
+    param is blamed on `overflow_param`, the field that held the text. A
+    redirect is not followed: whatever sent it did not run the call.
     """
+    if resp.status_code < 400:
+        return ProviderError.unavailable(provider_id, f"it answered with a redirect (HTTP {resp.status_code})")
     try:
         error = (resp.json() or {}).get("error") or {}
     except (ValueError, AttributeError, RecursionError):  # not JSON, not an object, or nested too deep to read
@@ -294,13 +305,13 @@ class OpenAIAdapter:
         headers = {"content-type": "application/json"}
         if api_key:
             headers["Authorization"] = f"Bearer {api_key}"
-        self._client = observe_answer_bytes(httpx.AsyncClient(
+        self._client = error_status_decides(observe_answer_bytes(httpx.AsyncClient(
             base_url=base_url,
             headers=headers,
             timeout=self._timeout(""),
             limits=httpx.Limits(max_connections=max_connections),
             transport=transport,
-        ))
+        )))
         # Health probes have a small client of their own. On the calls' pool a
         # probe waited behind them, so 100 long calls that were all going well
         # took a healthy provider out of routing (WIRE-R4).
@@ -360,9 +371,9 @@ class OpenAIAdapter:
         model = self.resolve_model(request.model)
         payload = self.payload_for(request)
         resp = await self._send(payload, extra_headers, model, stream=False)
-        if resp.status_code >= 400:
+        if resp.status_code >= 300:
             raise self._status_error(resp)
-        reply = self._translate_reply(self._read_json(resp), model, (time.monotonic() - start) * 1000)
+        reply = self._translate_reply(self._read_json(resp, model), model, (time.monotonic() - start) * 1000)
         reply.dropped_params = self._dropped_params(request)
         return reply
 
@@ -412,7 +423,7 @@ class OpenAIAdapter:
                     raise
                 raise ProviderError.unwritable(self._provider_id) from None  # httpx could not write the request
             except asyncio.CancelledError:
-                if exchange.sent_at is not None:  # it went out: the provider may run it, and bill it
+                if exchange.may_have_run:
                     report_cancelled_attempt(self._provider_id, model)
                 raise
 
@@ -430,11 +441,13 @@ class OpenAIAdapter:
                 else "the connection dropped before the provider answered")
         return ProviderError.no_answer(self._provider_id, what, model=model, status=502)
 
-    def _read_json(self, resp) -> dict:
+    def _read_json(self, resp, model: str) -> dict:
         try:
             data = resp.json()
         except (ValueError, RecursionError):
             data = None
+        if data is None and compression_cut_short(resp):
+            raise self._no_answer(httpx.DecodingError("cut short"), model)
         if not isinstance(data, dict):
             raise ProviderError.unavailable(self._provider_id, "unreadable reply from the provider")
         return data
@@ -494,8 +507,7 @@ class OpenAIAdapter:
         # The headers are in, so a failure from here on is an answer
         # breaking off, never a request the server left unread.
         try:
-            if resp.status_code >= 400:
-                await resp.aread()
+            if resp.status_code >= 300:  # its body is read by now (error_status_decides)
                 raise self._status_error(resp)
             async for line in sse_lines(resp.aiter_bytes()):
                 for event in reader.feed(line):
@@ -526,13 +538,14 @@ class OpenAIAdapter:
     async def health_check(self) -> Verdict:
         """Whether the provider is up: what its models list answered (shows_up), or None when the probe never went out."""
         try:
-            return self._shows_up(await self._probe_client.get("/models"))
+            async with self._probe_client.stream("GET", "/models") as response:  # the head: the status is the verdict
+                return await self._shows_up(response)
         except httpx.PoolTimeout:
             return None
         except Exception:
             return False
 
-    def _shows_up(self, response: httpx.Response) -> Verdict:
+    async def _shows_up(self, response: httpx.Response) -> Verdict:
         return shows_up(response.status_code)
 
     async def close(self) -> None:

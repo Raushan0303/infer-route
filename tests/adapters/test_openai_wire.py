@@ -7,10 +7,12 @@ import asyncio
 import json
 import time
 import zlib
+from types import SimpleNamespace
 
 import httpx
 import pytest
 
+from app.adapters import openai as openai_module
 from app.adapters.errors import FailureKind, ProviderError
 from app.adapters.openai import OpenAIAdapter
 from app.adapters.stream_events import RefusalDelta, StreamStart, TextDelta, ToolCallDelta
@@ -70,6 +72,18 @@ async def test_each_model_waits_as_long_as_its_setting_says():
         assert up.requests[-1].extensions["timeout"]["read"] == wait
     await _adapter(up, read_timeout=7).complete(_req())
     assert up.requests[-1].extensions["timeout"]["read"] == 7
+    assert up.requests[-1].extensions["timeout"]["write"] == 30  # a server that stops reading is given up then
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stream", [False, True])
+async def test_the_latency_of_a_reply_is_in_milliseconds(monkeypatch, stream):
+    monkeypatch.setattr(openai_module, "time", SimpleNamespace(monotonic=iter([10.0, 12.5]).__next__))
+    if stream:
+        *_, end = await streamed(_chunk({"content": "hi"}), _chunk({}, "stop"))
+        assert end.reply.latency_ms == 2500.0
+    else:
+        assert (await _adapter(Upstream()).complete(_req())).latency_ms == 2500.0
 
 
 @pytest.mark.parametrize("mapping, model", [({"default": "a", "auto": "b"}, "a"), ({"auto": "b"}, "b"), ({}, "")])

@@ -287,3 +287,26 @@ def test_shutdown_ends_the_streams_still_finishing_without_a_wait():
         return books.outcomes, asyncio.get_running_loop().time() - began
 
     assert run_in_virtual_time(shutdown()) == (["client_closed"], 0.0)
+
+
+async def _all_of(stream: ChatCompletionStream) -> list[str]:
+    return [part async for part in stream.body()]
+
+
+def test_the_end_of_a_stream_waits_fifteen_seconds_for_books_that_hang():
+    # Its books may need the budget store, then a row the disk refused (usage_writer.USAGE_INSERT_TIMEOUT_S, 5 s).
+    # A client that has its whole answer waits no longer than this for its connection to end.
+    async def books_that_take(seconds: float) -> tuple[list[str], float]:
+        class Slow(Settled):
+            async def settle(self, result):
+                await asyncio.sleep(seconds)
+                await super().settle(result)
+
+        books, began = Slow(), asyncio.get_running_loop().time()
+        stream = _scripted([TextDelta("hi")], books)
+        assert (await _all_of(stream))[-1].endswith("data: [DONE]\n\n")
+        await stream.close()
+        return books.outcomes, asyncio.get_running_loop().time() - began
+
+    assert run_in_virtual_time(books_that_take(14.0)) == (["finished"], pytest.approx(14.0))
+    assert run_in_virtual_time(books_that_take(20.0)) == ([], pytest.approx(15.0))

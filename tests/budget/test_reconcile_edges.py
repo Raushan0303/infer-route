@@ -47,6 +47,24 @@ async def test_drift_past_what_rounding_each_row_explains_is_reported_and_only_d
     assert int(await redis.hget(month.ledger_key, "spent")) == ledger_nanos + sum(raised)
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("settled_meanwhile", [1_000_000, 1_000_005], ids=["to-the-log", "past-the-log"])
+async def test_a_ledger_that_a_settle_brought_up_first_is_not_reported_as_raised(redis, settled_meanwhile):
+    # The settle lands between the read that found the ledger short and the write that would raise it.
+    month = await scope_spending(redis, "t1", 1_000)
+    ledger, report = BudgetLedger(redis), ReconcileReport()
+    raise_to_log = ledger.raise_to_log
+
+    async def after_a_settle(below):
+        await redis.hset(month.ledger_key, "spent", settled_meanwhile)
+        return await raise_to_log(below)
+
+    ledger.raise_to_log = after_a_settle
+    await rebuild._reconcile_tenant(ledger, [(month, _Logged(1_000_000, rows=2))], report)
+    assert report.raised == []  # not a raise of 0, nor of -5: the log and the metric would count a ledger raised
+    assert int(await redis.hget(month.ledger_key, "spent")) == settled_meanwhile
+
+
 def test_a_reconcile_that_raised_ledgers_warns_and_names_the_five_largest(caplog):
     report = ReconcileReport(scopes=9, below_log_nanos=21_000_000_000)
     report.raised = [(f"budget:{{t{i}}}:tenant:month:2026-12", i * 1_000_000_000) for i in range(1, 7)]

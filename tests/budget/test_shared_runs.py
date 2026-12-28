@@ -7,8 +7,10 @@ import pytest
 from app.budget import shared_runs
 from app.budget.shared_runs import SharedRuns, StillRunning, rebuilds_at_once
 from app.core.config import settings
+from tests.virtual_time import run_in_virtual_time
 
 pytestmark = pytest.mark.asyncio
+QUICK_S = shared_runs.QUICK_S  # as it is outside these tests
 
 
 @pytest.fixture(autouse=True)
@@ -140,7 +142,7 @@ async def test_a_run_that_is_cancelled_as_the_loop_closes_is_no_error():
     assert caller.cancelled() and unhandled == [] and runs._runs == {}
 
 
-@pytest.mark.parametrize("at_once", [1, 3])
+@pytest.mark.parametrize("at_once", [1, 2, 3])  # 2: a pool of 6 to 8 connections
 async def test_slow_runs_never_hold_every_place(monkeypatch, at_once):
     # Eight tenants with 3 s sums took all three places: a small tenant's first call got a 503 after 10 s (SK-MONEY-19).
     monkeypatch.setattr(shared_runs, "QUICK_S", 0)
@@ -177,3 +179,22 @@ async def test_a_timeout_of_the_rebuild_itself_is_its_answer_not_a_slow_run():
 async def test_rebuilds_of_one_kind_hold_a_third_of_the_pool(monkeypatch, connections, at_once):
     monkeypatch.setattr(settings, "postgres_pool_max_size", connections)
     assert rebuilds_at_once() == at_once
+
+
+async def test_a_run_is_slow_after_a_quarter_of_a_second(monkeypatch):
+    monkeypatch.setattr(shared_runs, "QUICK_S", QUICK_S)
+    begun = []
+
+    async def one_slow_run() -> None:
+        loop = asyncio.get_running_loop()
+
+        async def work(counters: list[str]) -> str:
+            begun.append(loop.time())
+            await asyncio.sleep(3)
+            return "done"
+
+        assert await start(SharedRuns(2, work), "a") == "done"
+
+    await asyncio.to_thread(run_in_virtual_time, one_slow_run())  # a loop whose time only a wait moves
+    first, again = begun
+    assert again - first == pytest.approx(0.25)  # how long a small tenant's sum waits behind a big one's

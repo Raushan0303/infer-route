@@ -101,6 +101,13 @@ def test_another_embedding_model_is_another_partition(monkeypatch):
     assert semantic_partition(ask("hi")) != before
 
 
+def test_the_order_a_caller_wrote_a_logit_bias_in_makes_no_other_partition():
+    # Else the same question is paid for again. Every other field comes in the model's own order.
+    one, other = ({"1": 1, "2": 2}, {"2": 2, "1": 1})
+    assert semantic_partition(ask("hi", logit_bias=one)) == semantic_partition(ask("hi", logit_bias=other))
+    assert semantic_partition(ask("hi", logit_bias=one)) != semantic_partition(ask("hi"))
+
+
 def test_a_long_question_or_one_without_a_last_user_turn_is_skipped():
     longest = settings.cache_semantic_max_chars
     assert semantic_eligible(ask("x" * longest)) and not semantic_eligible(ask("x" * (longest + 1)))

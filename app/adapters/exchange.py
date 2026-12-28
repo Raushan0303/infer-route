@@ -37,20 +37,24 @@ have run.
 
 The same steps tell the call's progress (app/resilience/call_progress.py)
 what its request may cost: it goes out in doubt, and stops being so once
-its answer's head carries an error status (a provider bills no 4xx or 5xx)
-or the server closed the connection without reading it (note_resent).
+its answer's head carries a status from 300 up (a provider bills no error, and
+a redirect ran nothing) or the server closed the connection without reading it (note_resent).
+The failure a caller is told follows the same rule: once such a status is
+in, it decides, whatever becomes of the body (error_status_decides).
 
 Whether a byte of the answer arrived is not a trace event: the network
 backend under the client's connection pool reports it (observe_answer_bytes),
 to the Exchange reading an answer head on that task. A client whose reads are
 not observed never counts a close as unread, the cautious reading again.
 """
+import contextlib
 import logging
 import time
 from collections.abc import Callable
 from contextvars import ContextVar
 from typing import Any
 
+import anyio
 import h11
 
 from app.observability.metrics import requests_resent_total
@@ -79,6 +83,13 @@ IDLE_CLOSE_WINDOW_S = 0.25
 _READING_HEAD: ContextVar["Exchange | None"] = ContextVar("inferroute_exchange_reading_head", default=None)
 
 
+# An error answer's body is read for this long, and to this size, before its status and headers decide without it: a
+# body that stalled kept the next provider waiting for the read timeout (120 s), one that dripped or never ended for
+# the call's deadline. A provider sends its error whole, in one go; the size leaves room for one that quotes a prompt.
+ERROR_BODY_LIMIT_S = 2.0
+ERROR_BODY_LIMIT_BYTES = 64 * 1024
+
+
 class Exchange:
     """One request's steps over its connection, as httpcore reports them."""
 
@@ -88,6 +99,7 @@ class Exchange:
         self.sent_at: float | None = None  # when the request started going out; None until it did
         self.written = False  # the whole request went out
         self.answered = False  # the answer's status line and headers arrived
+        self.refused = False  # and it refused the request (_refuses)
         self.head_read = False  # the network backend reported a read of the answer's head (observe_answer_bytes)
         self.answer_began = False  # a byte of the answer arrived, a whole head or not
         self.unreadable = False  # the answer's head arrived, and it was not HTTP
@@ -105,6 +117,7 @@ class Exchange:
         if event.startswith("connection.connect_"):  # connect_tcp, connect_unix_socket
             self.new_connection = True
         elif event.endswith(".send_request_headers.started"):
+            self.refused = False  # a redirect that is followed sends the request again, and the next answer decides
             self.sent_at = self._clock()  # the first bytes go out next, with no wait on the loop
             self.call_request = request_went_out()  # from here on, a client that leaves no longer cancels the call
         elif event.endswith(".send_request_body.complete"):
@@ -114,9 +127,9 @@ class Exchange:
         elif event.endswith(".receive_response_headers.complete"):
             self.answered = True
             _READING_HEAD.set(None)
-            status = _answer_status(info)
-            if status is not None and status >= 400 and self.call_request is not None:
-                self.call_request.not_billed()  # a provider refused or failed it: it bills no error status
+            self.refused = _refuses(info)
+            if self.refused and self.call_request is not None:
+                self.call_request.not_billed()
         elif event.endswith(".receive_response_headers.failed"):
             _READING_HEAD.set(None)
             self.closed_at = self._clock()
@@ -125,6 +138,11 @@ class Exchange:
             self.unreadable = isinstance(getattr(info.get("exception"), "__cause__", None), h11.RemoteProtocolError)
             if self.unreadable and self.call_request is not None:
                 self.call_request.not_billed()  # an answer nobody can read: no usable reply, and not billed
+
+    @property
+    def may_have_run(self) -> bool:
+        """The request went out, and no answer has refused it: cut off now, it may be run, and billed."""
+        return self.sent_at is not None and not self.refused
 
     @property
     def closed_unread(self) -> bool:
@@ -148,6 +166,33 @@ class Exchange:
         return self.closed_at is not None and self.closed_at - self.sent_at <= IDLE_CLOSE_WINDOW_S
 
 
+class Refusal:
+    """Whether the answer refused the request, for a call that keeps no Exchange: the embeddings client's.
+
+    An Exchange also tells the call around it that a request went out (app/resilience/call_progress.py). For a chat
+    that is its model call: a retrieval's embedding told there made the chat's X-InferRoute-Billed a maybe, though
+    no model had been asked.
+    """
+
+    def __init__(self) -> None:
+        self.refused = False
+
+    @property
+    def extensions(self) -> dict[str, Any]:
+        """The request extensions that report the answer's status here."""
+        return {"trace": self._record}
+
+    async def _record(self, event: str, info: dict[str, Any]) -> None:
+        if event.endswith(".receive_response_headers.complete"):
+            self.refused = _refuses(info)
+
+
+def _refuses(info: dict[str, Any]) -> bool:
+    """The answer whose head was just read is no reply, so not billed: an error, or a redirect, which ran nothing."""
+    status = _answer_status(info)
+    return status is not None and status >= 300
+
+
 def _answer_status(info: dict[str, Any]) -> int | None:
     """The status of the answer whose head httpcore just read, from its trace info; None if it is not there.
 
@@ -169,6 +214,80 @@ def note_resent(provider_id: str) -> None:
     """Log and count a request sent once more because the server closed a kept connection without reading it."""
     logger.info("%s closed a kept connection before reading the request; sending it again", provider_id)
     requests_resent_total.labels(provider=provider_id).inc()
+
+
+async def _read_error_body(response: Any) -> None:
+    """Response hook: an error answer's body, read whole, or taken as empty when it cannot be.
+
+    It cannot when it is cut off or badly compressed, or is not all there within ERROR_BODY_LIMIT_S or
+    ERROR_BODY_LIMIT_BYTES. Part of one is dropped, not shown: it is no JSON, and a key cut in two would pass
+    redact() (app/adapters/errors.py). A redirect's body goes the same way.
+    """
+    if response.status_code < 300:
+        return  # the reply itself: whoever sent the request reads it
+    body, why = bytearray(), f"not all there within {ERROR_BODY_LIMIT_S:g} s"
+    try:
+        with anyio.move_on_after(ERROR_BODY_LIMIT_S):
+            async with contextlib.aclosing(response.aiter_bytes()) as parts:
+                async for part in parts:
+                    body += part
+                    if len(body) > ERROR_BODY_LIMIT_BYTES:
+                        why = f"over {ERROR_BODY_LIMIT_BYTES} bytes"
+                        break
+                else:
+                    why = ""
+    except Exception as exc:
+        why = type(exc).__name__
+    if why:
+        logger.info("the body of an HTTP %s could not be read (%s): its status and headers decide",
+                    response.status_code, why)
+        body.clear()
+    await _answer_with(response, bytes(body))
+
+
+async def _skip_error_body(response: Any) -> None:
+    """Response hook: an error answer's body, left unread, unless a hook before this one has read it."""
+    if response.status_code >= 300 and not hasattr(response, "_content"):
+        await _answer_with(response, b"")
+
+
+async def _answer_with(response: Any, body: bytes) -> None:
+    """`body` as the whole of the response's, and its connection given back, or closed when part of it is unread."""
+    response._content = body  # what aread(), text and json() go by from here on
+    with contextlib.suppress(Exception):
+        await response.aclose()
+
+
+def error_status_decides(client: Any) -> Any:
+    """`client` (an httpx or httpx2 AsyncClient), an error status it is answered with never lost to a broken body.
+
+    httpx reads the body before it hands over the response, and raises when it
+    cannot. A 429 whose compression was broken, or whose connection dropped
+    after its head, was then a call that may have run: charged, and not sent
+    to another provider. The provider had answered, and it bills no error status.
+    """
+    return _with_response_hook(client, _read_error_body)
+
+
+def head_decides(client: Any) -> Any:
+    """`client`, for health probes: an error status is the verdict, so its body is not waited for."""
+    return _with_response_hook(client, _skip_error_body)
+
+
+def _with_response_hook(client: Any, hook: Callable[[Any], Any]) -> Any:
+    hooks = client.event_hooks
+    client.event_hooks = {**hooks, "response": [*hooks["response"], hook]}
+    return client
+
+
+def compression_cut_short(response: Any) -> bool:
+    """Whether a compressed body ended before its compression did.
+
+    httpx2 raises a DecodingError for one. httpx (0.29) hands over what it had unpacked, as if that were all.
+    """
+    decoder = getattr(response, "_decoder", None)
+    unpackers = [getattr(part, "decompressor", None) for part in getattr(decoder, "children", [decoder])]
+    return response.num_bytes_downloaded > 0 and any(getattr(each, "eof", True) is False for each in unpackers)
 
 
 class _ObservedStream:

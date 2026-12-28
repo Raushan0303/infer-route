@@ -5,6 +5,7 @@ billed, and connections given back. The usual path is in test_anthropic_adapter.
 """
 import asyncio
 import time
+from types import SimpleNamespace
 
 import anyio
 import httpx2
@@ -23,6 +24,7 @@ from tests.adapters.loopback_server import kept_once, loopback
 from tests.adapters.test_anthropic_adapter import REMINDER, _adapter, _msgs, _req
 from tests.adapters.test_anthropic_stream import _block, _end, _json_delta, _sse, _start, _text_delta
 from tests.adapters.test_kept_connections import CLAUDE
+from tests.virtual_time import run_in_virtual_time
 
 SONNET, HAIKU = "claude-sonnet-5-5", "claude-haiku-5-5"  # both take a system message between turns
 
@@ -33,6 +35,15 @@ async def _complete(reply, request=None, **adapter):
 
 async def _streamed(reply, request=None) -> list:
     return [event async for event in _adapter(FakeAnthropic(reply)).stream(request or _req())]
+
+
+@pytest.mark.asyncio
+async def test_the_latency_of_a_reply_is_in_milliseconds_and_a_write_may_take_half_a_minute(monkeypatch):
+    monkeypatch.setattr(anthropic_module, "time", SimpleNamespace(monotonic=iter([10.0, 12.5]).__next__))
+    claude = FakeAnthropic(message(text("hi")))
+    adapter = _adapter(claude)
+    assert (await adapter.complete(_req())).latency_ms == 2500.0
+    assert adapter._timeout(SONNET).write == 30  # a server that stops reading is given up then
 
 
 # -- What Claude is asked ------------------------------------------------------------------
@@ -410,3 +421,14 @@ async def test_close_closes_the_connections_calls_were_made_on():
     assert not any(client.is_closed() for client in clients)
     await adapter.close()
     assert all(client.is_closed() for client in clients)
+
+
+def test_a_reply_in_hand_waits_five_seconds_for_its_stream_to_close(monkeypatch):
+    _on_close(monkeypatch, asyncio.Event().wait)  # never
+
+    async def handed_over_after() -> float:
+        began = asyncio.get_running_loop().time()
+        assert (await _complete(message(text("hi")))).content == "hi"
+        return asyncio.get_running_loop().time() - began
+
+    assert run_in_virtual_time(handed_over_after()) == pytest.approx(5.0)

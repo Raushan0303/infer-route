@@ -10,13 +10,13 @@ A mutant is one small change to one target module: a comparison flipped (< to <=
 and to or, a `not` dropped, an if's condition negated, a number moved by one, True to False, min to
 max, a call statement removed, or an operator flipped inside a Lua script the module sends to Redis (the
 ledger, the quota and the rate buckets keep their counts in Lua). Each mutant runs the target's tests
-(TARGETS) in a copy of the tree, one copy per worker, stopping at the first failure. A mutant some test
-fails on is killed; one every test passes is a survivor: a bug the suite would let through.
+(TARGETS) in a copy of the tree, one copy per worker, the closest files first (_calls), stopping at the
+first failure. A mutant some test fails on is killed; one every test passes is a survivor: a bug the suite would let through.
 
 The bar: at least 90% of the mutants killed, and every survivor listed in tests/mutation/equivalent.json
 with why it is equivalent (it changes nothing a caller or a bill can see). A survivor not listed fails the
 run either way, so new money code without a test that pins it fails the nightly job. A --shard is held to the
-bar by itself. Logging and metric
+bar by itself. A run that plants nothing has checked nothing, and fails. Logging and metric
 calls are not mutated: what they record is checked by the observability suites, not these. A call is
 quiet only by its receiver (a logger, or a metric the module imports from app.observability.metrics), never
 by its method's name: a `self._local.observe(...)` or a `self._redis.set(...)` is money code and is mutated.
@@ -129,7 +129,7 @@ TARGETS: dict[str, list[str]] = {
     "app/gateway/usage_row.py": [*_gateway("usage_row", "usage_row_columns", "outbox_line_versions", "snapshot_pricing",
                                            "true_charges", "cost_reporting", "attribution", "usage_counters", "spend_reconciles"),
                                  *_USAGE_ROWS, *_gateway("usage_endpoint", "usage_export_postgres")],
-    "app/gateway/usage_outbox.py": [*_gateway("outbox_depth"), *_USAGE_ROWS, "tests/budget/test_waiting_rows.py",
+    "app/gateway/usage_outbox.py": [*_gateway("outbox_depth", "usage_writer_failures"), *_USAGE_ROWS, "tests/budget/test_waiting_rows.py",
                                     "tests/budget/test_rebuild_postgres.py",
                                     "tests/observability/test_operator_signals.py"],
     "app/gateway/usage_writer.py": [*_gateway("usage_writer_failures", "usage_writer"), *_USAGE_ROWS, *_gateway("spend_reconciles"),
@@ -518,6 +518,29 @@ def _pytest(tree: Path, tests: list[str], env: dict[str, str], timeout_s: float)
     return "killed", elapsed, failed.group(1) if failed else f"pytest exit {result.returncode}"
 
 
+def _calls(tests: list[str]) -> list[list[str]]:
+    """The pytest calls for a target's tests: the files before its first folder, then the rest without them.
+
+    Named together with their folder, the files run in the folder's order, not first: a mutant that the
+    closest file kills in a second then waited for the whole folder before it, up to the timeout.
+    """
+    folder = next((at for at, test in enumerate(tests) if not test.endswith(".py")), 0)
+    closest = tests[:folder]
+    return [closest, [*tests[folder:], *(f"--ignore={test}" for test in closest)]] if closest else [tests]
+
+
+def _run_tests(tree: Path, tests: list[str], env: dict[str, str], timeout_s: float) -> tuple[str, float, str]:
+    """_pytest() over each of _calls(), until one fails; `timeout_s` is for all of them together."""
+    outcomes, elapsed = set(), 0.0
+    for call in _calls(tests):
+        outcome, seconds, killed_by = _pytest(tree, call, env, timeout_s - elapsed)
+        elapsed += seconds
+        if outcome in ("killed", "timeout"):
+            return outcome, elapsed, killed_by
+        outcomes.add(outcome)
+    return "survived" if "survived" in outcomes else "no-tests", elapsed, ""
+
+
 @dataclass
 class Result:
     id: str
@@ -526,7 +549,7 @@ class Result:
     kind: str
     original: str
     replacement: str
-    outcome: str  # killed, timeout, survived, equivalent
+    outcome: str  # killed, timeout, survived, equivalent, no-tests
     seconds: float
     killed_by: str = ""  # the first test that failed
 
@@ -538,7 +561,7 @@ def run(mutants: list[Mutant], workers: int, workdir: Path) -> list[Result]:
     baseline: dict[str, float] = {}
     worker, tree = trees.get()
     for path in sorted({m.path for m in mutants}):
-        outcome, seconds, failed = _pytest(tree, TARGETS[path], _worker_env(worker), timeout_s=900)
+        outcome, seconds, failed = _run_tests(tree, TARGETS[path], _worker_env(worker), timeout_s=900)
         if outcome != "survived":
             raise SystemExit(f"the tests of {path} do not pass on the unchanged tree ({outcome} by "
                              f"{failed or 'no named test'}); fix that first")
@@ -552,8 +575,8 @@ def run(mutants: list[Mutant], workers: int, workdir: Path) -> list[Result]:
         original = target.read_text()
         try:
             target.write_text(mutant.apply(original))
-            outcome, seconds, killed_by = _pytest(tree, TARGETS[mutant.path], _worker_env(worker),
-                                                  timeout_s=max(60.0, baseline[mutant.path] * 3))
+            outcome, seconds, killed_by = _run_tests(tree, TARGETS[mutant.path], _worker_env(worker),
+                                                      timeout_s=max(60.0, baseline[mutant.path] * 3))
         finally:
             target.write_text(original)
             trees.put((worker, tree))
@@ -585,7 +608,7 @@ def verdict(results: list[Result], equivalent: dict[str, str]) -> tuple[bool, st
     counts = Counter(result.outcome for result in results)
     killed = counts["killed"] + counts["timeout"]
     total = len(results)
-    score = killed / total if total else 1.0
+    score = killed / total if total else 0.0  # nothing planted, nothing checked
     unlisted = [r for r in results if r.outcome == "survived"]
     lines = [f"{total} mutants: {killed} killed ({counts['timeout']} by a timeout), {counts['equivalent']} "
              f"equivalent (tests/mutation/equivalent.json), {len(unlisted)} survived unlisted, "
@@ -599,6 +622,30 @@ def verdict(results: list[Result], equivalent: dict[str, str]) -> tuple[bool, st
     return score >= BAR and not unlisted and not counts["no-tests"], "\n".join(lines)
 
 
+def _module(result: dict) -> str:
+    return result["id"].split("::")[0]
+
+
+def _still_to_kill(mutants: list[Mutant], earlier: list[dict], report: Path, *, modules: list[str]) -> list[Mutant]:
+    """The mutants of `modules` that no test had killed in an earlier report.
+
+    None left is a pass, so a report that cannot say so is refused: one that
+    is empty or has nothing about a module asked for, and one with a survivor
+    that is no longer in the code. That mutant's line changed, and what is
+    planted there now has never been run.
+    """
+    not_run = sorted(set(modules) - {_module(result) for result in earlier})
+    if not modules or not_run:
+        raise SystemExit(f"nothing was checked: {report} has no result for {', '.join(not_run) or 'any module'}")
+    alive = {result["id"] for result in earlier
+             if result["outcome"] in ("survived", "no-tests") and _module(result) in modules}
+    gone = sorted(alive - {mutant.id for mutant in mutants})
+    if gone:
+        raise SystemExit(f"{len(gone)} mutants that survived in {report} are no longer in the code; run their "
+                         f"modules in full: {', '.join(gone)}")
+    return [mutant for mutant in mutants if mutant.id in alive]
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     parser.add_argument("--only", action="append", help="a target module (repeatable); default: every target")
@@ -608,7 +655,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--report", type=Path, help="write every result here as JSON")
     parser.add_argument("--workdir", type=Path, help="where the worker trees go (default: a temporary folder)")
     parser.add_argument("--again", type=Path, metavar="REPORT",
-                        help="run only the mutants that survived in an earlier --report (after adding tests)")
+                        help="run only the mutants no test killed in an earlier --report (after adding tests)")
     args = parser.parse_args(argv)
     check_uncalled()
     paths = args.only or list(TARGETS)
@@ -617,15 +664,23 @@ def main(argv: list[str] | None = None) -> int:
         parser.error(f"not a target: {', '.join(unknown)} (targets: {', '.join(TARGETS)})")
     if args.shard:
         paths = shard(paths, args.shard)
-    mutants = [m for path in paths for m in mutants_of(path)]
+    earlier = json.loads(args.again.read_text()) if args.again else []
+    if args.again and not (args.only or args.shard):
+        paths = sorted({_module(result) for result in earlier})
+    mutants = [m for path in paths if path in TARGETS for m in mutants_of(path)]
     if args.again:
-        survived = {r["id"] for r in json.loads(args.again.read_text()) if r["outcome"] == "survived"}
-        mutants = [m for m in mutants if m.id in survived]
+        mutants = _still_to_kill(mutants, earlier, args.again, modules=paths)
+        if not mutants:
+            print(f"Nothing left to run: no mutant survived in {args.again}.")
+            return 0
     if args.list:
         for m in mutants:
             print(f"{m.path}:{m.line} {m.kind} {m.original!r} -> {m.replacement!r}")
         print(f"{len(mutants)} mutants")
         return 0
+    if not mutants:
+        raise SystemExit("no mutants to run, so nothing was checked: a --shard with no module in it (fewer modules "
+                         "than parts)")
     with tempfile.TemporaryDirectory(prefix="inferroute-mutants-") as scratch:
         workdir = args.workdir or Path(scratch)
         workdir.mkdir(parents=True, exist_ok=True)

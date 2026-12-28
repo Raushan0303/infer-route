@@ -37,7 +37,6 @@ from app.gateway.models import InferRouteUsage
 from app.observability import genai
 from app.observability.attempts import observed
 from app.rag.embeddings import VECTORS_PER_STEP, EmbeddingCall
-from app.resilience.billable_attempts import report_cancelled_attempt
 from app.routing.pricing import CallCost
 
 # The provider behind every embedding: its usage rows, metrics and errors name it.
@@ -288,12 +287,6 @@ class ObservedEmbeddings:
     access line named no provider. A call the provider answers from here on
     counts in inferroute_provider_attempts_total, gets its span, and a
     failure its WARNING line.
-
-    A call cancelled while it waits (a RAG upsert's write deadline, a
-    shutdown) is reported as one that got no answer, as an adapter reports a
-    chat call: the provider may run it, and bill it. The client does not say
-    whether the request had gone out, so one still connecting counts too:
-    a rare one, charged at its small bound, never a paid call given away.
     """
 
     def __init__(self, client: EmbeddingsClient):
@@ -308,12 +301,7 @@ class ObservedEmbeddings:
         asked = model or self._client.model
 
         async def call(_provider: _Provider) -> _Embedded:
-            try:
-                vectors, tokens = await self._client.embed_with_usage(texts, model=asked, dimensions=dimensions,
-                                                                       user=user)
-            except asyncio.CancelledError:
-                report_cancelled_attempt(EMBEDDING_PROVIDER, asked)
-                raise
+            vectors, tokens = await self._client.embed_with_usage(texts, model=asked, dimensions=dimensions, user=user)
             return _Embedded(vectors, tokens, asked)
 
         answered = await observed(call, model_for=lambda _provider: asked,

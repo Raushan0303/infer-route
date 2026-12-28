@@ -20,6 +20,7 @@ from app.core.config import settings
 from app.core.database import DatabaseUnavailable
 from app.gateway import group_commit, routes, usage_writer
 from app.gateway.usage_row import OUTBOX_LINE_VERSION, outbox_file
+from tests.virtual_time import run_in_virtual_time
 
 MADE = datetime(2026, 12, 28, 9, tzinfo=timezone.utc).isoformat()
 
@@ -292,3 +293,28 @@ async def test_a_journal_line_that_is_no_attempt_is_no_row(ledger, caplog):
     dead_process({"row_id": "r-1", "tenant_id": "t_1"}, ATTEMPT)
     assert await usage_writer.flush_usage() == 1
     assert len(ledger.rows) == 1 and "An attempt line is not an attempt and was dropped" in caplog.text
+
+
+@pytest.mark.asyncio
+async def test_an_append_torn_after_its_first_byte_does_not_spoil_the_next_row(ledger):
+    usage_writer._outbox.path.write_bytes(b"{")  # the process died writing it: the next start's pass finds this
+    await usage_writer.flush_usage()
+    await log("req_a")  # on the end of the torn line, it would be no row either
+    await usage_writer.flush_usage()
+    assert ledger.requests == ["req_a"]
+
+
+def test_a_row_the_disk_refuses_waits_five_seconds_for_a_postgres_that_hangs(ledger, monkeypatch, caplog):
+    # On the request's path: its caller waits as long, and streaming.CLOSE_TIMEOUT_S leaves room for it.
+    def refused(lines):
+        raise OSError(28, "No space left on device")
+
+    monkeypatch.setattr(usage_writer._outbox, "append_soon", refused)
+
+    async def waited() -> float:
+        ledger.held, began = asyncio.Event(), asyncio.get_running_loop().time()
+        await log("req_a")
+        return asyncio.get_running_loop().time() - began
+
+    assert run_in_virtual_time(waited()) == pytest.approx(5.0)
+    assert "LOST" in caplog.text

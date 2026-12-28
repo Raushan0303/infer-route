@@ -9,7 +9,7 @@ from datetime import datetime, timedelta, timezone
 import pytest
 
 from app.gateway import usage_outbox
-from app.gateway.usage_outbox import BatchCutShort, ReplayResult, UsageOutbox, Waiting
+from app.gateway.usage_outbox import BatchCutShort, ReplayResult, UsageOutbox, Waiting, _LineCounter
 
 NOON = datetime(2026, 12, 27, 12, tzinfo=timezone.utc)
 
@@ -149,13 +149,16 @@ def test_the_depth_is_right_when_a_file_is_replaced_by_a_longer_one(tmp_path):
     assert outbox.waiting().rows == 5
 
 
-def test_the_depth_is_right_after_a_write_the_disk_refused_was_cut_back(tmp_path):
+@pytest.mark.parametrize("left", [2, 200], ids=["inside the head", "past the head"])
+def test_the_depth_is_right_after_a_write_the_disk_refused_was_cut_back(tmp_path, left):
+    # The count knows a file by its first bytes: shorter than those it is another file, longer it is the same one.
+    assert (len(_rows(left)) > _LineCounter._HEAD_BYTES) is (left == 200)
     outbox = UsageOutbox(tmp_path / "usage_outbox.jsonl")
-    outbox.path.write_text(_rows(4))
-    assert outbox.waiting().rows == 4
+    outbox.path.write_text(_rows(left + 2))
+    assert outbox.waiting().rows == left + 2
     with open(outbox.path, "r+b") as f:  # the same file, shorter
-        f.truncate(len(_rows(2)))
-    assert outbox.waiting().rows == 2
+        f.truncate(len(_rows(left)))
+    assert outbox.waiting().rows == left
 
 
 def test_a_scrape_with_nothing_new_reads_none_of_the_rows_again(tmp_path):

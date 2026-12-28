@@ -132,6 +132,9 @@ def test_what_remains_is_the_cap_less_spend_and_holds_and_never_below_zero():
     assert Balance(month, 0.25, 0.25).remaining_usd == 0.5
     assert Balance(month, 0.9, 0.3).remaining_usd == 0.0
     assert Balance(month, 0.123456789, 0.0).remaining_usd == pytest.approx(0.876543211, abs=1e-12)
+    large = budget_scopes("t", None, tenant_monthly_usd=679067.85, tenant_daily_usd=None)[0]
+    # GET /v1/usage shows it: rounded to a tenth decimal it would be 396112.2423843889, noise of the subtraction.
+    assert Balance(large, 133585.255930347, 149370.351685264).remaining_usd == 396112.242384389
 
 
 def test_the_store_error_says_what_failed_and_when_to_retry():
