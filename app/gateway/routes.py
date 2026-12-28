@@ -10,7 +10,8 @@ from typing import Any
 
 import anyio
 from contextlib import asynccontextmanager
-from fastapi import APIRouter, Depends, Request, HTTPException, Response
+from fastapi import APIRouter, Depends, HTTPException, Request, Response
+from fastapi.responses import JSONResponse
 from pydantic import ValidationError
 from app.adapters.errors import ProviderError
 from app.auth.authenticator import Principal, default_tenant_limits
@@ -35,8 +36,8 @@ from app.gateway.access import (
     tenant_with_scope,
 )
 from app.gateway.attribution import METADATA_HEADER, merged_metadata
-from app.gateway.billing_signal import mark_billed
-from app.gateway.call_deadline import bounded_call, requested_deadline_s
+from app.gateway.billing_signal import SHOULD_RETRY_HEADER, mark_billed
+from app.gateway.call_deadline import REQUEST_TIMEOUT_HEADER, bounded_call, requested_deadline_s
 from app.gateway.bodies import (
     McpRegisterBody,
     PromoteBody,
@@ -1854,10 +1855,14 @@ async def mcp_invoke(tool_name: str, request: Request):
         logger.info("MCP tool %r refused for tenant %s: not granted by its plan", tool_name, principal.tenant_id)
         raise _tool_not_found()
 
+    deadline_s = requested_deadline_s(request)  # as on chat: X-Request-Timeout, else the gateway's own
+
     from app.mcp.gateway import MCPToolError, MCPToolNotFound
     try:
-        result = await mcp_gateway.invoke(tool_name, payload, caller=upstream_id_for(principal.tenant_id))
-        return {"status": "ok", "tool": tool_name, "result": result}
+        result = await mcp_gateway.invoke(tool_name, payload, caller=upstream_id_for(principal.tenant_id),
+                                          deadline_s=deadline_s)
+        # Written here, not by FastAPI, which walks a returned dict value by value: 0.5 s of the event loop for 3 MB.
+        return JSONResponse({"status": "ok", "tool": tool_name, "result": result})
     except MCPToolNotFound:
         # A 404, not the 502 of an outage: a client retries a 502, and this
         # name will never be served until an operator registers it.
@@ -1865,11 +1870,32 @@ async def mcp_invoke(tool_name: str, request: Request):
     except MCPToolError as e:
         raise HTTPException(status_code=422, detail=f"Tool error: {e}")
     except RuntimeError as e:
-        # The detail names replicas and their errors (endpoints, internal
+        # Its text names replicas and their errors (endpoints, internal
         # hosts): the operator's log has it, the tenant gets a generic reply.
-        logger.warning("MCP tool %r failed for tenant %s: %s", tool_name, getattr(request.state, "tenant_id", None), e)
-        raise HTTPException(status_code=502, detail=f"The tool {tool_name!r} is unavailable: no replica of it "
-                                                    "answered") from None
+        logger.warning("MCP tool %r failed for tenant %s: %s", tool_name, principal.tenant_id, e)
+        raise _tool_unanswered(tool_name, e, deadline_s) from None
+
+
+def _tool_unanswered(tool_name: str, error: Exception, deadline_s: float) -> GatewayError:
+    """The reply for a tool call no tool server answered: it says whether the tool may have run."""
+    from app.mcp.gateway import MCPDeadline, MCPNoAnswer, MCPUnavailable
+    if isinstance(error, MCPNoAnswer):
+        # Not for a client to repeat by itself: the SDKs obey x-should-retry over the status.
+        what = (f"did not answer within the call's deadline of {deadline_s:g} s ({REQUEST_TIMEOUT_HEADER} asks for "
+                "another)" if error.timed_out else "dropped the call without an answer")
+        return GatewayError(504 if error.timed_out else 502,
+                            f"The tool {tool_name!r} {what}. It may have run, so calling it again may run it twice",
+                            error_type="server_error", code="tool_may_have_run", headers={SHOULD_RETRY_HEADER: "false"})
+    if isinstance(error, MCPDeadline):
+        return GatewayError(504, f"The tool {tool_name!r} was not reached within the call's deadline of "
+                                 f"{deadline_s:g} s; it did not run", error_type="server_error",
+                            code="request_deadline_exceeded")
+    if isinstance(error, MCPUnavailable) and error.retry_after_s is not None:
+        return GatewayError(503, f"The tool {tool_name!r} is unavailable: its recent calls went unanswered. Try again "
+                                 "after the Retry-After seconds", error_type="server_error", code="tool_unavailable",
+                            headers={"Retry-After": str(max(1, math.ceil(error.retry_after_s)))})
+    return GatewayError(502, f"The tool {tool_name!r} is unavailable: no replica of it answered",
+                        error_type="server_error", code="upstream_error")
 
 
 @router.post("/v1/mcp/servers/register", dependencies=[Depends(require_admin)])
@@ -1885,7 +1911,7 @@ async def mcp_register_server(request: Request):
     try:
         tools = await mcp_gateway.discover(endpoint, replica_id)
     except Exception as e:
-        raise HTTPException(status_code=502, detail=f"tools/list failed on {endpoint}: {e}")
+        raise HTTPException(status_code=502, detail=f"tools/list failed on {endpoint}: {e or type(e).__name__}")
     # persisted false: kept by this process only, until it restarts (app/mcp/registry.py).
     mcp_registry = getattr(request.app.state, "mcp_registry", None)
     persisted = await mcp_registry.keep(tools, replica_id, endpoint) if mcp_registry is not None else False
@@ -1909,7 +1935,8 @@ async def mcp_register(tool_name: str, request: Request):
 @router.get("/v1/mcp/tools")
 async def mcp_list_tools(request: Request):
     """The tools the caller may invoke: a tenant sees only those its plan grants. Only the operator
-    sees where each replica lives: an endpoint can name an internal host and carry its credentials."""
+    sees where each replica lives (an endpoint can name an internal host and carry its credentials),
+    and how many calls it has (most of them other tenants')."""
     mcp_registry = getattr(request.app.state, "mcp_registry", None)
     if mcp_registry is None:
         return {"tools": []}
@@ -1917,7 +1944,8 @@ async def mcp_list_tools(request: Request):
     tools = mcp_registry.list_tools()
     principal = getattr(request.state, "principal", None)
     if not (principal and principal.is_admin):
-        replicas = [{k: v for k, v in replica.items() if k != "endpoint"} for replica in replicas]
+        replicas = [{k: v for k, v in replica.items() if k not in ("endpoint", "in_flight")}
+                    for replica in replicas]
     if principal is None or principal.is_tenant:
         tools = [tool for tool in tools if principal is not None and tool_granted(principal, tool)]
         replicas = [replica for replica in replicas if replica["tool_name"] in tools]

@@ -122,3 +122,30 @@ async def test_a_leader_that_ends_alone_leaves_no_never_retrieved_error_in_the_l
     await asyncio.sleep(0)  # the loop lets go of a cancelled task one pass later
     gc.collect()  # asyncio reports when the future is thrown away
     assert reported == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("own", [True, False])
+async def test_a_failure_that_is_the_leaders_own_is_not_its_followers_answer(own):
+    coalescer = RequestCoalescer()
+    refuse = asyncio.Event()
+
+    async def refused():
+        await refuse.wait()
+        raise PermissionError("this key's budget")
+
+    async def answers():
+        return "ok"
+
+    leader = asyncio.ensure_future(coalescer.join("k", refused, leaders_own=lambda e: own))
+    await asyncio.sleep(0)
+    follower = asyncio.ensure_future(coalescer.join("k", answers))
+    await asyncio.sleep(0)
+    refuse.set()
+    results = await asyncio.wait_for(asyncio.gather(leader, follower, return_exceptions=True), 2)
+    assert isinstance(results[0], PermissionError)
+    if own:
+        assert results[1] == ("ok", True)
+    else:
+        assert isinstance(results[1], PermissionError)  # a provider's failure is everyone's
+    assert coalescer.in_flight_count == 0

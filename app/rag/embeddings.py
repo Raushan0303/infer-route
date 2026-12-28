@@ -135,9 +135,10 @@ class RAGEmbeddingService:
         except (ValueError, RecursionError):  # not JSON, or nested past what the stack holds
             if compression_cut_short(resp):
                 raise _not_unpacked(body) from None
-            raise ProviderError.unavailable(_PROVIDER, "unreadable reply from the embeddings API") from None
-        if not isinstance(data, dict):
-            raise ProviderError.unavailable(_PROVIDER, "unreadable reply from the embeddings API")
+            data = None
+        if not isinstance(data, dict):  # a 200, so the call was taken: it may be billed, as on chat
+            raise ProviderError.no_answer(_PROVIDER, "unreadable reply from the embeddings API",
+                                          model=body.get("model"), status=502)
         return data
 
     async def close(self):

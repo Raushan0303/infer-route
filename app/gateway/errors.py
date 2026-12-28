@@ -482,6 +482,17 @@ def _from_budget_failure(exc: Exception) -> GatewayError | None:
     return None
 
 
+# The refusals that follow from what the caller's own key and plan have left.
+_OWN_LIMIT_CODES = frozenset({"budget_exceeded", "model_price_unknown", "quota_exceeded", "request_exceeds_quota",
+                              "limits_unavailable"})
+
+
+def refused_by_own_limits(exc: Exception) -> bool:
+    """Whether the call was refused by its caller's own budget or quota: another key with the same request may pass."""
+    error = exc if isinstance(exc, GatewayError) else _from_budget_failure(exc)
+    return error is not None and error.code in _OWN_LIMIT_CODES
+
+
 def _from_held_back(held: list[ProviderError]) -> GatewayError:
     """The refusal of a call the gateway kept back everywhere: the one the caller may retry soonest."""
     soonest = min(held, key=lambda e: e.retry_after_s or 0)

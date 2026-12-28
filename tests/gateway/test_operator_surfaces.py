@@ -61,7 +61,6 @@ async def test_a_tenant_lists_the_mcp_tools_without_their_endpoints(harness):
     tenant_key = await harness.issue("acme")
     tenant = (await harness.request("GET", "/v1/mcp/tools", key=tenant_key)).json()
     assert tenant["tools"] == ["crm_lookup"]
-    assert tenant["replicas"] == [{"tool_name": "crm_lookup", "replica_id": "crm-1", "healthy": True,
-                                   "in_flight": 0}]
+    assert tenant["replicas"] == [{"tool_name": "crm_lookup", "replica_id": "crm-1", "healthy": True}]
     operator = (await harness.request("GET", "/v1/mcp/tools", key=ADMIN_TOKEN)).json()
     assert operator["replicas"][0]["endpoint"] == INTERNAL

@@ -1,0 +1,90 @@
+"""Tool calls through the real app: each takes a place among its tenant's calls in flight, and has a deadline."""
+import asyncio
+
+import pytest
+from mcp import Client
+
+from app.auth.keys import Limits
+from app.core.config import settings
+from app.gateway.in_flight import counts_in_flight
+from app.mcp.gateway import MCPGateway
+from app.mcp.registry import MCPRegistry
+from tests.chaos.test_error_table import until
+from tests.gateway.app_harness import ADMIN_TOKEN
+from tests.mcp.test_fair_tools import Tool
+
+
+@pytest.fixture
+def tool(harness):
+    tool = Tool()
+    registry = MCPRegistry()
+    registry.register("search", "r1", "mcp://a")
+    harness.keys_mode()
+    harness.set_state(mcp_registry=registry, mcp_gateway=MCPGateway(registry, lambda _: Client(tool.server)))
+    return tool
+
+
+async def issue(harness, tenant, **limits):
+    await harness.keys.set_tenant_limits(tenant, Limits(mcp_tools=("search",), **limits))
+    return await harness.issue(tenant)
+
+
+async def invoke(harness, key, do="ok", **headers):
+    async with asyncio.timeout(10):  # a call that no deadline ends fails its test here
+        return await harness.request("POST", "/v1/mcp/tools/search/invoke", key=key, json={"do": do},
+                                     headers={name.replace("_", "-"): value for name, value in headers.items()})
+
+
+def test_only_the_calls_that_wait_on_a_model_or_a_tool_count():
+    assert counts_in_flight("/v1/mcp/tools/search/invoke") and counts_in_flight("/v1/chat/completions")
+    for path in ("/v1/mcp/tools", "/v1/mcp/tools/search/register", "/v1/mcp/tools/a/b/invoke", "/v1/usage"):
+        assert not counts_in_flight(path)
+
+
+@pytest.mark.asyncio
+async def test_a_tenants_slow_tool_calls_stop_at_its_own_limit_and_give_their_places_back(harness, tool):
+    noisy, quiet = await issue(harness, "noisy", max_in_flight=3), await issue(harness, "quiet")
+    held = [asyncio.create_task(invoke(harness, noisy, "hang")) for _ in range(3)]
+    await until(lambda: tool.runs == 3)
+    refused = await invoke(harness, noisy)
+    assert (refused.status_code, refused.json()["error"]["code"]) == (429, "tenant_concurrency_limit")
+    # Chats and tool calls are one count.
+    assert (await harness.chat(noisy)).json()["error"]["code"] == "tenant_concurrency_limit"
+    assert (await invoke(harness, quiet)).status_code == 200
+    tool.release.set()
+    assert [r.status_code for r in await asyncio.gather(*held)] == [200] * 3
+    assert (await invoke(harness, noisy)).status_code == 200
+
+
+@pytest.mark.asyncio
+async def test_one_tenants_bad_arguments_leave_the_tool_on_for_another(harness, tool):
+    noisy, quiet = await issue(harness, "noisy"), await issue(harness, "quiet")
+    assert {(await invoke(harness, noisy, "crash")).status_code for _ in range(5)} == {422}
+    assert (await invoke(harness, quiet)).status_code == 200
+
+
+@pytest.mark.asyncio
+async def test_a_tool_call_ends_at_the_deadline_the_caller_asked_for(harness, tool):
+    key = await issue(harness, "acme")
+    r = await invoke(harness, key, "hang", x_request_timeout="0.05")
+    assert (r.status_code, r.json()["error"]["code"]) == (504, "tool_may_have_run")
+    assert r.headers["x-should-retry"] == "false" and r.headers["x-inferroute-billed"] == "no"
+    for bad in ("soon", "0", str(settings.request_deadline_max_s + 1)):
+        assert (await invoke(harness, key, x_request_timeout=bad)).status_code == 400
+    assert tool.runs == 1
+
+
+@pytest.mark.asyncio
+async def test_a_tool_call_ends_at_the_gateways_own_deadline_when_the_caller_names_none(harness, tool, monkeypatch):
+    monkeypatch.setattr(settings, "request_deadline_s", 0.05)
+    r = await asyncio.wait_for(invoke(harness, await issue(harness, "acme"), "hang"), 5)
+    assert (r.status_code, r.json()["error"]["code"]) == (504, "tool_may_have_run")
+
+
+@pytest.mark.asyncio
+async def test_a_tenant_is_not_told_how_many_calls_the_others_have_on_a_tool(harness, tool):
+    key = await issue(harness, "acme")
+    listed = (await harness.request("GET", "/v1/mcp/tools", key=key)).json()["replicas"]
+    assert listed == [{"tool_name": "search", "replica_id": "r1", "healthy": True}]
+    listed = (await harness.request("GET", "/v1/mcp/tools", key=ADMIN_TOKEN)).json()["replicas"]
+    assert listed[0]["in_flight"] == 0 and listed[0]["endpoint"] == "mcp://a"

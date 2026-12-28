@@ -1,4 +1,4 @@
-"""Hold each call to a model route to its tenant's in-flight limit, and the process to its ceiling.
+"""Hold each call to a model or a tool to its tenant's in-flight limit, and the process to its ceiling.
 
 Pure ASGI, just inside authentication: it needs the caller, and it runs
 before the route reads the body, so a refused call costs no parsing (PERF-13).
@@ -9,6 +9,8 @@ to its end in the background (app/gateway/streaming.py), over a provider
 connection. Given back at the hang-up, the place let a tenant limited to 2
 calls hold all 100 of a provider's connections, and other tenants got a 503.
 """
+import re
+
 from starlette.responses import JSONResponse
 from starlette.routing import get_route_path
 from starlette.types import ASGIApp, Receive, Scope, Send
@@ -26,12 +28,19 @@ from app.resilience.in_flight import GATEWAY, CallPlace, InFlight, default_reque
 
 # The routes that call a model, and so hold the provider's and the gateway's capacity.
 MODEL_ROUTES = frozenset({"/v1/chat/completions", "/v1/embeddings", "/v1/rag/query", "/v1/rag/upsert"})
+# A tool call waits on a tool server as a chat waits on a provider, for as long, and holds a connection to it.
+_TOOL_CALL = re.compile(r"/v1/mcp/tools/[^/]+/invoke")
 
 # The call's CallPlace, in its request's state: a stream finishing after its client left holds it on.
 PLACE_STATE_KEY = "in_flight_place"
 
 # A call in flight ends within seconds, so a second is a fair first wait.
 RETRY_AFTER_S = 1
+
+
+def counts_in_flight(path: str) -> bool:
+    """Whether a call to `path` takes a place among its tenant's calls in flight."""
+    return path in MODEL_ROUTES or _TOOL_CALL.fullmatch(path) is not None
 
 
 def _scopes(principal: Principal) -> list[tuple[str, int]]:
@@ -68,7 +77,7 @@ class InFlightLimitMiddleware:
 
     async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
         principal: Principal | None = scope.get("state", {}).get("principal") if scope["type"] == "http" else None
-        if principal is None or get_route_path(scope) not in MODEL_ROUTES:
+        if principal is None or not counts_in_flight(get_route_path(scope)):
             await self.app(scope, receive, send)
             return
         scopes = _scopes(principal)

@@ -201,11 +201,11 @@ class _SeenJoins(RequestCoalescer):
         self.joins = 0
         self.second_joined = asyncio.Event()
 
-    async def join(self, key, factory, then=None):
+    async def join(self, key, factory, then=None, **rules):
         self.joins += 1
         if self.joins == 2:
             self.second_joined.set()
-        return await super().join(key, factory, then=then)
+        return await super().join(key, factory, then=then, **rules)
 
 
 async def _replied_then_cancelled(harness, *, headers: dict | None = None) -> tuple[_Answers, httpx.Response | None]:

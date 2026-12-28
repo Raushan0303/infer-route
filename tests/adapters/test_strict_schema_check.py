@@ -233,6 +233,81 @@ async def test_one_caller_cannot_hold_every_worker():
 
 
 @pytest.mark.asyncio
+async def test_callers_whose_last_check_was_killed_wait_behind_everyone_else():
+    """Several tenants with slow schemas used to hold every worker, one kill after another (WIRE-N2)."""
+    checker, order = SchemaChecker(limit_s=30, workers=1), []
+    await checker.violation([(QUICK, '{"a": "x"}')], "x")  # the worker has started
+    checker._limit_s = 0.3
+    for who in ("slow1", "slow2"):
+        with pytest.raises(SchemaCheckFailed):
+            await checker.violation([(SLOW, SLOW_TEXT)], who)
+    checker._limit_s = 30
+
+    async def check(who):
+        await checker.violation([(QUICK, '{"a": "x"}')], who)
+        order.append(who)
+
+    async with checker._slots.one(slow=False):  # every worker is busy while the four arrive
+        waiting = []
+        for who in ("slow1", "slow2", "new", "other"):
+            waiting.append(asyncio.create_task(check(who)))
+            await asyncio.sleep(0)
+    await asyncio.gather(*waiting)
+    await checker.close()
+    assert order == ["new", "other", "slow1", "slow2"]
+    assert not checker._slow  # each has had a check that ended in time: they wait in turn again
+
+
+@pytest.mark.asyncio
+async def test_callers_known_to_be_slow_always_leave_a_worker_to_the_others():
+    slots, entered = schema_check._Slots(2), []
+
+    async def hold(who):
+        async with slots.one(slow=True):
+            entered.append(who)
+            await asyncio.sleep(3600)
+
+    slow = [asyncio.create_task(hold(who)) for who in "ab"]
+    await asyncio.sleep(0)
+    assert entered == ["a"]
+    async with asyncio.timeout(5), slots.one(slow=False):
+        pass
+    slow[0].cancel()  # and its place is the next slow caller's
+    await asyncio.sleep(0.01)
+    assert entered == ["a", "b"]
+    slow[1].cancel()
+    await asyncio.gather(*slow, return_exceptions=True)
+    assert (slots._free, slots._free_to_slow) == (2, 1)
+
+
+@pytest.mark.asyncio
+async def test_a_wait_that_was_given_up_leaves_its_place_to_the_next():
+    slots, order = schema_check._Slots(1), []
+
+    async def use(who, slow=False):
+        async with slots.one(slow=slow):
+            order.append(who)
+
+    async with slots.one(slow=False):
+        first, second, third = (asyncio.create_task(use(who, who == "third")) for who in ("first", "second", "third"))
+        await asyncio.sleep(0)
+        first.cancel()  # still waiting
+        await asyncio.sleep(0)
+    second.cancel()  # its place has come, and it has not run yet
+    await asyncio.wait_for(asyncio.gather(first, second, third, return_exceptions=True), 5)
+    assert order == ["third"] and slots._free == 1
+
+
+@pytest.mark.asyncio
+async def test_the_callers_known_to_be_slow_stay_bounded(monkeypatch):
+    monkeypatch.setattr(schema_check, "_KNOWN_SLOW_CALLERS", 2)
+    checker = SchemaChecker()
+    for who in "abac":
+        checker._note_slow(who)
+    assert list(checker._slow) == ["a", "c"]
+
+
+@pytest.mark.asyncio
 async def test_a_schema_that_takes_for_ever_on_any_value_is_refused_before_the_call():
     # Each definition asks for the one before it twice: 2^60 steps, whatever the value.
     twice = {f"d{i}": {"anyOf": [{"$ref": f"#/$defs/d{i - 1}"}] * 2} for i in range(1, 61)}
@@ -248,7 +323,7 @@ async def test_a_schema_that_takes_for_ever_on_any_value_is_refused_before_the_c
 async def test_a_wait_for_a_worker_ends_before_the_call_but_not_once_the_reply_is_paid_for(monkeypatch):
     monkeypatch.setattr(schema_check, "_WAIT_LIMIT_S", 0.05)
     checker = SchemaChecker(limit_s=30, workers=1)
-    async with checker._slots:  # someone else's check, for as long as this test wants
+    async with checker._slots.one(slow=False):  # someone else's check, for as long as this test wants
         with pytest.raises(SchemaCheckUnavailable, match="came free within"):
             await checker.schema_problem([QUICK], "t")
         paid = asyncio.create_task(checker.violation([(QUICK, '{"a": "x"}')], "t"))
@@ -264,7 +339,8 @@ async def test_with_every_worker_busy_nothing_is_sent(monkeypatch):
     monkeypatch.setattr(schema_check, "_WAIT_LIMIT_S", 0.05)
     fake = FakeAnthropic()
     adapter = _adapter(fake)
-    async with adapter._schemas._slots, adapter._schemas._slots:
+    slots = adapter._schemas._slots
+    async with slots.one(slow=False), slots.one(slow=False):
         error = await _error(adapter, _request(response_format=_format(QUICK)), stream=False)
     assert (error.kind, error.status, error.code) == (FailureKind.HELD_BACK, 503, "schema_check_unavailable")
     assert fake.requests == []

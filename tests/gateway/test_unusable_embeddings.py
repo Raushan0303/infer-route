@@ -102,8 +102,7 @@ async def test_an_unusable_answer_of_unknown_cost_is_charged_the_bound_on_every_
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("raw", ['{"z": %s1%s}' % ("[" * 300_000, "]" * 300_000), "[1]", "no JSON", '{"data": []}',
-                                 "{}"], ids=["too deep", "a list", "not JSON", "no vectors, no usage", "nothing"])
+@pytest.mark.parametrize("raw", ['{"data": []}', "{}"], ids=["no vectors, no usage", "nothing"])
 async def test_a_200_with_no_sign_that_the_call_ran_is_a_502_billed_no(harness, raw):
     """As on chat: neither vectors nor a count of what was billed."""
     _embeddings_from(harness, lambda request: httpx.Response(200, content=raw.encode()))
@@ -111,6 +110,21 @@ async def test_a_200_with_no_sign_that_the_call_ran_is_a_502_billed_no(harness, 
     r = await harness.request("POST", "/v1/embeddings", key=await _capped_key(harness), json={"input": TEXT})
     assert (r.status_code, r.headers["x-inferroute-billed"]) == (502, "no")
     assert await booked(harness, quota) == ([], (0, 0), 0)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("path", ROUTES)
+@pytest.mark.parametrize("raw", ['{"z": %s1%s}' % ("[" * 300_000, "]" * 300_000), "[1]", "no JSON", ""],
+                         ids=["too deep", "a list", "not JSON", "empty"])
+async def test_a_200_that_is_no_json_object_may_be_billed_and_is_charged_the_bound(harness, raw, path):
+    """As on chat (MONEY-S1): the provider took the call, and its answer does not say what it cost."""
+    _embeddings_from(harness, lambda request: httpx.Response(200, content=raw.encode()))
+    quota = harness.quotas()
+    r = await harness.request("POST", path, key=await _capped_key(harness), json=ROUTES[path])
+    assert (r.status_code, r.headers["x-inferroute-billed"], r.headers["x-should-retry"]) == (502, "maybe", "false")
+    assert await booked(harness, quota) == (
+        [("attempt:unanswered", 0, "unknown")], (to_nanos(BOUND_TOKENS * USD_PER_TOKEN, round_up=True), 0),
+        BOUND_TOKENS)
 
 
 @pytest.mark.asyncio

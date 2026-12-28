@@ -3072,6 +3072,71 @@ httpx reads a body before it hands over the response, and raises when it cannot.
 - Default taken 2026-12-28, owner to confirm: the body of an error is waited for 2 s and read up to 64 KiB, whichever comes first. (`ERROR_BODY_LIMIT_S` and `ERROR_BODY_LIMIT_BYTES` in `app/adapters/exchange.py`; no setting)
 - Default taken 2026-12-28, owner to confirm: a vLLM server whose models list cannot be read is used as a last resort, not left out.
 
+## Lane tools (2026-12-28): what changed and why
+
+**One tenant's MCP calls and everyone else's (in "missed" of the third review)**
+
+Three bad calls by one tenant (a wrong argument is enough) opened a tool's circuit breaker for every tenant. A tool that hung held its call with no deadline, and nothing limited how many. The chat and embeddings routes had rules for all of this, so tool calls follow the same ones now:
+
+| A tool call | Before | Now |
+|---|---|---|
+| The tool server answers with a protocol error (a wrong argument can be one) | Counted on the breaker all tenants share; the next replica was asked; a 502 | A 422 with the tool's own message, as for an error the tool itself reports. The server answered, so it counts against nobody and no other replica is asked |
+| Nothing answers, one tenant's calls | Counted on the shared breaker | That tenant's own breaker for the tool. The shared one opens only with failures of at least two tenants (`BreakerBoard`) |
+| Sent, and the connection drops or the deadline passes | Sent to the next replica, so a tool with a side effect could run twice | A 502 or 504 `tool_may_have_run` with `x-should-retry: false`, and nothing sent again |
+| A replica that cannot be reached, or does not finish the MCP handshake | Waited for without limit | 10 s (`INFERROUTE_UPSTREAM_CONNECT_TIMEOUT_S`), then the next replica |
+| Every breaker open | A 502 | A 503 `tool_unavailable` with `Retry-After` |
+| Deadline | None | `X-Request-Timeout`, else `INFERROUTE_REQUEST_DEADLINE_S` (300 s). One the caller made shorter than that counts on no breaker |
+| Calls in flight | Not counted | In the tenant's `max_in_flight` and the gateway's, as a chat is: a 429 `tenant_concurrency_limit` |
+
+The rest of `app/mcp`, read with the same question:
+
+- A result had no size limit: one tool could fill the process's memory. `INFERROUTE_MCP_MAX_RESULT_BYTES` (4 MiB) is counted as the bytes arrive, over the whole answer, and the server is asked for no compression. (`app/mcp/connection.py`)
+- A 3 MB result held the event loop, and so every tenant, for 0.4 to 0.5 s in FastAPI's encoder. The reply is JSON already, so it is written as such.
+- Registering a server that never answers `tools/list` hung the admin's call. It has the request deadline too.
+- `GET /v1/mcp/tools` told each tenant how many calls all of them had on a replica (`in_flight`). Only the admin token sees that now.
+
+`tests/mcp/test_fair_tools.py`, `tests/mcp/test_connection.py` (the SDK's client against a real server on a loopback socket), `tests/gateway/test_mcp_fair_share.py`.
+
+**Blank text never goes to Claude (WIRE-W1)**
+
+- Claude refuses a text block of blank space only, in any role. User turns left such text out; assistant, system and tool messages did not, so a blank line before a tool call, which models often write, made the next turn of a tool loop a 400. All of them ask one function now (`_visible` in `app/adapters/anthropic.py`).
+- The places of Claude's thinking in the text (`reasoning_details`) still count the blank text, since they are places in the text the client has.
+- An assistant turn with nothing left, or with thinking alone, is left out as an empty one was: Claude reads the user turns around it as one. A blank tool result is sent as an empty one, because each tool call needs its result. A system prompt of blank text is none.
+
+**A 200 that is not JSON may be billed (MONEY-S1)**
+
+- It was told as billed `no` and sent to the next provider, so a call could be paid for twice and the first bill was on nobody's account. The provider took the call: it is now a 502 `upstream_disconnected_maybe_billed`, charged at its bound, with a usage row, and not sent on. A stream whose first chunk cannot be read is the same. So is an embedding (`app/rag/embeddings.py`), on all three of its routes.
+- A 200 that is a JSON object with neither a choice nor a token count is billed `no` and sent on, as before: nothing in it says that a model ran. An answer that is not HTTP is too: no status says that the call was taken.
+- The README still said that a reply without choices, a broken tool call and a Claude stream cut short were not charged. They have been for some time; the text says so now.
+
+**One key's refusal was another key's answer (in "missed")**
+
+- Equal calls of one tenant in flight at once share one provider call. When the first of them was refused by its own key's budget or quota, the others got that refusal too, though their keys had room. Such a refusal is the first caller's alone now: the next one in line makes the call under its own limits. (`refused_by_own_limits` in `app/gateway/errors.py`, `RequestCoalescer.join`)
+
+**Three small ones**
+
+- WIRE-W2: some servers send the finish reason and the token count, then neither `[DONE]` nor the end of the stream. A whole answer waited for the read timeout and was told as failed. The stream now ends at most 2 s after both are in. With a finish reason and no count, the wait is the read timeout as before, and then the answer is served with an estimated cost. A stream without a finish reason is still a failure.
+- WIRE-W3: an OpenAI model that writes less than 16,384 tokens answers a call without a cap with a 400. Every model in the catalog has a known limit of at least that, or none known, and the older ones (`gpt-4-turbo`, `gpt-3.5-turbo`, `gpt-4`) are in neither the catalog nor the price table. So nothing in the code can choose a lower cap, and none was invented: the README says to set `max_tokens` for them.
+- WIRE-N2: several tenants with slow schemas could hold both schema workers, one kill after another. A tenant whose last check was killed now waits behind everyone else, and all such tenants together leave one worker free, until a check of their own ends in time. In the review's probe (six such tenants, thirty calls), another tenant's three calls took 11 s, 503 and 503; now 4.9 s, then no wait. (`_Slots` in `app/adapters/schema_check.py`)
+
+**Left**
+
+- Claude's refusal of blank text is from the API's documentation and the review: no paid call was made to see it.
+- A caller that leaves during a tool call is not noticed: the call runs to its end or its deadline, and holds its place in flight until then.
+- WIRE-N2 is narrower, not gone: tenants nobody knows to be slow yet hold a worker for 2 s each the first time, so several new ones at once can still make another wait.
+- A tool server that compresses its answer although it was asked not to is counted by the packed size. Only an operator can register a server.
+- A tool result with a NaN in it is a 500 `internal_error`, as before.
+
+**Defaults taken**
+
+- Default taken 2026-12-28, owner to confirm: an MCP result is at most 4 MiB (`INFERROUTE_MCP_MAX_RESULT_BYTES`).
+- Default taken 2026-12-28, owner to confirm: a tool call that was sent and not answered is never sent to another replica, also for a tool that only reads. The gateway cannot tell which those are.
+- Default taken 2026-12-28, owner to confirm: every error a tool server answers is a 422, a protocol error (JSON-RPC) included.
+- Default taken 2026-12-28, owner to confirm: a tool server has `INFERROUTE_UPSTREAM_CONNECT_TIMEOUT_S` to connect and shake hands, with no setting of its own.
+- Default taken 2026-12-28, owner to confirm: a 200 that is not JSON is charged like a dropped connection.
+- Default taken 2026-12-28, owner to confirm: a finished stream waits 2 s for its `[DONE]` (`DONE_WAIT_S` in `app/adapters/openai.py`; no setting).
+- Default taken 2026-12-28, owner to confirm: an assistant turn of thinking alone is not sent to Claude.
+
 ## What an existing caller will notice (changed on purpose)
 
 1. A call without an `ir_` key gets a 401. For local use, `INFERROUTE_AUTH_MODE=open`.
@@ -3171,6 +3236,11 @@ httpx reads a body before it hands over the response, and raises when it cannot.
 95. An error status whose body is corrupt, cut off or stalled is that status, billed `no`, and goes to the next provider when that status does. Before, an OpenAI-compatible provider's was a 502 billed `maybe`, and when the connection dropped in the body the call was charged at its bound. An embeddings 429 like that is a 429, where it was a 500 or a 502. A chat, or a `/v1/rag/upsert`, whose deadline passes while such a body is still on its way is billed `no`, where it was charged at its bound.
 96. A redirect from a provider is billed `no` always. One that answered an OpenAI-compatible stream, and most whose body could not be read, were charged at the call's bound.
 97. The body of a provider's error is waited for 2 s and read up to 64 KiB. Past either, the error keeps its status and `Retry-After` and loses the provider's own message.
+98. An MCP tool call counts in `max_in_flight`, so a tenant with many at once can get a 429 `tenant_concurrency_limit`, and it ends at the request deadline (300 s, or `X-Request-Timeout`).
+99. An MCP call that was sent and not answered is a 502 or 504 `tool_may_have_run` with `x-should-retry: false`, and no other replica is asked. With every breaker open it is a 503 `tool_unavailable`, where it was a 502. Every error the tool server answers is a 422.
+100. An MCP result over 4 MiB is a 422 (`INFERROUTE_MCP_MAX_RESULT_BYTES`). `GET /v1/mcp/tools` no longer shows a tenant `in_flight`.
+101. A 200 from a provider that is not JSON is a 502 `upstream_disconnected_maybe_billed`, charged at the call's bound and not sent to another provider, for chats and embeddings. It was billed `no` and sent on.
+102. Blank text in an assistant, system or tool message is not sent to Claude, which answered such a request with a 400.
 
 ## Found and left for later
 

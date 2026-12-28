@@ -491,14 +491,21 @@ async def test_a_whole_answer_whose_compression_lacks_its_last_bytes_is_served()
 
 
 @pytest.mark.asyncio
-async def test_a_200_that_is_whole_and_no_json_is_an_unreadable_reply_as_before():
-    for headers in ({}, {"content-encoding": "gzip"}):
-        body = b"<html>" if not headers else packed(b"<html>")
-        error = await failure(adapter_for("openai", lambda library, headers=headers, body=body: library.Response(
-            200, headers=headers, content=body)), GPT, stream=False)
-        assert (error.status, error.billable) == (502, False) and "unreadable" in error.message
-    empty = await failure(adapter_for("openai", lambda library: cut_short("openai", "gzip", slice(0, 0))), GPT, stream=False)
-    assert not empty.billable
+@pytest.mark.parametrize("body, headers", [
+    (b"<html>", {}), (b"", {}), (b"[1]", {}), (b'{"choices": [', {}), (packed(b"<html>"), {"content-encoding": "gzip"})],
+    ids=["a page", "nothing", "a list", "half an object", "a packed page"])
+async def test_a_200_that_is_whole_and_no_json_object_may_be_billed(body, headers):
+    """The provider took the call, whatever it wrote (MONEY-S1). It used to be told as free, and sent on."""
+    error = await failure(adapter_for("openai", lambda library: library.Response(
+        200, headers=headers, content=body)), GPT, stream=False)
+    assert (error.status, error.unanswered, error.billed, error.model) == (502, True, None, GPT)
+    assert "unreadable" in error.message
+
+
+@pytest.mark.asyncio
+async def test_a_packed_200_with_no_body_at_all_may_be_billed():
+    error = await failure(adapter_for("openai", lambda library: cut_short("openai", "gzip", slice(0, 0))), GPT, stream=False)
+    assert (error.status, error.unanswered) == (502, True)
 
 
 # -- the health check -----------------------------------------------------------------------------

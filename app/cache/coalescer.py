@@ -1,12 +1,14 @@
 import asyncio
 import logging
+from collections.abc import Callable
 from typing import Any
 
 logger = logging.getLogger("inferroute")
 
 
-class _LeaderCancelled(Exception):
-    """The call the followers waited on was cancelled before it answered: each follower makes its own."""
+class _NothingToShare(Exception):
+    """The leader's call ended with nothing for its followers (cancelled, or refused for a reason of its own):
+    each makes its own."""
 
 
 class RequestCoalescer:
@@ -18,7 +20,8 @@ class RequestCoalescer:
         result, _ = await self.join(key, factory)
         return result
 
-    async def join(self, key: str, factory, then=None) -> tuple[Any, bool]:
+    async def join(self, key: str, factory, then=None, *,
+                   leaders_own: Callable[[Exception], bool] | None = None) -> tuple[Any, bool]:
         """Run factory once per key; returns (result, True) to the caller that ran it.
 
         Followers that arrive while it is in flight share its result and get
@@ -31,21 +34,25 @@ class RequestCoalescer:
         so a call arriving meanwhile shares the result too. A cancel landing
         in it cannot take the result from the followers, who would each have
         called the provider again (SK-P2-3).
+
+        `leaders_own(error)`: whether the leader failed for a reason that is
+        its own (its key's budget) and says nothing about the followers'
+        calls. They then call again, as when it is cancelled.
         """
         while key in self._in_flight:
             logger.debug("Coalescing request for key=%s", key)
             try:
                 return await asyncio.shield(self._in_flight[key]), False
-            except _LeaderCancelled:
+            except _NothingToShare:
                 # The first follower to wake runs the call as the new leader;
                 # the others follow it (RR-11: they used to wait forever).
-                logger.debug("The leader for key=%s was cancelled; calling again", key)
+                logger.debug("The leader for key=%s has no answer to share; calling again", key)
 
         future = asyncio.get_running_loop().create_future()
         self._in_flight[key] = future
 
         try:
-            result = await self._lead(future, factory)
+            result = await self._lead(future, factory, leaders_own)
             if then is not None:
                 await then(result)
             return result, True
@@ -53,19 +60,19 @@ class RequestCoalescer:
             self._in_flight.pop(key, None)
 
     @staticmethod
-    async def _lead(future: asyncio.Future, factory) -> Any:
+    async def _lead(future: asyncio.Future, factory, leaders_own: Callable[[Exception], bool] | None) -> Any:
         """factory's result, also handed to the followers waiting on `future`; or its error, to them too."""
         try:
             result = await factory()
         except Exception as e:
-            future.set_exception(e)
+            future.set_exception(_NothingToShare() if leaders_own is not None and leaders_own(e) else e)
             # Mark the exception retrieved, so a leader failing with no
             # followers does not log "Future exception was never retrieved".
             future.exception()
             raise
         except BaseException:
             # Cancelled: not an answer, and not the followers' cancel either.
-            future.set_exception(_LeaderCancelled())
+            future.set_exception(_NothingToShare())
             future.exception()
             raise
         future.set_result(result)

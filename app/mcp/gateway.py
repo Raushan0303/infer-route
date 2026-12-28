@@ -5,10 +5,21 @@ Speaks the real Model Context Protocol through the official SDK client
 `tools/list`, invocation is `tools/call`. Per-replica circuit breakers and
 failover are InferRoute's addition on top of the protocol.
 
-Error semantics:
-  * transport / server failure  → breaker records a failure, fail over
-  * tool error (is_error=True)  → MCPToolError to the caller, no failover
-    and no breaker penalty: the replica is healthy, the arguments were bad
+What a call's end means, by the rules the chat route has:
+  * no connection, or no MCP handshake within upstream_connect_timeout_s
+    -> the replica failed, and nothing was sent: the next one is asked
+  * the tool server answered, with a result or with an error of any kind
+    -> the replica works; the answer is the caller's (MCPToolError)
+  * tools/call was sent and no answer came (the connection dropped, or the
+    call's deadline passed) -> MCPNoAnswer. The tool may have run, and it
+    may have sent a mail or booked a flight, so no other replica is asked.
+
+A failure counts on the breakers as the failure of the tenant that called
+(app/resilience/breakers.py): its own calls alone never switch a replica off
+for the others. They did: three calls with an argument the tool fails on, by
+one tenant, and every tenant's next call was refused. A deadline the caller
+made shorter than the gateway's own proves nothing about the replica, and
+counts nowhere.
 
 A replica that failed is not dropped: the next call tries it after the
 replicas whose last call worked, and its circuit breaker alone stops calls
@@ -21,25 +32,52 @@ _meta (CALLER_META_KEY): the same ID providers see (tenancy.upstream_id_for).
 """
 import logging
 from collections.abc import Callable
+from contextlib import AbstractAsyncContextManager
+from dataclasses import dataclass
 from typing import cast
 
-from mcp import Client
-from mcp_types import RequestParamsMeta
+import anyio
+from mcp import Client, MCPError
+from mcp.shared.exceptions import ConnectionClosedError, RequestTimeoutError, SessionNotFoundError
+from mcp_types import CallToolResult, RequestParamsMeta
+from pydantic import ValidationError
 
 from app.core.config import settings
-from app.mcp.registry import MCPRegistry
+from app.mcp.connection import ResultTooLarge, tool_server
+from app.mcp.registry import MCPRegistry, MCPReplica
 from app.observability.metrics import mcp_tool_invoke_total
+from app.resilience.breakers import BreakerBoard, Gate
 from app.resilience.circuit_breaker import CircuitBreaker
 
 logger = logging.getLogger("inferroute")
 
 
 class MCPToolError(Exception):
-    """The tool ran and reported an error (CallToolResult.is_error)."""
+    """The tool server answered the call with an error: the tool's own, or a refusal of the call."""
 
 
 class MCPToolNotFound(LookupError):
     """No replica was ever registered for the tool: the caller's mistake, not an outage."""
+
+
+class MCPUnavailable(RuntimeError):
+    """No replica got the call, so the tool did not run. `retry_after_s`: set when every breaker refused it."""
+
+    def __init__(self, message: str, *, retry_after_s: float | None = None):
+        super().__init__(message)
+        self.retry_after_s = retry_after_s
+
+
+class MCPNoAnswer(RuntimeError):
+    """A replica got the call and never answered: the tool may have run. `timed_out`: the call's deadline passed."""
+
+    def __init__(self, message: str, *, timed_out: bool):
+        super().__init__(message)
+        self.timed_out = timed_out
+
+
+class MCPDeadline(RuntimeError):
+    """The call's deadline passed before any replica got it."""
 
 
 # The tool_name label of a call to a tool nobody registered. The caller
@@ -57,13 +95,40 @@ def _payload(result) -> dict:
     return {"content": [getattr(c, "text", None) for c in result.content]}
 
 
+# How long a connection may take to close once the result is in hand: the caller is waiting for it.
+_CLOSE_WITHIN_S = 2.0
+
+# The SDK's errors for a request nothing answered. Any other MCPError is an answer.
+_NOT_ANSWERED = (ConnectionClosedError, RequestTimeoutError, SessionNotFoundError)
+# What the SDK raises for an answer: an error, a result it cannot read, or one that breaks the tool's own schema.
+_ANSWERED = (MCPError, ResultTooLarge, RuntimeError, ValidationError)
+
+
+@dataclass
+class _Attempt:
+    """One replica's part in a call, as far as it got."""
+
+    sent: bool = False  # the replica finished the handshake, and tools/call began to go out
+    result: CallToolResult | None = None
+    error: Exception | None = None
+    cut_off: bool = False  # by the handshake's limit or the call's deadline
+
+    @property
+    def refusal(self) -> Exception | None:
+        """The error the tool server answered the call with, if that is how it ended."""
+        answered = isinstance(self.error, _ANSWERED) and not isinstance(self.error, _NOT_ANSWERED)
+        return self.error if self.sent and not self.cut_off and answered else None
+
+
 class MCPGateway:
 
-    def __init__(self, registry: MCPRegistry, client_factory: Callable[[str], Client] = Client):
+    def __init__(self, registry: MCPRegistry,
+                 client_factory: Callable[[str], AbstractAsyncContextManager[Client]] = tool_server):
         self._registry = registry
-        self._breakers: dict[str, CircuitBreaker] = {}
-        # endpoint → MCP client (a URL means Streamable HTTP). Injectable so
-        # tests can connect to in-process MCP servers.
+        self._breakers: dict[str, CircuitBreaker] = {}  # one per replica of a tool, shared by every tenant
+        self._board = BreakerBoard(self._breakers)  # and each tenant's own beside it
+        # endpoint -> a connected MCP client. Injectable so tests can connect
+        # to in-process MCP servers.
         self._client_factory = client_factory
 
     def _breaker_key(self, tool_name: str, replica_id: str) -> str:
@@ -77,66 +142,126 @@ class MCPGateway:
                 failure_threshold=settings.mcp_circuit_breaker_threshold,
                 cooldown_seconds=settings.mcp_circuit_breaker_cooldown,
             )
+            self._board.report(key)
         return self._breakers[key]
+
+    def _gate(self, tool_name: str, replica_id: str, caller: str | None) -> Gate:
+        self._get_breaker(tool_name, replica_id)
+        return self._board.gate(self._breaker_key(tool_name, replica_id), tenant=caller)
 
     async def discover(self, endpoint: str, replica_id: str) -> list[str]:
         """tools/list on an MCP server; register it as a replica of each tool."""
-        async with self._client_factory(endpoint) as client:
-            result = await client.list_tools()
+        with anyio.fail_after(settings.request_deadline_s):
+            async with self._client_factory(endpoint) as client:
+                result = await client.list_tools()
         names = [t.name for t in result.tools]
         for name in names:
             self._registry.register(name, replica_id, endpoint)
         logger.info("MCP discover endpoint=%s replica=%s tools=%s", endpoint, replica_id, names)
         return names
 
-    async def invoke(self, tool_name: str, arguments: dict, *, caller: str | None = None) -> dict:
-        """tools/call on the first replica that answers. `caller`: the tenant's opaque upstream ID."""
-        tried = []
-        last_error = None
+    async def invoke(self, tool_name: str, arguments: dict, *, caller: str | None = None,
+                     deadline_s: float | None = None) -> dict:
+        """tools/call on the first replica that takes it.
 
+        `caller`: the tenant's opaque upstream ID, whose failures these are.
+        `deadline_s`: for the whole call, every replica together; the
+        gateway's own (request_deadline_s) when not given.
+        """
         if not self._registry.knows(tool_name):
             mcp_tool_invoke_total.labels(tool_name=UNKNOWN_TOOL_LABEL, status="not_found").inc()
             raise MCPToolNotFound(tool_name)
 
         replicas = self._registry.in_call_order(tool_name)
-        if not replicas:
-            mcp_tool_invoke_total.labels(tool_name=tool_name, status="no_replicas").inc()
-            raise RuntimeError(f"No healthy replicas for tool '{tool_name}'")
         # _meta is an open map (extra_items): any key under the caller's own prefix is allowed.
         meta = cast(RequestParamsMeta, {CALLER_META_KEY: caller}) if caller else None
+        deadline_s = settings.request_deadline_s if deadline_s is None else deadline_s
+        ends_at = anyio.current_time() + deadline_s
+        tried: list[str] = []
+        last_error: Exception | str | None = None
+        breaker_waits: list[float] = []
 
         for replica in replicas:
-            breaker = self._get_breaker(tool_name, replica.replica_id)
-            if not await breaker.can_execute():
-                logger.debug("Skipping replica %s — breaker open", replica.replica_id)
+            gate = self._gate(tool_name, replica.replica_id, caller)
+            if not await gate.admit():
+                logger.debug("Skipping replica %s: breaker open", replica.replica_id)
+                breaker_waits.append(gate.seconds_until_admitted())
                 continue
 
-            tried.append(replica)
+            tried.append(replica.replica_id)
             self._registry.increment_in_flight(tool_name, replica.replica_id)
             try:
-                async with self._client_factory(replica.endpoint) as client:
-                    result = await client.call_tool(tool_name, arguments, meta=meta)
-            except Exception as e:
-                last_error = e
-                await breaker.record_failure()
-                self._registry.mark_unhealthy(tool_name, replica.replica_id)
-                mcp_tool_invoke_total.labels(tool_name=tool_name, status="error").inc()
-                logger.warning("MCP replica %s failed: %s. Trying next.", replica.replica_id, e)
-                continue
+                attempt = await self._attempt(replica, arguments, meta, ends_at)
+            except BaseException:
+                await gate.no_verdict()  # cancelled (a shutdown): it says nothing about the replica
+                raise
             finally:
                 self._registry.decrement_in_flight(tool_name, replica.replica_id)
 
-            await breaker.record_success()
-            self._registry.mark_healthy(tool_name, replica.replica_id)
-            if result.is_error:
-                mcp_tool_invoke_total.labels(tool_name=tool_name, status="tool_error").inc()
-                raise MCPToolError(" ".join(getattr(c, "text", "") for c in result.content))
-            mcp_tool_invoke_total.labels(tool_name=tool_name, status="success").inc()
-            return _payload(result)
+            if attempt.result is not None or attempt.refusal is not None:
+                await gate.succeeded()
+                self._registry.mark_healthy(tool_name, replica.replica_id)
+                return self._answer(tool_name, attempt)
 
-        raise RuntimeError(
-            f"All replicas for tool '{tool_name}' failed. Tried: {[r.replica_id for r in tried]}. Last error: {last_error}"
-        )
+            out_of_time = attempt.cut_off and anyio.current_time() >= ends_at
+            if out_of_time and deadline_s < settings.request_deadline_s:
+                await gate.no_verdict()  # the caller gave it less time than the gateway does
+            else:
+                await gate.failed()
+                self._registry.mark_unhealthy(tool_name, replica.replica_id)
+            last_error = attempt.error or "no answer in time"
+            mcp_tool_invoke_total.labels(tool_name=tool_name, status="no_answer" if attempt.sent else "error").inc()
+            logger.warning("MCP replica %s failed (the call was sent: %s): %s", replica.replica_id, attempt.sent,
+                           last_error)
+            if attempt.sent:
+                raise MCPNoAnswer(f"Replica {replica.replica_id!r} of tool '{tool_name}' got the call and did not "
+                                  f"answer: {last_error}", timed_out=attempt.cut_off)
+            if out_of_time:
+                raise MCPDeadline(f"No replica of tool '{tool_name}' was reached in {deadline_s:g} s. Tried: {tried}")
+
+        if not tried:
+            mcp_tool_invoke_total.labels(tool_name=tool_name, status="no_replicas").inc()
+        raise MCPUnavailable(f"All replicas for tool '{tool_name}' failed. Tried: {tried}. Last error: {last_error}",
+                             retry_after_s=min(breaker_waits, default=None) if not tried else None)
+
+    async def _attempt(self, replica: MCPReplica, arguments: dict, meta: RequestParamsMeta | None,
+                       ends_at: float) -> _Attempt:
+        """The call at one replica. Only a cancel from outside is raised."""
+        attempt = _Attempt()
+        connect_by = anyio.current_time() + settings.upstream_connect_timeout_s
+        # anyio's scope, not asyncio.timeout: the SDK closes its session with a request of its own, which a
+        # server that hangs would hold for ever, and only a scope goes on cancelling it.
+        with anyio.CancelScope(deadline=min(ends_at, connect_by)) as scope:
+            try:
+                async with self._client_factory(replica.endpoint) as client:
+                    scope.deadline = ends_at
+                    attempt.sent = True
+                    try:
+                        attempt.result = await client.call_tool(replica.tool_name, arguments, meta=meta)
+                    except Exception as e:  # kept here: the client's own exit would wrap it in an exception group
+                        attempt.error = e
+                    scope.deadline = min(ends_at, anyio.current_time() + _CLOSE_WITHIN_S)
+            except Exception as e:
+                if attempt.error is None or isinstance(e, ResultTooLarge):  # else it only failed to close
+                    attempt.error = e
+        attempt.cut_off = scope.cancel_called and attempt.result is None and attempt.error is None
+        return attempt
+
+    @staticmethod
+    def _answer(tool_name: str, attempt: _Attempt) -> dict:
+        """The tool's result, or the MCPToolError for the error it answered with."""
+        result = attempt.result
+        if result is None:
+            mcp_tool_invoke_total.labels(tool_name=tool_name, status="tool_error").inc()
+            logger.warning("MCP tool %s answered with an error: %s: %s", tool_name, type(attempt.error).__name__,
+                           attempt.error)
+            raise MCPToolError(str(attempt.error) if isinstance(attempt.error, (MCPError, ResultTooLarge))
+                               else "the tool's result could not be read") from attempt.error
+        if result.is_error:
+            mcp_tool_invoke_total.labels(tool_name=tool_name, status="tool_error").inc()
+            raise MCPToolError(" ".join(getattr(c, "text", "") for c in result.content))
+        mcp_tool_invoke_total.labels(tool_name=tool_name, status="success").inc()
+        return _payload(result)
 
     async def close(self):
         pass

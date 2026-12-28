@@ -8,9 +8,11 @@ character doubled it. SchemaChecker hands the work to a few worker processes
 A worker is started when the first strict schema needs it, and kept: a check
 then costs a round trip over a pipe. Each caller has one job running at a
 time, so one tenant's slow schemas take turns with each other, and cannot
-hold every worker against the rest. Several tenants with slow schemas can: a
-check that waits too long for its turn before a call is given up, since
-nothing is lost yet. After the call it waits on, as the reply is paid for.
+hold every worker against the rest. Nor can several, for long: callers whose
+last check was killed wait behind everyone else and leave them a worker, until
+one of their checks ends in time (WIRE-N2). A check that waits too long for its
+turn before a call is given up, since nothing is lost yet. After the call it
+waits on, as the reply is paid for.
 """
 import asyncio
 import hashlib
@@ -18,7 +20,7 @@ import json
 import logging
 import os
 import sys
-from collections import OrderedDict
+from collections import OrderedDict, deque
 from collections.abc import AsyncIterator
 from contextlib import AsyncExitStack, asynccontextmanager
 from pathlib import Path
@@ -36,6 +38,7 @@ _WAIT_LIMIT_S = 5.0
 # Schemas known to run, by digest: an agent sends the same strict tools on every turn, and checking a schema
 # takes about 2 ms.
 _KNOWN_SCHEMAS = 1024
+_KNOWN_SLOW_CALLERS = 1024
 # All the worker gets of the gateway's environment, which holds provider keys: where a Python built with a
 # shared library finds it.
 _PASSED_ON = ("LD_LIBRARY_PATH", "DYLD_LIBRARY_PATH")
@@ -119,12 +122,56 @@ class _Worker:
         await self._process.wait()
 
 
+class _Slots:
+    """The workers' places, given out in order of arrival, a caller known to be slow after everyone else.
+
+    Such callers never have all of them, unless there is only one: a check is
+    killed only at its limit, so the next caller would wait that long.
+    """
+
+    def __init__(self, count: int) -> None:
+        self._free = count
+        self._free_to_slow = max(1, count - 1)
+        self._waiting: tuple[deque[asyncio.Future], deque[asyncio.Future]] = (deque(), deque())
+
+    @asynccontextmanager
+    async def one(self, *, slow: bool) -> AsyncIterator[None]:
+        turn = asyncio.get_running_loop().create_future()
+        self._waiting[slow].append(turn)
+        self._give_out()
+        try:
+            await turn
+        except asyncio.CancelledError:
+            if not turn.cancelled():  # the place came just as the wait ended
+                self._give_back(slow)
+            raise
+        try:
+            yield
+        finally:
+            self._give_back(slow)
+
+    def _give_back(self, slow: bool) -> None:
+        self._free += 1
+        self._free_to_slow += slow
+        self._give_out()
+
+    def _give_out(self) -> None:
+        for slow, waiting in enumerate(self._waiting):
+            while waiting and self._free and (self._free_to_slow or not slow):
+                turn = waiting.popleft()
+                if not turn.done():  # done: its caller has left
+                    self._free -= 1
+                    self._free_to_slow -= slow
+                    turn.set_result(None)
+
+
 class SchemaChecker:
     """Runs strict schemas in worker processes, each job within `limit_s`. close() ends them."""
 
     def __init__(self, limit_s: float = DEFAULT_LIMIT_S, workers: int = DEFAULT_WORKERS) -> None:
         self._limit_s = limit_s
-        self._slots = asyncio.Semaphore(workers)
+        self._slots = _Slots(workers)
+        self._slow: OrderedDict[str, None] = OrderedDict()  # the callers whose last check was killed
         self._idle: list[_Worker] = []
         self._started: set[_Worker] = set()  # every worker not known to have ended, for close()
         self._turns: WeakValueDictionary[str, asyncio.Lock] = WeakValueDictionary()
@@ -159,6 +206,12 @@ class SchemaChecker:
         while len(self._known) > _KNOWN_SCHEMAS:
             self._known.popitem(last=False)
 
+    def _note_slow(self, caller: str) -> None:
+        self._slow[caller] = None
+        self._slow.move_to_end(caller)
+        while len(self._slow) > _KNOWN_SLOW_CALLERS:
+            self._slow.popitem(last=False)
+
     async def close(self) -> None:
         for worker in list(self._started):
             worker.kill()
@@ -174,11 +227,13 @@ class SchemaChecker:
                 async with asyncio.timeout(self._limit_s):
                     verdict = await worker.ask(line)
             except TimeoutError:
+                self._note_slow(caller)
                 logger.warning("A strict JSON schema's check ran past %g s and was killed", self._limit_s)
                 raise SchemaCheckFailed(f"the check did not finish within {self._limit_s:g} s") from None
             except (OSError, ValueError):
                 logger.warning("A schema worker died during a check")
                 raise SchemaCheckFailed("the check ended without a verdict") from None
+        self._slow.pop(caller, None)
         if "failed" in verdict:
             raise SchemaCheckFailed(f"the validator could not run the schema ({verdict['failed']})")
         return verdict
@@ -192,7 +247,7 @@ class SchemaChecker:
             try:
                 async with asyncio.timeout(wait_s):
                     await held.enter_async_context(turn)
-                    await held.enter_async_context(self._slots)
+                    await held.enter_async_context(self._slots.one(slow=caller in self._slow))
             except TimeoutError:
                 raise SchemaCheckUnavailable(f"no schema worker came free within {wait_s:g} s") from None
             yield

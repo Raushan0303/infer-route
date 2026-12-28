@@ -147,13 +147,15 @@ class MCPRegistry:
         return [r for r in self._replicas[tool_name].values() if r.healthy]
 
     def in_call_order(self, tool_name: str) -> list[MCPReplica]:
-        """Every replica of the tool, those whose last call worked first.
+        """Every replica of the tool: those whose last call worked first, and of those the least busy first.
 
         A replica marked unhealthy stays in the list, last: its circuit
-        breaker decides whether it is called, and lets it recover.
+        breaker decides whether it is called, and lets it recover. The first
+        replica used to take every call, so one tenant's slow calls slowed
+        every other tenant's while the next replica stood idle.
         """
         replicas = list(self._replicas.get(tool_name, {}).values())
-        return sorted(replicas, key=lambda r: not r.healthy)
+        return sorted(replicas, key=lambda r: (not r.healthy, r.in_flight))
 
     def select(self, tool_name: str) -> MCPReplica | None:
         healthy = self.get_healthy(tool_name)

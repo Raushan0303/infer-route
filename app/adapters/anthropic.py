@@ -321,6 +321,11 @@ def _place_system_messages(turns: list[dict], *, native: bool) -> list[dict]:
     return placed
 
 
+def _visible(text: str) -> bool:
+    """Whether `text` may be a text block: Claude refuses one with nothing in it but blank space, in any role."""
+    return bool(text.strip())
+
+
 def _reminder_blocks(texts: list[str]) -> list[dict]:
     return [{"type": "text", "text": _SYSTEM_REMINDER.format(text)} for text in texts]
 
@@ -544,7 +549,7 @@ class AnthropicAdapter:
                     continue
                 self._refuse_breakpoints(message, index, "on a system message after the first turn; place it "
                                          "on the user turn before it")
-                if message.text:
+                if _visible(message.text):
                     # A later system message keeps its place for now;
                     # _place_system_messages() decides how Claude gets it. It
                     # does not close the open tool results: a system message
@@ -555,7 +560,7 @@ class AnthropicAdapter:
 
             if message.role == "tool":
                 block: dict = {"type": "tool_result", "tool_use_id": message.tool_call_id}
-                if message.text:
+                if _visible(message.text):
                     block["content"] = message.text
                 # A tool result is one block, so a breakpoint in it goes at its end.
                 marks = _breakpoints(message)
@@ -574,7 +579,9 @@ class AnthropicAdapter:
                 self._refuse_breakpoints(message, index, "on an assistant turn; place it on the user or tool turn "
                                          "after it")
                 blocks = self._assistant_blocks(message, index, question)
-                if blocks:  # an empty assistant turn is a 400 upstream and carries nothing
+                # A turn that says nothing and calls nothing is a 400 upstream, and is left out. So is one of
+                # thinking alone: it belongs to a reply that never came. Claude reads the user turns around it as one.
+                if any(block["type"] in ("text", "tool_use") for block in blocks):
                     translated.append({"role": "assistant", "content": blocks})
             else:
                 translated.append({"role": "user", "content": self._user_content(message, index)})
@@ -597,7 +604,7 @@ class AnthropicAdapter:
         for index, message in messages:
             parts = message.content if isinstance(message.content, list) else [TextPart(type="text",
                                                                                          text=message.content or "")]
-            if not message.text and not _breakpoints(message):
+            if not _visible(message.text) and not _breakpoints(message):
                 continue  # an empty message adds nothing to the prompt
             pending += "\n\n" if written else ""
             for part_index, part in enumerate(parts):
@@ -605,14 +612,14 @@ class AnthropicAdapter:
                     continue
                 pending += part.text
                 if part.cache_control is not None:
-                    if not pending.strip():
+                    if not _visible(pending):
                         raise ProviderError.unsupported(
                             self._provider_id, "a cache breakpoint needs text before it in the system prompt",
                             param=f"messages[{index}].content[{part_index}].cache_control", code="invalid_value")
                     blocks.append({"type": "text", "text": pending, "cache_control": _dump_mark(part.cache_control)})
                     pending = ""
             written = True
-        if pending:
+        if _visible(pending):
             blocks.append({"type": "text", "text": pending})
         return blocks
 
@@ -708,12 +715,12 @@ class AnthropicAdapter:
     def _user_content(self, message: InferRouteMessage, index: int) -> str | list[dict]:
         if isinstance(message.content, str):
             content: str | list[dict] = message.content
-            has_text = bool(content.strip())
+            has_text = _visible(message.content)
         else:
             content = []
             for part_index, part in enumerate(message.content or []):
                 if isinstance(part, TextPart):
-                    if part.text.strip():  # Claude refuses a text block with no visible text
+                    if _visible(part.text):
                         text_block: dict = {"type": "text", "text": part.text}
                         if part.cache_control is not None:
                             text_block["cache_control"] = _dump_mark(part.cache_control)
@@ -747,6 +754,10 @@ class AnthropicAdapter:
     def _assistant_blocks(self, message: InferRouteMessage, index: int, question: str | None) -> list[dict]:
         """The turn's text and tool calls, with Claude's own blocks put back where they were.
 
+        Text that is only blank space is left out (a model often writes a
+        blank line before a tool call). The offsets below count it all the
+        same: they are places in the text as the client has it.
+
         Each of Claude's blocks the client carried (reasoning_details) says how
         much of the text and how many tool calls came before it. Between two of
         them the text goes first, then the tool calls, as Claude writes them.
@@ -767,7 +778,7 @@ class AnthropicAdapter:
         return blocks
 
     def _text_and_tool_use(self, text: str, calls: list[ToolCall], first: int, end: int, index: int) -> list[dict]:
-        blocks: list[dict] = [{"type": "text", "text": text}] if text else []
+        blocks: list[dict] = [{"type": "text", "text": text}] if _visible(text) else []
         for call_index in range(first, end):
             call = calls[call_index]
             blocks.append({

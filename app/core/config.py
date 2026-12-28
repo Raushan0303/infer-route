@@ -624,6 +624,9 @@ class Settings(BaseSettings):
     mcp_health_check_interval: int = 30  # retired (RETIRED_SETTINGS)
     mcp_circuit_breaker_threshold: int = Field(default=3, gt=0)
     mcp_circuit_breaker_cooldown: int = Field(default=10, gt=0)
+    # The most bytes of a tool server's answer that are read: a larger one is
+    # refused, since it is held in memory whole and read on the event loop.
+    mcp_max_result_bytes: int = Field(default=4 * 1024 * 1024, gt=0)
 
     # Log lines (app/observability/logs.py): JSON lines on stdout by default,
     # each with its request's ids; "text" reads better on a laptop. The level
