@@ -219,7 +219,7 @@ TARGETS: dict[str, list[str]] = {
                                        "tests/resilience/test_upstream_share.py",
                                        "tests/resilience/test_shared_breakers.py",
                                        *_gateway("fair_share", "held_back_calls", "provider_share", "backend_share", "stream_lifecycle",
-                                                 "streaming"),
+                                                 "streaming", "busy_is_not_hung"),
                                        "tests/chaos/test_error_table.py"],
     "app/gateway/routes.py": _ROUTES,
     "app/routing/replicas.py": ["tests/routing/test_replicas.py", "tests/routing/test_busy_wave.py",
