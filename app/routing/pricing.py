@@ -286,7 +286,9 @@ def _usage_cost_usd(price: ModelPrice, usage: InferRouteUsage) -> float | None:
         return None
     if usage.service_tier is not None and usage.service_tier not in STANDARD_SERVICE_TIERS:
         return None
-    uncached = max(0, usage.input_tokens - usage.cache_read_tokens - usage.cache_write_tokens)
+    uncached = usage.input_tokens - usage.cache_read_tokens - usage.cache_write_tokens
+    if uncached < 0:  # input_tokens counts the cached ones too: these are no counts of one call (MONEY-T1)
+        return None
     total = (
         uncached * rates.input
         + usage.cache_read_tokens * (rates.cache_read or 0.0)

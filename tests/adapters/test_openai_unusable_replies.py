@@ -178,6 +178,36 @@ async def test_an_answer_with_unreadable_usage_is_served_and_never_paid_for_twic
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("stream", [False, True])
+@pytest.mark.parametrize("details", [{"cached_tokens": 5000}, {"cached_tokens": 1000, "cache_write_tokens": 1}])
+async def test_openai_counts_cached_tokens_within_the_prompt_so_more_of_them_is_no_count(stream, details):
+    # 1,000 prompt tokens of which 5,000 were cached billed $0.00975, "priced"; they cost $0.0035 at most (MONEY-T1).
+    usage = {"prompt_tokens": 1000, "completion_tokens": 100, "prompt_tokens_details": details}
+    adapter = _adapter(Upstream(_answer(stream, usage)), openai_fields=True)
+    if stream:
+        end = [event async for event in adapter.stream(_req())][-1]
+        assert end.reply.content == "ANSWER" and not end.usage_reported
+    else:
+        reply_ = await adapter.complete(_req(stream=False))
+        assert reply_.content == "ANSWER" and not reply_.usage.reported
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stream", [False, True])
+@pytest.mark.parametrize("cached, billed", [(5000, None), (1000, 1000)])
+async def test_a_reply_openai_wrote_nothing_in_is_billed_only_by_counts_that_can_be(stream, cached, billed):
+    usage = {"prompt_tokens": 1000, "completion_tokens": 100, "prompt_tokens_details": {"cached_tokens": cached}}
+    response = _sse(_chunk({}), _chunk(usage=usage)) if stream else _ok(usage=usage, choices=[])
+    adapter = _adapter(Upstream(response), openai_fields=True)
+    with pytest.raises(ProviderError) as failed:
+        if stream:
+            [event async for event in adapter.stream(_req())]
+        else:
+            await adapter.complete(_req(stream=False))
+    assert (failed.value.billed.usage.input_tokens if failed.value.billed else None) == billed
+
+
+@pytest.mark.asyncio
 async def test_a_capped_tenant_pays_the_held_bound_for_an_answer_of_unknown_cost(harness):  # noqa: F811
     harness.providers(openai=("gpt-4o", ("gpt-4o*",), _adapter(Upstream(_answer(False, [1])))))
     harness.keys_mode()

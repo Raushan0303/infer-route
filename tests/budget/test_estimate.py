@@ -122,7 +122,10 @@ def test_anthropic_hints_follow_its_settings():
     adapter = anthropic("claude-sonnet-5-5", default_max_tokens=12000)
     assert adapter.default_max_tokens == 12000
     assert adapter.server_fallback_models("auto") == ("claude-sonnet-5",)
-    assert adapter.server_fallback_models("claude-fable-5-2") == ("claude-opus-4-8", "claude-opus-5")
+    assert adapter.server_fallback_models("claude-fable-5-1") == ("claude-opus-4-8", "claude-opus-5")
+    # Fable 5.1 bills more than either Opus, so a call to 5.2 is held for it.
+    assert adapter.server_fallback_models("claude-fable-5-2") == ("claude-fable-5-1", "claude-opus-4-8",
+                                                                  "claude-opus-5")
     assert adapter.server_fallback_models("claude-haiku-5-5") == ()  # Haiku 5.5 has no fallback
     assert anthropic(refusal_fallbacks=False).server_fallback_models("claude-opus-5-5") == ()
 

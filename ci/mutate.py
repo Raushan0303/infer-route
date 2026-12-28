@@ -119,6 +119,10 @@ TARGETS: dict[str, list[str]] = {
     # What every call is billed at. The table is pinned to a reviewed copy (tests/routing/reviewed_prices.py).
     "app/routing/pricing.py": ["tests/routing/test_reviewed_prices.py", "tests/routing/test_cost_arithmetic.py",
                                "tests/routing/test_pricing.py", "tests/routing/test_price_coverage.py", "tests/budget", *_MONEY_GATEWAY],
+    # Who gets a call with tools, a schema or an image, and how much one is held for. Pinned the same way
+    # (tests/routing/reviewed_models.py).
+    "app/routing/model_catalog.py": ["tests/routing/test_reviewed_models.py", "tests/routing/test_model_catalog.py",
+                                     *_gateway("models_endpoint", "auto_capabilities"), "tests/budget/test_estimate.py"],
     "app/ratelimit/quota.py": ["tests/ratelimit/test_quota_edges.py", "tests/ratelimit", *_MONEY_GATEWAY,
                                "tests/chaos"],
     "app/ratelimit/token_bucket.py": ["tests/ratelimit", "tests/gateway/test_tenant_limits.py", "tests/chaos"],
@@ -160,7 +164,7 @@ TARGETS: dict[str, list[str]] = {
                                                "unusable_replies", "embedding_attempts", "group_commit",
                                                "embedding_metering", "attempt_journal", "cancelled_attempts",
                                                "charged_amount", "spend_reconciles", "true_charges", "auto_tiers"),
-    "app/gateway/streaming.py": [*_gateway("stream_wire", "streaming", "stream_lifecycle", "stream_withdrawn_text",
+    "app/gateway/streaming.py": [*_gateway("stream_wire", "streaming", "citations", "stream_lifecycle", "stream_withdrawn_text",
                                            "thinking_round_trip", "stream_answering_model", "openai_stream_billing",
                                            "refusal_text_is_held", "text_check", "unreported_usage_quota", "fair_share", "cancelled_attempts",
                                            "usage_row_deadline", "unanswered_attempts", "billed_signal", "llm_span",
@@ -179,10 +183,12 @@ TARGETS: dict[str, list[str]] = {
     "app/adapters/openai.py": ["tests/adapters/test_openai_wire.py", "tests/adapters/test_openai_adapter.py",
                                "tests/adapters/test_openai_stream.py",
                                "tests/adapters/test_openai_unusable_replies.py",
-                               *_gateway("openai_stream_billing", "openai_embeddings", "cancelled_attempts"), "tests/adapters",
+                               *_gateway("openai_stream_billing", "openai_embeddings", "cancelled_attempts", "citations"),
+                               "tests/adapters",
                                *_gateway("openai_fields", "normalized_errors", "unusable_embeddings")],
     "app/adapters/anthropic.py": ["tests/adapters/test_anthropic_wire.py", "tests/adapters/test_anthropic_adapter.py",
                                   "tests/adapters/test_anthropic_stream.py",
+                                  "tests/adapters/test_claude_model_rules.py",
                                   "tests/adapters/test_translation.py", "tests/adapters/test_anthropic_thinking.py",
                                   "tests/adapters/test_anthropic_cache_breakpoints.py",
                                   "tests/adapters/test_anthropic_cache_scope.py", "tests/adapters",

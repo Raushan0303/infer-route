@@ -20,8 +20,9 @@ Sources:
     enforces json_schema on them is not established here, so it is None.
   Rows added 25 Dec 2026 (MON-04), limits read that day from the page each
     price came from (app/routing/pricing.py): Claude Opus 4.7 / 4.6 and Sonnet
-    4.6 from shared/models.md lines 69-73; Claude Opus 4.5, Opus 5.6 and Sonnet
-    5.6 have no limits in the reference, so they are None. OpenAI's from each
+    4.6 from shared/models.md lines 69-73; Claude Opus 4.5 has no limits in the
+    reference, so they are None. Opus 5.6 and Sonnet 5.6 (1M, 128K): the same
+    table, read again 29 Dec 2026. OpenAI's from each
     model's page (developers.openai.com/api/docs/models/<model>); gpt-oss-120b
     from https://console.groq.com/docs/models (text only). The OpenAI models
     those pages list as shut down are retired here: priced, never listed.
@@ -73,6 +74,7 @@ _GPT_4O_MINI_IMAGE_TOKENS = 2833 + _OPENAI_MAX_TILES * 5667  # 48,169
 _OPENAI_UNREAD_IMAGE_TOKENS = _GPT_4O_MINI_IMAGE_TOKENS
 
 _CLAUDE = Capabilities(tools=True, json_schema=True, vision=True)
+_CLAUDE_BEFORE_STRUCTURED_OUTPUTS = Capabilities(tools=True, json_schema=False, vision=True)
 _CLAUDE_1M = ModelSpec(1_000_000, 128_000, _CLAUDE, max_image_tokens=_CLAUDE_HIGH_RES_IMAGE_TOKENS)
 _GPT = Capabilities(tools=True, json_schema=True, vision=True)
 _GROQ_LLAMA = ModelSpec(None, None, Capabilities(tools=True, json_schema=None, vision=False))
@@ -94,13 +96,13 @@ MODEL_SPECS: dict[str, ModelSpec] = {
     "claude-sonnet-5": _CLAUDE_1M,
     "claude-haiku-5-5": _CLAUDE_1M,
     "claude-haiku-4-5": ModelSpec(200_000, 64_000, _CLAUDE, max_image_tokens=_CLAUDE_STANDARD_IMAGE_TOKENS),
-    # Retired (shared/models.md): Feb 19 2026 and Jun 15 2026.
-    "claude-3-5-haiku-20241022": ModelSpec(None, None, _CLAUDE, retired=True,
+    # Retired (shared/models.md): Feb 19 2026 and Jun 15 2026. Neither is among the models with structured outputs.
+    "claude-3-5-haiku-20241022": ModelSpec(None, None, _CLAUDE_BEFORE_STRUCTURED_OUTPUTS, retired=True,
                                            max_image_tokens=_CLAUDE_STANDARD_IMAGE_TOKENS),
-    "claude-sonnet-4-20250514": ModelSpec(None, None, _CLAUDE, retired=True,
+    "claude-sonnet-4-20250514": ModelSpec(None, None, _CLAUDE_BEFORE_STRUCTURED_OUTPUTS, retired=True,
                                           max_image_tokens=_CLAUDE_STANDARD_IMAGE_TOKENS),
-    "claude-opus-5-6": ModelSpec(None, None, _CLAUDE, max_image_tokens=_CLAUDE_HIGH_RES_IMAGE_TOKENS),
-    "claude-sonnet-5-6": ModelSpec(None, None, _CLAUDE, max_image_tokens=_CLAUDE_HIGH_RES_IMAGE_TOKENS),
+    "claude-opus-5-6": _CLAUDE_1M,
+    "claude-sonnet-5-6": _CLAUDE_1M,
     "claude-opus-4-7": _CLAUDE_1M,  # 4.7 and later: the high-resolution image tier
     "claude-opus-4-6": _CLAUDE_4_6,
     "claude-sonnet-4-6": _CLAUDE_4_6,
@@ -126,7 +128,7 @@ UNKNOWN_SPEC = ModelSpec(None, None, Capabilities(tools=None, json_schema=None, 
 
 # A model the catalog lacks may bill an image as dearly as any model it lists:
 # a bound must hold for it too.
-LARGEST_IMAGE_TOKENS = max(spec.max_image_tokens or 0 for spec in MODEL_SPECS.values())
+LARGEST_IMAGE_TOKENS = max(spec.max_image_tokens for spec in MODEL_SPECS.values() if spec.max_image_tokens)
 
 
 def capabilities_of(model: str) -> Capabilities:

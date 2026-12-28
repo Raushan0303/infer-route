@@ -22,6 +22,7 @@ from typing import Any
 
 import anyio
 import httpx
+from pydantic import ValidationError
 
 from app.adapters.base import Verdict, shows_up, upstream_headers
 from app.adapters.errors import (
@@ -48,6 +49,7 @@ from app.core.foreign_text import writable_text
 from app.resilience.billable_attempts import report_cancelled_attempt
 from app.resilience.timeouts import ReadTimeouts
 from app.adapters.stream_events import (
+    AnnotationsDelta,
     RefusalDelta,
     StreamEnd,
     StreamEvent,
@@ -56,6 +58,7 @@ from app.adapters.stream_events import (
     ToolCallDelta,
 )
 from app.gateway.models import (
+    Annotation,
     FinishReason,
     FunctionCall,
     InferRouteRequest,
@@ -160,7 +163,8 @@ def _tool_call(call: dict) -> ToolCall:
     return ToolCall(id=call["id"], function=FunctionCall(name=function["name"], arguments=arguments))
 
 
-def _reported_usage(usage: Any, service_tier: str | None = None, *, wrote: bool = False) -> InferRouteUsage | None:
+def _reported_usage(usage: Any, service_tier: str | None = None, *, wrote: bool = False,
+                    from_openai: bool = False) -> InferRouteUsage | None:
     """The usage a provider reported, or None when it reported none that can be read.
 
     Never an exception: the answer beside a broken usage field is good, and
@@ -168,9 +172,11 @@ def _reported_usage(usage: Any, service_tier: str | None = None, *, wrote: bool 
     without a single token is none: a server that does not count sends that.
     So is one without output tokens for a reply that has text (`wrote`).
     `service_tier` is the tier OpenAI says served it (None from other servers).
+    `from_openai`: the reply is OpenAI's own, whose cached tokens are part of
+    its prompt tokens, so more of them than of those is no count (MONEY-T1).
     """
     try:
-        counted = _read_usage(usage, service_tier)
+        counted = _read_usage(usage, service_tier, from_openai)
     except _MALFORMED:
         return None
     if not counted.output_tokens and (wrote or not counted.input_tokens):
@@ -178,12 +184,14 @@ def _reported_usage(usage: Any, service_tier: str | None = None, *, wrote: bool 
     return counted
 
 
-def _read_usage(usage: Any, service_tier: str | None) -> InferRouteUsage:
+def _read_usage(usage: Any, service_tier: str | None, from_openai: bool) -> InferRouteUsage:
     details = usage.get("prompt_tokens_details") or {}
     prompt = token_count(usage.get("prompt_tokens"))
     cache_read = token_count(details.get("cached_tokens"))
     cache_write = token_count(details.get("cache_write_tokens"))
     if cache_read + cache_write > prompt:
+        if from_openai:
+            raise ValueError("more cached tokens than prompt tokens")
         # This provider reports prompt_tokens without its cached tokens;
         # callers expect the inclusive count.
         prompt = total_count(prompt, cache_read, cache_write)
@@ -201,7 +209,7 @@ _MALFORMED = (AttributeError, IndexError, KeyError, TypeError, ValueError)
 
 
 def _without_usable_choice(provider_id: str, data: dict, model: str, latency_ms: float,
-                           service_tier: str | None = None) -> ProviderError:
+                           service_tier: str | None = None, *, from_openai: bool = False) -> ProviderError:
     """The failure for a 200 that holds no choice anyone could use: none at all, or a malformed one.
 
     With usage in it, the provider ran the call and says what it billed. That
@@ -209,7 +217,7 @@ def _without_usable_choice(provider_id: str, data: dict, model: str, latency_ms:
     to the next provider, which billed again. Without usage nothing says it
     ran, and it is a failure like any other unreadable reply.
     """
-    usage = _reported_usage(data.get("usage"), service_tier)
+    usage = _reported_usage(data.get("usage"), service_tier, from_openai=from_openai)
     if usage is None:
         return ProviderError.unavailable(provider_id, "the reply has no usable choice")
     return ProviderError.unusable_reply(
@@ -225,6 +233,22 @@ def _completion_details(usage: object) -> dict | None:
     if not isinstance(details, dict):
         return None
     return {writable_text(name): value for name, value in details.items() if is_count(value)} or None
+
+
+def _citations(annotations: object) -> list[Annotation]:
+    """The web pages an answer cites (OpenAI's web search), in OpenAI's shape.
+
+    They stand beside an answer that is good, and paid for, so one that is
+    not shaped as OpenAI's is left out, never an error; so is another kind of
+    annotation, which no client of chat completions reads.
+    """
+    citations = []
+    for annotation in annotations if isinstance(annotations, list) else ():
+        try:
+            citations.append(Annotation.model_validate(annotation))
+        except ValidationError:
+            continue
+    return citations
 
 
 def _string(value: object) -> str | None:
@@ -467,7 +491,8 @@ class OpenAIAdapter:
             return self._read_choice(data, model, latency_ms)
         except _MALFORMED:
             service_tier = _string(data.get("service_tier")) if self._openai_fields else None
-            raise _without_usable_choice(self._provider_id, data, model, latency_ms, service_tier) from None
+            raise _without_usable_choice(self._provider_id, data, model, latency_ms, service_tier,
+                                         from_openai=self._openai_fields) from None
 
     def _read_choice(self, data: dict, model: str, latency_ms: float) -> InferRouteResponse:
         choice = data["choices"][0]
@@ -479,7 +504,8 @@ class OpenAIAdapter:
         tool_calls = [_tool_call(call) for call in message.get("tool_calls") or []]
         service_tier = _string(data.get("service_tier")) if self._openai_fields else None
         usage = _reported_usage(data.get("usage"), service_tier,
-                                wrote=bool(message.get("content") or message.get("refusal") or tool_calls))
+                                wrote=bool(message.get("content") or message.get("refusal") or tool_calls),
+                                from_openai=self._openai_fields)
         return InferRouteResponse(
             id=str(data.get("id") or ""),
             content=message.get("content"),
@@ -491,6 +517,7 @@ class OpenAIAdapter:
             finish_reason=_FINISH_REASONS.get(raw_finish, "stop"),
             stop_reason=raw_finish,
             refusal=message.get("refusal"),
+            annotations=_citations(message.get("annotations")) or None,
             system_fingerprint=_string(data.get("system_fingerprint")) if self._openai_fields else None,
             service_tier=service_tier,
             completion_tokens_details=_completion_details(data.get("usage")) if self._openai_fields else None,
@@ -615,6 +642,7 @@ class ChunkReader:
         self._started = False
         self._text: list[str] = []
         self._refusal: list[str] = []
+        self._annotations: list[Annotation] = []
         self._calls: list[_CallParts] = []  # in order of arrival
         self._call_at: dict[object, _CallParts] = {}  # the provider's index -> the call it means now
         self._finish_reason: str | None = None
@@ -679,11 +707,12 @@ class ChunkReader:
             if self.done and self._usage is not None:
                 # It said it was done, and what it bills. (Usage alone may be a count still running.)
                 raise _without_usable_choice(self._provider_id, {"usage": self._usage}, self._model, latency_ms,
-                                             self._service_tier)
+                                             self._service_tier, from_openai=self._openai_fields)
             raise ProviderError.unavailable(self._provider_id, "the stream ended before the reply finished")
         raw_finish = self._finish_reason
         usage = _reported_usage(self._usage, self._service_tier,
-                                wrote=bool(self._text or self._refusal or self._calls))
+                                wrote=bool(self._text or self._refusal or self._calls),
+                                from_openai=self._openai_fields)
         reply = InferRouteResponse(
             id=self._id,
             content="".join(self._text) or None,
@@ -696,6 +725,7 @@ class ChunkReader:
             finish_reason=_FINISH_REASONS.get(raw_finish, "stop"),
             stop_reason=raw_finish,
             refusal="".join(self._refusal) or None,
+            annotations=self._annotations or None,
             system_fingerprint=self._system_fingerprint,
             service_tier=self._service_tier,
             completion_tokens_details=_completion_details(self._usage) if self._openai_fields else None,
@@ -729,6 +759,10 @@ class ChunkReader:
         if isinstance(refusal, str) and refusal:
             self._refusal.append(refusal)
             events.append(RefusalDelta(refusal))
+        citations = _citations(delta.get("annotations"))
+        if citations:
+            self._annotations += citations
+            events.append(AnnotationsDelta(citations))
         for call in delta.get("tool_calls") or []:
             events.extend(self._tool_call(call))
         if choice.get("finish_reason"):

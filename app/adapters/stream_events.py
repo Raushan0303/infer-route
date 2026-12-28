@@ -5,6 +5,7 @@
                     so up to this event the gateway may still fail over.
     TextDelta       answer text, as it arrives
     ToolCallDelta   a tool call: its id and name first, then its arguments in pieces
+    AnnotationsDelta  the web pages the text cites (OpenAI's web search)
     RefusalDelta    the provider declined; the text says why
     ReasoningDelta  the reply's reasoning, whole, once it is known which of it
                     the client may send back (before the tool calls)
@@ -16,7 +17,7 @@ An adapter raises ProviderError for every failure, before StreamStart or after.
 """
 from dataclasses import dataclass
 
-from app.gateway.models import InferRouteResponse, InferRouteUsage, ReasoningDetail
+from app.gateway.models import Annotation, InferRouteResponse, InferRouteUsage, ReasoningDetail
 
 
 @dataclass(frozen=True)
@@ -49,6 +50,11 @@ class RefusalDelta:
 
 
 @dataclass(frozen=True)
+class AnnotationsDelta:
+    annotations: list[Annotation]
+
+
+@dataclass(frozen=True)
 class ReasoningDelta:
     details: list[ReasoningDetail]
 
@@ -61,4 +67,4 @@ class StreamEnd:
     usage_reported: bool = True
 
 
-StreamEvent = StreamStart | TextDelta | ToolCallDelta | RefusalDelta | ReasoningDelta | StreamEnd
+StreamEvent = StreamStart | TextDelta | ToolCallDelta | AnnotationsDelta | RefusalDelta | ReasoningDelta | StreamEnd

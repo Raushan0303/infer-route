@@ -26,6 +26,11 @@ def test_a_prompt_read_whole_from_the_cache_has_no_uncached_token():
     assert cost_of_call("claude-sonnet-5-5", usage(100, cache_read_tokens=100)).usd == 0.00001
 
 
+@pytest.mark.parametrize("cached", [{"cache_read_tokens": 101}, {"cache_read_tokens": 60, "cache_write_tokens": 41}])
+def test_more_cached_tokens_than_prompt_tokens_are_no_counts_to_bill_by(cached):
+    assert cost_of_call("claude-sonnet-5-5", usage(100, 10, **cached)) == UNKNOWN
+
+
 def test_a_cost_is_rounded_to_a_hundred_millionth_of_a_dollar():
     one_write = cost_of_call("claude-haiku-5-5", usage(1, cache_write_tokens=1, cache_write_1h_tokens=0)).usd
     assert one_write in (0.00000012, 0.00000013)  # $0.000000125
