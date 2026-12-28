@@ -295,6 +295,12 @@ class ProviderError(Exception):
         """
         return self.unanswered or self.billed is not None
 
+    @property
+    def from_provider(self) -> bool:
+        """The provider itself sent this: an error of its own, or a reply that cannot be used. Not a silence, nor the
+        gateway's own refusal."""
+        return self.provider_text or self.provider_answered
+
     @classmethod
     def from_status(
         cls,

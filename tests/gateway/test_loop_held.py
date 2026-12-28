@@ -16,14 +16,24 @@ import pytest
 from app.budget import estimate
 from app.gateway.embeddings import EmbeddingRequest, embeddings_reply
 from app.gateway.models import InferRouteRequest
-from app.rag.embeddings import HELD_BYTES_PER_NUMBER, VECTORS_PER_STEP, RAGEmbeddingService, _Reply, _vectors
+from app.rag.embeddings import (
+    VECTORS_PER_STEP,
+    RAGEmbeddingService,
+    _Reply,
+    _vectors,
+    held_bytes,
+)
 from app.rag.store import SEARCHED_CHARS, Document, VectorStore
 from app.resilience.circuit_breaker import CircuitBreaker
 from app.routing.complexity_classifier import ComplexityClassifier
 from app.routing.pricing import CallCost
 from app.routing.provider_registry import ProviderRegistry
 from app.routing.routing_service import RoutingService
-from app.routing.strategies import CLASSIFIED_CHARS, COMPLEXITY_KEYWORDS, IntelligenceAware
+from app.routing.strategies import (
+    CLASSIFIED_CHARS,
+    COMPLEXITY_KEYWORDS,
+    IntelligenceAware,
+)
 from tests.gateway.app_harness import SONNET, FakeAdapter, reply
 
 MIB = 1024 * 1024
@@ -229,6 +239,25 @@ async def test_the_largest_embeddings_reply_does_not_hold_the_loop(harness, step
 
 
 @pytest.mark.asyncio
+async def test_others_run_while_a_large_reply_is_written():
+    """Counted in turns of the loop: written as fast as it can be, 64 vectors let everybody else run four times."""
+    turns = 0
+
+    async def others():
+        nonlocal turns
+        while True:
+            turns += 1
+            await asyncio.sleep(0)
+    asked = EmbeddingRequest(model="m", dimensions=None, encoding_format="float", user=None)
+    running = asyncio.create_task(others())
+    async for _ in embeddings_reply([array("f", [0.5])] * (4 * VECTORS_PER_STEP), asked, prompt_tokens=1,
+                                    cost=CallCost(1.0, "priced")):
+        pass
+    running.cancel()
+    assert turns >= 4
+
+
+@pytest.mark.asyncio
 async def test_a_large_provider_reply_is_read_in_steps(steps):
     raw = _provider_reply(2048, 3072)
     await steps.begin()
@@ -250,6 +279,7 @@ async def _read(raw: bytes, pieces_of: int) -> object:
     lambda raw: raw,
     lambda raw: raw.replace(b'"model": "m"', b'"model": "m] [", "x": [[1, [2]], [' + b" " * 2000 + b"]]"),
     lambda raw: raw.replace(b", ", b",").replace(b"[0.0", b"[ 0.0"),
+    lambda raw: raw.replace(b'"model": "m"', b'"model": "[' + b"1, " * 600 + b'1], {\\"embedding\\": [1, 2]}"'),  # a text
 ])
 async def test_what_a_reply_says_is_read_as_it_stands_however_it_is_cut(change, pieces_of):
     raw = change(_provider_reply(40, 1536))
@@ -266,7 +296,6 @@ async def test_what_a_reply_says_is_read_as_it_stands_however_it_is_cut(change, 
     lambda raw: raw[:-1],
     lambda raw: raw[:len(raw) // 2],
     lambda raw: raw.replace(b", ", b",, ", 1),
-    lambda raw: raw.replace(b'"model": "m"', b'"model": "[' + b"1, " * 600 + b'1]"'),  # numbers inside a text
 ])
 async def test_a_reply_that_is_not_json_is_an_error(broken):
     with pytest.raises(ValueError):
@@ -274,17 +303,19 @@ async def test_a_reply_that_is_not_json_is_an_error(broken):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("count, size, calls", [(500, 3072, 1), (2048, 100, 4), (2048, 64, 4), (2048, 8, 4), (2048, 1, 4)])
 @pytest.mark.parametrize("encoding_format", ["float", "base64"])
-async def test_an_embeddings_call_holds_what_it_counts_for_and_never_a_whole_reply(encoding_format):
+async def test_an_embeddings_call_holds_what_it_counts_for_and_never_a_whole_reply(encoding_format, count, size, calls):
     """2,048 vectors of 3,072 numbers, asked for with 10 KB, took 300 of the 320 MiB all bodies together may (SHARE-N2).
+    And short vectors, of up to about 76 numbers, were kept as Python floats: up to 12 times what was counted.
 
     By a server on a socket that writes as it is read, as OpenAI's is. Counted with tracemalloc: bytes, not time.
     """
-    count, size = 500, 3072
     raw = _provider_reply(count, size)
 
     async def serve(reader, writer):
-        await reader.readuntil(b"\r\n\r\n")
+        head = await reader.readuntil(b"\r\n\r\n")
+        await reader.readexactly(int(re.search(rb"(?i)content-length: (\d+)", head)[1]))  # unread, a close is a reset
         writer.write(b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nConnection: close\r\n\r\n")
         for at in range(0, len(raw), 65_536):
             writer.write(raw[at:at + 65_536])
@@ -304,11 +335,12 @@ async def test_an_embeddings_call_holds_what_it_counts_for_and_never_a_whole_rep
     await call()  # what the first call loads is not the vectors'
     tracemalloc.start(1)
     try:
-        written = await call()
+        [written, *_] = await asyncio.gather(*(call() for _ in range(calls)))
         _, peak = tracemalloc.get_traced_memory()
     finally:
         tracemalloc.stop()
         server.close()
         await client.close()
-    assert written > count * size * HELD_BYTES_PER_NUMBER  # so the reply was not held whole either
-    assert peak < count * size * HELD_BYTES_PER_NUMBER + MIB
+    assert peak < calls * held_bytes(count, size) + MIB
+    if size > 100:
+        assert written > peak  # so the reply was not held whole either

@@ -39,7 +39,7 @@ from app.observability import genai
 from app.observability.attempts import observed
 from app.observability.metrics import gateway_overloaded_total
 from app.rag.embeddings import VECTORS_PER_STEP, EmbeddingCall
-from app.resilience.in_flight import backend_full, enter_backend
+from app.resilience.in_flight import backend_answered, backend_full, enter_backend
 from app.routing.pricing import CallCost
 
 # The provider behind every embedding: its usage rows, metrics and errors name it.
@@ -325,8 +325,13 @@ class ObservedEmbeddings:
         try:
             answered = await observed(call, model_for=lambda _provider: asked,
                                       operation=genai.EMBEDDINGS)(_Provider(EMBEDDING_PROVIDER))
+        except ProviderError as error:
+            if error.from_provider:
+                backend_answered(_BACKEND)
+            raise
         finally:
             leave()
+        backend_answered(_BACKEND)
         collected = _answered.get()
         if collected is not None:
             collected.append(EmbeddingCall(answered.tokens))

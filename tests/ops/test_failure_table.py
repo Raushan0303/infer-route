@@ -89,7 +89,7 @@ SAYS: dict[str, tuple[str, ...]] = {
         "A tenant with a USD cap is refused whatever its plan says", "Rate limits go on, counted in each process"),
     "The cache Redis down": ("Nothing but latency", "every lookup misses"),
     "The key store down": ("503 `key_registry_unavailable`",),
-    "One provider down": ("Failover to the next provider", "at most three times the places that are still free"),
+    "One provider down": ("Failover to the next provider", "at most three quarters of the places the other backends' calls leave"),
     "Every provider for a model down": ("502 or 503 with Retry-After",),
     "The outbox disk full": ("Calls still served", "usage rows are lost while Postgres is also away",
                              "until the instance is unready", "where nothing reads readiness, for as long as it lasts"),

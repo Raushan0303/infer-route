@@ -27,10 +27,18 @@ _PROVIDER = "openai"
 # 2,048 vectors of 3,072 numbers are a reply of 77 MiB: read, checked and written at once they held the event loop,
 # and every other tenant's calls, for 5 s (SEC-R1). So this many vectors at a time, with the loop let go in between.
 VECTORS_PER_STEP = 16
-# What a call holds in memory for each number of its vectors: 4 bytes, and what is around them. Its reply is never held
-# whole, nor is the client's: kept as text and as Python floats, 2,048 long vectors took 300 MiB (SHARE-N2).
+# What a call holds in memory for each number of its vectors: 4 bytes, and what is around them. And for each vector,
+# however short: the array, its place in the lists, and the JSON around it (up to 660). Its reply is never held whole,
+# nor is the client's: kept as text and as Python floats, 2,048 long vectors took 300 MiB (SHARE-N2).
 HELD_BYTES_PER_NUMBER = 5
-_LONG_VECTOR = re.compile(rb"\[[-+.0-9eE,\s]{1024,}\]")
+HELD_BYTES_PER_VECTOR = 768
+# A vector in the reply. No text can hold one: the quotes in a text are escaped.
+_VECTOR = re.compile(rb'"embedding"\s*:\s*(\[[-+.0-9eE,\s]*\])')
+
+
+def held_bytes(vectors: int, numbers: int) -> int:
+    """What a call that asks for so many `vectors`, of so many `numbers` each, holds in memory."""
+    return vectors * (HELD_BYTES_PER_VECTOR + numbers * HELD_BYTES_PER_NUMBER)
 
 
 @dataclass(frozen=True)
@@ -166,7 +174,7 @@ def _not_unpacked(body: dict) -> ProviderError:
 
 
 class _Reply:
-    """The API's reply as it comes in: each long vector is taken out of the text once it is whole, 4 bytes a number.
+    """The API's reply as it comes in: each vector is taken out of the text once it is whole, 4 bytes a number.
 
     As a large request body is read (app/gateway/body.py _loads_in_steps): a
     number nobody can guess is left in the vector's place, for parse_float to
@@ -177,7 +185,7 @@ class _Reply:
         self._mark = f"0.{secrets.randbits(128)}"
         self._vectors: dict[str, array] = {}
         self._rest: list[bytes] = []  # the reply without them
-        self._open: list[bytes] = []  # from the last bracket on, which may open a vector whose end is still to come
+        self._open: list[bytes] = []  # from the last entry's start on: its vector's end may be still to come
 
     async def feed(self, piece: bytes) -> None:
         """Raises ValueError for a vector that is not JSON."""
@@ -186,27 +194,28 @@ class _Reply:
             return
         text = b"".join(self._open)
         end = 0
-        for found in _LONG_VECTOR.finditer(text):
+        for found in _VECTOR.finditer(text):
+            try:
+                vector = array("f", json.loads(found[1]))
+            except OverflowError:  # a whole number no float holds: it stays in the text, for _vectors to refuse
+                continue
             name = f"{self._mark}e{len(self._vectors)}"
-            self._vectors[name] = array("f", json.loads(found[0]))
-            self._rest += [text[end:found.start()], name.encode()]
+            self._vectors[name] = vector
+            self._rest += [text[end:found.start(1)], name.encode()]
             end = found.end()
             if len(self._vectors) % VECTORS_PER_STEP == 0:
                 await asyncio.sleep(0)
-        opens_at = text.rfind(b"[", end)
+        opens_at = text.rfind(b"{", end)
         self._open = [text[opens_at:]] if opens_at >= 0 else []
         self._rest.append(text[end:opens_at] if opens_at >= 0 else text[end:])
 
     def value(self) -> Any:
-        """The whole reply, or a ValueError when it is not JSON (or holds a vector inside a text, which is no vector)."""
+        """The whole reply, or a ValueError when it is not JSON."""
         def vector_or_number(literal: str) -> array | float:
             vector = self._vectors.pop(literal, None)
             return float(literal) if vector is None else vector
 
-        read = json.loads(b"".join([*self._rest, *self._open]), parse_float=vector_or_number)
-        if self._vectors:
-            raise ValueError("numbers in brackets inside a text")
-        return read
+        return json.loads(b"".join([*self._rest, *self._open]), parse_float=vector_or_number)
 
 
 def _billed_tokens(data: dict) -> int | None:

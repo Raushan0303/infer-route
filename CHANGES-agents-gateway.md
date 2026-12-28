@@ -3218,7 +3218,7 @@ One party crowding out the others, again: a review found the third shared resour
 - Default taken 2026-12-28, owner to confirm: vectors leave memory once Postgres has them, so a search during an outage of Postgres is by words only.
 - Default taken 2026-12-28, owner to confirm: of the pool, two connections kept free, half for tenants' reads and writes, a fifth for upserts; two reads and one upsert at a time a tenant.
 - Default taken 2026-12-28, owner to confirm: a busy pool is a 503 for a write, not a 200 with `persisted: false`.
-- Default taken 2026-12-28, owner to confirm: one provider account has at most 0.75 of the places while another can serve (`INFERROUTE_PROVIDER_IN_FLIGHT_SHARE`). Since lane share, below, that is of the places free for it.
+- Default taken 2026-12-28, owner to confirm: one provider account has at most 0.75 of the places while another can serve (`INFERROUTE_PROVIDER_IN_FLIGHT_SHARE`). Since lane share, below, one that looks hung has it only of the places the calls to others leave.
 - Default taken 2026-12-28, owner to confirm: 3 test calls after a cooldown, where it was 1.
 
 ## Lane watch (2026-12-28): what changed and why
@@ -3407,6 +3407,7 @@ A second pair of eyes tried to break the lanes tools and tenant 2, and found fou
 - After an outage three test calls may be out, and the first that failed opened the breaker again, for twice as long. A tenant whose own calls fail quickly (a prompt that gets a 500) won that race again and again: with 10 of its calls a second beside 3 tenants whose calls work, the breaker was still not closed after an hour in 200 of 200 simulated outages that were over.
 - Now a test that fails gives its place to the next call, and its tenant waits one cooldown (15 s) before it may test again, in this round and the later ones, until the breaker closes. The breaker opens again, for twice as long, only when tests of two tenants have failed in the same round. A success always closes it, also that of a test still out when others opened it again.
 - So one tenant alone never doubles the cooldown, however many rounds. The price: a provider that still fails for everybody gets more test calls while it does, 7 to 18 in simulated outages of random length, where it was 4 to 5 with a single test call. It was open to all again as soon after them as before, or sooner.
+- And the price with a provider that is up and fails most calls (70 to 97% of everybody's, simulated for an hour with 20 and 100 tenants): more callers get its failure. Of failures that take the read timeout, up to 30% more than before (for example 5,944 an hour where it was 4,826). Of failures that come at once, 1.5 to 3 times as many, and still few: 46 to 106 an hour where it was 29 to 43. In return about as many more calls are answered.
 - Half of a hundred simulated outages were over for everyone after (3 good tenants whose calls take 20 s; the bad ones send 10 calls a second each):
 
 | Bad tenants | One test call (until 2026-12-28) | Now |
@@ -3423,7 +3424,7 @@ A second pair of eyes tried to break the lanes tools and tenant 2, and found fou
 **Hung backends filled the gateway: several providers, a tool server, the embeddings API (SHARE-N3, SHARE-N6)**
 
 - One hung provider was held to 384 of the 512 places, a second one took the rest. A hung MCP tool server and a hung embeddings API had no limit at all, and refused other tenants' chats to a healthy provider for minutes.
-- One rule for all of them now (`InFlight.backend_full()` in `app/resilience/in_flight.py`): a backend may hold at most three times the places that no backend's call holds at that moment. It needs no list of who is well. However many hang, some places are left:
+- One rule for all of them now (`InFlight.backend_full()` in `app/resilience/in_flight.py`): a backend that hangs may hold at most three times the places that no backend's call holds at that moment. It needs no list of who is well. However many hang, some places are left. (As first written it held healthy backends to the same, and refused them calls: "Lane busy is not hung", below.)
 
 | Backends that hang | Each holds | A healthy one gets beside them |
 |---|---|---|
@@ -3440,7 +3441,7 @@ A second pair of eyes tried to break the lanes tools and tenant 2, and found fou
 **One embeddings call of 10 KB took nearly all of the memory count (SHARE-N2)**
 
 - A legal call (2,048 inputs, `text-embedding-3-large`) counted for 300 of the 320 MiB while it ran. Another tenant's upserts were refused, 25 of 25, for as long as one tenant sent such calls one after the other.
-- The memory was real, so it is smaller now. The reply is read as it arrives, each vector going to 4 bytes a number at once, and written to the caller one vector at a time. Measured for that call: 25.5 MiB at most, where it is counted as 30 (5 bytes a number).
+- The memory was real, so it is smaller now. The reply is read as it arrives, each vector going to 4 bytes a number at once, and written to the caller one vector at a time. Measured for that call: 25.5 MiB at most, where it was counted as 30 (5 bytes a number). This was true only of vectors of more than about 80 numbers: see "Lane busy is not hung".
 - A tenant's bodies and vectors may take at most three times what they leave free of the total, the rule the places have. So a few tenants with all that one may hold (128 MiB) leave some for the next. The only body in the gateway, and one of up to 256 KiB, is still never refused.
 
 **What an existing caller will notice**
@@ -3464,9 +3465,43 @@ A second pair of eyes tried to break the lanes tools and tenant 2, and found fou
 
 **Defaults taken**
 
-- Default taken 2026-12-28, owner to confirm: `INFERROUTE_PROVIDER_IN_FLIGHT_SHARE` keeps its 0.75, and is now what one busy backend of any kind gets when no other is: three times the free places.
+- Default taken 2026-12-28, owner to confirm: `INFERROUTE_PROVIDER_IN_FLIGHT_SHARE` keeps its 0.75, and is now what a backend of any kind gets.
 - Default taken 2026-12-28, owner to confirm: the same three times for the memory of bodies and vectors (`TIMES_WHAT_IS_FREE` in `app/gateway/body.py`, no setting).
 - Default taken 2026-12-28, owner to confirm: a tenant whose test call failed waits one cooldown, not a growing one, before its next.
+
+## Lane busy is not hung (2026-12-28): what changed and why
+
+A review of lane share found that its rule for hung backends also refused calls to healthy ones, and that short vectors were not counted at what they take.
+
+**Healthy backends were refused calls the gateway had places for**
+
+- "At most three times the places that are free" needs nobody to say who hangs, and so it held everybody to it. With answers that take 2 s: two providers with 230 calls each had 372 of 2,338 calls refused in 9 s, one with 440 beside a single embeddings caller 619 of 2,351, 340 beside 100 calls 421 of 1,803, 350 beside 60 embeddings calls 274 of 1,804. Before lane share, none.
+- Now a backend that answers is held to a fixed share, 360 places, and a lone chat provider to none, as before lane share for chat. Three times what is free holds only a backend that looks hung: it has taken 30 calls (a sixteenth of the places) since its last answer, and that was 1 s ago or more. An answer is a reply, an error the backend itself sent, or any part of a stream. A caller who hangs up, a deadline, a cancel, a connection that failed or a read timeout is none.
+- The same loads now have 0 refused from the first answers on, but for one call of about 2,000 in two of seven runs of 230 beside 230 (see Left). From nothing at all (every caller arrives within 1.3 s, no backend has answered yet) 0 to 84 calls are refused before the first reply, 2 s later: until then nobody can tell two slow backends from two that hang, and each of two is held to 206.
+- What backends that hang may hold is unchanged: 360, 206 each, 144 each, and 90, 51 or 36 for a healthy one beside them.
+- It is not a longer silence, such as 5 s, because two backends that stop answering together have no limit but 360 each until they look hung. At 100 calls a second between them they take 100 more in 1 s, and would have every place in 5 s, for up to the 120 s of the read timeout. At several hundred calls a second they still can in 1 s.
+- When a tool replica's trial call after a failure finds its server full, the next call makes the trial. It used to be over with nothing sent, and the wait for the next doubled.
+
+**Short vectors were counted at a twelfth of what they take**
+
+- `dimensions` may be as low as 1. A vector whose JSON was shorter than 1,024 characters (up to about 76 numbers) was kept as Python floats and counted as float32. One tenant's 150 calls of 2,048 inputs at 76 numbers took the process to 1,412 MiB, and 240 calls of eight tenants on the default plan to 2,243, past the 1.5 GiB an instance is advised.
+- Every vector is now taken out of the reply as it arrives, whatever its length, and a call counts 768 bytes for each vector besides 5 for each number, in `/v1/embeddings` and in a RAG upsert. The same two loads now peak at 210 and 425 MiB, and the calls past a tenant's or the gateway's memory get their 429 or 503. Measured from 1 to 3,072 numbers and 1 to 2,048 inputs, a call of 512 inputs or more takes 60 to 95% of what it counts for.
+
+**Left**
+
+- A call also holds the piece of the reply it is reading, up to about 140 KB, which is not counted: about 60 MiB for a gateway full of small calls.
+- A backend that hangs some of its calls and answers others does not look hung. It is held to 360 places; two such can fill the 480 between them, and what is left then is the last 32 places and the breaker.
+- Many callers that move in step can make a healthy backend look hung between two waves: in those two runs a provider had taken 70 calls after its last answer, and the next answers were due 1.3 s later. A call that comes in that gap, on a gateway about nine tenths full, can get the 503 with `Retry-After: 1`.
+- Tools or embeddings that are all a gateway serves are held to 360 places too: only a lone chat provider has them all.
+
+**Tests**
+
+- `tests/gateway/test_busy_is_not_hung.py`: loads and hangs simulated with a clock moved by hand, and what counts as an answer, for each kind of backend. New cases in `test_loop_held.py` and `test_vectors_held.py`.
+
+**Defaults taken**
+
+- Default taken 2026-12-28, owner to confirm: a backend looks hung after 30 calls (`UNANSWERED_CALLS`, a sixteenth of the places) and 1 s (`SILENT_FOR_S`) without an answer; constants in `app/resilience/in_flight.py`, no settings.
+- Default taken 2026-12-28, owner to confirm: 768 bytes for each vector (`HELD_BYTES_PER_VECTOR` in `app/rag/embeddings.py`).
 
 ## What an existing caller will notice (changed on purpose)
 

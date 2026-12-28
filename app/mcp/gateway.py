@@ -59,7 +59,7 @@ from app.observability.log_words import told
 from app.observability.metrics import mcp_tool_invoke_total
 from app.resilience.breakers import BreakerBoard, Gate
 from app.resilience.circuit_breaker import CircuitBreaker
-from app.resilience.in_flight import backend_full, enter_backend
+from app.resilience.in_flight import backend_answered, backend_full, enter_backend
 
 logger = logging.getLogger("inferroute")
 
@@ -234,6 +234,9 @@ class MCPGateway:
             backend = f"tool:{replica.endpoint}"  # one server answers for all its tools
             if backend_full(backend):
                 busy = True
+                if replica is replicas[0] and not replica.healthy and any(r.healthy for r in replicas):
+                    # It was this replica's trial (MCPRegistry.in_call_order), and was not made: the next call's.
+                    replica.trial_at, replica.trial_wait_s = 0.0, replica.trial_wait_s / 2
                 continue
             gate = self._gate(tool_name, replica.replica_id, caller)
             if not await gate.admit():
@@ -252,6 +255,8 @@ class MCPGateway:
             finally:
                 self._registry.decrement_in_flight(tool_name, replica.replica_id)
                 leave_backend()
+            if attempt.result is not None or attempt.refusal is not None or isinstance(attempt.error, HTTPFailure):
+                backend_answered(backend)
 
             if isinstance(attempt.error, NoRoomForResult) and not attempt.sent:
                 await gate.no_verdict()  # not even for the handshake's answer: the tool did not run
