@@ -178,7 +178,8 @@ class MCPRegistry:
         now = time.monotonic()
         trial = None
         if may_try and any(r.healthy for r in replicas):  # else calls reach them all, and none is spared
-            trial = next((r for r in replicas if not r.healthy and now >= r.trial_at and not r.in_flight), None)
+            due = [r for r in replicas if not r.healthy and now >= r.trial_at and not r.in_flight]
+            trial = min(due, key=lambda r: r.trial_at, default=None)  # the longest due, so that none keeps others out
         if trial is not None:
             trial.trial_wait_s = min(2 * trial.trial_wait_s, _TRIAL_AT_LEAST_EVERY_S)
             trial.trial_at = now + trial.trial_wait_s

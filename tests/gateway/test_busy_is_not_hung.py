@@ -1,4 +1,4 @@
-"""A backend that answers is held to a share of the places; one that looks hung, to a share of what the others leave.
+"""A backend that answers is held to a share of all the places; one that looks hung, to a share of what the others leave.
 
 The second rule stood alone (SHARE-N3): at most three times as many calls as
 places are free. It needs no one to say who hangs, and so it refused calls to
@@ -177,7 +177,6 @@ def test_backends_that_hang_one_after_the_other_leave_places():
         held.append(run.held(backend))
     assert held[0] > 300 and 60 < held[1] < 130 and 20 < held[2] < 70
     assert not run.no_place and not run.refused["healthy"]
-    assert CEILING - run.counts._at_backend.total() >= 5
 
 
 def test_two_that_stop_answering_together_do_not_take_every_place():
@@ -194,17 +193,12 @@ def test_two_that_stop_answering_together_do_not_take_every_place():
     assert 190 <= run.held("a") <= 206 and 190 <= run.held("b") <= 206
 
 
-def test_a_backend_that_answers_again_has_its_share_again_and_so_have_the_others():
+def test_a_backend_that_answers_again_has_its_share_again():
     counts = InFlight(clock=lambda: 1000.0)
     assert _fill(counts, ["a", "b"], CEILING) == [206, 206]
+    assert counts.backend_full("a", CEILING, alone=False)
     counts.backend_answered("a")
-    for _ in range(68):  # every place that is free, not the 51 beside two that hang
-        assert not counts.backend_full("healthy", CEILING, alone=False)
-        counts.enter_backend("healthy")
-        counts.backend_answered("healthy")
-    assert counts.backend_full("a", CEILING, alone=False)  # b still hangs: a's part is of what b's calls leave
-    counts.backend_answered("b")
-    assert not counts.backend_full("a", CEILING, alone=False) and not counts.backend_full("b", CEILING, alone=False)
+    assert not counts.backend_full("a", CEILING, alone=False) and counts.backend_full("b", CEILING, alone=False)
     for _ in range(360 - 206):
         assert not counts.backend_full("a", CEILING, alone=False)
         counts.enter_backend("a")
@@ -243,6 +237,29 @@ def test_a_slow_tool_with_a_few_calls_takes_nothing_from_the_others():
     run.callers("a", 335, since=4, over_s=3)
     run.run(20)
     assert not run.refused and run.held("a") == 355  # by three times what is free, 338
+
+
+@pytest.mark.parametrize("slow", [28, 32, 100])
+def test_a_burst_of_slow_calls_to_an_idle_backend_takes_nothing_from_a_busy_one(slow):
+    """At its 30th call the tool looked hung, as it had never answered, and a lone provider with 420 calls out had
+    337 places from then on, not all of them. On a gateway 1,202 of 1,735 chat calls were refused so."""
+    lone = Simulated(chat=2, tool=15)
+    lone.callers("chat", CEILING - slow, over_s=10, alone=True)
+    for _ in range(slow):
+        lone.at(20, lambda: lone.call("tool"))
+    lone.run(60)
+    assert not lone.refused["chat"] and not lone.no_place and lone.held("chat") == CEILING - slow
+
+
+def test_batches_of_long_calls_take_nothing_from_another_provider():
+    """230 callers of one, and every 90 s a batch of 200 calls of 45 s to the other: one in twenty was refused."""
+    run = Simulated(busy=2, batches=45)
+    run.callers("busy", 230, over_s=10)
+    for start in (30, 120, 210):
+        for n in range(200):
+            run.at(start + n / 100, lambda: run.call("batches"))
+    run.run(300)
+    assert not run.refused["busy"] and not run.no_place
 
 
 def test_when_a_backend_looks_hung_to_the_call_and_to_the_moment():
@@ -441,3 +458,22 @@ async def test_a_replica_that_is_found_full_keeps_its_trial(monkeypatch):
     full.clear()
     assert await tools.invoke("search", {}) == OK
     assert back.runs == 1 and r1.healthy
+
+
+@pytest.mark.asyncio
+async def test_a_replica_that_stays_full_does_not_keep_another_from_its_trial(monkeypatch):
+    """Due at once for the next call, and first of its tool, it was found full again each time; the other, repaired
+    long ago, was never tried."""
+    now, down = 1000.0, {"r1", "r2"}
+    monkeypatch.setattr("app.mcp.registry.time", type("Clock", (), {"monotonic": staticmethod(lambda: now)}))
+    monkeypatch.setattr("app.mcp.gateway.backend_full", lambda backend: backend == "tool:r1" and "r1" not in down)
+    servers = {name: Tool() for name in ("r1", "r2", "r3")}
+    tools = gateway_of(**{name: lambda name=name: ConnectionError("refused") if name in down
+                          else Client(servers[name].server) for name in servers})
+    assert await tools.invoke("search", {}) == OK
+    down.clear()  # both are repaired, and the server of the first is full of another tool's calls
+    for _ in range(3):  # however far apart the calls are
+        now += 60
+        assert await tools.invoke("search", {}) == OK
+    replicas = tools._registry._replicas["search"]
+    assert replicas["r2"].healthy and servers["r2"].runs and not replicas["r1"].healthy

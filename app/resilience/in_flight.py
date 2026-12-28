@@ -20,17 +20,16 @@ the embeddings API that hangs keeps each call it gets for as long as a call
 may wait, and those took every place. No backend may hold more than a share
 of the places, INFERROUTE_PROVIDER_IN_FLIGHT_SHARE: three quarters. One that
 looks hung may hold that share only of the places no other backend's call
-holds, which is 3 times as many as are free; and what it holds is not there
-for the others to share. So each that hangs shrinks what the others may take,
-and some are always left, however many hang:
+holds, which is 3 times as many as are free. So each that hangs leaves some,
+however many do, and those that answer have them all:
 
     backends that hang          1     2     3     4
     places each of them holds   360   206   144   111
-    places a healthy one gets   90    51    36    27
+    places left for the others  120   68    48    36
 
 (of 512, whose last 32 are for quiet tenants, on top of these). That is where
 it settles. When a second one hangs later, the first still has its 360 until
-those calls have ended, and a healthy one gets 23 until then.
+those calls have ended, and 30 are left until then.
 
 Busy is not hung. Held to 3 times what is free, two healthy providers with
 230 calls each were refused calls the gateway had places for. A backend looks
@@ -39,7 +38,10 @@ and that was a moment ago (SILENT_FOR_S). Both, because either alone is wrong
 of a healthy one: a slow tool with one call out is silent for long, and a
 burst is all out before the first of its replies is in. One that never
 answered was always silent, so a cold burst counts as a hang until its first
-reply. A backend that answers some calls and hangs the rest does not look
+reply. That holds the burst alone. What it has is not taken off the share of
+those that answer: a tool idle until then, sent 30 slow calls, looked hung,
+and cut a busy provider's calls (the share leaves a quarter of the places
+anyway). A backend that answers some calls and hangs the rest does not look
 hung: its share of all the places is what holds it.
 
 The counts are this process's. Several gateway processes each hold a tenant
@@ -215,22 +217,20 @@ class InFlight:
         return self._clock() - self._answered_at.get(backend, -math.inf) >= SILENT_FOR_S
 
     def backend_full(self, backend: str, ceiling: int, *, alone: bool) -> bool:
-        """Whether `backend` has all the calls it may have of `ceiling` places, less those it may not count on.
+        """Whether `backend` has all the calls it may have: a share of `ceiling` places, or, when it looks hung, of
+        those that no other backend's call holds.
 
-        Those are the calls at other backends that look hung, and at every
-        other when it looks hung itself. Only calls at a backend count: one
-        on its way there is not what makes a gateway full, and a wave of
-        calls that arrive together would refuse each other. `alone`: no other
-        backend could take a call, as far as the caller of this knows; one
-        that has such calls could.
+        Only calls at a backend count: one on its way there is not what makes
+        a gateway full, and a wave of calls that arrive together would refuse
+        each other. `alone`: no other backend could take a call, as far as
+        the caller of this knows; for one that looks hung, any that has a
+        call could.
         """
-        share = settings.provider_in_flight_share
-        hung = self.looks_hung(backend, ceiling)
-        elsewhere = sum(calls for other, calls in self._at_backend.items()
-                        if other != backend and (hung or self.looks_hung(other, ceiling)))
+        share, held = settings.provider_in_flight_share, self._at_backend[backend]
+        elsewhere = self._at_backend.total() - held if self.looks_hung(backend, ceiling) else 0
         if share == 1 or (alone and not elsewhere):
             return False
-        return self._at_backend[backend] >= share * (ceiling - elsewhere)
+        return held >= share * (ceiling - elsewhere)
 
     def leave(self, scopes: Iterable[tuple[str, int]]) -> None:
         """The call that entered with these scopes has ended."""

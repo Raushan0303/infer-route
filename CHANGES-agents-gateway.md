@@ -3475,15 +3475,15 @@ A second pair of eyes tried to break the lanes tools and tenant 2, and found fou
 - One hung provider was held to 384 of the 512 places, a second one took the rest. A hung MCP tool server and a hung embeddings API had no limit at all, and refused other tenants' chats to a healthy provider for minutes.
 - One rule for all of them now (`InFlight.backend_full()` in `app/resilience/in_flight.py`): a backend that hangs may hold at most three times the places that no backend's call holds at that moment. It needs no list of who is well. However many hang, some places are left. (As first written it held healthy backends to the same, and refused them calls: "Lane busy is not hung", below.)
 
-| Backends that hang | Each holds | A healthy one gets beside them |
+| Backends that hang | Each holds | Left for those that answer |
 |---|---|---|
-| 1 | 360 | 90 |
-| 2 | 206 | 51 |
-| 3 | 144 | 36 |
-| 4 | 111 | 27 |
+| 1 | 360 | 120 |
+| 2 | 206 | 68 |
+| 3 | 144 | 48 |
+| 4 | 111 | 36 |
 
-- The last 32 places come on top, for tenants with at most one call in flight. 51 places serve 17 calls a second that take 3 s each. That is less than a healthy gateway serves; the rest get a 503 with `Retry-After: 1`, billed `no`.
-- This is where it settles. When a second backend hangs later than the first, the first keeps its 360 until those calls have ended (120 s at most for a provider), and a healthy one gets 23 places and the last 32 until then.
+- The last 32 places come on top, for tenants with at most one call in flight. 68 places serve 22 calls a second that take 3 s each. That is less than a healthy gateway serves; the rest get a 503 with `Retry-After: 1`, billed `no`.
+- This is where it settles. When a second backend hangs later than the first, the first keeps its 360 until those calls have ended (120 s at most for a provider), and 30 places and the last 32 are left until then.
 - A lone chat provider still has every place, as long as no tool or embeddings call is in flight. A provider in `INFERROUTE_UPSTREAM_MAX_CONNECTIONS` has the operator's number.
 - A tool call refused for this is a 503 `gateway_overloaded` that did not run; with a second replica of the tool on another address, it goes there.
 
@@ -3525,22 +3525,32 @@ A review of lane share found that its rule for hung backends also refused calls 
 **Healthy backends were refused calls the gateway had places for**
 
 - "At most three times the places that are free" needs nobody to say who hangs, and so it held everybody to it. With answers that take 2 s: two providers with 230 calls each had 372 of 2,338 calls refused in 9 s, one with 440 beside a single embeddings caller 619 of 2,351, 340 beside 100 calls 421 of 1,803, 350 beside 60 embeddings calls 274 of 1,804. Before lane share, none.
-- Now a backend that answers is held to a fixed share, 360 places, and a lone chat provider to none, as before lane share for chat. Three times what is free holds only a backend that looks hung: it has taken 30 calls (a sixteenth of the places) since its last answer, and that was 1 s ago or more. An answer is a reply, an error the backend itself sent, or any part of a stream. A caller who hangs up, a deadline, a cancel, a connection that failed or a read timeout is none.
-- The same loads now have 0 refused from the first answers on, but for one call of about 2,000 in two of seven runs of 230 beside 230 (see Left). From nothing at all (every caller arrives within 1.3 s, no backend has answered yet) 0 to 84 calls are refused before the first reply, 2 s later: until then nobody can tell two slow backends from two that hang, and each of two is held to 206.
-- What backends that hang may hold is unchanged: 360, 206 each, 144 each, and 90, 51 or 36 for a healthy one beside them.
+- Now a backend that answers is held to a fixed share, 360 places, and a lone chat provider to none, as before lane share for chat. Three times what is free holds only a backend that looks hung itself: it has taken 30 calls (a sixteenth of the places) since its last answer, and that was 1 s ago or more. An answer is a reply, an error the backend itself sent, or any part of a stream. A caller who hangs up, a deadline, a cancel, a connection that failed or a read timeout is none.
+- The same loads now have 0 refused from the first answers on. A cold start is another matter: until a backend has answered nobody can tell a slow one from one that hangs, and each of two is held to 206, for as long as the first reply takes. With every caller there within 1.3 s, 0 to 84 calls were refused in the 2 s before the first reply. With 220 callers each and replies of 8 to 12 s it is about 210 in 8 s, with replies of 20 to 60 s about 560 in 20 s (each caller asks again after 1 s).
+- What backends that hang may hold is unchanged: 360, 206 each, 144 each.
+- As first written, what a backend that looks hung holds was also taken off the share of those that answer. So 30 slow calls to an idle tool server or the embeddings API, which had never answered, cut a busy provider: on a gateway with 420 chat callers of a lone provider, 32 embeddings calls of 15 s had 107 of 546 chat calls refused while they ran, and 1,202 of 1,735 in a review's run. Now none in four runs of five; in the fifth the machine was overloaded and the provider's own answers stopped for over a second (see Left). The fixed share leaves a quarter of the places anyway.
+- The price: nothing is kept back for a third or fourth backend that hangs. In simulations of a healthy provider with 15 calls a second beside backends that stop answering, refused of its calls (before and after this correction):
+
+| Backends that hang | Before | Now |
+|---|---|---|
+| 2, at 30 calls a second each, 30 s apart | 1% | 0% |
+| 2, at 100 a second, 5 s apart | 1% | 9% |
+| 3, at 30 a second, 5 s apart | 15% | 7% |
+| 3, at 100 a second, 30 s apart | 12% | 29% |
+| 4, at 100 a second, 5 s apart | 31% | 46% |
 - It is not a longer silence, such as 5 s, because two backends that stop answering together have no limit but 360 each until they look hung. At 100 calls a second between them they take 100 more in 1 s, and would have every place in 5 s, for up to the 120 s of the read timeout. At several hundred calls a second they still can in 1 s.
-- When a tool replica's trial call after a failure finds its server full, the next call makes the trial. It used to be over with nothing sent, and the wait for the next doubled.
+- When a tool replica's trial call after a failure finds its server full, the next call makes the trial, or that of another replica which was due before. It used to be over with nothing sent, and the wait for the next doubled.
 
 **Short vectors were counted at a twelfth of what they take**
 
 - `dimensions` may be as low as 1. A vector whose JSON was shorter than 1,024 characters (up to about 76 numbers) was kept as Python floats and counted as float32. One tenant's 150 calls of 2,048 inputs at 76 numbers took the process to 1,412 MiB, and 240 calls of eight tenants on the default plan to 2,243, past the 1.5 GiB an instance is advised.
-- Every vector is now taken out of the reply as it arrives, whatever its length, and a call counts 768 bytes for each vector besides 5 for each number, in `/v1/embeddings` and in a RAG upsert. The same two loads now peak at 210 and 425 MiB, and the calls past a tenant's or the gateway's memory get their 429 or 503. Measured from 1 to 3,072 numbers and 1 to 2,048 inputs, a call of 512 inputs or more takes 60 to 95% of what it counts for.
+- Every vector is now taken out of the reply as it arrives, whatever its length, and a call counts 768 bytes for each vector besides 5 for each number, in `/v1/embeddings` and in a RAG upsert. The same two loads (all calls sent once, at the same moment) now peak at 210 and 425 MiB. The eight tenants sending again and again for 12 s, 30 callers each, against an embeddings server on a socket, take the process to 590 to 660 MiB. The calls past a tenant's or the gateway's memory get their 429 or 503. Measured from 1 to 3,072 numbers and 1 to 2,048 inputs, a call of 512 inputs or more takes 60 to 95% of what it counts for.
 
 **Left**
 
-- A call also holds the piece of the reply it is reading, up to about 140 KB, which is not counted: about 60 MiB for a gateway full of small calls.
+- A call also holds the piece of the reply it is reading, about 250 KB in the layers that pass it on, and the process keeps some of what calls have let go. Neither is counted, and for calls of middling size it is more than what is: 240 calls at a time of 60 inputs of 1,536 numbers count for 116 MiB and added 375 to 470. The most seen for a full gateway was 828 MiB (96 inputs), of the 1.5 GiB advised. To count it for every call would refuse the smallest ones when memory is short, so it is only said here.
 - A backend that hangs some of its calls and answers others does not look hung. It is held to 360 places; two such can fill the 480 between them, and what is left then is the last 32 places and the breaker.
-- Many callers that move in step can make a healthy backend look hung between two waves: in those two runs a provider had taken 70 calls after its last answer, and the next answers were due 1.3 s later. A call that comes in that gap, on a gateway about nine tenths full, can get the 503 with `Retry-After: 1`.
+- Many callers that move in step can make a healthy backend look hung between two waves: one had taken 70 calls after its last answer, and the next answers were due 1.3 s later. Another call to it that comes in that gap, on a gateway about nine tenths full, can get the 503 with `Retry-After: 1`. So can calls to a lone provider while a tool or the embeddings have calls, when its answers, or the gateway, stop for a second.
 - Tools or embeddings that are all a gateway serves are held to 360 places too: only a lone chat provider has them all.
 
 **Tests**
