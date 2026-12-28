@@ -307,7 +307,41 @@ tests:
           - exp_labels: {severity: ticket}
             exp_annotations:
               summary: "Spend in the last hour is $72.00, above $50"
-              description: "Every tenant together, at list prices. See which tenant on the dashboard's spend panel."
+              description: "Every tenant and the gateway's own calls together, at list prices. The dashboard's spend panels say whose."
+              runbook: "OPERATIONS.md#spendperhourhigh"
+
+  # RUN-R4-2: $36 an hour of the tenants' and $24 of the gateway's own is $60; the gateway's alone counts too.
+  - name: the gateway's own paid calls are spend too
+    interval: 5m
+    input_series:
+      - series: 'inferroute_cost_usd_total{tenant_id="t_1", model="claude-sonnet-5-5"}'
+        values: '0+3x12 36x12'
+      - series: 'inferroute_gateway_cost_usd_total{purpose="shadow"}'
+        values: '0+1x12 12+5x12'
+      - series: 'inferroute_gateway_cost_usd_total{purpose="classifier"}'
+        values: '0+1x12 12x12'
+    promql_expr_test:
+      - expr: 'sum by (alertname) (ALERTS{alertstate="firing", alertname="SpendPerHourHigh"})'
+        eval_time: 60m
+        exp_samples:
+          - {labels: '{alertname="SpendPerHourHigh"}', value: 1}
+      - expr: 'sum by (alertname) (ALERTS{alertstate="firing", alertname="SpendPerHourHigh"})'
+        eval_time: 90m  # $18 of t_1, $36 of the two others
+        exp_samples:
+          - {labels: '{alertname="SpendPerHourHigh"}', value: 1}
+  - name: only the gateway spends
+    interval: 5m
+    input_series:
+      - series: 'inferroute_gateway_cost_usd_total{purpose="shadow"}'
+        values: '0+5x24'
+    alert_rule_test:
+      - eval_time: 120m
+        alertname: SpendPerHourHigh
+        exp_alerts:
+          - exp_labels: {severity: ticket}
+            exp_annotations:
+              summary: "Spend in the last hour is $60.00, above $50"
+              description: "Every tenant and the gateway's own calls together, at list prices. The dashboard's spend panels say whose."
               runbook: "OPERATIONS.md#spendperhourhigh"
 
   - name: limit checks fail open
@@ -1246,6 +1280,36 @@ tests:
       - eval_time: 5h10m
         alertname: BackupStale
         exp_alerts: []
+
+  # RUN-R4-7. A night is an hour here: 1,000,000 bytes, then one a little over half of it, then an empty database's.
+  - name: a backup that is whole and holds next to nothing
+    interval: 1h
+    input_series:
+      - series: 'inferroute_backup_last_size_bytes{job="inferroute-backup", instance="backup-metrics:9100"}'
+        values: '1000000x3 510000x3 490000x1 2048x200'
+    alert_rule_test:
+      - eval_time: 3h
+        alertname: BackupShrunk
+        exp_alerts: []
+      - eval_time: 6h
+        alertname: BackupShrunk
+        exp_alerts: []
+      - eval_time: 8h
+        alertname: BackupShrunk
+        exp_alerts:
+          - exp_labels: {severity: ticket}
+            exp_annotations:
+              summary: "The last Postgres backup is 478.5kiB, under half the largest of the week"
+              description: "It was written and read back, but much of what the ones before it held is not in it."
+              runbook: "OPERATIONS.md#backupshrunk"
+      - eval_time: 24h  # the small one is not the measure of itself
+        alertname: BackupShrunk
+        exp_alerts:
+          - exp_labels: {severity: ticket}
+            exp_annotations:
+              summary: "The last Postgres backup is 2kiB, under half the largest of the week"
+              description: "It was written and read back, but much of what the ones before it held is not in it."
+              runbook: "OPERATIONS.md#backupshrunk"
 
   - name: no backup was ever set up
     interval: 1m

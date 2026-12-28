@@ -60,6 +60,7 @@ from mcp_types import PARSE_ERROR, CallToolResult, RequestParamsMeta
 from pydantic import ValidationError
 
 from app.core.config import settings
+from app.core.open_calls import cancelled_by_stop
 from app.mcp.connection import Exchange, HTTPFailure, NoRoomForResult, ResultRefused, tool_server
 from app.mcp.registry import MCPRegistry, MCPReplica
 from app.observability.log_words import told_apart
@@ -95,11 +96,12 @@ class MCPBusy(MCPUnavailable):
 
 class MCPNoAnswer(RuntimeError):
     """A replica got the call, and no answer came that says how it went: the tool may have run. `timed_out`: the
-    call's deadline passed."""
+    call's deadline passed. `stopped`: the gateway stopped first."""
 
-    def __init__(self, message: str, *, timed_out: bool):
+    def __init__(self, message: str, *, timed_out: bool, stopped: bool = False):
         super().__init__(message)
         self.timed_out = timed_out
+        self.stopped = stopped
 
 
 class MCPNoRoom(RuntimeError):
@@ -109,6 +111,10 @@ class MCPNoRoom(RuntimeError):
     def __init__(self, message: str, *, status: int):
         super().__init__(message)
         self.status = status
+
+
+class MCPStopped(RuntimeError):
+    """The gateway stopped before any replica got the call: the tool did not run."""
 
 
 class MCPDeadline(RuntimeError):
@@ -147,7 +153,8 @@ class _Attempt:
     sent: bool = False  # the replica finished the handshake, and tools/call began to go out
     result: CallToolResult | None = None
     error: Exception | None = None
-    cut_off: bool = False  # by the handshake's limit or the call's deadline
+    cut_off: bool = False  # by the handshake's limit, the call's deadline or a stop of the gateway
+    stopped: bool = False  # by the stop
 
     @property
     def may_have_run(self) -> bool:
@@ -298,8 +305,9 @@ class MCPGateway:
             out_of_time = attempt.cut_off and anyio.current_time() >= ends_at
             if replica is trial and attempt.may_have_run:
                 self._registry.put_off_trial(replica)
-            if attempt.never_left or out_of_time and deadline_s < settings.request_deadline_s:
-                await gate.no_verdict()  # not the replica's doing, or the caller gave it less time than the gateway does
+            if attempt.stopped or attempt.never_left or out_of_time and deadline_s < settings.request_deadline_s:
+                # Not the replica's doing (nor is a stop), or the caller gave it less time than the gateway does.
+                await gate.no_verdict()
             else:
                 await gate.failed()
                 self._registry.mark_unhealthy(tool_name, replica.replica_id)
@@ -309,7 +317,9 @@ class MCPGateway:
                            attempt.may_have_run, last_failure)
             if attempt.may_have_run:
                 raise MCPNoAnswer(f"Replica {replica.replica_id!r} of tool '{tool_name}' got the call and did not "
-                                  f"answer: {last_failure}", timed_out=attempt.cut_off)
+                                  f"answer: {last_failure}", timed_out=attempt.cut_off, stopped=attempt.stopped)
+            if attempt.stopped:
+                raise MCPStopped(f"The gateway stopped before a replica of tool '{tool_name}' was reached")
             if out_of_time:
                 raise MCPDeadline(f"No replica of tool '{tool_name}' was reached in {deadline_s:g} s. Tried: {tried}")
 
@@ -327,7 +337,7 @@ class MCPGateway:
         connect_by = anyio.current_time() + settings.upstream_connect_timeout_s
         # anyio's scope, not asyncio.timeout: the SDK closes its session with a request of its own, which a
         # server that hangs would hold for ever, and only a scope goes on cancelling it.
-        with anyio.CancelScope(deadline=min(ends_at, connect_by)) as scope:
+        with anyio.CancelScope(deadline=min(ends_at, connect_by)) as scope, cancelled_by_stop(scope) as stop:
             try:
                 async with self._client_factory(replica.endpoint, attempt.exchange) as client:
                     scope.deadline = ends_at
@@ -342,6 +352,7 @@ class MCPGateway:
                     attempt.error = e
         attempt.error = attempt.exchange.fault or attempt.error
         attempt.cut_off = scope.cancel_called and attempt.result is None and attempt.error is None
+        attempt.stopped = attempt.cut_off and stop.fired
         return attempt
 
     @staticmethod

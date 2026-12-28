@@ -405,6 +405,33 @@ def test_a_good_backup_records_its_time_and_size_and_a_failed_one_leaves_them_as
     assert second.returncode != 0 and metrics.read_text() == said
 
 
+def test_what_a_killed_backup_left_goes_with_the_next_run_and_nothing_else_does(tmp_path):
+    """SIGKILL, or a lost host: its temporary file, a whole dump's size, stayed for good (RUN-R4-7)."""
+    tools = _fake_tools(tmp_path / "bin", pg_dump=f"kill -9 $PPID; {_WRITE_HALF_A_DUMP}", pg_restore="exit 0")
+    backups = tmp_path / "backups"
+    env = {"PATH": os.environ.get("PATH", ""), "BACKUP_DSN": "postgresql://x@db/x", "BACKUP_DIR": str(backups)}
+    killed = subprocess.run(["bash", str(BACKUP)], env={**env, "PG_BIN": tools}, capture_output=True, timeout=60)
+    deadline = time.monotonic() + 30
+    while not (left := list(backups.glob(".inferroute-*.dump.partial"))) and time.monotonic() < deadline:
+        time.sleep(0.01)  # the fake pg_dump outlives the script it killed
+    assert killed.returncode == -9 and len(left) == 1
+    two_days_ago = (time.time() - 2 * DAY_S,) * 2
+    os.utime(left[0], two_days_ago)
+    others = [backups / name for name in (".inferroute-20990101T000000Z.dump.partial", "notes.partial",
+                                          "inferroute-20260101T000000Z.dump.partial")]
+    for path in others:
+        path.write_text("x")
+    for path in others[1:]:  # the first is of a run that goes on now
+        os.utime(path, two_days_ago)
+    good = _fake_tools(tmp_path / "good", pg_dump=_WRITE_HALF_A_DUMP, pg_restore="exit 0")
+    # It went before the dump was written, which needs the room.
+    bad = _fake_tools(tmp_path / "bad", pg_dump="exit 1", pg_restore="exit 0")
+    assert subprocess.run(["bash", str(BACKUP)], env={**env, "PG_BIN": bad}, timeout=60).returncode != 0
+    assert not left[0].exists() and all(path.exists() for path in others)
+    assert subprocess.run(["bash", str(BACKUP)], env={**env, "PG_BIN": good}, timeout=60).returncode == 0
+    assert all(path.exists() for path in others)
+
+
 def _unwritable(tmp_path: Path) -> str:
     """A metrics file nobody can write, root included: its folder's place is taken by a file."""
     (tmp_path / "taken").write_text("")

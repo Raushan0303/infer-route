@@ -568,6 +568,15 @@
           },
           "expr": "sum(increase(inferroute_cost_usd_total[1h]))",
           "legendFormat": "all tenants"
+        },
+        {
+          "refId": "B",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          },
+          "expr": "sum by (purpose) (increase(inferroute_gateway_cost_usd_total[1h]))",
+          "legendFormat": "the gateway's own: {{purpose}}"
         }
       ],
       "fieldConfig": {

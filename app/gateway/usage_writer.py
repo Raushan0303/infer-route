@@ -129,14 +129,14 @@ async def _insert_storable(row: UsageRow, created_at: datetime | None = None) ->
     except _ROW_REJECTED as refused:
         storable, changed = row.storable()
         if not changed:
-            _drop(row.request_id, refused)
+            _drop(row, created_at, refused)
             return 0
         logger.error("Postgres refused the usage row for request %s (%s): it goes in with %s made storable "
                      "(sanitized = true)", row.request_id, refused, ", ".join(changed))
     try:
         added = await _insert_usage(storable, created_at)
     except _ROW_REJECTED as refused:
-        _drop(row.request_id, refused)
+        _drop(row, created_at, refused)
         return 0
     usage_rows_sanitized_total.inc()
     return int(added)
@@ -311,7 +311,7 @@ async def _insert_now(row: UsageRow, disk_error: OSError) -> None:
         usage_rows_dropped_total.inc()
         _lost_at = time.monotonic()
         logger.error("Usage row for request %s LOST: the outbox %s could not keep it (%s) and Postgres did not "
-                     "take it (%s)", row.request_id, _outbox.path, disk_error, error)
+                     "take it (%s). The row: %s", row.request_id, _outbox.path, disk_error, error, _values_of(row))
         if not isinstance(error, Exception):
             raise
         return
@@ -319,9 +319,21 @@ async def _insert_now(row: UsageRow, disk_error: OSError) -> None:
     usage_rows_written_total.inc(added)
 
 
-def _drop(request_id: str | None, error: Exception) -> None:
+def _drop(row: UsageRow, created_at: datetime | None, error: Exception) -> None:
     usage_rows_dropped_total.inc()
-    logger.error("Usage row for request %s rejected by Postgres and dropped: %s", request_id, error)
+    logger.error("Usage row for request %s rejected by Postgres and dropped: %s. The row: %s", row.request_id, error,
+                 _values_of(row, created_at))
+
+
+# What a lost row's log line leaves out: what the caller worded, and what the bill does not need.
+_NOT_LOGGED = {"metadata", "requested_model", "routing_decision", "trace_id", "finish_reason", "sanitized"}
+
+
+def _values_of(row: UsageRow, created_at: datetime | None = None) -> str:
+    """A lost row as its log line gives it, JSON by column: the only copy left, to insert it again from (RUN-R4-6)."""
+    made = (created_at or datetime.now(timezone.utc)).isoformat()
+    return json.dumps({"created_at": made, **{name: value for name, value in row.to_outbox().items()
+                                              if name not in _NOT_LOGGED}})
 
 
 def _kept_row(kept: dict) -> tuple[UsageRow, datetime]:

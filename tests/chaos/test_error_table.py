@@ -15,6 +15,7 @@ import json
 import time
 from collections import Counter
 
+import httpx
 import pytest
 
 from app.adapters.anthropic import AnthropicAdapter
@@ -702,3 +703,55 @@ async def test_504_the_provider_took_the_request_and_never_answered(harness):
     (row,) = harness.usage_rows
     assert (row["cost_usd"], row["cost_status"]) == (None, "unknown")
 
+
+
+@pytest.fixture
+def stop():
+    yield app.state.open_calls
+    app.state.open_calls.begin()
+
+
+async def _stopped_in(harness, adapter: SlowAdapter, open_calls) -> httpx.Response:
+    harness.providers(anthropic=(*SONNET, adapter))
+    harness.budgets()
+    key = await tenant(harness, Limits(monthly_usd=5.0))
+    call = asyncio.create_task(harness.chat(key, max_tokens=100))
+    await asyncio.wait_for(adapter.started.wait(), 5)
+    assert open_calls.end() == 1  # the time a stop gives the calls is over
+    return await asyncio.wait_for(call, 5)
+
+
+@pytest.mark.asyncio
+@proves(503, "gateway_stopping")
+async def test_503_the_gateway_stopped_before_a_provider_had_the_call(harness, stop):
+    r = await _stopped_in(harness, SlowAdapter(went_out=False), stop)
+    expect(r, 503, "gateway_stopping", 1)
+    assert r.headers["x-inferroute-billed"] == "no" and "x-should-retry" not in r.headers
+    assert harness.usage_rows == []
+
+
+@pytest.mark.asyncio
+@proves(504, "gateway_stopped_maybe_billed")
+async def test_504_the_gateway_stopped_while_a_provider_had_the_call(harness, stop):
+    r = await _stopped_in(harness, SlowAdapter(went_out=True), stop)
+    assert expect(r, 504, "gateway_stopped_maybe_billed")["billed"] == "maybe"
+    assert r.headers["x-inferroute-billed"] == "maybe" and r.headers["x-should-retry"] == "false"
+    (row,) = harness.usage_rows
+    assert (row["routing_decision"], row["cost_usd"], row["cost_status"]) == ("attempt:unanswered", None, "unknown")
+
+
+@pytest.mark.asyncio
+@proves(504, "gateway_stopped")
+async def test_504_the_gateway_stopped_while_a_write_waited_for_postgres(harness, stop):
+    key = await tenant(harness)
+    feedback = FeedbackStore()
+    feedback._db = database = SlowPostgres(statement_s=30)
+    harness.set_state(feedback_store=feedback)
+    write = asyncio.create_task(harness.request("POST", "/v1/feedback", key=key, json={"trace_id": "t1", "thumbs": "up"}))
+    await until(lambda: database.acquire_timeouts)
+    assert stop.end() == 0  # it waits for no provider, so the server ends it, a moment later
+    write.cancel()
+    r = await asyncio.wait_for(write, 5)
+    expect(r, 504, "gateway_stopped")
+    assert r.headers["x-inferroute-billed"] == "no" and r.headers["x-should-retry"] == "false"
+    assert database.committed == []

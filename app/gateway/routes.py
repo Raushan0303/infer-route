@@ -9,7 +9,7 @@ from dataclasses import dataclass
 from typing import Any
 
 import anyio
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, nullcontext
 from fastapi import APIRouter, Depends, HTTPException, Request, Response
 from fastapi.responses import JSONResponse, StreamingResponse
 from pydantic import ValidationError
@@ -37,7 +37,7 @@ from app.gateway.access import (
 )
 from app.gateway.attribution import METADATA_HEADER, merged_metadata
 from app.gateway.billing_signal import SHOULD_RETRY_HEADER, mark_billed
-from app.gateway.call_deadline import REQUEST_TIMEOUT_HEADER, bounded_call, requested_deadline_s
+from app.gateway.call_deadline import REQUEST_TIMEOUT_HEADER, bounded_call, requested_deadline_s, stoppable
 from app.gateway.bodies import (
     McpRegisterBody,
     PromoteBody,
@@ -59,6 +59,7 @@ from app.gateway.embeddings import (
 )
 from app.gateway.errors import (
     GatewayError,
+    ended_by_stop,
     from_routing_failure,
     from_stream_failure,
     from_validation_error,
@@ -1589,7 +1590,9 @@ async def _charged_embedding(request: Request, principal: Principal, model: str,
                 attempt = await billing.begin(EMBEDDING_PROVIDER, model, bound_usd, _held_usd(hold))
                 async with _billable_attempts_paid_for(request, principal, model, hold, quota, {},
                                                        in_billed_header=not for_chat):
-                    result, call = await embed()
+                    # A chat's retrieval is inside the chat's own wait (bounded_call), which says what a stop bills.
+                    async with nullcontext() if for_chat else stoppable("embedding"):
+                        result, call = await embed()
                     attempt.answered = True
                 if call is not None:
                     usage = InferRouteUsage(input_tokens=call.tokens if call.tokens is not None else tokens_bound,
@@ -1884,10 +1887,13 @@ async def mcp_invoke(tool_name: str, request: Request):
 
 def _tool_unanswered(tool_name: str, error: Exception, deadline_s: float) -> GatewayError:
     """The reply for a tool call no tool server answered: it says whether the tool may have run."""
-    from app.mcp.gateway import MCPBusy, MCPDeadline, MCPNoAnswer, MCPNoRoom, MCPUnavailable
+    from app.mcp.gateway import MCPBusy, MCPDeadline, MCPNoAnswer, MCPNoRoom, MCPStopped, MCPUnavailable
+    if isinstance(error, MCPStopped):
+        return ended_by_stop("tool call", "no")
     if isinstance(error, MCPNoAnswer):
         # Not for a client to repeat by itself: the SDKs obey x-should-retry over the status.
-        what = (f"did not answer within the call's deadline of {deadline_s:g} s ({REQUEST_TIMEOUT_HEADER} asks for "
+        what = ("had not answered when the gateway stopped (a deploy or a restart)" if error.stopped else
+                f"did not answer within the call's deadline of {deadline_s:g} s ({REQUEST_TIMEOUT_HEADER} asks for "
                 "another)" if error.timed_out else "got the call and gave no answer the gateway could use")
         return GatewayError(504 if error.timed_out else 502,
                             f"The tool {tool_name!r} {what}. It may have run, so calling it again may run it twice",

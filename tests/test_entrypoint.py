@@ -31,7 +31,14 @@ import pytest
 from fastapi.testclient import TestClient
 
 from app.core.config import Settings
-from app.serve import MoreThanOneWorker, health_url, probe_health, production_config, refuse_more_than_one_worker
+from app.serve import (
+    ENDING_S,
+    MoreThanOneWorker,
+    health_url,
+    probe_health,
+    production_config,
+    refuse_more_than_one_worker,
+)
 from tests.dockerfile import REPO, healthcheck_argv
 
 STARTUP_TIMEOUT_S = 60.0  # imports and the lifespan, on a loaded machine
@@ -118,10 +125,10 @@ class Gateway:
 def start_gateway(tmp_path: Path) -> Iterator:
     started: list[Gateway] = []
 
-    def start(**extra: str) -> Gateway:
+    def start(argv: tuple[str, ...] = ("-m", "app.serve"), **extra: str) -> Gateway:
         port = _free_port()
         env = _gateway_env(tmp_path, port, **extra)
-        process = subprocess.Popen([sys.executable, "-m", "app.serve"], cwd=tmp_path, env=env,
+        process = subprocess.Popen([sys.executable, *argv], cwd=tmp_path, env=env,
                                    stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
         gateway = Gateway(process, port, env, tmp_path)
         started.append(gateway)
@@ -137,7 +144,7 @@ def start_gateway(tmp_path: Path) -> Iterator:
 
 
 def _hold_a_request_open(port: int) -> socket.socket:
-    """A request whose body never finishes arriving: in flight until the gateway gives up on it."""
+    """A request whose body never finishes arriving: in flight until the gateway ends it."""
     held = socket.create_connection(("127.0.0.1", port))
     held.sendall(b"POST /v1/chat/completions HTTP/1.1\r\nHost: 127.0.0.1\r\n"
                  b"Content-Type: application/json\r\nContent-Length: 100\r\n\r\n{")
@@ -172,17 +179,20 @@ def test_on_sigterm_health_answers_503_while_requests_are_still_served(start_gat
     assert "Application shutdown complete" in gateway.output()
 
 
-def test_shutdown_with_a_request_held_open_ends_within_the_graceful_timeout(start_gateway):
+def test_shutdown_with_a_request_held_open_ends_it_with_a_reply(start_gateway):
     gateway = start_gateway(INFERROUTE_SHUTDOWN_DRAIN_S="0", INFERROUTE_GRACEFUL_SHUTDOWN_TIMEOUT_S="2")
     gateway.wait_until_healthy()
-    with _hold_a_request_open(gateway.port):
+    with _hold_a_request_open(gateway.port) as held:
         time.sleep(0.3)  # the request is in flight
         gateway.process.send_signal(signal.SIGTERM)
         took = _wait_for_exit(gateway.process, 2 + EXIT_SLACK_S)
+        head = held.makefile("rb").read().decode().lower()
     assert took is not None, "a request held open must not hold the shutdown past its timeout"
+    # Changed on purpose: the gateway ends it, and says it may be sent again. The server's cancel and its bare 500
+    # come later, for what the gateway could not end.
+    assert head.startswith("http/1.1 503") and "x-inferroute-billed: no" in head and "gateway_stopping" in head
     output = gateway.output()
-    assert "timeout graceful shutdown exceeded" in output
-    # The lifespan's shutdown still ran after the held request was cancelled.
+    assert "Ended 1 calls" in output and "timeout graceful shutdown exceeded" not in output
     assert "Application shutdown complete" in output
 
 
@@ -275,7 +285,8 @@ def test_production_runs_one_worker_with_no_reloader_and_a_bounded_shutdown():
     assert config.reload is False
     assert config.workers == 1
     assert config.timeout_lame_duck == 7
-    assert config.timeout_graceful_shutdown == 11
+    # The calls' time, and then the gateway's to end what is left: the server cancels nothing before that.
+    assert config.timeout_graceful_shutdown == 11 + ENDING_S
 
 
 def test_the_shutdown_defaults():

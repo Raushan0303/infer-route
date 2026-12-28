@@ -17,7 +17,9 @@ route:
       receiver: watchdog
       group_wait: 0s
       group_interval: 1m
-      repeat_interval: 1m
+      # Under group_interval, or every other beat is skipped: a beat goes out only when the one before it is
+      # older than this, and one a minute ago, to the millisecond, sometimes is not (RUN-R4-8).
+      repeat_interval: 50s
     - matchers: ['severity="ticket"']
       receiver: tickets
       repeat_interval: 12h

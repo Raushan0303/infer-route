@@ -3731,3 +3731,60 @@ A review of lane share found that its rule for hung backends also refused calls 
 - The 402 message prints the cap with two decimals, so a cap under a cent reads "$0.00". `cap_usd` in the body is exact.
 - `app/ratelimit/fair_queue.py` and `INFERROUTE_FAIR_QUEUE_ENABLED` exist, but nothing in the request path uses them.
 - **Image holds from the image itself**: a request with an image holds the model's largest per-image figure in the budget and the token quota (item 22). Sizing the hold from the image's own dimensions, when a data URL carries them, would make it exact. It is not done.
+
+## Lane stop (2026-12-29): what changed and why
+
+A deploy, and the small faults around it. Measured with real processes, a slow fake provider and the real OpenAI SDK.
+
+**A call that a deploy cut off was paid for twice**
+
+- A plain call still running when `INFERROUTE_GRACEFUL_SHUTDOWN_TIMEOUT_S` (30 s) was over was cancelled by uvicorn. Its caller got a bare text 500 (30 of 30), without a request id, `X-InferRoute-Billed` or `x-should-retry`, or a dropped connection when it was the only one. The OpenAI SDK repeats both by itself: the provider had 2 calls where the test wants 1.
+- The gateway now ends such calls itself, as a deadline that passed does: 504 `gateway_stopped_maybe_billed`, charged and recorded, with `x-should-retry: false`; the provider has 1 call. 30 of 30 get it. A call no provider had is a 503 `gateway_stopping`, billed `no`, and may be sent again. A stream gets the same code in its error event, embeddings and RAG are as chats, a tool call is `tool_may_have_run`.
+- The healthy lose nothing: calls keep their whole 30 s. uvicorn's own limit is 5 s later (`ENDING_S` in `app/serve.py`), and is for what waits elsewhere, such as a write on a slow Postgres. That gets a 504 `gateway_stopped` (part of it may be done).
+- What marks a wait that a stop may end is `cancelled_by_stop` in `app/core/open_calls.py`, in five places: the call to a provider, the embeddings API, a stream's next event, a tool server, a body that is still arriving. The books and the reply come after the wait, so the end does not fall into them.
+- A call that ignores its cancel held the process for ever, until SIGKILL. The process now leaves 10 s after its last step whatever runs. A second SIGINT ends the calls at once; a second SIGTERM does nothing, as before.
+
+**The usage row of a call cut off could be missing**
+
+- The cancel fell into the bookkeeping: with 1 call cut off, 0 rows at the exit, and the row came only once a gateway ran on the same volume again. Now 1 row for 1 call and 30 for 30 at the exit, and no more after a restart.
+- The first step of the shutdown waits for the calls' books, at most `INFERROUTE_SHUTDOWN_STEP_TIMEOUT_S`, before the usage writer and the pools close.
+- OPERATIONS.md says to run a gateway once more on an outbox volume before deleting it.
+
+**What an operator can set was not said**
+
+- A deploy ends what needs over about 35 s, while a call may run 300 s. OPERATIONS.md, "A deploy ends long calls", has what each caller gets, what new calls get (served for 5 s, then refused, and safe to repeat), and the numbers to let every plain call finish: 300 s, with a grace period of 345 s for compose or Kubernetes.
+- The shipped 75 s holds: 5 + 30 + 5 + 10 is 50, and leaves 25 for the last steps. The test counts all of it now.
+
+**Small ones**
+
+- The gateway's own paid calls (`inferroute_gateway_cost_usd_total`: classifier, semantic cache, shadow traffic) were in no alert and on no panel. SpendPerHourHigh counts them, and the panel "Spend per hour" shows them by purpose.
+- A backup killed by SIGKILL left its partial dump, up to a whole dump's size, for good. The next run removes any that nothing has written to for a day, before it writes its own. A tiny backup looked fine: the ticket BackupShrunk says when the last is under half the largest of seven days.
+- The watchdog's beat was said to be every minute and could be every two: Alertmanager looked every minute and skipped a beat that was a moment younger than a minute. `repeat_interval` is 50 s now.
+- The gateway's log on the shipped host held 250 MB, about 30 minutes at 200 calls a second. It holds 2 GB, about 4 hours. The line of a lost usage row named only the request, so the runbook's "insert it again from the log" could not be done: it now holds the row (never the metadata or the model name the caller sent). The runbook says how long the log lasts and that a deploy deletes it.
+
+**Left**
+
+- What a stop ended is only in the log. Prometheus cannot ask a process whose port is closed, so its last counts are in no metric and no alert.
+- A lost row is still only in the log, which is on the same host. It is written there only when both the disk and Postgres refused the row, so there is no third place on the host to put it: ship the log.
+- With several stores hanging at once the last steps can take longer than 25 s, and SIGKILL ends them. The rows are on the volume then.
+- The first backup of a new deployment has nothing to be compared with. CostUnknown does not count the gateway's own calls at an unknown price (`inferroute_gateway_cost_unknown_total`).
+- Only the `Retry-After` header and the refused connection tell a client to come back. On one host there is a gap until the new process is up.
+
+**Tests**
+
+- `tests/test_stop_of_a_process.py`: real processes, SIGTERM and SIGINT, the real OpenAI SDK against a provider that counts its calls, and the rows on disk after the exit. All five fail on the code before.
+- `tests/gateway/test_stop_ends_calls.py`: each kind of call, ended before and after its provider had it. Three rows in `tests/chaos/test_error_table.py`. New cases in `test_entrypoint.py`, `test_usage_log.py`, `test_backups.py`, `test_deploy_compose.py`, `test_alert_rules.py` and `alerts.test.yml`.
+- The mutation gate has `app/core/open_calls.py` and `app/gateway/call_deadline.py` now.
+
+**What an existing caller will notice**
+
+- During a deploy: a 504 or a 503 with a code where a bare 500 or a dropped connection was.
+
+**Defaults taken**
+
+- Default taken 2026-12-29, owner to confirm: 5 s for the replies and books of the calls a stop ends (`ENDING_S`), and 10 s until a process that does not end is ended (`LEAVE_WITHIN_S`); constants in `app/serve.py`, no settings.
+- Default taken 2026-12-29, owner to confirm: 30 s for calls and a 75 s grace period stay the shipped values, so a deploy ends calls over about 35 s. The other choice is 300 and 345.
+- Default taken 2026-12-29, owner to confirm: the statuses and codes above (503 `gateway_stopping`, 504 `gateway_stopped_maybe_billed`, 504 `gateway_stopped`), and the cause `stopping` in the access log.
+- Default taken 2026-12-29, owner to confirm: the $50 of SpendPerHourHigh is for the tenants' calls and the gateway's own together.
+- Default taken 2026-12-29, owner to confirm: BackupShrunk is a ticket at half the week's largest; partial dumps go after a day.
+- Default taken 2026-12-29, owner to confirm: 2 GB of gateway log on the shipped host (10 files of 200 MB).

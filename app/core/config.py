@@ -50,9 +50,10 @@ class Settings(BaseSettings):
     # Shutdown under the production entrypoint (app/serve.py). On SIGTERM,
     # health answers 503 and requests are still served for shutdown_drain_s,
     # so a load balancer moves away before the listener closes; then requests
-    # in flight get graceful_shutdown_timeout_s to finish before they are
-    # cancelled (uvicorn's own default waits forever). A container's stop
-    # grace period must be longer than the two together.
+    # in flight get graceful_shutdown_timeout_s to finish before the gateway
+    # ends them, each with a reply that says whether it was billed. A
+    # container's stop grace period must be longer than all the steps of a
+    # stop together (OPERATIONS.md, "Stop grace period").
     shutdown_drain_s: int = Field(default=5, ge=0)
     graceful_shutdown_timeout_s: int = Field(default=30, ge=0)
     # Each readiness probe (Postgres, the ledger Redis, the key store) counts

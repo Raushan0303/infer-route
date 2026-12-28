@@ -8,7 +8,7 @@
 # Give the container a stop grace period (docker --stop-timeout, compose stop_grace_period,
 # Kubernetes terminationGracePeriodSeconds) longer than INFERROUTE_SHUTDOWN_DRAIN_S,
 # INFERROUTE_GRACEFUL_SHUTDOWN_TIMEOUT_S and INFERROUTE_FINISHING_STREAMS_GRACE_S together
-# (5 + 30 + 10 s by default), with room for the last steps. Docker's own default is 10 s,
+# (5 + 30 + 10 s by default), with room for ending the calls that still run (5 s) and the last steps. Docker's own default is 10 s,
 # which cuts a draining gateway off with SIGKILL.
 
 # A pinned CPython and Debian release, so two builds a month apart get the same interpreter.

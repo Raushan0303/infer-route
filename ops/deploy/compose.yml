@@ -49,8 +49,9 @@ services:
       postgres: {condition: service_healthy}
       ledger: {condition: service_healthy}
       cache: {condition: service_healthy}
-    # Longer than the drain (5 s), the requests in flight (30 s) and the streams finishing after
-    # their clients left (10 s) together, with room for the last steps: OPERATIONS.md.
+    # Longer than the drain (5 s), the requests in flight (30 s, and up to 5 for the replies of those it
+    # ends then) and the streams finishing after their clients left (10 s) together, with room for the
+    # last steps. A model call may run 300 s: OPERATIONS.md says what to set so that a deploy ends none.
     stop_grace_period: 75s
     restart: unless-stopped
     read_only: true
@@ -59,7 +60,11 @@ services:
     security_opt: ["no-new-privileges:true"]
     cpus: 1
     mem_limit: 1536m  # the sum in OPERATIONS.md, Sizing, and room above it
-    logging: *logging
+    # 2 GB: about 4 hours at this instance's most, 200 calls a second of some 700 bytes each. The runbook
+    # reads it, and a usage row that found no other place is in it alone: ship it off this host.
+    logging:
+      driver: json-file
+      options: {max-size: "200m", max-file: "10"}
 
   # USD budgets, token quotas and rate buckets. Keys mode refuses to start on a ledger Redis that is
   # not append-only or that may evict (app/budget/startup.py).

@@ -255,6 +255,12 @@ def test_each_severity_goes_to_a_receiver_of_its_own_and_the_watchdog_never_to_a
     assert [alert for alert, name in names.items() if name == "watchdog"] == ["Watchdog"]
 
 
+def test_the_dashboard_shows_the_gateways_own_spend_beside_the_tenants():
+    spend = [expr for title, expr in _panel_exprs() if title.startswith("Spend per hour")]
+    assert {name for expr in spend for name, _ in _named(expr)} == {"inferroute_cost_usd_total",
+                                                                    "inferroute_gateway_cost_usd_total"}
+
+
 def _silenced_by(source: str) -> list[tuple[set[str], list[str]]]:
     """(the alerts, the labels that must be equal) for each inhibit rule this alert is the source of."""
     alert_named = re.compile(r'alertname=~?"([^"]+)"')
@@ -292,8 +298,10 @@ def test_the_outbox_s_floor_pages_before_the_instance_is_not_ready():
 def test_the_watchdog_beats_often_and_never_reads_as_resolved():
     [route] = [one for one in yaml.safe_load(ALERTMANAGER.read_text())["route"]["routes"]
                if one["receiver"] == "watchdog"]
-    # Alertmanager looks at a group again only each group_interval, so a longer one would stretch the repeat.
-    assert route["group_interval"] == route["repeat_interval"] == "1m"
+    # Alertmanager looks at a group again each group_interval, and sends what it last sent longer than
+    # repeat_interval ago. With the two equal, a beat a moment under a minute old was skipped, and the next
+    # came after two minutes (RUN-R4-8).
+    assert (route["group_interval"], route["repeat_interval"]) == ("1m", "50s")
     assert _receiver_of({"severity": "none"})["webhook_configs"][0]["send_resolved"] is False
 
 

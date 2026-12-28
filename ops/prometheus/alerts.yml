@@ -559,12 +559,18 @@ groups:
           runbook: "OPERATIONS.md#costunknown"
 
       - alert: SpendPerHourHigh
-        expr: sum(increase(inferroute_cost_usd_total[1h])) > 50
+        # The gateway's own paid calls too (the classifier, the semantic cache, shadow traffic): no tenant is billed
+        # for them, and by default no cap stops them. `or` joins the two, and either may be missing: no series shares its labels.
+        expr: |
+          sum(
+            increase(inferroute_cost_usd_total[1h])
+              or increase(inferroute_gateway_cost_usd_total[1h])
+          ) > 50
         labels:
           severity: ticket
         annotations:
           summary: "Spend in the last hour is ${{ $value | printf \"%.2f\" }}, above $50"
-          description: "Every tenant together, at list prices. See which tenant on the dashboard's spend panel."
+          description: "Every tenant and the gateway's own calls together, at list prices. The dashboard's spend panels say whose."
           runbook: "OPERATIONS.md#spendperhourhigh"
 
   - name: inferroute-limits
@@ -689,6 +695,19 @@ groups:
           summary: "Postgres has had no good backup for over 26 hours, or none is reported"
           description: "The bill of record is in Postgres. The nightly backup failed, did not run, or its metric is not scraped."
           runbook: "OPERATIONS.md#backupstale"
+
+      - alert: BackupShrunk
+        # A dump of the wrong database, or of one that lost its tables, is whole and restores: only its size tells.
+        # Against the largest of a week, so one bad night cannot become the measure of the next.
+        expr: |
+          max(inferroute_backup_last_size_bytes)
+            < 0.5 * max(max_over_time(inferroute_backup_last_size_bytes[7d]))
+        labels:
+          severity: ticket
+        annotations:
+          summary: "The last Postgres backup is {{ $value | humanize1024 }}B, under half the largest of the week"
+          description: "It was written and read back, but much of what the ones before it held is not in it."
+          runbook: "OPERATIONS.md#backupshrunk"
 
   # What stops a process that has no bug: the CPU, the memory and the disk it runs on (RUN-R1, RUN-R5).
   # The node_ series are the one-host deployment's (ops/deploy/), whose node_exporter sees Docker's own

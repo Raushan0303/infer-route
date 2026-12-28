@@ -74,13 +74,44 @@ managed Redis that hides CONFIG and is set so); `INFERROUTE_USAGE_RETENTION_DAYS
 61. The log line names the setting.
 
 **Stop grace period.** On SIGTERM the gateway drains for `INFERROUTE_SHUTDOWN_DRAIN_S` (5 s), then
-gives requests in flight `INFERROUTE_GRACEFUL_SHUTDOWN_TIMEOUT_S` (30 s), then streams whose clients
-left `INFERROUTE_FINISHING_STREAMS_GRACE_S` (10 s), then closes its stores. That is 45 s before the
-last step, so give the container more: `terminationGracePeriodSeconds: 75` (Kubernetes),
+gives requests in flight `INFERROUTE_GRACEFUL_SHUTDOWN_TIMEOUT_S` (30 s), then ends those still running
+(up to 5 s for their replies and usage rows), then gives streams whose clients
+left `INFERROUTE_FINISHING_STREAMS_GRACE_S` (10 s), then closes its stores. That is up to 50 s before the
+last step, so give the container more: `terminationGracePeriodSeconds: 75` (Kubernetes, whose own default is 30),
 `stop_grace_period: 75s` (compose), `docker run --stop-timeout 75` (default taken 2026-12-26, owner
 to confirm). Raise it with any of the three. Docker's default of 10 s
 ends the drain with SIGKILL: the callers of the requests in flight get no answer, and each call a
 provider already had is billed at its bound instead of its true cost (Failure modes, SIGKILL).
+So it is when several stores hang at the end, each for its 10 s (`INFERROUTE_SHUTDOWN_STEP_TIMEOUT_S`): the rows are
+on the outbox volume by then, and the next start writes them.
+
+**A deploy ends long calls.** With the settings above, a call or a stream that needs more than about 35 s from
+the SIGTERM is ended, although a call may run 300 s (`INFERROUTE_REQUEST_DEADLINE_S`) and a stream 1800 s
+(`INFERROUTE_STREAM_MAX_S`). What its caller gets:
+
+| The call | The reply | May it be sent again? |
+|---|---|---|
+| A provider had it | 504 `gateway_stopped_maybe_billed`, billed `maybe`; charged at its bound, with a usage row. A stream gets the same in its error event | Not by itself (`x-should-retry: false`, which the OpenAI SDK obeys): it may be paid for twice |
+| No provider had it yet, or its body was still arriving | 503 `gateway_stopping`, billed `no`, `Retry-After: 1` | Yes. The SDKs do it by themselves |
+| A tool had it | 504 `tool_may_have_run` | Not by itself: the tool may run twice |
+| It waited for a store of the gateway | 504 `gateway_stopped`: part of it may have been done | Not by itself |
+| New, in the first 5 s (the drain) | Served, with the time that is left | |
+| New, after that | The connection is refused: the port is closed | Yes. The SDKs do it by themselves; a load balancer sends it to another instance |
+
+To let every plain call finish, set `INFERROUTE_GRACEFUL_SHUTDOWN_TIMEOUT_S=300` and give the container 345 s
+(5 + 300 + 5 + 10, and 25 for the last steps): `stop_grace_period: 345s` in `ops/deploy/compose.yml`, or
+`terminationGracePeriodSeconds: 345`. A stop takes that long only while such a call runs. On one host nothing serves
+new calls meanwhile, so there it trades a few ended calls for a longer gap; with two or more instances behind a
+load balancer it costs nothing but a slower deploy. The log counts what a stop ended ("Ended 3 calls ..."); no
+metric does, since nobody scrapes a process whose port is closed.
+
+A second SIGTERM changes nothing. A second SIGINT (Ctrl-C) ends the calls at once. A call that ignores its end cannot hold
+the process: it leaves 10 s after the last step, whatever still runs.
+
+**Before you delete an outbox volume**, run a gateway on it once more, with Postgres up, until
+`inferroute_usage_outbox_pending_bytes` is 0. What a killed process left on it (calls it had not billed, rows
+Postgres had not taken) is written only by a gateway that starts on that volume. The same goes for a
+Kubernetes StatefulSet scaled down: its volume keeps the rows, and nobody writes them.
 
 **Probes** (Kubernetes; other platforms have the same two):
 
@@ -329,11 +360,11 @@ Default taken 2026-12-26, owner to confirm: a nightly `pg_dump` kept 30 days, pl
 
 **Nightly dump.** `BACKUP_DSN=<database> BACKUP_DIR=<folder> ops/backup/pg_backup.sh` writes
 `inferroute-<UTC time>.dump` (custom format) to `BACKUP_DIR`, renames it into place only once `pg_restore` has read all of it (every table's data, into `/dev/null`; `--list` reads only the table of contents and passes a dump cut off in its data), and then removes dumps
-older than `BACKUP_KEEP_DAYS` (30). `ops/deploy/compose.yml` runs it every night
+older than `BACKUP_KEEP_DAYS` (30). A run that is killed leaves `.inferroute-<UTC time>.dump.partial`, up to a whole dump's size; the next run a day later removes it. `ops/deploy/compose.yml` runs it every night
 (`ops/backup/nightly.sh`, at `BACKUP_HOUR_UTC`, 2, and at once when it starts and the last such hour
 has no backup);
 elsewhere run it from cron or a Kubernetes CronJob, with `BACKUP_METRICS_FILE` in the folder
-node_exporter's textfile collector reads, or [BackupStale](#backupstale) fires. Run it as a role that
+node_exporter's textfile collector reads, or [BackupStale](#backupstale) fires ([BackupShrunk](#backupshrunk) reads it too). Run it as a role that
 can read every table, with the password in `PGPASSWORD` or `~/.pgpass`, never in the DSN (`PG_BIN` names
 the folder of pg_dump and pg_restore when they are not on PATH). Ship `BACKUP_DIR`
 off the database host (object storage with its own 30-day lifecycle rule): a dump on the same disk
@@ -394,16 +425,16 @@ are floors, not a restore time objective: time the drill on a copy of production
 | The host's disk filling (one host: `ops/deploy/compose.yml`) | Nothing until it is full. Then Postgres takes no rows and the outbox has no room for them, both at once: calls go on and are not billed, until Postgres or the ledger Redis stops and they are refused | [HostDiskFilling and HostDiskAlmostFull](#outboxdisklow), OutboxDiskLow | Free space before it is full: old images, old backups, Prometheus's history |
 | The gateway out of CPU | Every call on the instance waits, for seconds; new connections wait longest, and some fail | [InferRouteCpuHigh](#inferroutecpuhigh), [InferRouteLateLoop](#inferroutelateloop) | Add instances; find a tenant that sends far more than before |
 | The gateway out of memory | The kernel kills it: calls in flight are cut off, and the next ones are refused until it is back | [InferRouteMemoryHigh](#inferroutememoryhigh), then [CallsInterrupted](#callsinterrupted) and, if it goes on, [InferRouteRestarting](#inferrouterestarting) or [InferRouteOftenAway](#inferrouteoftenaway) | Give it more, or lower what it may hold |
-| Postgres refusing rows (not away: a bad row) | Nothing | UsageRowsDropped, the log line "Usage row for request ... LOST" or "refused" | The log names the request and the reason; fix the cause, then re-insert from the log if needed |
+| Postgres refusing rows (not away: a bad row) | Nothing | UsageRowsDropped, the log line "Usage row for request ... LOST" or "refused" | The log has the reason and the row itself; fix the cause, then insert it again from the log ([UsageRowsDropped](#usagerowsdropped)) |
 | An instance killed with SIGKILL (no drain) | Requests in flight on it are cut off | [CallsInterrupted](#callsinterrupted), from `inferroute_usage_attempts_interrupted_total`: each call a provider had is billed at its bound, as an `attempt:interrupted` row with `cost_status` `unconfirmed`, from the attempt journal on the outbox volume, once a gateway runs on that volume again | Give the container its stop grace period (above), and start the next one on the same volume |
 | The gateway full | 503 `gateway_overloaded` with Retry-After | [GatewayOverloaded](#gatewayoverloaded), CallerRequestsFailing | Add instances; find what got slow |
 | A bug in the gateway | 500 `internal_error` | CallerRequestsFailing (`cause` `internal`) | Roll back; the log has the traceback |
 | Prometheus cannot scrape | Nothing | [InferRouteDown](#inferroutedown), or [InferRouteAbsent](#inferrouteabsent) when the target is gone from its list | Check the instance, then the metrics token |
 | Prometheus, Alertmanager or their host down | Nothing | The dead man's switch, when the [Watchdog](#watchdog) stops arriving | Bring them back; until then no alert reaches anyone |
-| The nightly backup not running | Nothing | [BackupStale](#backupstale) | Run it by hand, then fix the job |
+| The nightly backup not running | Nothing | [BackupStale](#backupstale); [BackupShrunk](#backupshrunk) when it runs and saves next to nothing | Run it by hand, then fix the job |
 | The nightly reconcile not running | Nothing at once; ledger drift goes unnoticed | [BudgetReconcileStale](#budgetreconcilestale) | Check the logs at `INFERROUTE_BUDGET_RECONCILE_HOUR_UTC` |
 | A model with no known price | `cost_usd` null on its replies; a capped tenant is refused it (400 `model_price_unknown`) | [CostUnknown](#costunknown) | Add its price to `app/routing/pricing.py` |
-| Spend far above normal | Nothing (caps hold where set) | [SpendPerHourHigh](#spendperhourhigh) | Find the tenant on the dashboard's spend panel; cap it or revoke its key |
+| Spend far above normal | Nothing (caps hold where set) | [SpendPerHourHigh](#spendperhourhigh) | Find the tenant on the dashboard's spend panel; cap it or revoke its key. The gateway's own calls are on the panel beside it |
 
 ## Alerts
 
@@ -463,7 +494,8 @@ day and the last 2 hours.
    the last deploy is the first suspect ([rollback](#upgrade-and-rollback)). `provider_*` and
    `no_provider`: see [ProviderErrorRatioHigh](#providererrorratiohigh),
    [ProviderRateLimiting](#providerratelimiting) and [CircuitBreakerOpen](#circuitbreakeropen). `limits_unavailable`: [LedgerRedisBreakerOpen](#ledgerredisbreakeropen).
-   `unavailable`: [GatewayOverloaded](#gatewayoverloaded).
+   `unavailable`: [GatewayOverloaded](#gatewayoverloaded). `stopping` (in the log only): a deploy or a restart ended the
+   call ([Stop grace period](#deploy-and-sizing)).
 2. One instance or all: the same query `by (instance)`. One: replace it.
 3. One tenant or all: `tenant_id` in the access log. A caller that sends a very short
    `X-Request-Timeout` gives itself 504s, which count here (`deadline`, `provider_timeout`).
@@ -540,7 +572,7 @@ only some instances leave, this stays quiet.
 
 ### Watchdog
 
-Always firing, on purpose. Alertmanager sends it every minute to a dead man's switch (the `watchdog`
+Always firing, on purpose. Alertmanager sends it once a minute to a dead man's switch (the `watchdog`
 receiver, a placeholder until the owner fills it in), which alarms when it stops: then Prometheus,
 Alertmanager or the way out of the host is broken, and no other alert would arrive. If you are paged
 by the switch, check Prometheus's `/alerts`, then Alertmanager's page, then the network out.
@@ -798,8 +830,15 @@ says the same in its reply.
 Billing rows were lost: Postgres refused them as invalid even after their text was made storable,
 or Postgres was away and the outbox could not keep them (a full or read-only disk). The calls were
 served and may have been billed by the provider; the usage log does not have them. Find the
-"Usage row for request ... LOST" or "refused" log lines: they name the request and the reason.
-Free the outbox volume if it is full. A dropped row's cost is still counted in
+"Usage row for request ... LOST" or "rejected by Postgres and dropped" log lines: they hold the reason and, after
+"The row:", the row itself as JSON by column (tenant, key, model, tokens, cost, when; never the metadata or the
+name the caller asked for). It is the only copy. Fix the cause (free the outbox volume if it is full), then insert the
+rows into `usage_log`: `row_id` is unique there, so one inserted twice is refused and not billed twice.
+
+The log does not last. `ops/deploy/compose.yml` keeps 2 GB of the gateway's: at about 700 bytes a call that is 2.9 million
+calls, about 4 hours at the 200 calls a second one instance takes, and weeks at one a second. Replacing the
+container (every deploy) deletes it, and on a full disk nothing new is written to it. So ship the log off the host if
+these rows matter to you, with Docker's own drivers (`syslog`, `fluentd`, `awslogs`, `gcplogs`) or an agent that reads its files. A dropped row's cost is still counted in
 `inferroute_cost_usd_total`, which is how to estimate what is missing from the bill.
 
 ### UsageOutboxNotDraining
@@ -858,8 +897,11 @@ be worked out later.
 
 ### SpendPerHourHigh
 
-Every tenant together spent more than $50 in the last hour, at list prices. Find which tenant on
-the dashboard's "Top tenants by spend" panel, and whether it is expected (a launch, a batch job).
+Every tenant and the gateway's own calls together spent more than $50 in the last hour, at list prices. The
+dashboard's "Spend per hour" panel has the two apart. The gateway's own (`inferroute_gateway_cost_usd_total`, by
+`purpose`: `classifier`, `semantic_cache`, `shadow`) are billed to no tenant, and no cap stops them
+unless `INFERROUTE_GATEWAY_INTERNAL_COUNTS_AGAINST_CAPS` is on: for `shadow` turn the shadow traffic down, for the two
+others turn the feature off. For the tenants', find which one on the dashboard's "Top tenants by spend" panel, and whether it is expected (a launch, a batch job).
 If not, set or lower that tenant's cap (`PUT /v1/admin/tenants/{tenant}`) or revoke its key.
 Tune the threshold to the deployment's normal hourly spend.
 
@@ -949,6 +991,16 @@ dumps are there and the alert still fires, the way to Prometheus is broken: `BAC
 node_exporter's textfile collector, the scrape (a "warning: the backup is good, but ..." line in the
 job's log names the file it could not write). If the Postgres host makes the backups itself and
 you do not run this job, silence the alert for good and watch the host's own.
+
+### BackupShrunk
+
+The last backup is under half the size of the largest in seven days. It was read back whole, so it is a good dump of
+something: the wrong database (`BACKUP_DSN`), one whose tables were dropped or emptied, or one that shrank for a reason
+you know (`INFERROUTE_USAGE_RETENTION_DAYS` turned on, a big tenant deleted). See what is in it: `pg_restore --list <dump>` for
+the tables, or a restore drill for the rows. When rows are gone, keep the older dumps: move them out of
+`BACKUP_DIR` before `BACKUP_KEEP_DAYS` removes them, and see [Backups and restore](#backups-and-restore). When the smaller
+size is right, silence the alert for a week; it then measures against the new size. The very first backups have
+nothing to be measured against: run a restore drill after setting the job up.
 
 ## Rotating keys, tokens and secrets
 

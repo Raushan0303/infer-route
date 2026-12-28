@@ -45,7 +45,7 @@ from app.core.config import settings
 from app.core.connection_share import PoolBusy
 from app.core.foreign_text import repeatable, shortened
 from app.gateway import models as gateway_models
-from app.gateway.billing_signal import BILLED_HEADER, Billed, most
+from app.gateway.billing_signal import BILLED_HEADER, SHOULD_RETRY_HEADER, Billed, most
 from app.gateway.models import UnsupportedValue
 from app.observability.access_log import TOLD_TO_WAIT, note
 from app.observability.log_words import place, provider_said, reason, told
@@ -419,6 +419,32 @@ UPSTREAM_DISCONNECTED_MAYBE_BILLED = "upstream_disconnected_maybe_billed"  # 502
 STREAM_CUT_OFF_MAYBE_BILLED = "stream_cut_off_maybe_billed"
 
 
+# A call the gateway ended because it was stopping (a deploy, a restart), so clients and alerts do not read it as the
+# provider's failure.
+GATEWAY_STOPPING = "gateway_stopping"  # 503: nothing ran, so it may be sent again at once
+GATEWAY_STOPPED_MAYBE_BILLED = "gateway_stopped_maybe_billed"  # 504: a provider had it
+GATEWAY_STOPPED = "gateway_stopped"  # 504: part of it may have been done
+
+
+def ended_by_stop(what: str, billed: Billed) -> GatewayError:
+    """The reply of a call the gateway ended to stop. Another instance, or this one once it is back, can take it again."""
+    if billed == "no":
+        return GatewayError(503, f"The gateway is stopping (a deploy or a restart) and ended the {what} before anything "
+                                 "ran it, so nothing was billed. Send it again", error_type="server_error",
+                            code=GATEWAY_STOPPING, headers={"Retry-After": "1"})
+    return GatewayError(504, f"The gateway stopped (a deploy or a restart) before the {what} was finished. The provider "
+                             "had the request and may still run it and bill it, so asking again may be billed again",
+                        error_type="server_error", code=GATEWAY_STOPPED_MAYBE_BILLED, billed=billed)
+
+
+def cut_by_the_server() -> GatewayError:
+    """The reply of a call the server itself cancelled, once the time after ended_by_stop's was over too: it was not
+    waiting for a provider (a slow store, say), so nothing says how far it got."""
+    return GatewayError(504, "The gateway stopped (a deploy or a restart) before the request was finished, and part of "
+                             "it may have been done", error_type="server_error", code=GATEWAY_STOPPED,
+                        headers={SHOULD_RETRY_HEADER: "false"})
+
+
 def _from_unanswered(e: ProviderError) -> GatewayError:
     # The status stays a 504 (a timeout) or a 502 (a dropped connection), so
     # an older client works as before; the code and X-InferRoute-Billed say
@@ -627,6 +653,8 @@ def from_stream_failure(exc: Exception) -> GatewayError:
     it names the provider and says the reply broke off part-way, rather than
     claiming every provider failed (failover is over once a stream starts).
     """
+    if isinstance(exc, ProviderError) and exc.code == GATEWAY_STOPPED_MAYBE_BILLED:
+        return ended_by_stop("reply", "maybe")
     if isinstance(exc, ProviderError) and exc.kind in (FailureKind.PROVIDER, FailureKind.RATE_LIMITED):
         # A reply that arrived but must not be used has a code saying why
         # (streamed_text_withdrawn, schema_validation_failed): a client can act
