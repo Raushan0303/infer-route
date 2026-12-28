@@ -858,5 +858,17 @@
  {
   "id": "app/mcp/registry.py::MCPReplica::constant::'0.0'->'1.0'#2",
   "why": "The default is never read: only an unhealthy replica's trial counts, and mark_unhealthy() sets both fields when it makes it one."
+ },
+ {
+  "id": "app/core/open_calls.py::OpenCalls.finished::constant::'0.02'->'0.04'#1",
+  "why": "Tuning: how often a stop looks whether the last call is done. Twice as seldom, it ends at most 20 ms later."
+ },
+ {
+  "id": "app/gateway/streaming.py::ChatCompletionStream._ended_by_the_stop::constant::'504'->'505'#1",
+  "why": "The status is never read: from_stream_failure() knows the error by its code and gives it ended_by_stop()'s, and the breaker goes by provider_answered."
+ },
+ {
+  "id": "app/mcp/gateway.py::_Attempt::constant::'False'->'True'#3",
+  "why": "The default is never read: _attempt(), the only maker of an attempt that is asked for it, sets it at its end."
  }
 ]

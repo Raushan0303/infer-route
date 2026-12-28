@@ -63,6 +63,9 @@ _CAUSE_BY_CODE = {
     "internal_error": "internal",
     "request_deadline_exceeded": "deadline",  # package 6: the call's deadline passed before any provider had it
     "client_closed_request": "client_closed",  # package 6: the client left before the call went out
+    "gateway_stopping": "stopping",  # a deploy or a restart ended the call: no provider's failure
+    "gateway_stopped_maybe_billed": "stopping",
+    "gateway_stopped": "stopping",
 }
 # A provider failed, whatever status it failed with: the codes that say so (package 6 names whether it may bill).
 _PROVIDER_FAILURE_CODES = frozenset({"upstream_error", "upstream_timeout_maybe_billed",

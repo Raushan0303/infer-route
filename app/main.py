@@ -38,6 +38,7 @@ from app.gateway.middleware import (
     BodySizeLimitMiddleware,
     RateLimitMiddleware,
     RequestIdMiddleware,
+    StopMiddleware,
     TraceContextMiddleware,
     TracingMiddleware,
     cors_options,
@@ -82,6 +83,7 @@ from app.observability.outbox_gauge import register_outbox_gauge
 from app.observability.tracing import TracingContext
 from app.core.database import SchemaBehind, db
 from app.core.loop_lateness import observe_delay
+from app.core.open_calls import OpenCalls
 
 from prometheus_client import generate_latest
 from fastapi import Response
@@ -267,6 +269,7 @@ async def lifespan(app: FastAPI):
     # First, so every line from here on goes out as the settings say, uvicorn's
     # too (a startup refusal's included).
     configure_logging(settings.log_level, settings.log_format)
+    open_calls.begin()
     # Before anything else: refuse unsafe settings (app/auth/setup.py). The
     # address this checks is INFERROUTE_GATEWAY_HOST, the one server.py binds
     # (and checks itself, before binding). A process started as
@@ -651,7 +654,9 @@ async def lifespan(app: FastAPI):
     # Every step runs even when one before it fails: a skipped close leaks
     # connections, a skipped flush loses the last spans.
     await _shutdown([
-        # First: they still need their provider client, the ledger and the usage store to settle.
+        # First, both: they still need their provider client, the ledger and the usage store to settle.
+        # The entrypoint waited for the calls already (app/serve.py): these are the ones the server cancelled.
+        ("books of the calls cut off", open_calls.finished),
         ("streams finishing after their clients left",
          lambda: drain_finishing_streams(settings.finishing_streams_grace_s)),
         ("drift detector", drift_detector and drift_detector.stop),
@@ -721,12 +726,15 @@ app = FastAPI(
     telemetry={"tracing": False},
 )
 
+# The calls being served, which the entrypoint ends when a stop's time for them is over (app/serve.py).
+open_calls = app.state.open_calls = OpenCalls()
+
 app.add_exception_handler(GatewayError, gateway_error_handler)
 add_framework_error_handlers(app)  # FastAPI's own errors in OpenAI's shape too
 
 # Starlette runs the LAST registered middleware FIRST (outermost). Register
 # innermost → outermost so a request flows access-log → request-id → CORS → trace-context
-# → body-size → auth → in-flight → rate_limit → tracing → route. auth must run before
+# → stop → body-size → auth → in-flight → rate_limit → tracing → route. auth must run before
 # rate_limit and tracing because both read request.state.tenant_id
 # (tests/gateway/test_tenant_isolation.py). CORS sits outside auth so a
 # browser can read a 401 or 429. request-id is outermost but for the access log, so every response,
@@ -738,6 +746,8 @@ app.add_middleware(RateLimitMiddleware)
 app.add_middleware(InFlightLimitMiddleware)
 app.add_middleware(AuthMiddleware)
 app.add_middleware(BodySizeLimitMiddleware)
+# Outside everything that waits, and inside the layers that put their headers on every reply.
+app.add_middleware(StopMiddleware, open_calls=open_calls)
 app.add_middleware(TraceContextMiddleware)
 app.add_middleware(CORSMiddleware, **cors_options(settings.cors_allow_origins))
 app.add_middleware(RequestIdMiddleware)

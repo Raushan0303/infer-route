@@ -8,6 +8,7 @@ import json
 import logging
 import uuid
 from contextlib import asynccontextmanager
+from datetime import datetime, timezone
 
 import asyncpg
 import pytest
@@ -16,6 +17,7 @@ from prometheus_client import REGISTRY
 from app.core.database import DatabaseUnavailable
 from app.gateway import routes, usage_writer
 from app.gateway.usage_outbox import UsageOutbox
+from app.gateway.usage_row import UsageRow
 
 
 class RecordingDB:
@@ -207,6 +209,20 @@ async def test_a_row_postgres_rejects_is_dropped_loudly_not_kept_to_fail_again(m
     assert counters.moved() == {"dropped": 1}
     errors = [r for r in caplog.records if r.levelno == logging.ERROR]
     assert len(errors) == 1 and "req_bad" in errors[0].getMessage()
+    lost = _row_in(errors[0].getMessage())
+    assert (lost["tenant_id"], lost["input_tokens"], lost["output_tokens"], lost["cost_usd"]) == ("t_1", 1, 1, 0.0)
+
+
+@pytest.mark.asyncio
+async def test_a_refused_rows_log_line_says_when_the_call_was_not_when_it_was_refused(monkeypatch, caplog, outbox):
+    monkeypatch.setattr(usage_writer, "db", RecordingDB(fail=asyncpg.DataError("numeric field overflow")))
+    made = datetime(2026, 12, 1, 3, 4, 5, tzinfo=timezone.utc)
+    assert await usage_writer._insert_storable(UsageRow("t_1", "p", "m", 1, 1), made) == 0
+    assert _row_in(caplog.records[-1].getMessage())["created_at"] == made.isoformat()
+    # So does one that is refused once more after its text was made storable.
+    assert await usage_writer._insert_storable(UsageRow("t_1", "p", "m" * 200, 1, 1), made) == 0
+    lost = _row_in(caplog.records[-1].getMessage())
+    assert lost["created_at"] == made.isoformat() and lost["model"] == "m" * 200
 
 
 def _refuse_over_wide_models(args):
@@ -308,6 +324,35 @@ async def test_a_row_the_outbox_cannot_keep_while_postgres_is_away_counts_as_dro
     errors = [r.getMessage() for r in caplog.records if r.levelno == logging.ERROR]
     # Changed on purpose: the outbox comes first now, so its failure is said first, then the loss.
     assert len(errors) == 2 and "directly" in errors[0] and "req_lost" in errors[1] and "LOST" in errors[1]
+
+
+def _row_in(line: str) -> dict:
+    return json.loads(line.partition("The row: ")[2])
+
+
+@pytest.mark.asyncio
+async def test_a_lost_rows_log_line_is_enough_to_insert_it_again_and_quotes_nobody(monkeypatch, caplog, outbox):
+    """It named the request only: the runbook said to insert the row again from a log without its tokens (RUN-R4-6)."""
+    def full_disk(kept):
+        raise OSError(28, "No space left on device")
+
+    monkeypatch.setattr(outbox, "_append_lines", full_disk)
+    monkeypatch.setattr(usage_writer, "db", RecordingDB(fail=DatabaseUnavailable("down")))
+    before = datetime.now(timezone.utc)
+    await routes._log_usage("t_1", "openai", "gpt-4o", 1200, 34, cost_usd=0.0034, charged_usd=0.01, request_id="req_lost",
+                            key_id="key_1", requested_model="my secret plan", metadata={"note": "my secret plan"},
+                            cache_read_tokens=1000, cost_status="priced", unit_prices={"input": 2.5})
+    lost = caplog.records[-1].getMessage()
+    assert "LOST" in lost and "secret" not in lost
+    row = _row_in(lost)
+    assert before <= datetime.fromisoformat(row.pop("created_at")) <= datetime.now(timezone.utc)
+    assert len(row.pop("row_id")) == 36
+    assert row == {
+        "tenant_id": "t_1", "provider": "openai", "model": "gpt-4o", "input_tokens": 1200, "output_tokens": 34,
+        "cost_usd": 0.0034, "charged_usd": 0.01, "cost_status": "priced", "request_id": "req_lost", "key_id": "key_1",
+        "cache_hit": False, "cache_read_tokens": 1000, "cache_write_tokens": 0, "cache_write_1h_tokens": 0,
+        "purpose": "tenant", "part": 0, "unit_prices": {"input": 2.5}, "price_version": None,
+        "region": None}
 
 
 @pytest.mark.asyncio

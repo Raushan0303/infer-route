@@ -31,11 +31,13 @@ import secrets
 from collections.abc import Iterator
 from typing import Any
 
+import anyio
 from fastapi import Request
 
 from app.auth.authenticator import Principal
 from app.core.config import settings
-from app.gateway.errors import GatewayError
+from app.core.open_calls import cancelled_by_stop
+from app.gateway.errors import GatewayError, ended_by_stop
 from app.observability.metrics import gateway_overloaded_total, tenant_concurrency_rejected_total
 
 # A body this large is parsed in steps. Below it a parse holds the loop for a few milliseconds.
@@ -443,8 +445,10 @@ def _refusal_in(error: BaseException) -> GatewayError | None:
 
 async def _raw_body(request: Request) -> bytes:
     try:
-        # Joined here, not request.body(): that keeps the raw bytes on the request for as long as the call lasts.
-        return b"".join([chunk async for chunk in request.stream()])
+        with anyio.CancelScope() as scope, cancelled_by_stop(scope):
+            # Joined here, not request.body(): that keeps the raw bytes on the request for as long as the call lasts.
+            return b"".join([chunk async for chunk in request.stream()])
+        raise ended_by_stop("request", "no")  # its body was still on its way
     except BaseExceptionGroup as group:
         # BodySizeLimitMiddleware's refusal, as the middlewares' task groups wrapped it on its way through. Raised
         # by itself it is answered like any of the route's own errors, with its code on the span and in the log.

@@ -25,6 +25,11 @@ away. Now:
   attempt's bound. Nobody reads that answer. A stream whose client leaves
   is finished the same way (app/gateway/streaming.py).
 
+- The gateway that stops. A call still running when a stop's time for them is
+  over is cancelled as one whose deadline passed is, and its caller gets a
+  504 gateway_stopped_maybe_billed, or a 503 gateway_stopping, billed no,
+  when no provider had it (app/core/open_calls.py says why).
+
 The watcher reads the request's receive channel, which carries only
 http.disconnect once the body has been read: Starlette's middlewares pass it
 on, and an ASGI server sends it when the connection closes.
@@ -39,8 +44,9 @@ import anyio
 from fastapi import Request
 
 from app.core.config import settings
-from app.gateway.billing_signal import Billed, billed_so_far, most
-from app.gateway.errors import UPSTREAM_TIMEOUT_MAYBE_BILLED, GatewayError
+from app.core.open_calls import cancelled_by_stop, stop_has_ended_calls
+from app.gateway.billing_signal import Billed, billed_so_far, mark_billed, most
+from app.gateway.errors import UPSTREAM_TIMEOUT_MAYBE_BILLED, GatewayError, ended_by_stop
 from app.observability.metrics import client_disconnects_total, request_deadline_exceeded_total
 from app.resilience.billable_attempts import collected_attempts
 from app.resilience.call_progress import CallProgress, tracking_progress
@@ -83,10 +89,17 @@ async def bounded_call(request: Request, seconds: float, *, what: str = "call") 
     deadline cut off after it went out is reported there by its adapter, so
     the 504 says it may be billed, and the block books it as this raises.
     """
-    with tracking_progress() as progress, anyio.CancelScope(deadline=anyio.current_time() + seconds) as scope:
+    if stop_has_ended_calls():
+        raise ended_by_stop(what, "no")
+    with (tracking_progress() as progress, anyio.CancelScope(deadline=anyio.current_time() + seconds) as scope,
+          cancelled_by_stop(scope) as stop):
         watcher = asyncio.get_running_loop().create_task(_watch_client(request, progress, scope))
         try:
             yield progress
+        except asyncio.CancelledError:
+            if not scope.cancel_called:  # the server's own cancel, at the very end of a stop: StopMiddleware replies
+                mark_billed(_billed_by_the_cut(progress))
+            raise
         finally:
             watcher.cancel()
             with anyio.CancelScope(shield=True):
@@ -95,7 +108,20 @@ async def bounded_call(request: Request, seconds: float, *, what: str = "call") 
         return
     if _cancelled_for_the_client(watcher):
         raise _client_left_error(progress)
+    if stop.fired:
+        raise ended_by_stop(what, _billed_by_the_cut(progress))
     raise _deadline_error(seconds, what, progress)
+
+
+@asynccontextmanager
+async def stoppable(what: str) -> AsyncIterator[None]:
+    """A paid call that has no deadline of its own here (an embedding), ended by a stop of the gateway as bounded_call's is."""
+    if stop_has_ended_calls():
+        raise ended_by_stop(what, "no")
+    with tracking_progress() as progress, anyio.CancelScope() as scope, cancelled_by_stop(scope):
+        yield
+    if scope.cancelled_caught:
+        raise ended_by_stop(what, _billed_by_the_cut(progress))
 
 
 def _cancelled_for_the_client(watcher: asyncio.Task) -> bool:

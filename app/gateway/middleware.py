@@ -9,6 +9,7 @@ from starlette.routing import get_route_path
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
 from app.auth.authenticator import Authenticator, Principal, bearer_token, is_loopback_host
 from app.core.config import settings
+from app.core.open_calls import OpenCalls
 from app.gateway.attribution import REQUEST_ID_HEADER, new_request_id
 from app.gateway.body import (
     BODY_HOLD_STATE_KEY,
@@ -18,7 +19,7 @@ from app.gateway.body import (
     BodyHold,
     JsonScan,
 )
-from app.gateway.errors import GatewayError, limits_unavailable
+from app.gateway.errors import GatewayError, cut_by_the_server, limits_unavailable
 from app.gateway.in_flight import RETRY_AFTER_S
 from app.observability import genai
 from app.observability.access_log import PROBES_AND_SCRAPES, error_cause, noted, route_template
@@ -114,6 +115,41 @@ def _trace_headers(scope: Scope) -> dict[str, str]:
     if trace is None:
         return {}
     return {TRACE_ID_HEADER: trace.trace_id, SPAN_ID_HEADER: trace.span_id}
+
+
+class StopMiddleware:
+    """Counts the calls being served, for a stop to end and to wait for (app/core/open_calls.py).
+
+    A call it could not end where it waits is cancelled by the server a few
+    seconds later: that call's reply is written here, inside the layers that
+    add the request id and what was billed, and not by the server, whose bare
+    500 has neither.
+    """
+
+    def __init__(self, app: ASGIApp, open_calls: OpenCalls):
+        self.app = app
+        self.open_calls = open_calls
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        if scope["type"] != "http":
+            await self.app(scope, receive, send)
+            return
+        started = False
+
+        async def watched_send(message: Message) -> None:
+            nonlocal started
+            started = started or message["type"] == "http.response.start"
+            await send(message)
+
+        with self.open_calls.serving():
+            try:
+                await self.app(scope, receive, watched_send)
+            except asyncio.CancelledError:
+                if started or not self.open_calls.ended:
+                    raise
+                logger.warning("The server cancelled request %s at the end of a stop",
+                               scope.get("state", {}).get("request_id"))
+                await _answer(cut_by_the_server())(scope, receive, send)
 
 
 def body_limit_for(path: str) -> int:

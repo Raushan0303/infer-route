@@ -12,6 +12,7 @@ import yaml
 
 from app.budget.startup import REQUIRED
 from app.core.config import Settings, unknown_setting_names
+from app.serve import ENDING_S
 
 REPO = Path(__file__).resolve().parents[2]
 DEPLOY = REPO / "ops" / "deploy" / "compose.yml"
@@ -68,11 +69,18 @@ def test_the_gateway_has_time_to_drain_and_its_outbox_outlives_it():
     defaults = {name: field.default for name, field in Settings.model_fields.items()}
     grace = int(gateway["stop_grace_period"].removesuffix("s"))
     assert grace > (defaults["shutdown_drain_s"] + defaults["graceful_shutdown_timeout_s"]
-                    + defaults["finishing_streams_grace_s"])
+                    + ENDING_S + defaults["finishing_streams_grace_s"] + 2 * defaults["shutdown_step_timeout_s"])
     dockerfile = (REPO / "Dockerfile").read_text()
     [outbox] = re.findall(r"INFERROUTE_USAGE_OUTBOX_PATH=(\S+)", dockerfile)
     assert gateway["volumes"] == [f"outbox:{Path(outbox).parent}"]
     assert gateway["read_only"] is True and gateway["cap_drop"] == ["ALL"]
+
+
+def test_the_gateways_log_lasts_hours_at_its_most():
+    """It was gone after half an hour, and the runbook sends people to it for a lost usage row (RUN-R4-6)."""
+    options = SERVICES["gateway"]["logging"]["options"]
+    kept = int(options["max-size"].removesuffix("m")) * 1_000_000 * int(options["max-file"])
+    assert kept / (200 * 700) > 3.5 * 3600  # 200 calls a second (OPERATIONS.md, Sizing), some 700 bytes each
 
 
 def test_the_ledger_redis_is_one_the_gateway_agrees_to_start_on():

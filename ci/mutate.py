@@ -70,7 +70,7 @@ def _gateway(*names: str) -> list[str]:
     return [f"tests/gateway/test_{name}.py" for name in names]
 
 
-_MCP = ["tests/mcp/test_endings.py", "tests/mcp/test_connection.py", "tests/mcp/test_gateway.py",
+_MCP = ["tests/mcp/test_endings.py", "tests/mcp/test_connection.py", "tests/mcp/test_gateway.py", *_gateway("stop_ends_calls"),
         "tests/mcp/test_fair_tools.py", "tests/mcp/test_what_a_call_leaves.py", "tests/mcp/test_tenant_edges.py",
         *_gateway("mcp_fair_share", "mcp_grants", "mcp_registrations_kept", "busy_is_not_hung")]
 
@@ -97,7 +97,7 @@ _ROUTES = _gateway("routes_money", "routes", "charged_amount", "caller_chosen_na
                    "chat_contract", "billed_signal", "attribution", "retry_hints_and_attempts", "operator_surfaces",
                    "trace_correlation", "admin_api", "tenant_walls", "mcp_registrations_kept", "health_ready",
                    "openai_embeddings", "unusable_embeddings", "streaming", "fair_share", "see_failures",
-                   "cancelled_attempts", "embedding_attempts", "body_cost", "llm_span", "trace_content") + [
+                   "cancelled_attempts", "embedding_attempts", "body_cost", "llm_span", "trace_content", "stop_ends_calls") + [
                        "tests/ratelimit/test_outage_modes.py", "tests/experiments/test_ab_routing_e2e.py",
                        "tests/chaos/test_error_table.py"]
 # Each target module, and the tests that pin it, the closest first (a run stops at its first failure).
@@ -164,7 +164,7 @@ TARGETS: dict[str, list[str]] = {
                                            "thinking_round_trip", "stream_answering_model", "openai_stream_billing",
                                            "refusal_text_is_held", "text_check", "unreported_usage_quota", "fair_share", "cancelled_attempts",
                                            "usage_row_deadline", "unanswered_attempts", "billed_signal", "llm_span",
-                                           "call_deadline"),
+                                           "call_deadline", "stop_ends_calls"),
                                  "tests/adapters/test_replies_that_cannot_be_written.py",
                                  "tests/observability/test_given_up_calls.py", "tests/chaos/test_error_table.py"],
     "app/resilience/failover.py": ["tests/resilience/test_failover_answers.py", "tests/resilience/test_failover.py",
@@ -209,7 +209,7 @@ TARGETS: dict[str, list[str]] = {
     "app/gateway/middleware.py": [*_gateway("middleware", "open_mode_callers", "body_limit", "body_held", "cors",
                                             "trusted_proxies", "keys_mode", "operator_surfaces", "tenant_limits",
                                             "trace_correlation", "internal_errors", "body_cost", "see_failures",
-                                            "write_deadline", "route_access", "redis_outage")],
+                                            "write_deadline", "route_access", "redis_outage", "stop_ends_calls")],
     # Which providers may be asked, in what order, and what a call takes of their limits.
     "app/routing/routing_service.py": ["tests/routing/test_routing_service.py",
                                        *_gateway("auto_tiers", "auto_capabilities", "auto_failover",
@@ -222,6 +222,10 @@ TARGETS: dict[str, list[str]] = {
                                                  "streaming", "busy_is_not_hung"),
                                        "tests/chaos/test_error_table.py"],
     "app/gateway/routes.py": _ROUTES,
+    # How long a call may wait, and what one that a deadline, its client or a stop ended may have cost.
+    "app/gateway/call_deadline.py": _gateway("call_deadline", "stop_ends_calls", "cancelled_attempts", "embedding_attempts",
+                                             "billed_signal", "unanswered_attempts", "stream_lifecycle"),
+    "app/core/open_calls.py": [*_gateway("stop_ends_calls"), "tests/test_entrypoint.py", "tests/test_stop_of_a_process.py"],
     "app/routing/replicas.py": ["tests/routing/test_replicas.py", "tests/routing/test_busy_wave.py",
                                 "tests/adapters/test_status_decides.py"],
     "app/gateway/embeddings.py": _gateway("openai_embeddings", "embedding_attempts", "embedding_metering",
@@ -230,7 +234,7 @@ TARGETS: dict[str, list[str]] = {
     "app/gateway/errors.py": [*_gateway("error_replies", "normalized_errors", "provider_error_text",
                                         "errors_repeat_little", "strict_bodies", "openai_fields", "chat_contract", "billed_signal",
                                         "retry_hints_and_attempts", "budget_routes", "held_back_calls", "routes",
-                                        "tenant_routing_configs", "see_failures"),
+                                        "tenant_routing_configs", "see_failures", "stop_ends_calls"),
                               "tests/chaos/test_error_table.py"],
     # What a log line may say of a request or a provider's answer: a mistake here shows one tenant's text to all.
     "app/observability/log_words.py": ["tests/observability/test_foreign_text_is_told.py",

@@ -15,21 +15,31 @@ On SIGTERM (what `docker stop` and Kubernetes send):
    reply, so a load balancer still routing here sees the flip and moves away
    without a refused connection;
 2. the listener closes, and requests in flight get up to
-   INFERROUTE_GRACEFUL_SHUTDOWN_TIMEOUT_S to finish before they are cancelled;
-3. the lifespan's shutdown runs (closes clients, flushes traces, stops the
+   INFERROUTE_GRACEFUL_SHUTDOWN_TIMEOUT_S to finish;
+3. the gateway ends the calls still running (app/core/open_calls.py): each
+   caller gets a reply that says whether it was billed, and so whether to
+   send it again. They have ENDING_S for that and for their books; what is
+   left then, uvicorn cancels;
+4. the lifespan's shutdown runs (closes clients, flushes traces, stops the
    outbox replay).
 
-A second SIGINT skips the waiting. The container's stop grace period must be
-longer than steps 1 and 2 together, or SIGKILL cuts step 3 off.
+A second SIGINT goes to step 3 at once, and skips step 4: the usage rows are
+on disk, and the next start writes them. A second SIGTERM changes nothing.
+The container's stop grace period must be longer than the steps together
+(OPERATIONS.md, "Stop grace period"), or SIGKILL cuts the last ones off.
 
 `python -m app.serve --health` is the image's HEALTHCHECK: exit 0 when
 /v1/health/live answers 200 on this container's port, 1 otherwise.
 """
 from __future__ import annotations
 
+import asyncio
+import logging
 import os
 import socket
 import sys
+import threading
+import time
 import urllib.error
 import urllib.request
 from collections.abc import Mapping
@@ -38,9 +48,18 @@ from typing import TYPE_CHECKING
 import uvicorn
 
 from app.core.config import Settings, settings
+from app.core.open_calls import OpenCalls
 
 if TYPE_CHECKING:
     from fastapi import FastAPI
+
+logger = logging.getLogger("inferroute")
+
+# From the end of the calls' time until uvicorn cancels what is left: a call ended has its reply to send, its hold to
+# settle and its usage row to write, which takes milliseconds while the stores answer.
+ENDING_S = 5
+# And from the last step until the process is ended whatever still runs: a task that ignores its cancel, or a thread.
+LEAVE_WITHIN_S = 10.0
 
 # Liveness, not readiness: a Postgres or Redis outage makes every instance
 # unready at once, and an orchestrator that restarts unhealthy containers
@@ -56,17 +75,54 @@ class MoreThanOneWorker(RuntimeError):
 
 
 class GatewayServer(uvicorn.Server):
-    """uvicorn's server, which tells the app the moment shutdown begins, so health can say so."""
+    """uvicorn's server, which tells the app the moment shutdown begins, and ends the calls that outlast it."""
 
-    def __init__(self, config: uvicorn.Config, gateway: FastAPI) -> None:
+    def __init__(self, config: uvicorn.Config, gateway: FastAPI, *, calls_get_s: float,
+                 leave_within_s: float | None = None) -> None:
         super().__init__(config)
         self._gateway = gateway
+        self._calls_get_s = calls_get_s  # after the drain
+        self._leave_within_s = leave_within_s  # None: never (a test's server runs in the test's process)
 
     async def shutdown(self, sockets: list[socket.socket] | None = None) -> None:
         # Before the drain, which uvicorn runs first thing here (timeout_lame_duck):
         # every health check from now on is a 503 while requests are still served.
         self._gateway.state.shutting_down = True
+        calls: OpenCalls = self._gateway.state.open_calls
+        ending = asyncio.create_task(self._end_calls(calls))
         await super().shutdown(sockets)
+        ending.cancel()
+        if self.force_exit:  # uvicorn waited for nothing: the calls' replies and books are still being written
+            calls.end()
+            try:
+                async with asyncio.timeout(ENDING_S):
+                    await calls.finished()
+            except TimeoutError:
+                logger.warning("Calls still open %d s after a second SIGINT ended them, leaving", ENDING_S)
+        if self._leave_within_s is not None:
+            _leave_within(self._leave_within_s)
+
+    async def _end_calls(self, calls: OpenCalls) -> None:
+        """Once the calls' time is over, or a second SIGINT came: end those still running."""
+        until = time.monotonic() + self.config.timeout_lame_duck + self._calls_get_s
+        while time.monotonic() < until and not self.force_exit:  # noqa: ASYNC110 - a signal handler sets it
+            await asyncio.sleep(0.05)
+        ended = calls.end()
+        if ended:
+            logger.warning("Ended %d calls still running when the stop's time for them was over (%g s after the "
+                           "drain): each caller is told whether it was billed", ended, self._calls_get_s)
+
+
+def _leave_within(seconds: float) -> None:
+    """End the process in `seconds` if it has not ended by then. asyncio.run waits for every task and thread, and one
+    that ignores its cancel would hold the stop until the container's SIGKILL."""
+    def leave() -> None:
+        logger.error("Something still runs %g s after the last step of the stop: leaving without it", seconds)
+        os._exit(1)
+
+    timer = threading.Timer(seconds, leave)
+    timer.daemon = True
+    timer.start()
 
 
 def refuse_more_than_one_worker(environ: Mapping[str, str]) -> None:
@@ -87,7 +143,7 @@ def production_config(gateway: FastAPI, config: Settings = settings) -> uvicorn.
         reload=False,
         workers=1,
         timeout_lame_duck=config.shutdown_drain_s,
-        timeout_graceful_shutdown=config.graceful_shutdown_timeout_s,
+        timeout_graceful_shutdown=config.graceful_shutdown_timeout_s + ENDING_S,  # GatewayServer ends them first
         forwarded_allow_ips=config.trusted_proxies or None,  # None: uvicorn's own default
         log_level="info",
     )
@@ -128,7 +184,8 @@ def main(argv: list[str]) -> int:
 
     # Refuse unsafe settings before binding anything (the lifespan checks again).
     check_auth_settings(settings)
-    GatewayServer(production_config(gateway), gateway).run()
+    GatewayServer(production_config(gateway), gateway, calls_get_s=settings.graceful_shutdown_timeout_s,
+                  leave_within_s=LEAVE_WITHIN_S).run()
     return 0
 
 

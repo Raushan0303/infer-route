@@ -38,7 +38,8 @@ Package 6 (PAY-ONCE) adds three things:
   limit (app/gateway/in_flight.py). Shutdown gives those still running
   finishing_streams_grace_s to end, then ends the rest (drain_finishing_streams).
 - A stream runs at most stream_max_s from the request's arrival. Past it the
-  gateway ends it with an error event that says it may be billed.
+  gateway ends it with an error event that says it may be billed. So does a
+  stop of the gateway, once its time for the calls still running is over.
 """
 import asyncio
 import json
@@ -64,7 +65,13 @@ from app.adapters.stream_events import (
 )
 from app.core.config import settings
 from app.core.foreign_text import REPLACEMENT_CHARACTER, writable_text
-from app.gateway.errors import STREAM_CUT_OFF_MAYBE_BILLED, GatewayError, from_stream_failure
+from app.core.open_calls import cancelled_by_stop
+from app.gateway.errors import (
+    GATEWAY_STOPPED_MAYBE_BILLED,
+    STREAM_CUT_OFF_MAYBE_BILLED,
+    GatewayError,
+    from_stream_failure,
+)
 from app.gateway.models import FinishReason, InferRouteResponse, InferRouteUsage
 from app.gateway.openai_format import usage_block
 from app.resilience.in_flight import CallPlace
@@ -394,12 +401,16 @@ class ChatCompletionStream:
         """
         ended = _Ended()
         try:
-            async with asyncio.timeout(self.result.started_at + self._max_s - time.monotonic()):
-                async for event in self._opened:
-                    if isinstance(event, StreamEnd):
-                        self.result.reply, self.result.usage_reported = event.reply, event.usage_reported
-                        continue
-                    await self._hand_over(event)
+            # A stream whose client left reads on through a stop: it has a time of its own (drain_finishing_streams).
+            with anyio.CancelScope() as scope, cancelled_by_stop(scope, unless=lambda: self._client_gone):
+                async with asyncio.timeout(self.result.started_at + self._max_s - time.monotonic()):
+                    async for event in self._opened:
+                        if isinstance(event, StreamEnd):
+                            self.result.reply, self.result.usage_reported = event.reply, event.usage_reported
+                            continue
+                        await self._hand_over(event)
+            if scope.cancelled_caught and self.result.reply is None:
+                ended = _Ended(self._ended_by_the_stop())
         except TimeoutError:
             ended = _Ended(self._past_the_limit())
         except Exception as exc:  # the body turns it into the error event
@@ -417,6 +428,12 @@ class ChatCompletionStream:
         return ProviderError(self.result.provider_id, FailureKind.PROVIDER, 504,
                              f"the stream ran past the gateway's limit of {self._max_s:g} s for one stream",
                              error_type="upstream_error", code=STREAM_CUT_OFF_MAYBE_BILLED, provider_answered=True)
+
+    def _ended_by_the_stop(self) -> ProviderError:
+        # As above: the gateway's doing, not the provider's.
+        return ProviderError(self.result.provider_id, FailureKind.PROVIDER, 504,
+                             "the gateway stopped (a deploy or a restart) before the reply was finished",
+                             error_type="upstream_error", code=GATEWAY_STOPPED_MAYBE_BILLED, provider_answered=True)
 
     async def close(self) -> None:
         """End the stream once: close the provider's side, then settle. Safe to call again.

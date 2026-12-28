@@ -17,8 +17,10 @@
 # - Once the dump is in place, its time and size are written to BACKUP_METRICS_FILE (when set), in
 #   Prometheus's text format, for node_exporter's textfile collector: the alert BackupStale reads
 #   them. A run that fails leaves the last success standing, so its age grows until the alert fires.
-# - Dumps older than BACKUP_KEEP_DAYS (30) are removed after a new one is in place; nothing else
-#   in BACKUP_DIR is touched.
+#   BackupShrunk reads the size: a dump of an empty database is whole too.
+# - Dumps older than BACKUP_KEEP_DAYS (30) are removed after a new one is in place, and before it is
+#   written what a killed run left (its temporary file, untouched for a day); nothing else in
+#   BACKUP_DIR is touched.
 # - Once the dump is in place the backup has succeeded, and the script exits 0 whatever follows. An old
 #   dump or a metric that cannot be written is a warning: a failure would have the caller dump the
 #   whole database again, and again. BackupStale still tells of a metric that stopped moving.
@@ -45,6 +47,12 @@ stamp="$(date -u +%Y%m%dT%H%M%SZ)"
 final="$BACKUP_DIR/inferroute-$stamp.dump"
 partial="$BACKUP_DIR/.inferroute-$stamp.dump.partial"
 trap 'rm -f "$partial"' EXIT
+
+# A run that is killed (SIGKILL, a lost host) cannot remove its temporary file, which may be as large as a
+# whole dump. A run still going has written to its own within the day.
+find "$BACKUP_DIR" -maxdepth 1 -type f -name '.inferroute-*.dump.partial' -mtime +0 -print -delete \
+    | sed 's/^/removed, left by a run that was killed: /' \
+    || echo "warning: could not remove what killed runs left in $BACKUP_DIR" >&2
 
 "$PG_DUMP" --format=custom --no-owner --file "$partial" "$BACKUP_DSN"
 "$PG_RESTORE" --file=/dev/null "$partial"  # readable to its end, or this backup failed
