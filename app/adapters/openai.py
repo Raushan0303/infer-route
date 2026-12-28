@@ -41,6 +41,7 @@ from app.adapters.exchange import (
     note_unread,
 )
 from app.adapters.pool import DEFAULT_MAX_CONNECTIONS, PROBE_CONNECTIONS, PROBE_POOL_WAIT_S
+from app.adapters.silence import Silence, WentSilent, silence_limit_s
 from app.adapters.split_pool import SplitTransport
 from app.adapters.sse import sse_lines
 from app.adapters.token_counts import is_count, token_count, total_count
@@ -105,7 +106,7 @@ OUTPUT_CAP_FIELDS = ("max_tokens", "max_completion_tokens")
 # httpx does not count among its transport errors) breaks off like a dropped one.
 # So does a 200 whose body arrived whole and is not JSON: the provider took the call, whatever it wrote.
 # An error status is none of these, whatever becomes of its body (error_status_decides).
-_UNANSWERED = (httpx.ReadTimeout, httpx.ReadError, httpx.RemoteProtocolError, httpx.DecodingError)
+_UNANSWERED = (httpx.ReadTimeout, httpx.ReadError, httpx.RemoteProtocolError, httpx.DecodingError, WentSilent)
 _CLOSED = (httpx.ReadError, httpx.RemoteProtocolError)  # the connection closed under the request
 
 # How long a stream that has sent its finish reason and its usage may take to say [DONE]. The answer is whole by
@@ -398,13 +399,12 @@ class OpenAIAdapter:
         while True:
             exchange = Exchange()
             try:
-                if stream:  # the headers only: the caller reads the body, and closes it
-                    request = self._client.build_request("POST", "/chat/completions", json=payload,
-                                                         headers=headers, extensions=exchange.extensions,
-                                                         timeout=self._timeout(model))
-                    return await self._client.send(request, stream=True)
-                return await self._client.post("/chat/completions", json=payload, headers=headers,
-                                               extensions=exchange.extensions, timeout=self._timeout(model))
+                request = self._client.build_request("POST", "/chat/completions", json=payload, headers=headers,
+                                                     extensions=exchange.extensions, timeout=self._timeout(model))
+                resp = await self._client.send(request, stream=True)
+                if not stream:  # else the headers only: the caller reads the body, and closes it
+                    await self._read_whole(resp, model)
+                return resp
             except (httpx.ConnectError, httpx.ConnectTimeout):
                 raise ProviderUnreachable(self._provider_id) from None
             except _UNANSWERED as e:
@@ -432,6 +432,19 @@ class OpenAIAdapter:
                     report_cancelled_attempt(self._provider_id, model)
                 raise
 
+    async def _read_whole(self, resp: httpx.Response, model: str) -> None:
+        """A plain reply's body, as aread() reads it. Some servers write blank lines while the model works (silence.py)."""
+        silence = Silence(silence_limit_s(self._read_timeouts, model))
+        body = []
+        try:
+            async for part in resp.aiter_bytes():
+                body.append(part)
+                silence.heard(bool(part.strip()))
+        except BaseException:
+            await resp.aclose()
+            raise
+        resp._content = b"".join(body)  # what json() and text go by
+
     def _unanswered(self, error: Exception, model: str, exchange: Exchange) -> ProviderError:
         if exchange.unreadable:
             # The answer came and is not HTTP: the provider is not still on
@@ -440,7 +453,7 @@ class OpenAIAdapter:
         return self._no_answer(error, model)
 
     def _no_answer(self, error: Exception, model: str) -> ProviderError:
-        if isinstance(error, httpx.ReadTimeout):
+        if isinstance(error, (httpx.ReadTimeout, WentSilent)):
             return ProviderError.no_answer(self._provider_id, "timed out waiting for the provider", model=model)
         what = ("the provider's answer could not be unpacked" if isinstance(error, httpx.DecodingError)
                 else "the connection dropped before the provider answered")
@@ -516,9 +529,12 @@ class OpenAIAdapter:
             if resp.status_code >= 300:  # its body is read by now (error_status_decides)
                 raise self._status_error(resp)
             lines = sse_lines(resp.aiter_bytes())
+            silence = Silence(silence_limit_s(self._read_timeouts, model))
             async for line in lines:
+                said = reader.said
                 for event in reader.feed(line):
                     yield event
+                silence.heard(reader.said > said)
                 if reader.done or reader.whole:
                     break
             if not reader.done:
@@ -553,7 +569,7 @@ class OpenAIAdapter:
         return events
 
     def _broke_off(self, error: Exception) -> ProviderError:
-        if isinstance(error, httpx.TimeoutException):
+        if isinstance(error, (httpx.TimeoutException, WentSilent)):
             return ProviderError.unavailable(self._provider_id, "timed out waiting for the provider", status=504)
         return ProviderError.unavailable(self._provider_id, "the provider's stream broke off")
 
@@ -594,6 +610,15 @@ class _BadChunk(ValueError):
     """A chunk nobody can use; `str()` says why."""
 
 
+def _says_something(chunk: dict) -> bool:
+    """Whether a chunk brings any of the reply: reasoning too, which has no event of its own, and the usage,
+    which some servers count up in every chunk while the model works."""
+    return bool(chunk.get("usage")) or any(
+        choice.get("finish_reason") or any(value for field, value in (choice.get("delta") or {}).items()
+                                           if field != "role")
+        for choice in chunk.get("choices") or [] if isinstance(choice, dict))
+
+
 class ChunkReader:
     """An OpenAI-compatible SSE stream in, provider-neutral stream events out.
 
@@ -620,6 +645,7 @@ class ChunkReader:
         self._finish_reason: str | None = None
         self._usage: dict | None = None
         self.done = False  # [DONE] arrived
+        self.said = 0  # chunks that held something: a comment, or a chunk with an empty delta, is a sign of life only
 
     @property
     def started(self) -> bool:
@@ -657,6 +683,8 @@ class ChunkReader:
             raise ProviderError.no_answer(self._provider_id, what, model=self._model, status=502) from None
 
     def _read_chunk(self, chunk: dict) -> list[StreamEvent]:
+        if not self._started or _says_something(chunk):
+            self.said += 1
         events = self._start(chunk)
         if self._openai_fields:  # every chunk repeats them; keep the first
             self._system_fingerprint = self._system_fingerprint or _string(chunk.get("system_fingerprint"))

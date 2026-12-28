@@ -602,10 +602,9 @@ async def test_a_stream_that_times_out_part_way_counts_against_its_own_tenant_on
     from tests.gateway.app_harness import stream_events
     events = stream_events(reply(content="a long answer"))
     timed_out = ProviderError.unavailable("anthropic", "timed out waiting for Anthropic", status=504)
-    adapter = FakeAdapter(*[[events[0], events[1], timed_out]] * 6, reply())
+    adapter = FakeAdapter(*[[events[0], events[1], timed_out]] * 5, reply())
     service = harness.providers(anthropic=(*SONNET, adapter))
-    # Each start is a success and each break a failure: half of 10 calls or more trips A's own breaker.
-    for _ in range(6):
+    for _ in range(5):  # each is one failure: five in a row trip A's own breaker
         assert (await harness.chat(a, stream=True)).status_code == 200  # it started, then broke off
     assert service._circuit_breakers["anthropic"].state.name == "CLOSED"
     assert (await harness.chat(b)).status_code == 200

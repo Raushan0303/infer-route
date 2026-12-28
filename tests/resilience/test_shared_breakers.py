@@ -474,7 +474,7 @@ async def test_a_stream_the_gateway_fails_on_part_way_charges_no_breaker():
     for _ in range(5):
         opened = await service.open_stream(_request(), {TENANT_HEADER: "a"})
         await opened.aclose(ProviderError("p0", FailureKind.PROVIDER, 502, "the connection dropped"))
-    assert service._circuit_breakers["p0"]._failure_count == 1  # the provider's failure still counts
+    assert service._circuit_breakers["p0"]._failure_count == 5  # the provider's failure still counts
 
 
 def test_an_attempts_progress_is_told_to_its_call_and_kept_apart_from_the_next_attempts():

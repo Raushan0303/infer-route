@@ -468,8 +468,20 @@
   "why": "The two are set together: a gate has an admission of a breaker only when it has the breaker, and no_verdict comes only after admit() let the call through both."
  },
  {
+  "id": "app/resilience/breakers.py::Gate.started::boolean::'and'->'or'#1",
+  "why": "The two are set together: a gate has an admission of a breaker only when it has the breaker, and started() comes only after admit() let the call through both."
+ },
+ {
   "id": "app/resilience/circuit_breaker.py::<module>::constant::'1024'->'1025'#1",
   "why": "Tuning: how many tenants one slice tells apart. The bound itself is tested; one more tenant past a thousand changes no verdict."
+ },
+ {
+  "id": "app/resilience/circuit_breaker.py::<module>::constant::'1024'->'1025'#2",
+  "why": "Tuning: how many failures in a row are remembered, far more than a threshold asks for. One more changes no verdict."
+ },
+ {
+  "id": "app/resilience/circuit_breaker.py::_Tally::constant::'0'->'1'#3",
+  "why": "Never read: only _with_running() makes a tally whose young streams are looked at, and it gives their number."
  },
  {
   "id": "app/resilience/circuit_breaker.py::Admission::constant::'0.0'->'1.0'#1",
@@ -477,6 +489,10 @@
  },
  {
   "id": "app/resilience/circuit_breaker.py::FailureWindow.add::arithmetic::'//'->'/'#1",
+  "why": "For a float clock int(a / b) can be one more than a // b, only in the instant before a slice begins and only when a tenth of the window is not exact in binary (a window of 1 s; not the default 60, nor any whole number of seconds that ten divides evenly). A failure then counts one slice, a tenth of the window, sooner or later."
+ },
+ {
+  "id": "app/resilience/circuit_breaker.py::FailureWindow.add::arithmetic::'//'->'/'#2",
   "why": "For a float clock int(a / b) can be one more than a // b, only in the instant before a slice begins and only when a tenth of the window is not exact in binary (a window of 1 s; not the default 60, nor any whole number of seconds that ten divides evenly). A failure then counts one slice, a tenth of the window, sooner or later."
  },
  {
@@ -488,6 +504,10 @@
   "why": "Read only while the breaker is open or half-open, and every opening sets it first."
  },
  {
+  "id": "app/resilience/circuit_breaker.py::CircuitBreaker.__init__::constant::'0.0'->'1.0'#2",
+  "why": "Read only while the breaker is open or half-open, and every opening sets it first."
+ },
+ {
   "id": "app/resilience/circuit_breaker.py::CircuitBreaker.__init__::constant::'0'->'1'#2",
   "why": "Rounds are only compared with one another, and _first_live_round is set from this one at every opening, before any test call: starting the count one later moves them all."
  },
@@ -496,7 +516,7 @@
   "why": "Read only for the result of a test call, and there is none before the first opening, which sets it (_trip)."
  },
  {
-  "id": "app/resilience/circuit_breaker.py::CircuitBreaker.state::constant::'1'->'2'#1",
+  "id": "app/resilience/circuit_breaker.py::CircuitBreaker._catch_up::constant::'1'->'2'#1",
   "why": "Rounds are only compared with one another, and still grow: which round is newer than which stays the same."
  },
  {

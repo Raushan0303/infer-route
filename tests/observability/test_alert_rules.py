@@ -148,7 +148,8 @@ def test_every_label_value_matched_is_one_the_code_writes(where, expr):
 
 def test_the_failure_ratio_leaves_out_the_callers_causes_and_no_other():
     """CallerRequestsFailing counts a request as failed unless its cause is the caller's (CALLER_CAUSES)."""
-    selectors = [matched for rule in _rules() if "record" in rule for _, matched in _named(rule["expr"])]
+    selectors = [matched for rule in _rules() if rule.get("record", "").startswith("inferroute:failed_requests:")
+                 for _, matched in _named(rule["expr"])]
     assert selectors
     for matched in selectors:
         assert set(matched["cause"].split("|")) - {"none"} == CALLER_CAUSES
@@ -320,7 +321,8 @@ def test_the_dashboard_answers_the_runbook_s_first_questions():
     exprs = " ".join(expr for _, expr in _panel_exprs())
     for part in ("inferroute:failed_requests:ratio_rate5m", "by (cause, provider)", "by (commit)",
                  "inferroute_provider_held_back_total", "inferroute_gateway_calls_in_flight",
-                 "inferroute_gateway_overloaded_total"):
+                 "inferroute_gateway_overloaded_total",
+                 "inferroute_time_to_first_token_seconds_bucket"):  # RUN-R4-1: exported, and shown nowhere
         assert part in exprs
     recorded = {rule["record"] for rule in _rules() if "record" in rule}
     assert set(re.findall(r"\binferroute:[\w:]+", exprs)) <= recorded

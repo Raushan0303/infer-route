@@ -428,9 +428,10 @@ class VLLMReplicaAdapter:
                 async for event in replica.adapter.stream(request, extra_headers=extra_headers):
                     if not started:
                         started = True
-                        await gate.succeeded()
+                        await gate.started()  # how it ends is the verdict (ROUTE-C1)
                     if isinstance(event, StreamEnd):
                         event.reply.provider = self._provider_id
+                        await gate.succeeded()
                     yield event
                 replica.served += 1
                 return

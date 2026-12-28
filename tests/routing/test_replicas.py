@@ -531,6 +531,24 @@ async def test_a_shut_replica_that_refuses_its_test_call_as_bad_is_answering_and
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("error, state", [
+    (ProviderError.from_status("vllm", 400, "bad request"), CircuitBreakerState.CLOSED),
+    (ProviderUnreachable("vllm"), CircuitBreakerState.HALF_OPEN),
+])
+async def test_a_test_call_that_was_refused_or_never_sent_holds_no_slot(error, state):
+    """Refused: the replica answers. Never sent: nothing is known, and the next call may make the test."""
+    _, adapter = _provider(Server(error=error))
+    [replica] = adapter.pool.replicas
+    now = await _shut(adapter.pool, replica)
+    now[0] += settings.circuit_breaker_cooldown_seconds
+    with pytest.raises(ProviderError):
+        await adapter.complete(req("x"))
+    breaker = adapter.pool.gate(replica, None)._shared
+    assert breaker.state is state
+    assert state is CircuitBreakerState.CLOSED or breaker._tests == []
+
+
+@pytest.mark.asyncio
 async def test_a_replica_whose_test_call_is_out_is_not_one_left_to_serve_with(monkeypatch):
     monkeypatch.setattr(settings, "circuit_breaker_half_open_max_calls", 1)
     p = pool(2)
@@ -553,7 +571,7 @@ async def test_a_replica_whose_stream_breaks_off_is_charged_and_the_provider_is_
     broken = BreaksOff()
     service, adapter = _provider(Server(), broken)
     request = _mapped_to(adapter.pool, "r1")
-    for _ in range(12):  # each starts (a success) and breaks off (a failure): half fail, once there are ten
+    for _ in range(12):
         opened = await service.open_stream(request, {TENANT_HEADER: "a"})
         try:
             await anext(opened, None)
@@ -561,8 +579,9 @@ async def test_a_replica_whose_stream_breaks_off_is_charged_and_the_provider_is_
             await opened.aclose(error)
         else:
             await opened.aclose()
-    assert broken.calls == 6  # then its prompts go to the healthy one
-    assert service._circuit_breakers["vllm"]._failure_count == 0
+    assert broken.calls == 5  # each counted once, by how it ended: then its prompts go to the healthy one
+    provider = service._circuit_breakers["vllm"]
+    assert provider._failure_count == 0 and provider._window.total().calls == 0  # nor is it a success of the provider's
     assert service._breakers.tenant("vllm", None, "a", create=False) is None
 
 

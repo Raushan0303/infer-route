@@ -20,6 +20,10 @@ for minutes and a server that hangs are equally silent until then, and only
 the read timeout says how long a silence is a failure. So a read timeout at
 or over the deadline never tells of a hung provider, and startup says so
 (warn_of_read_timeouts_past).
+
+A provider that sends signs of life and nothing else is given twice its read
+timeout (app/adapters/silence.py), so with one above half the deadline a plain
+call that stalls so is cut off by the deadline too.
 """
 import fnmatch
 import logging

@@ -5,7 +5,7 @@ from typing import Any
 import anyio
 
 from app.adapters.errors import FailureKind, ProviderError
-from app.resilience.breakers import BreakerBoard, is_one_replicas
+from app.resilience.breakers import BreakerBoard, Gate, is_one_replicas
 from app.resilience.circuit_breaker import CircuitBreaker
 from app.resilience.retry_budget import RetryBudget
 from app.resilience.billable_attempts import report_billable_attempt
@@ -94,7 +94,7 @@ class FailoverChain:
 
     async def execute(self, providers: list, action, *, caller_errors_fail_over: bool = False,
                       model_for: Callable[[Any], str | None] | None = None, tenant: str | None = None,
-                      max_attempts: int | None = None):
+                      max_attempts: int | None = None, goes_on: Callable[[Any, Gate], None] | None = None):
         """The first success of `action` over `providers`, in order.
 
         caller_errors_fail_over: the gateway chose the provider and its model
@@ -120,6 +120,11 @@ class FailoverChain:
         target's breaker open refusing calls while a later target was
         healthy, for the whole cooldown. Nor does one passed over because its
         model has asked for no more calls yet (app/resilience/retry_after.py).
+
+        goes_on: for an `action` whose success is a reply that has only begun
+        (a stream). It is given that and the attempt's Gate, which hears from
+        whoever reads the stream how it ended: the start alone is no success
+        (ROUTE-C1).
         """
         tried: list[str] = []
         errors: list[Exception] = []
@@ -191,7 +196,11 @@ class FailoverChain:
                 # write reports it as billed) or, with none left, the reply is
                 # served (SK-P6-1).
                 with anyio.CancelScope(shield=True):
-                    await gate.succeeded()
+                    if goes_on is None:
+                        await gate.succeeded()
+                    else:
+                        await gate.started()
+                        goes_on(result, gate)
                 return result
 
             kind = _kind(failure)
