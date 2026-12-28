@@ -3268,7 +3268,7 @@ An independent scoring found states that hurt callers or lose money while no ale
 - RUN-R3: InferRouteRestarting pages when an instance started more than three times in 30 minutes. A crash loop that answered a scrape between two crashes fired nothing. Four deploys of one instance within half an hour page too, and that stays: Prometheus cannot tell them from crashes, and they cut off as many calls. The runbook says to silence it first.
 - InferRouteOftenAway is a ticket for what is slower: over 5% of the last hour's scrapes missed, or more than 5 starts in 3 hours. A process away one minute in ten, or killed for its memory every 20 minutes, fired nothing.
 - InferRouteNotReady also pages for a dependency that is down for the third time in 15 minutes. One that came back within the 2 minutes each time paged nobody.
-- An MCP replica that refused one call got no other while a second one worked, so its ticket never ended and its share of the calls never came back. One call asks it first after the breaker's cooldown (10 s), then after twice that, up to every 5 minutes; when it is still down the next replica is asked, and the caller waits for the refused connection (at most `INFERROUTE_UPSTREAM_CONNECT_TIMEOUT_S`). A replica that takes the call and drops it still costs that caller a 502, as on any call. A caller that set a short deadline is not used for it. (`app/mcp/registry.py`)
+- An MCP replica that refused one call got no other while a second one worked, so its ticket never ended and its share of the calls never came back. One call asks it first after the breaker's cooldown (10 s), then after twice that, up to every 5 minutes; when it is still down the next replica is asked, and the caller waits for the refused connection (at most `INFERROUTE_UPSTREAM_CONNECT_TIMEOUT_S`). A replica that takes the call and drops it or hangs still costs that caller its answer, and then has its next trial an hour later (lane tool endings). A caller that set a short deadline is not used for it. (`app/mcp/registry.py`)
 - RUN-R4: MCPReplicaDown is a ticket after 10 minutes, for a tool that was called within the hour: a replica's health is how its last call went. The two drift detector metrics have no alert, and OPERATIONS.md says why: nothing in the gateway feeds the detector scores yet, so they cannot rise.
 - RUN-R6: the one-host deployment runs Grafana with the dashboard, on 127.0.0.1:3000. It needs `GRAFANA_ADMIN_PASSWORD`.
 
@@ -3332,13 +3332,13 @@ An independent review of the lanes above found five faults in what lane tools an
 | tools/call ends with | Did it run? | Breakers | Then |
 |---|---|---|---|
 | a JSON-RPC error, at any status | the server answered | none | 422 with its message |
-| HTTP 401, 404 or 429, or a 503 with a `Retry-After` | no | a failure | the next replica |
+| HTTP 401, 404 or 429, a 503 with a `Retry-After`, or a 307 or 308 that is not followed | no | a failure | the next replica |
 | another HTTP 4xx | no | none | 422: the handshake went through, so the proxy refuses this call's arguments (a 413) |
-| another HTTP 5xx | perhaps | a failure | 502 `tool_may_have_run` |
+| anything else: another HTTP 5xx, a 202, a page, broken JSON | perhaps | a failure | 502 `tool_may_have_run` |
 
 - A 503 alone does not say that the tool did not run: Envoy and Istio send it also when the server dropped the connection after it took the call. A server that is full sends a `Retry-After`, and a dropped connection does not.
 - A failure still counts first for the tenant that called, and for all only together with another tenant's, so bad arguments that make a server answer 500 switch it off for nobody else.
-- Found on the way: a session the server no longer knows (a 404) was "may have run". The call was not taken, so it goes on. And after a result the SDK lists the server's tools; an HTTP error there was the tool's error too, and is `tool_may_have_run` now.
+- Found on the way: a session the server no longer knows (a 404) was "may have run". The call was not taken, so it goes on. And after a result the SDK lists the server's tools; an HTTP error there was the tool's error too, and is `tool_may_have_run` now. (A lost session at that point was taken for one at the call, and the tool ran twice: lane tool endings.)
 
 **Tool results had no limit in memory together (N5)**
 
@@ -3385,7 +3385,6 @@ An independent review of the lanes above found five faults in what lane tools an
 **Left**
 
 - A result that finds no room is dropped, not waited for: calls that each hold half a result and wait for the others would wait for ever.
-- A page a proxy sends with a 200, or a redirect, in place of an answer is still the tool's error, a 422.
 - 19,000 content blocks in one result hold the loop for 0.1 s of CPU, in the SDK's validation. Several that come in together hold it one after the other.
 - Tenants that search at once and do not fit still load their documents at each search, as before.
 - The memory of a full gateway was measured on a Mac, not in the container.
@@ -3397,6 +3396,56 @@ An independent review of the lanes above found five faults in what lane tools an
 - Default taken 2026-12-28, owner to confirm: an HTTP 503 on tools/call may mean that the tool ran, so it is not sent to another replica; only one with a `Retry-After` is. The price is small: a proxy whose server is down says 503 to the handshake already, before the call is sent, and then the next replica is asked. Only a server that goes down between the handshake and the call, or a proxy that refuses the call alone, costs that call (a 502).
 - Default taken 2026-12-28, owner to confirm: any HTTP 4xx but 401, 404 and 429 is about the call's own arguments, and counts on no breaker.
 - Default taken 2026-12-28, owner to confirm: a compressed answer is refused.
+
+## Lane tool endings (2026-12-28): what changed and why
+
+A check of the lanes above by somebody who had not written them found six faults in tool calls. Each has tests that fail without its fix: `tests/mcp/test_endings.py` is a table of the ways a call can end, in both versions of the protocol, with how often each replica ran the tool.
+
+**A tool that had answered was run again on the second replica (a regression of lane tool results)**
+
+- After a result the SDK asks for the server's tools. When the session was gone by then (a restart, or a load balancer that sends each request elsewhere), the official server says so with a 404 in JSON-RPC, and the gateway took that for "the call was turned away". The next replica booked the flight again, and the caller saw a 200.
+- The same in protocol 2026-07-28: a tool that asked for more input had begun, and when the second round met a 404, 429 or 503, another replica began again.
+- The rule is turned round, so that an end nobody thought of is safe: a call is passed on only when the HTTP reply to every `tools/call` that went out says that no tool got it (`Exchange.tool_never_got_it` in `app/mcp/connection.py`). Everything else after the call was sent may have run.
+
+**A server that redirects `/mcp` to `/mcp/` was down after the upgrade (a regression of lane tool results)**
+
+- Starlette answers so by itself for a server mounted at `/mcp/`. The gateway read the body of the request that follows a redirect, which had not been loaded, and each call and registration failed. Such a server works again. The tool runs once and its result comes back, also when only the call is redirected.
+- The SDK follows a 307 or 308 on the same host only. Another redirect of a call is passed on (307, 308), or may have run (303 says that it was done).
+
+**A replica that hangs cost ten callers an hour their answer (a gap of lane watch)**
+
+- Each trial of an unhealthy replica that takes the call and never answers costs its caller the whole deadline (300 s) and a 504. Five of them could be out at once.
+- There is no trial while a call is out on the replica, and after one without an answer the next waits 15 minutes. A replica that cannot be reached costs nobody an answer, and keeps its wait of up to 5 minutes. When every replica has failed there are no trials: the calls ask them all.
+- In a simulated hour of calls every 2 s, beside a replica that works: 4 callers, the first and three trials, where it was 10.
+
+**The log did not say what was wrong with a tool server**
+
+- Connection refused, an unknown host, a wrong path, a login page and a dropped connection all read "errors in a TaskGroup". The line names the innermost error now, its type, the system's error behind it and the last HTTP reply. Registering a server that fails says the same in its reply to the administrator. (`told_apart` in `app/observability/log_words.py`)
+
+**A tool that reports its progress was refused after it ran (a regression of lane tool results)**
+
+- The limits on a result were counted over the whole event stream: 7,400 reports before a result of four bytes were too large, and held 23 MiB of the tenant's memory count. They are each event's now, and the memory counted is that of the largest event, since the SDK lets go of each before it reads the next.
+
+**Ends that did not say that the tool may have run**
+
+- A 202 in place of an answer, a page or broken JSON with a 200, and an error to the SDK's question after the result were a 422, the tool's own error. They are `tool_may_have_run` (502), and count as the replica's failure.
+
+**What an existing caller will notice**
+
+- Those ends are a 502 `tool_may_have_run` with `x-should-retry: false` where they were a 422.
+
+**Left**
+
+- A result is still lost when the question after it fails: the SDK does not hand it over. Asking it not to check results against the tool's schema would end that, and save a request a call.
+- Trials are each gateway process's own. With four processes, a replica that hangs costs up to four times as many callers their answer.
+- A replica repaired after a trial that hung is asked again up to 15 minutes later. Registering it again brings it back at once, in the process that takes the registration.
+- A server that restarts between the handshake and the call refuses the connection. That is `tool_may_have_run` too, though nothing was sent.
+- An event stream may now be of any length, up to the call's deadline.
+
+**Defaults taken**
+
+- Default taken 2026-12-28, owner to confirm: 15 minutes until the next trial of a replica that took one and never answered (`_TRIAL_AFTER_NO_ANSWER_S` in `app/mcp/registry.py`, no setting).
+- Default taken 2026-12-28, owner to confirm: a 307 or 308 that is not followed is proof that the call did not run, as a 401 is.
 
 ## Lane share (2026-12-28): what changed and why
 

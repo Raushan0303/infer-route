@@ -1888,7 +1888,7 @@ def _tool_unanswered(tool_name: str, error: Exception, deadline_s: float) -> Gat
     if isinstance(error, MCPNoAnswer):
         # Not for a client to repeat by itself: the SDKs obey x-should-retry over the status.
         what = (f"did not answer within the call's deadline of {deadline_s:g} s ({REQUEST_TIMEOUT_HEADER} asks for "
-                "another)" if error.timed_out else "dropped the call without an answer")
+                "another)" if error.timed_out else "got the call and gave no answer the gateway could use")
         return GatewayError(504 if error.timed_out else 502,
                             f"The tool {tool_name!r} {what}. It may have run, so calling it again may run it twice",
                             error_type="server_error", code="tool_may_have_run", headers={SHOULD_RETRY_HEADER: "false"})

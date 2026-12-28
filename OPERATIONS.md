@@ -770,11 +770,27 @@ A replica of an MCP tool has answered no call for 10 minutes, as at least one in
 call to the replica went. Its calls go to the tool's other replicas; with none left they fail, and count in
 CallerRequestsFailing. Check the replica. If the gauge is 0 on one instance only, look at that instance's network.
 
-Once it works again the alert ends by itself, within about 5 minutes on a tool that is called: while other replicas
-answer, one call asks the unhealthy one first after `INFERROUTE_MCP_CIRCUIT_BREAKER_COOLDOWN` (10 s), then after twice
-that, and so on up to 5 minutes. When it is still down, that call waits for the connection to fail (at most
-`INFERROUTE_UPSTREAM_CONNECT_TIMEOUT_S`, 10 s) and goes on to the next replica. A replica that takes the call and then
-drops it costs that caller a 502 `tool_may_have_run`: take such a one out (`DELETE /v1/mcp/replicas/{replica_id}`).
+Once it works again the alert ends by itself on a tool that is called, within about 5 minutes, or 15 when its last
+trial got no answer. While other replicas answer, one call asks the unhealthy one first after
+`INFERROUTE_MCP_CIRCUIT_BREAKER_COOLDOWN` (10 s), then after twice that, and so on up to 5 minutes. What such a trial
+can cost its caller, in each gateway process:
+
+| The replica | The caller of the trial | The next trial |
+|---|---|---|
+| cannot be reached, or turns the call away | waits for that (at most `INFERROUTE_UPSTREAM_CONNECT_TIMEOUT_S`, 10 s), then has the next replica's answer | after twice the last wait, at most 5 minutes |
+| takes the call and drops it | a 502 `tool_may_have_run` | after 15 minutes |
+| takes the call and hangs | a 504 `tool_may_have_run` at the end of its deadline (300 s, or what it asked for) | after 15 minutes; none while a call is still out on it |
+
+So a replica that hangs costs up to four callers an hour their answer. Take such a one out (`DELETE
+/v1/mcp/replicas/{replica_id}`). After the repair, register it again (`POST /v1/mcp/servers/register`): the process that
+takes this gives it its share at once, where the next trial may be up to 15 minutes away. The others wait for theirs, or
+for a restart.
+
+The gateway's line `MCP replica … failed` says which fault it is: `ConnectionRefusedError`, `gaierror` (the host name
+is unknown), `no answer in time`, `HTTP 401` or another status, `HTTP 200, an HTML page` (a login page), `failed to
+parse json response`, `HTTP 307, a redirect` (one that leads to itself or to another host; register the address it
+leads to), `server disconnected` or `ConnectionResetError` (it dropped the connection). Registering a server that fails
+says the same in its reply.
 
 ### UsageRowsDropped
 
