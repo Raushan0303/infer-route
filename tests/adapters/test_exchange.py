@@ -207,10 +207,10 @@ async def test_a_request_closed_unread_twice_is_not_in_doubt_either_time(monkeyp
 
     sends = 0
 
-    async def closed_unread(*args, extensions, **kwargs):
+    async def closed_unread(request, **kwargs):
         nonlocal sends
         sends += 1
-        trace = extensions["trace"]
+        trace = request.extensions["trace"]
         await trace("http11.send_request_headers.started", {})  # a kept connection: no connect before it
         await trace("http11.send_request_body.complete", {})
         trace.__self__.head_read = True
@@ -220,7 +220,7 @@ async def test_a_request_closed_unread_twice_is_not_in_doubt_either_time(monkeyp
         raise error
 
     adapter = OpenAIAdapter(base_url="http://127.0.0.1:9/v1", api_key="test")
-    monkeypatch.setattr(adapter._client, "post", closed_unread)
+    monkeypatch.setattr(adapter._client, "send", closed_unread)
     with tracking_progress() as progress:
         with pytest.raises(ProviderUnreachable, match="twice"):
             await adapter.complete(InferRouteRequest(model="gpt-4o", max_tokens=5,

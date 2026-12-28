@@ -85,7 +85,8 @@ _FAILOVER = ["tests/resilience",
              *_gateway("auto_failover", "fair_share", "billed_signal", "retry_hints_and_attempts", "held_back_calls",
                        "normalized_errors", "unanswered_attempts", "unusable_replies", "cancelled_attempts",
                        "stream_lifecycle", "call_deadline"),
-             "tests/routing/test_busy_wave.py", "tests/routing/test_replicas.py", "tests/chaos/test_error_table.py"]
+             "tests/routing/test_how_a_stream_ended.py", "tests/routing/test_busy_wave.py",
+             "tests/routing/test_replicas.py", "tests/chaos/test_error_table.py"]
 # What a call holds, settles and writes down, and who is refused before anything is spent.
 _ROUTES = _gateway("routes_money", "routes", "charged_amount", "caller_chosen_names", "budget_routes", "embedding_metering",
                    "feedback_bounds", "rag_inputs", "rag_tool_loop", "true_charges", "openai_stream_billing",
@@ -174,9 +175,11 @@ TARGETS: dict[str, list[str]] = {
     "app/resilience/failover.py": ["tests/resilience/test_failover_answers.py", "tests/resilience/test_failover.py",
                                    "tests/resilience/test_failover_kinds.py", *_FAILOVER],
     "app/resilience/breakers.py": ["tests/resilience/test_breaker_slots_and_waits.py",
+                                   "tests/resilience/test_streams_on_the_breaker.py",
                                    "tests/resilience/test_fair_breakers.py", *_FAILOVER],
     "app/resilience/circuit_breaker.py": ["tests/resilience/test_circuit_breaker.py",
                                           "tests/resilience/test_breaker_slots_and_waits.py",
+                                          "tests/resilience/test_streams_on_the_breaker.py",
                                           "tests/resilience/test_one_tenants_tests.py",
                                           "tests/resilience/test_shared_breakers.py", *_FAILOVER],
     # The wire: what a provider is asked, and the tokens, finish and error its answer is read as.
@@ -193,6 +196,8 @@ TARGETS: dict[str, list[str]] = {
                                   "tests/adapters/test_anthropic_cache_breakpoints.py",
                                   "tests/adapters/test_anthropic_cache_scope.py", "tests/adapters",
                                   *_gateway("thinking_round_trip", "cancelled_attempts", "cost_reporting", "true_charges")],
+    # How long a provider that only shows signs of life is waited for: too short cuts a model that thinks.
+    "app/adapters/silence.py": ["tests/adapters/test_silence.py"],
     # Who is served when a process is full, and what a failure of Redis means then.
     "app/adapters/pool.py": ["tests/adapters/test_probe_and_pool.py", "tests/adapters/test_split_pool.py"],
     "app/adapters/split_pool.py": ["tests/adapters/test_split_pool.py", "tests/adapters/test_probe_and_pool.py"],
@@ -218,6 +223,7 @@ TARGETS: dict[str, list[str]] = {
                                             "write_deadline", "route_access", "redis_outage", "stop_ends_calls")],
     # Which providers may be asked, in what order, and what a call takes of their limits.
     "app/routing/routing_service.py": ["tests/routing/test_routing_service.py",
+                                       "tests/routing/test_how_a_stream_ended.py",
                                        *_gateway("auto_tiers", "auto_capabilities", "auto_failover",
                                                  "tenant_routing_configs"),
                                        "tests/routing/test_probe_against_calls.py",
@@ -232,7 +238,8 @@ TARGETS: dict[str, list[str]] = {
     "app/gateway/call_deadline.py": _gateway("call_deadline", "stop_ends_calls", "cancelled_attempts", "embedding_attempts",
                                              "billed_signal", "unanswered_attempts", "stream_lifecycle"),
     "app/core/open_calls.py": [*_gateway("stop_ends_calls"), "tests/test_entrypoint.py", "tests/test_stop_of_a_process.py"],
-    "app/routing/replicas.py": ["tests/routing/test_replicas.py", "tests/routing/test_busy_wave.py",
+    "app/routing/replicas.py": ["tests/routing/test_replicas.py", "tests/routing/test_how_a_stream_ended.py",
+                                "tests/routing/test_busy_wave.py",
                                 "tests/adapters/test_status_decides.py"],
     "app/gateway/embeddings.py": _gateway("openai_embeddings", "embedding_attempts", "embedding_metering",
                                           "unusable_embeddings", "routes_money", "gateway_internal_usage", "loop_held", "vectors_held",

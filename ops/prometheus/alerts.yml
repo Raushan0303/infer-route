@@ -357,6 +357,39 @@ groups:
 
   - name: inferroute-providers
     rules:
+      # What half of a provider's streams waited for their first token over a day, up to an hour ago: its own
+      # normal, which FirstTokenSlow compares with. Only for a provider that had 100 of them.
+      - record: inferroute:time_to_first_token_median_seconds:rate1d
+        expr: |
+          histogram_quantile(0.5, sum by (provider, le) (rate(inferroute_time_to_first_token_seconds_bucket[1d] offset 1h)))
+          and
+          sum by (provider) (increase(inferroute_time_to_first_token_seconds_count[1d] offset 1h)) >= 100
+
+      - alert: FirstTokenSlow
+        # Against the provider's own normal, not a fixed limit: 40 s is an outage for one that answers in 1 s,
+        # and an ordinary wait for one that thinks first. Three conditions, so that ordinary traffic never
+        # meets them: half of the streams wait three times the normal wait (and over 5 s: 0.3 s to 1 s is
+        # nobody's ticket), and three in four wait longer than half did. The last is for a provider with two
+        # kinds of calls, short ones and thinking ones: its median jumps from one kind to the other by chance.
+        # From 20 streams in 15 minutes on, so that a few slow calls at night raise nothing.
+        expr: |
+          histogram_quantile(0.5, sum by (provider, le) (rate(inferroute_time_to_first_token_seconds_bucket[15m]))) > 5
+          and
+          histogram_quantile(0.5, sum by (provider, le) (rate(inferroute_time_to_first_token_seconds_bucket[15m])))
+            > 3 * inferroute:time_to_first_token_median_seconds:rate1d
+          and
+          histogram_quantile(0.25, sum by (provider, le) (rate(inferroute_time_to_first_token_seconds_bucket[15m])))
+            > inferroute:time_to_first_token_median_seconds:rate1d
+          and
+          sum by (provider) (increase(inferroute_time_to_first_token_seconds_count[15m])) >= 20
+        for: 15m
+        labels:
+          severity: ticket
+        annotations:
+          summary: "Half of {{ $labels.provider }}'s streams wait {{ $value | humanizeDuration }} or longer for their first token"
+          description: "That is more than three times what half of them waited over the last day."
+          runbook: "OPERATIONS.md#firsttokenslow"
+
       - alert: ProviderErrorRatioHigh
         # Failures the provider caused (an error, no answer, a reply that could not be used) over every
         # call meant for it; only once there are at least 20 in 5 minutes, so a single failure at night

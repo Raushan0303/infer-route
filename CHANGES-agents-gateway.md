@@ -3673,6 +3673,63 @@ Read for the other models at the same time:
 - Default taken 2026-12-29, owner to confirm: Claude Fable 5 is still sent no `fallbacks`. It takes them, but it is not among the models the reference says to send them for.
 - Default taken 2026-12-29, owner to confirm: an effort the model does not have is refused, not left out, because it changes the answer.
 
+## Lane streams (2026-12-29): what changed and why
+
+Three gaps from the reviewers: the circuit breaker did not work for streams (ROUTE-C1), a Claude that only pings was waited for until the deadline (ROUTE-C2), and nothing said that a provider had become much slower (RUN-R4-1).
+
+**A stream counted twice, and so the breaker never opened (ROUTE-C1)**
+
+- Its start counted as a success and its break as a failure. A provider that broke off most of its replies never had five failures in a row, nor half of its calls failed. A stream now counts once, by how it ends, on the provider's breaker (the shared one and the tenant's) and on a replica's. Calls sent to a provider that fails for ten minutes, of 2,400 (20 tenants, two runs each, by a clock):
+
+| Calls that fail | Plain calls | Streams before | Streams now |
+|---|---|---|---|
+| 50% | 190, 96 | 2,385, 2,387 | 173, 97 |
+| 60% | 55, 81 | 2,360, 2,352 | 73, 87 |
+| 80% | 24, 15 | 1,647, 1,783 | 47, 33 |
+
+- At 95% it is 32 and 30 now. Those streams break at once. When they break after 1 to 20 s, and whole ones take 5 to 40 s, about 690 to 840 of 2,400 are sent at 50% broken, 250 to 380 at 80%, and the breaker opens 14 to 139 s after the trouble began.
+- Counting the ends alone would have shut healthy providers. Broken streams end first: from a cold start, a provider whose replies take minutes and that breaks one in twenty after seconds shows nothing but breaks. So a stream that still runs counts as gone well once it has run for longer than the ones that broke. And no breaker opens on breaks that are few beside the streams too young to tell. Simulated at 0, 2 and 5% broken, 0.2 to 100 calls a second, whole streams of 5 s to 10 minutes, with a few plain calls of which 30% fail, and with one tenant whose every stream breaks: the shared breaker opened in none of 189 runs, nor in 800 cold starts.
+- **A test call that is a long stream.** It keeps its place, but closes the breaker once it has run for longer than the calls that failed had, 5 s at most, or when it ends. After an outage in which calls got no reply at all, its start is enough, as before.
+- **A caller who hangs up, the gateway's own limits, a cancel:** no verdict, and a test place is given back at once. **A stream that never ends** is no failure by itself; the silence limit below or `INFERROUTE_STREAM_MAX_S` ends it.
+- A stream is judged when the provider ends it, not when a slow client has read it.
+
+**A provider that sends signs of life and nothing else (ROUTE-C2)**
+
+- Each ping met the read timeout. Against a Claude that only pings, 14 plain calls of 14 ran to their deadline and the breaker stayed closed; a stream ran to `INFERROUTE_STREAM_MAX_S` (30 minutes). Now a call that hears nothing but signs of life for twice the read timeout (240 s by default) ends as a read timeout does: 504, billed `maybe`, not sent again, counted on the breakers. In the same probe five calls end so and the other nine are refused at once. For OpenAI-compatible providers the signs are comments, chunks with nothing in them, and blank lines before a plain reply. Code: `app/adapters/silence.py`.
+- **A Claude that thinks is not cut.** Its thinking is not shown unless asked for, so there is nothing to pass on for minutes. It says that it has begun a thinking block, though, and the 5.6 models send an empty piece about once a second. A tool's input is held back until a whole parameter is written, which can take minutes. So inside a thinking or tool block, and once a reply that must match a schema has begun, the limit is 15 minutes: Anthropic's reference calls a request of that length normal for hard tasks, and that is all of its blocks together. Pings alone, before the reply begins or between blocks, are work of no kind the reference names.
+- The limit follows the model's read timeout, so `INFERROUTE_UPSTREAM_READ_TIMEOUTS` raises it for one that needs longer. No new setting.
+
+**A slower provider raised nothing (RUN-R4-1)**
+
+- First tokens after 60 s instead of 1 s, for hours, fired nothing. New ticket `FirstTokenSlow`: over 15 minutes, half of a provider's streams wait more than 5 s and more than three times what half of them waited over the last day, and three in four wait longer than that half did, for 15 minutes, from 20 streams on. In that case it now fires after 23 minutes.
+- Its own normal, not a fixed limit: 40 s is ordinary for a model that thinks first. The "three in four" is for a provider with short and thinking calls mixed. The median alone jumps between the two by chance: about 0.5 false tickets a day in a simulation at 20 to 40 streams in 15 minutes, and none in 18 days with it.
+- The dashboard has a panel with both numbers, and the runbook a section.
+
+**What callers notice**
+
+- A provider that breaks its streams off is skipped after a few of them; until now each caller had a broken reply. A call that hears only pings ends after 240 s, not 300 s (a stream: not 30 minutes).
+
+**Left**
+
+- A break counts when it comes. A provider that breaks its streams off after 30 to 120 s is noticed after 2 to 3.5 minutes, and at 50% broken most of its calls (about 1,710 to 1,960 of 2,400) are still sent.
+- When streams are a small part of a provider's calls and all of them break while the plain calls work, less than half of its calls fail, so its breaker stays closed. ProviderErrorRatioHigh tells of it.
+- A Claude that stalls inside a thinking or tool block holds a plain call to its deadline (300 s), which counts on no breaker, and a stream for 15 minutes. So does one that only pings where the read timeout is above half the deadline.
+- An OpenAI-compatible server that sends comments while a call waits in its queue for more than 240 s is given up. Raise that provider's read timeout.
+- FirstTokenSlow does not see plain calls, nor a stream whose client left before the first token. A stream counts when it has ended. A slowdown that stays becomes the normal, and the ticket closes after about half a day. The 60 s case was run with a promtool test and not on live traffic.
+- After an outage, how soon a provider is back is mostly the cooldown, which doubles up to 5 minutes, as for plain calls.
+
+**Tests**
+
+- `tests/resilience/test_streams_on_the_breaker.py` (the table, healthy providers from a cold start, test calls, one tenant), `tests/routing/test_how_a_stream_ended.py` (each way a stream can end, and replicas), `tests/adapters/test_silence.py` (pings, comments, thinking, slow readers), and cases in the three promtool files. With the old code, 65 of the tests in these and the files below fail.
+- Changed because they held the old counting: `test_replicas.py` and `test_fair_share.py` (5 broken streams shut a breaker, not 6), `test_shared_breakers.py`. `test_exchange.py` and `test_translation.py` stood in for a client method the adapter no longer calls.
+- Planted bugs: 97% killed in `routing_service.py`, 95% in `circuit_breaker.py`, 96% in `breakers.py`, 99% in `failover.py`, 94% in `replicas.py`, and all 19 in `silence.py`, a new target. Every other one is listed in `equivalent.json`. Each number in the FirstTokenSlow rule, moved up or down, fails a promtool case.
+
+**Defaults taken**
+
+- Default taken 2026-12-29, owner to confirm: a test call's stream closes the breaker after 5 s at most (`PROVEN_AFTER_S`). Why: longer keeps everybody refused by a provider that is well again; shorter lets one that breaks its replies off after a few seconds back in.
+- Default taken 2026-12-29, owner to confirm: signs of life alone are waited for twice the read timeout (240 s), and 15 minutes inside a thinking or tool block, or a reply checked against a schema. Why: 240 s is below the deadline, so the breakers hear of it, and nothing the reference describes takes that long outside those blocks.
+- Default taken 2026-12-29, owner to confirm: FirstTokenSlow's numbers (three times the last day's median, 5 s, 20 streams in 15 minutes, 100 over the day, for 15 minutes), and that it is a ticket.
+
 ## What an existing caller will notice (changed on purpose)
 
 1. A call without an `ir_` key gets a 401. For local use, `INFERROUTE_AUTH_MODE=open`.

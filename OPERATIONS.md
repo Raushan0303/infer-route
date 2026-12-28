@@ -419,7 +419,7 @@ are floors, not a restore time objective: time the drill on a copy of production
 | The ledger Redis down, or hung (the same answers, up to about 3 s later until its breaker opens) | Every tenant's model calls: 503 `limits_unavailable` with Retry-After, because the token quota refuses when it cannot be checked (`INFERROUTE_QUOTA_ON_STORE_OUTAGE=closed`, the default; a plan may set `quota_on_outage` to `local`). A tenant with a USD cap is refused whatever its plan says. Rate limits go on, counted in each process | [LedgerRedisBreakerOpen](#ledgerredisbreakeropen), [CallerRequestsFailing](#callerrequestsfailing), [BudgetStoreErrors](#budgetstoreerrors) (capped tenants), InferRouteNotReady (redis) | Bring Redis back. Budgets and token quotas are rebuilt from `usage_log` when Redis lost them. A restart in keys mode while it is down fails (the startup check) |
 | The cache Redis down | Nothing but latency: every lookup misses | [CacheRedisBreakerOpen](#cacheredisbreakeropen) | Bring it back; caches refill |
 | The key store down (keys mode) | As the row on Postgres: known keys keep working for 10 minutes, every other keyed call is a 503 `key_registry_unavailable` | [KeyStoreUnavailable](#keystoreunavailable), InferRouteNotReady (key_store) | With the Postgres store, this is Postgres: as above |
-| One provider down | Failover to the next provider, and a little latency, when it refuses calls or answers with errors. When it takes calls and never answers, each waits for the read timeout (120 s) and is then a 504, not sent elsewhere, since it may be billed; no breaker opens before the first of them, unless the health check fails too (three in a row, about 30 s). Until then its calls hold at most three quarters of the places the other backends' calls leave (`INFERROUTE_PROVIDER_IN_FLIGHT_SHARE`: up to 360 of 512 when it is the only one that hangs); more go to their next provider, or get a 503 `gateway_overloaded` when they have none. Tenants of the other providers are served. A model only that provider has (every `claude-*`) fails until it is back | [ProviderErrorRatioHigh](#providererrorratiohigh), [ProviderRateLimiting](#providerratelimiting), [ProviderRefusesCallers](#providerrefusescallers), [CircuitBreakerOpen](#circuitbreakeropen), [ProviderOutOfRouting](#provideroutofrouting) | Check the provider's status page. Nothing to do on the gateway unless it is a key problem (401s): rotate the key |
+| One provider down | Failover to the next provider, and a little latency, when it refuses calls or answers with errors. When it takes calls and never answers, each waits for the read timeout (120 s) and is then a 504, not sent elsewhere, since it may be billed. When it sends signs of life and nothing else (a Claude that only pings), that is after twice the read timeout (240 s). A provider that breaks its streams off opens its breaker as one that fails plain calls does: a stream counts by how it ends. No breaker opens before the first of them, unless the health check fails too (three in a row, about 30 s). Until then its calls hold at most three quarters of the places the other backends' calls leave (`INFERROUTE_PROVIDER_IN_FLIGHT_SHARE`: up to 360 of 512 when it is the only one that hangs); more go to their next provider, or get a 503 `gateway_overloaded` when they have none. Tenants of the other providers are served. A model only that provider has (every `claude-*`) fails until it is back | [ProviderErrorRatioHigh](#providererrorratiohigh), [ProviderRateLimiting](#providerratelimiting), [ProviderRefusesCallers](#providerrefusescallers), [CircuitBreakerOpen](#circuitbreakeropen), [ProviderOutOfRouting](#provideroutofrouting); [FirstTokenSlow](#firsttokenslow) when it is only slow | Check the provider's status page. Nothing to do on the gateway unless it is a key problem (401s): rotate the key |
 | Every provider for a model down | 502 or 503 with Retry-After; meshloop retries twice | [CallerRequestsFailing](#callerrequestsfailing), ProviderErrorRatioHigh and CircuitBreakerOpen for each | As above; tell the tenants |
 | The outbox disk full, or not writable | Calls still served while Postgres takes the rows. When it does not, usage rows are lost while Postgres is also away or refuses them, until the instance is unready (about 30 s) and its load balancer stops sending; where nothing reads readiness, for as long as it lasts | [OutboxDiskLow](#outboxdisklow) before it is full, InferRouteNotReady (usage_rows), [UsageRowsDropped](#usagerowsdropped) | Free the volume; find out why Postgres refuses rows |
 | The host's disk filling (one host: `ops/deploy/compose.yml`) | Nothing until it is full. Then Postgres takes no rows and the outbox has no room for them, both at once: calls go on and are not billed, until Postgres or the ledger Redis stops and they are refused | [HostDiskFilling and HostDiskAlmostFull](#outboxdisklow), OutboxDiskLow | Free space before it is full: old images, old backups, Prometheus's history |
@@ -623,7 +623,8 @@ those the client gave up on are in). Compare
 (or callers ask for longer replies: compare output tokens per call). When it did not, the time goes
 in the gateway: Redis or Postgres slow, or the instance out of CPU
 ([InferRouteLateLoop](#inferroutelateloop) pages for that long before this fires). Long plan calls are normal for
-some deployments: tune the 120 s to yours.
+some deployments: tune the 120 s to yours. A provider whose calls got much slower and still end within the 2 minutes
+does not show here: [FirstTokenSlow](#firsttokenslow) is for that.
 
 ### InferRouteCpuHigh
 
@@ -738,6 +739,28 @@ store, the key file is unreadable or malformed (the log says which). Keys the in
 served keep working for `INFERROUTE_KEY_CACHE_STALE_S` (10 minutes); the refused calls are of keys it
 does not know, or of routes other than chat, embeddings and the model list.
 
+### FirstTokenSlow
+
+A provider has become much slower to begin its replies than it usually is. Over the last 15 minutes, half of its
+streams waited more than 5 s for their first token, and more than three times what half of them waited over the
+last day (up to an hour ago); and three in four waited longer than that half did. It has been so for 15 minutes,
+with at least 20 streams in 15 minutes, and 100 over the day to know the normal by. The calls still work, so nothing
+else fires.
+
+1. The dashboard's "First token of a stream" panel shows since when, and whether other providers slowed down with it.
+   All of them at once: look at the gateway ([InferRouteLateLoop](#inferroutelateloop)), Redis and Postgres first.
+2. Is it other work, not a slower provider? A move to a model that thinks first, or to far longer prompts, looks the
+   same: compare `sum by (model) (rate(inferroute_input_tokens_total[15m]))` with the hours before. The time counts from
+   the request's arrival, so it also holds the time another provider took to fail before this one was asked.
+3. The provider's status page. If it is the provider, send `"auto"` calls elsewhere with a routing config that ranks
+   it lower; a call that names its model waits.
+
+What it does not see: plain calls (no first token to time), a stream whose client left before its first token
+([CallersGivingUp](#callersgivingup)), and a stream until it has ended, which is when its time is counted. The times
+are read from a histogram with edges at 1, 2, 5, 10, 30, 60, 120 and 300 s, so a figure between two edges is an
+estimate. A slowdown that stays becomes the provider's normal, and the ticket closes by itself after about half a
+day. The 5 s, the three times and the 20 streams are defaults to tune.
+
 ### ProviderErrorRatioHigh
 
 More than 10% of a provider's calls have failed for 10 minutes (errors, attempts it never
@@ -775,14 +798,17 @@ behind it (`inferroute_provider_caller_errors_total` by `tenant_id`), tell that 
 ### CircuitBreakerOpen
 
 A provider's breaker has been open for 2 minutes: no traffic goes to it, and its calls fail over.
-It closes by itself after a successful test call once the cooldown ends. If it stays open, the
-provider is down for this gateway (ProviderErrorRatioHigh says how), or the provider's key no
+It closes by itself after a successful test call once the cooldown ends. A test call that is a stream need not end
+for that: it closes the breaker once it has run for longer than the calls that failed had, 5 s at most. If it stays
+open, the provider is down for this gateway (ProviderErrorRatioHigh says how), or the provider's key no
 longer works.
 
 The state is worked out at each scrape, so a breaker nobody calls stops showing "open" when its
-cooldown ends. The label is the provider, or `provider/model family` for a named model. One tenant's
-failures do not open the breaker the others use. They do show here when no tenant's calls are
-answered, so with a single tenant calling, check that tenant's requests as well as the provider.
+cooldown ends. A stream counts as one call, by how it ends: a break counts when it comes, so a provider that breaks
+its streams off after minutes opens the breaker minutes later. A client that hung up counts neither way. The
+label is the provider, or `provider/model family` for a named model. One tenant's failures do not open the
+breaker the others use. They do show here when no tenant's calls are answered, so with a single tenant
+calling, check that tenant's requests as well as the provider.
 
 ### ProviderOutOfRouting
 

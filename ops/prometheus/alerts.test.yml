@@ -1072,6 +1072,74 @@ tests:
               description: "The 95th percentile of calls that did not fail has been above 2 minutes for 15 minutes."
               runbook: "OPERATIONS.md#latencyp95high"
 
+  # RUN-R4-1: every stream waited 60 s for its first token instead of 1 s, for hours, and nothing fired: each
+  # call was over within the two minutes LatencyP95High allows.
+  - name: a provider whose first token takes a minute and used to take a second
+    interval: 1m
+    input_series:
+      - series: 'inferroute_time_to_first_token_seconds_bucket{provider="anthropic", le="0.5", job="inferroute", instance="gw-1:8070"}'
+        values: '0x240'
+      - series: 'inferroute_time_to_first_token_seconds_bucket{provider="anthropic", le="1.0", job="inferroute", instance="gw-1:8070"}'
+        values: '0+10x120 1200+0x120'
+      - series: 'inferroute_time_to_first_token_seconds_bucket{provider="anthropic", le="30.0", job="inferroute", instance="gw-1:8070"}'
+        values: '0+10x120 1200+0x120'
+      - series: 'inferroute_time_to_first_token_seconds_bucket{provider="anthropic", le="60.0", job="inferroute", instance="gw-1:8070"}'
+        values: '0+10x240'
+      - series: 'inferroute_time_to_first_token_seconds_bucket{provider="anthropic", le="+Inf", job="inferroute", instance="gw-1:8070"}'
+        values: '0+10x240'
+      - series: 'inferroute_time_to_first_token_seconds_count{provider="anthropic", job="inferroute", instance="gw-1:8070"}'
+        values: '0+10x240'
+      # Always that slow, because it thinks first: its normal.
+      - series: 'inferroute_time_to_first_token_seconds_bucket{provider="openai", le="30.0", job="inferroute", instance="gw-1:8070"}'
+        values: '0x240'
+      - series: 'inferroute_time_to_first_token_seconds_bucket{provider="openai", le="60.0", job="inferroute", instance="gw-1:8070"}'
+        values: '0+10x240'
+      - series: 'inferroute_time_to_first_token_seconds_bucket{provider="openai", le="+Inf", job="inferroute", instance="gw-1:8070"}'
+        values: '0+10x240'
+      - series: 'inferroute_time_to_first_token_seconds_count{provider="openai", job="inferroute", instance="gw-1:8070"}'
+        values: '0+10x240'
+      # A quiet one, with every call slow for two hours: 18 of them in 15 minutes.
+      - series: 'inferroute_time_to_first_token_seconds_bucket{provider="vllm", le="0.5", job="inferroute", instance="gw-1:8070"}'
+        values: '0x240'
+      - series: 'inferroute_time_to_first_token_seconds_bucket{provider="vllm", le="1.0", job="inferroute", instance="gw-1:8070"}'
+        values: '0+1.2x120 144+0x120'
+      - series: 'inferroute_time_to_first_token_seconds_bucket{provider="vllm", le="30.0", job="inferroute", instance="gw-1:8070"}'
+        values: '0+1.2x120 144+0x120'
+      - series: 'inferroute_time_to_first_token_seconds_bucket{provider="vllm", le="60.0", job="inferroute", instance="gw-1:8070"}'
+        values: '0+1.2x240'
+      - series: 'inferroute_time_to_first_token_seconds_bucket{provider="vllm", le="+Inf", job="inferroute", instance="gw-1:8070"}'
+        values: '0+1.2x240'
+      - series: 'inferroute_time_to_first_token_seconds_count{provider="vllm", job="inferroute", instance="gw-1:8070"}'
+        values: '0+1.2x240'
+      # A busy one with a few slow calls: one in five.
+      - series: 'inferroute_time_to_first_token_seconds_bucket{provider="groq", le="0.5", job="inferroute", instance="gw-1:8070"}'
+        values: '0x240'
+      - series: 'inferroute_time_to_first_token_seconds_bucket{provider="groq", le="1.0", job="inferroute", instance="gw-1:8070"}'
+        values: '0+10x120 1200+8x120'
+      - series: 'inferroute_time_to_first_token_seconds_bucket{provider="groq", le="30.0", job="inferroute", instance="gw-1:8070"}'
+        values: '0+10x120 1200+8x120'
+      - series: 'inferroute_time_to_first_token_seconds_bucket{provider="groq", le="60.0", job="inferroute", instance="gw-1:8070"}'
+        values: '0+10x240'
+      - series: 'inferroute_time_to_first_token_seconds_bucket{provider="groq", le="+Inf", job="inferroute", instance="gw-1:8070"}'
+        values: '0+10x240'
+      - series: 'inferroute_time_to_first_token_seconds_count{provider="groq", job="inferroute", instance="gw-1:8070"}'
+        values: '0+10x240'
+    alert_rule_test:
+      - eval_time: 2h15m
+        alertname: FirstTokenSlow
+        exp_alerts: []
+      - eval_time: 2h30m
+        alertname: FirstTokenSlow
+        exp_alerts:
+          - exp_labels: {severity: ticket, provider: anthropic}
+            exp_annotations:
+              summary: "Half of anthropic's streams wait 45s or longer for their first token"
+              description: "That is more than three times what half of them waited over the last day."
+              runbook: "OPERATIONS.md#firsttokenslow"
+      - eval_time: 4h
+        alertname: LatencyP95High
+        exp_alerts: []
+
   # RUN-O2: neither outcome is in ProviderErrorRatioHigh.
   - name: an hour in which a provider rate-limits every call, and another one in twenty
     interval: 1m

@@ -177,3 +177,30 @@ tests:
         exp_samples:
           - {labels: '{alertname="CallerRequestsFailingSlowly", route="/1.7"}', value: 1}
           - {labels: '{alertname="CallerRequestsFailingSlowly", route="/11-in-6h"}', value: 1}
+
+  # A slowdown that stays becomes the provider's normal, and closes its own ticket: after half a day, not before.
+  - name: first tokens that got slower for good
+    interval: 5m
+    input_series:
+      - series: 'inferroute_time_to_first_token_seconds_bucket{provider="anthropic", le="0.5", job="inferroute", instance="gw-1:8070"}'
+        values: '0x480'
+      - series: 'inferroute_time_to_first_token_seconds_bucket{provider="anthropic", le="1.0", job="inferroute", instance="gw-1:8070"}'
+        values: '0+50x288 14400+0x192'
+      - series: 'inferroute_time_to_first_token_seconds_bucket{provider="anthropic", le="30.0", job="inferroute", instance="gw-1:8070"}'
+        values: '0+50x288 14400+0x192'
+      - series: 'inferroute_time_to_first_token_seconds_bucket{provider="anthropic", le="60.0", job="inferroute", instance="gw-1:8070"}'
+        values: '0+50x480'
+      - series: 'inferroute_time_to_first_token_seconds_bucket{provider="anthropic", le="+Inf", job="inferroute", instance="gw-1:8070"}'
+        values: '0+50x480'
+      - series: 'inferroute_time_to_first_token_seconds_count{provider="anthropic", job="inferroute", instance="gw-1:8070"}'
+        values: '0+50x480'
+    promql_expr_test:
+      - expr: 'count by (alertname) (ALERTS{alertstate="firing", alertname="FirstTokenSlow"})'
+        eval_time: 25h
+        exp_samples: [{labels: '{alertname="FirstTokenSlow"}', value: 1}]
+      - expr: 'count by (alertname) (ALERTS{alertstate="firing", alertname="FirstTokenSlow"})'
+        eval_time: 36h
+        exp_samples: [{labels: '{alertname="FirstTokenSlow"}', value: 1}]
+      - expr: 'count by (alertname) (ALERTS{alertstate="firing", alertname="FirstTokenSlow"})'
+        eval_time: 38h
+        exp_samples: []

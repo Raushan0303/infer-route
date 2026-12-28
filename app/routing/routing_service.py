@@ -23,7 +23,7 @@ from app.routing.dynamic_router import DynamicRouter
 from app.routing.model_catalog import capabilities_of
 from app.observability.attempts import observed
 from app.observability.metrics import provider_in_flight, upstream_share_refused_total
-from app.resilience.breakers import TENANT_HEADER, BreakerBoard, is_one_replicas
+from app.resilience.breakers import TENANT_HEADER, BreakerBoard, Gate, is_one_replicas
 from app.resilience.call_progress import tracking_attempt
 from app.resilience.circuit_breaker import CircuitBreaker
 from app.resilience.retry_budget import RetryBudget
@@ -195,7 +195,12 @@ class OpenedStream:
 
     Whoever reads it calls aclose() once at the end, finished or not: that
     closes the provider's stream if it is still open and does the bookkeeping
-    open_stream() began (the in-flight count, and the breaker on a failure).
+    open_stream() began (the in-flight count).
+
+    The attempt's breakers hear once how the stream ended (`gate`), as soon
+    as it has: a client slow to read the rest holds no half-open breaker's
+    test slot. One that ended neither whole nor by a failure of the
+    provider's (a client that left, the gateway's own limit) is no verdict.
     """
 
     def __init__(self, provider_id: str, start: StreamStart, events: AsyncGenerator[StreamEvent, None],
@@ -210,16 +215,32 @@ class OpenedStream:
         self._on_usage = on_usage  # told what the provider counted, when the reply ends
         self._on_event = on_event  # told that the provider said something
         self._closed = False
+        self.gate: Gate | None = None  # set by open_stream(): the breakers the attempt answers to
 
     def __aiter__(self) -> "OpenedStream":
         return self
 
     async def __anext__(self) -> StreamEvent:
-        event = await self._events.__anext__()
+        try:
+            event = await self._events.__anext__()
+        except ProviderError as error:
+            await self._judge(error)
+            raise
         self._on_event()
         if isinstance(event, StreamEnd):
             self._on_usage(event.reply.usage)
+            if self.gate is not None:
+                await self.gate.succeeded()
         return event
+
+    async def _judge(self, error: ProviderError) -> None:
+        """What the provider's stream breaking off says of the provider, as FailoverChain reads a plain call's failure."""
+        if self.gate is None:
+            return
+        if _charges_breaker(error):
+            await self.gate.failed()
+        elif not is_one_replicas(error):  # that one shows nothing of the provider: aclose() says so
+            await self.gate.succeeded()  # it answered all the same: a 429, or a reply that must not be used
 
     async def aclose(self, error: BaseException | None = None) -> None:
         """Idempotent, and shielded: it runs to the end even while the request is being cancelled."""
@@ -231,6 +252,8 @@ class OpenedStream:
                 await self._events.aclose()
             except Exception as e:  # the stream is being abandoned; how its close went changes nothing
                 logger.debug("Closing the %s stream failed: %s", self.provider_id, e)
+            if self.gate is not None:  # it has heard already, unless the reading of the stream stopped short
+                await (self.gate.failed() if _charges_breaker(error) else self.gate.no_verdict())
             await self._on_close(error)
 
 
@@ -547,7 +570,8 @@ class RoutingService:
         if place is not None and share is not None and _never_sent(error):
             share.give_back(place)
 
-    def _execute(self, plan: RoutePlan, action, extra_headers: dict | None):
+    def _execute(self, plan: RoutePlan, action, extra_headers: dict | None,
+                 goes_on: Callable[[OpenedStream, Gate], None] | None = None):
         # observed() records each attempt (span, counters, the access line's
         # provider) under the model it asks for; model_at picks the breaker.
         # journaled() writes its attempt line first, so a crash during the
@@ -558,7 +582,7 @@ class RoutingService:
                                             caller_errors_fail_over=not plan.pinned,
                                             model_for=plan.model_at,
                                             tenant=(extra_headers or {}).get(TENANT_HEADER),
-                                            max_attempts=plan.max_attempts)
+                                            max_attempts=plan.max_attempts, goes_on=goes_on)
 
     async def _execute_with_failover(self, plan: RoutePlan, extra_headers):
         """Execute request with failover chain across ordered providers."""
@@ -600,7 +624,10 @@ class RoutingService:
         async def start(provider: ProviderHealth) -> OpenedStream:
             return await self._start_stream(provider, plan, extra_headers)
 
-        return await self._execute(plan, start, extra_headers)
+        def judged_by(opened: OpenedStream, gate: Gate) -> None:
+            opened.gate = gate
+
+        return await self._execute(plan, start, extra_headers, goes_on=judged_by)
 
     async def _start_stream(self, provider: ProviderHealth, plan: RoutePlan,
                             extra_headers: dict | None) -> OpenedStream:
@@ -624,8 +651,6 @@ class RoutingService:
             self._give_back_if_unsent(provider, place, error)
             raise
         self._note_answer(provider)
-        model = plan.model_at(provider)
-        tenant = (extra_headers or {}).get(TENANT_HEADER)
 
         async def on_close(error: BaseException | None) -> None:
             # No update_latency here: a stream's duration is the reply's
@@ -633,8 +658,6 @@ class RoutingService:
             leave()
             if error is not None:
                 self._note_answer(provider, error)
-                if _charges_breaker(error):
-                    await self._breakers.gate(provider_id, model, tenant).failed()
 
         def on_end(usage: InferRouteUsage) -> None:
             self._note_served(provider, plan)  # only now: one that starts its replies and breaks them off serves none

@@ -166,6 +166,7 @@ class Gate:
         self._shared_admission: Admission | None = None
         self._own_admission: Admission | None = None
         self.refused_for_tenant = False  # the tenant's own breaker refused: its calls here kept failing
+        self._judged = False  # an attempt has one verdict, the first
 
     async def admit(self) -> bool:
         """Whether both breakers let the attempt through; when one refuses, the other's place is given back."""
@@ -188,29 +189,46 @@ class Gate:
 
     async def no_verdict(self) -> None:
         """The attempt showed nothing: it was never sent, or was cancelled."""
+        if self._is_judged():
+            return
         await self._give_back(self._shared, self._shared_admission)
         await self._give_back(self._own, self._own_admission)
 
+    async def started(self) -> None:
+        """The provider's reply has begun, as a stream. How it ends is the verdict, on this gate, once (ROUTE-C1)."""
+        for breaker, admission in ((self._shared, self._shared_admission), (self._own, self._own_admission)):
+            if breaker is not None and admission is not None:
+                await breaker.record_start(admission)
+
     async def succeeded(self) -> None:
-        """The provider answered."""
+        """The provider answered: a plain call, or a stream to its end."""
+        if self._is_judged():
+            return
         if self._shared is not None:
             await self._shared.record_success(self._shared_admission, self._tenant)
-        if self._own is not None:
-            await self._own.record_success(self._own_admission)
+        own = self._own_now(create=False)
+        if own is not None:
+            await own.record_success(self._own_admission or Admission())
 
     async def failed(self) -> None:
-        """The provider failed: counted on the deployment's breaker as this tenant's, and on the tenant's own.
-
-        A failure of a call that holds no admission (a stream that broke off
-        after its start closed the attempt) is never a test call's.
-        """
+        """The provider failed: counted on the deployment's breaker as this tenant's, and on the tenant's own."""
+        if self._is_judged():
+            return
         if self._shared is not None:
             await self._shared.record_failure(self._shared_admission or Admission(), self._tenant)
-        own = self._own
-        if own is None and self._tenant is not None:
-            own = self._board.tenant(self._provider_id, self._model, self._tenant, create=True)
+        own = self._own_now(create=True)
         if own is not None:
             await own.record_failure(self._own_admission or Admission())
+
+    def _own_now(self, *, create: bool) -> CircuitBreaker | None:
+        """The tenant's own breaker: the one that let the attempt through, or one another call's failure has made since."""
+        if self._own is not None or self._tenant is None:
+            return self._own
+        return self._board.tenant(self._provider_id, self._model, self._tenant, create=create)
+
+    def _is_judged(self) -> bool:
+        judged, self._judged = self._judged, True
+        return judged
 
     @staticmethod
     async def _give_back(breaker: CircuitBreaker | None, admission: Admission | None) -> None:

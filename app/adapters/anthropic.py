@@ -56,6 +56,7 @@ from app.adapters.exchange import (
 )
 from app.adapters.pool import DEFAULT_MAX_CONNECTIONS, PROBE_CONNECTIONS, PROBE_POOL_WAIT_S
 from app.adapters.schema_check import DEFAULT_LIMIT_S, SchemaChecker, SchemaCheckFailed, SchemaCheckUnavailable
+from app.adapters.silence import ClaudeEvents, WentSilent, silence_limit_s
 from app.adapters.token_counts import token_count, total_count
 from app.core.foreign_text import writable_text
 from app.resilience.billable_attempts import report_billable_attempt, report_cancelled_attempt
@@ -1044,7 +1045,7 @@ class AnthropicAdapter:
         begun = False  # an event arrived: Claude is writing, and bills what it writes
         async with self._message_stream(params, extra_headers) as stream:
             try:
-                async for _ in stream:
+                async for _ in self._heard(stream, params):
                     begun = True
                 reply = self._translated(await self._finished_message(stream, params["model"]),
                                          request, params, dropped, start)
@@ -1069,7 +1070,7 @@ class AnthropicAdapter:
         begun = False
         async with self._message_stream(params, extra_headers) as stream:
             try:
-                async for event in stream:
+                async for event in self._heard(stream, params):
                     begun = True
                     for translated in translator.feed(event):
                         yield translated
@@ -1084,6 +1085,12 @@ class AnthropicAdapter:
         await self.check_strict_reply(reply, request)
         for translated in translator.finish(reply):
             yield translated
+
+    def _heard(self, stream: BetaAsyncMessageStream, params: dict) -> ClaudeEvents:
+        """The stream's events, read for as long as Claude says something, or may be at work unseen (silence.py)."""
+        checked = "format" in params.get("output_config", {}) or any(
+            tool.get("strict") for tool in params.get("tools", ()))
+        return ClaudeEvents(stream, silence_limit_s(self._read_timeouts, params["model"]), checked=checked)
 
     async def _finished_message(self, stream: BetaAsyncMessageStream, model: str):
         """The final message of a stream read to its end, once Claude said why it stopped.
@@ -1125,7 +1132,9 @@ class AnthropicAdapter:
         anything (IndexError for a block that was never opened,
         AttributeError for a missing usage), so every exception counts.
         """
-        if isinstance(exc, ProviderError):
+        if isinstance(exc, WentSilent):
+            error = ProviderError.no_answer(self._provider_id, "Claude sent nothing but pings for too long", model=model)
+        elif isinstance(exc, ProviderError):
             error = exc
         elif isinstance(exc, anthropic.AnthropicError):
             error = self._provider_error(exc, model)
