@@ -18,7 +18,7 @@ class RecordingTools:
     def __init__(self):
         self.calls: list[tuple[str, dict, str | None]] = []
 
-    async def invoke(self, tool_name, payload, *, caller=None, deadline_s=None):
+    async def invoke(self, tool_name, payload, *, caller=None, deadline_s=None, hold=None):
         self.calls.append((tool_name, payload, caller))
         return {"answered": tool_name}
 

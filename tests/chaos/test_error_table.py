@@ -27,7 +27,7 @@ from app.core.redis_store import redis_client
 from app.evals.feedback import FeedbackStore
 from app.gateway.tenancy import tenant_id_for_name
 from app.main import app
-from app.mcp.gateway import MCPNoAnswer, MCPUnavailable
+from app.mcp.gateway import MCPNoAnswer, MCPNoRoom, MCPUnavailable
 from app.mcp.registry import MCPRegistry
 from tests.adapters.anthropic_fake import FakeAnthropic, error_response, message, text
 from tests.adapters.loopback_server import Abrupt
@@ -374,6 +374,15 @@ async def test_502_504_a_tool_that_got_the_call_and_never_answered(harness, time
     r = await _lost_tool_call(harness, MCPNoAnswer("crm-1 at http://crm.internal/", timed_out=timed_out))
     assert "may have run" in expect(r, status, "tool_may_have_run")["message"]
     assert r.headers["x-should-retry"] == "false" and "crm.internal" not in r.text
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("status", [429, 503])
+@proves((429, 503), "tool_may_have_run")
+async def test_429_503_a_tool_that_ran_and_whose_result_had_no_room(harness, status):
+    r = await _lost_tool_call(harness, MCPNoRoom("Tool 'crm_lookup' ran", status=status))
+    assert "Calling it again runs it again" in expect(r, status, "tool_may_have_run")["message"]
+    assert r.headers["x-should-retry"] == "false"
 
 
 @pytest.mark.asyncio

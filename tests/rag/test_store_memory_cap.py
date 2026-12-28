@@ -14,6 +14,7 @@ from prometheus_client import REGISTRY
 
 from app.core.config import settings
 from app.rag.store import Document, UpsertResult, VectorStore
+from tests.rag.fake_postgres import DocumentTable
 from tests.rag.test_store import _EarlierKeyTable, _UnreachableDatabase
 
 
@@ -190,3 +191,75 @@ async def test_without_postgres_an_upsert_says_how_many_documents_memory_had_roo
     store = VectorStore(_UnreachableDatabase(), max_documents=3)
     batch = [doc(f"d{i}") for i in range(5)]
     assert await store.upsert("tenant-honest", "faq", batch) == UpsertResult(count=3, persisted=False)
+
+
+class _WhileItIsRead(DocumentTable):
+    """The table, where `then` happens after the third row has been read."""
+
+    def then(self):
+        raise NotImplementedError
+
+    def cursor(self, sql, *args, prefetch=None):
+        rows = super().cursor(sql, *args, prefetch=prefetch)
+
+        async def with_an_event():
+            read = 0
+            async for row in rows:
+                yield row
+                read += 1
+                if read == 3:
+                    self.then()
+        return with_an_event()
+
+
+@pytest.mark.asyncio
+async def test_a_tenant_deleted_while_a_search_loads_its_documents_leaves_none_in_memory():
+    table = _WhileItIsRead()
+    await VectorStore(table).upsert("t", "faq", [doc(f"d{i}") for i in range(10)])
+    store = VectorStore(table)  # another instance, or this one after a restart
+
+    def deleted():
+        table.rows = {}
+        assert store.forget_tenant("t") == 3
+
+    table.then = deleted
+    await keyword_hits(store, "t")
+    assert (store._store, store._bm25_index, store._total_bytes) == ({}, {}, 0)
+    assert await keyword_hits(store, "t") == set()
+
+
+@pytest.mark.asyncio
+async def test_a_tenant_deleted_during_the_start_leaves_none_in_memory_and_takes_no_other_s():
+    table = _WhileItIsRead()
+    for tenant in ("t", "other"):
+        await VectorStore(table).upsert(tenant, "faq", [doc(f"d{i}") for i in range(10)])
+    store = VectorStore(table)
+    table.then = lambda: store.forget_tenant("t")
+    assert await store.warm() == 3 + 10
+    assert set(store._store) == {"other:faq"} and store._whole == {"other"}
+
+
+@pytest.mark.asyncio
+async def test_a_load_that_has_lost_a_part_to_others_keeps_no_more_and_its_search_still_finds_all():
+    table = _WhileItIsRead()
+    await VectorStore(table).upsert("t", "faq", [doc(f"d{i}") for i in range(10)])
+    store = VectorStore(table, max_bytes=await _room_for(8))
+
+    def pushed_out():
+        store._max_total_bytes, limit = 1, store._max_total_bytes
+        store._push_out_past_the_total()
+        store._max_total_bytes = limit
+
+    table.then = pushed_out
+    found = await keyword_hits(store, "t")
+    assert store._store == {} and store._whole == set()  # what it went on to keep would push out what others load
+    table.then = lambda: None
+    assert found == await keyword_hits(VectorStore(table, max_bytes=await _room_for(8)), "t")
+    assert found == {f"d{i}" for i in range(len(found))} and 3 < len(found) < 10  # all that it may have in memory
+
+
+@pytest.mark.asyncio
+async def test_equal_matches_come_in_the_same_order_however_they_were_loaded():
+    store = VectorStore(_UnreachableDatabase())
+    await store.upsert("t", "faq", [doc("b"), doc("c"), doc("a")])
+    assert [doc_id for doc_id, _ in await store.query_bm25("t", "faq", "refunds", top_k=2)] == ["a", "b"]

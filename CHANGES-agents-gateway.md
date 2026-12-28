@@ -3307,6 +3307,84 @@ The gate of `ci/mutate.py` held the code that prices, streams, fails over and ta
 
 - Default taken 2026-12-28, owner to confirm: six parallel mutation jobs a night.
 
+## Lane tool results and search (2026-12-28): what changed and why
+
+An independent review of the lanes above found five faults in what lane tools and lane tenant 2 had built. Each was reproduced first, and has tests that fail without its fix.
+
+**An HTTP error counted as the tool's answer (N4, a regression of lane tools)**
+
+- The SDK gives an HTTP status of 400 or more as a plain `MCPError`, the status lost, and any such error was "the tool server answered". So a replica behind a proxy that said 502 to every call stayed healthy and first in line, its breaker closed, and a second replica that worked was never asked. Callers got a 422 that did not say that the tool may have run.
+- The status is kept now (`app/mcp/connection.py`, `Exchange`):
+
+| tools/call ends with | Did it run? | Breakers | Then |
+|---|---|---|---|
+| a JSON-RPC error, at any status | the server answered | none | 422 with its message |
+| HTTP 401, 404 or 429, or a 503 with a `Retry-After` | no | a failure | the next replica |
+| another HTTP 4xx | no | none | 422: the handshake went through, so the proxy refuses this call's arguments (a 413) |
+| another HTTP 5xx | perhaps | a failure | 502 `tool_may_have_run` |
+
+- A 503 alone does not say that the tool did not run: Envoy and Istio send it also when the server dropped the connection after it took the call. A server that is full sends a `Retry-After`, and a dropped connection does not.
+- A failure still counts first for the tenant that called, and for all only together with another tenant's, so bad arguments that make a server answer 500 switch it off for nobody else.
+- Found on the way: a session the server no longer knows (a 404) was "may have run". The call was not taken, so it goes on. And after a result the SDK lists the server's tools; an HTTP error there was the tool's error too, and is `tool_may_have_run` now.
+
+**Tool results had no limit in memory together (N5)**
+
+- 4 MiB of `{"a":[]}` were 440 MiB of Python objects for one call, and nothing added up the calls. Two rules of a request's body hold for a result now, with the same counter (`JsonScan`), as its bytes arrive: at most `INFERROUTE_MAX_JSON_VALUES` keys and values, and what it takes in memory counts with the call's body, for the tenant and in total.
+
+| One tenant, results just under 4 MiB (the review's probe) | Before: peak | Loop held | Now: peak | Loop held |
+|---|---|---|---|---|
+| 1 call, `{"a":[]}` | 637 MiB | 0.26 s | 200 MiB (a 422) | 0.02 s |
+| 10 calls, `{"a":[]}` | 1,694 MiB | 0.87 s | 212 MiB | 0.03 s |
+| 30 calls, `{"a":[]}` | 3,587 MiB | 2.94 s | 213 MiB | 0.05 s |
+| 30 calls, plain text | 629 MiB | 0.08 s | 372 MiB (7 served, 23 dropped) | 0.05 s |
+
+- What is counted was held against the Python memory a result takes at its peak, for thirteen shapes of result: between 0.98 and 2.7 times it (0.93 as an event stream).
+- A result that has no room was made by a tool that has run. So the answer is `tool_may_have_run` with `x-should-retry: false`, at the status that says whose limit it was: 429 or 503.
+- A server that compresses its answer although it was asked not to is refused: 4 MiB of gzip can be 4 GiB. This closes what lane tools left.
+- Found on the way: a result that came as an event stream was refused above 1 MiB, the SDK's own limit for an event. It is 4 MiB for both kinds now.
+
+**Keyword searches that found a part and did not say so (N7)**
+
+- A search loads its tenant's documents and then read memory, from which the other tenants' loads may have pushed them out again. Eight tenants of 64 MiB each, searching at once: 27 of 32 answers were a part, one of them empty, and each could be cached.
+- A search takes its notes while the documents are read: each one's length and its count of the words asked for, which is all that BM25 needs. So it finds them all, whether they stay in memory or not, and needs no more memory for it than the notes. The review's probe: 32 of 32 whole, in the same time. Its random run with cuts and deletions: 400 of 400 answers whole, where it was 385.
+- A load that loses a part of its documents to others stops keeping the rest. It could not become whole any more, and only pushed out what others were loading.
+- Equal scores are ordered by document id. Before, the order was that of the last load.
+
+**An upsert cut off after its COMMIT (N8)**
+
+- Its deadline could end it between the COMMIT and memory's last document. Memory was then held to have all, and what it lacked was not found by its words until a restart; a replaced document was found by its old text. The batch leaves memory now, and the tenant's next search loads it from Postgres. A document that only this process has stays, unless the commit is known.
+
+**A tenant deleted while its documents were loaded (N9)**
+
+- The load went on and put the rest back into memory, where a search found them. Each load under way is told now which tenants' rows it must not keep. (`_ask_again` in `app/rag/store.py`)
+
+**What an existing caller will notice**
+
+- An MCP result of more than 100,000 JSON keys and values, or more than 100 levels deep, is a 422. A table of 11,000 rows with four columns still fits.
+- Many large results at once: about eight of 4 MiB of plain text a tenant, where there was no limit. The next is a 429 `tool_may_have_run`.
+- A tool server behind a proxy that fails is a 502 `tool_may_have_run`, or served by the next replica, where it was a 422.
+- `inferroute_mcp_tool_invoke_total` has a new status, `no_room`.
+
+**The mutation gate**
+
+- No test in the gate's list for `app/gateway/routes.py` looked at the replies of a tool call that failed, so a wrong status there would have passed. `tests/gateway/test_mcp_fair_share.py` is in the list now, with a test of each reply.
+
+**Left**
+
+- A result that finds no room is dropped, not waited for: calls that each hold half a result and wait for the others would wait for ever.
+- A page a proxy sends with a 200, or a redirect, in place of an answer is still the tool's error, a 422.
+- 19,000 content blocks in one result hold the loop for 0.1 s of CPU, in the SDK's validation. Several that come in together hold it one after the other.
+- Tenants that search at once and do not fit still load their documents at each search, as before.
+- The memory of a full gateway was measured on a Mac, not in the container.
+
+**Defaults taken**
+
+- Default taken 2026-12-28, owner to confirm: a tool's result may hold as much JSON as a chat's body (`INFERROUTE_MAX_JSON_VALUES`, `INFERROUTE_MAX_JSON_DEPTH`), with no setting of its own.
+- Default taken 2026-12-28, owner to confirm: tool results share the limits of the bodies in flight (128 MiB a tenant, 320 in all), and one without room is dropped after the tool ran.
+- Default taken 2026-12-28, owner to confirm: an HTTP 503 on tools/call may mean that the tool ran, so it is not sent to another replica; only one with a `Retry-After` is. The price is small: a proxy whose server is down says 503 to the handshake already, before the call is sent, and then the next replica is asked. Only a server that goes down between the handshake and the call, or a proxy that refuses the call alone, costs that call (a 502).
+- Default taken 2026-12-28, owner to confirm: any HTTP 4xx but 401, 404 and 429 is about the call's own arguments, and counts on no breaker.
+- Default taken 2026-12-28, owner to confirm: a compressed answer is refused.
+
 ## What an existing caller will notice (changed on purpose)
 
 1. A call without an `ir_` key gets a 401. For local use, `INFERROUTE_AUTH_MODE=open`.

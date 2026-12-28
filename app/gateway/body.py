@@ -154,7 +154,11 @@ class JsonScan:
     @property
     def held_bytes(self) -> int:
         """What the values counted so far take in memory once they are parsed."""
-        return self._held_by_values + self._closed_texts + (self._text.held if self._in_string else 0)
+        return self._held_by_values + self.held_by_texts
+
+    @property
+    def held_by_texts(self) -> int:
+        return self._closed_texts + (self._text.held if self._in_string else 0)
 
     def feed(self, chunk: bytes) -> None:
         """Count `chunk`, or raise the 400 for the limit it breaks."""

@@ -647,6 +647,8 @@ class Settings(BaseSettings):
     mcp_circuit_breaker_cooldown: int = Field(default=10, gt=0)
     # The most bytes of a tool server's answer that are read: a larger one is
     # refused, since it is held in memory whole and read on the event loop.
+    # It may hold max_json_values, as a chat's body, and counts in
+    # max_body_bytes_in_flight at what it takes (app/mcp/connection.py).
     mcp_max_result_bytes: int = Field(default=4 * 1024 * 1024, gt=0)
 
     # Log lines (app/observability/logs.py): JSON lines on stdout by default,

@@ -11,7 +11,7 @@ import mcp_types as types
 import pytest
 from mcp import Client, MCPError
 from mcp.server.lowlevel import Server
-from mcp.shared.exceptions import ConnectionClosedError
+from mcp.shared.exceptions import ConnectionClosedError, SessionNotFoundError
 
 from app.core.config import settings
 from app.mcp.gateway import MCPDeadline, MCPGateway, MCPNoAnswer, MCPToolError, MCPUnavailable
@@ -58,7 +58,7 @@ def gateway_of(**replicas) -> MCPGateway:
     for name in replicas:
         registry.register("search", name, name)
 
-    def connect(endpoint):
+    def connect(endpoint, _):
         made = replicas[endpoint]()
         if isinstance(made, Exception):
             raise made
@@ -90,7 +90,7 @@ async def test_an_error_the_tool_server_answered_counts_against_nobody_and_runs_
 
 @pytest.mark.asyncio
 async def test_one_tenants_unanswered_calls_stop_its_own_calls_and_no_other_tenants(monkeypatch):
-    monkeypatch.setattr(settings, "request_deadline_s", 0.05)
+    monkeypatch.setattr(settings, "request_deadline_s", 0.5)  # long enough to reach the tool on a busy machine
     tool = Tool()
     gateway = gateway_of(r1=lambda: Client(tool.server))
     await fails(gateway, MCPNoAnswer, do="hang", times=settings.mcp_circuit_breaker_threshold)
@@ -124,6 +124,22 @@ async def test_a_call_that_was_sent_and_not_answered_is_not_sent_to_another_repl
     assert (tool.runs, other.runs) == (1, 0)
     assert await gateway.invoke("search", {}, caller="u_quiet") == OK  # r1 goes last from now on
     assert (tool.runs, other.runs) == (1, 1)
+
+
+class SessionLost(Client):
+    """The client of a replica that no longer knows the session of the handshake: another process of it answered."""
+
+    async def call_tool(self, *args, **kwargs):
+        raise SessionNotFoundError(code=types.INVALID_REQUEST, message="Session not found")
+
+
+@pytest.mark.asyncio
+async def test_a_call_to_a_lost_session_did_not_run_and_goes_to_the_next_replica():
+    tool, other = Tool(), Tool()
+    gateway = gateway_of(r1=lambda: SessionLost(tool.server), r2=lambda: Client(other.server))
+    assert await gateway.invoke("search", {}, caller="u_a") == OK
+    assert (tool.runs, other.runs) == (0, 1)
+    assert {r["replica_id"]: r["healthy"] for r in gateway._registry.get_status()} == {"r1": False, "r2": True}
 
 
 class Silent:

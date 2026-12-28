@@ -87,7 +87,7 @@ _ROUTES = _gateway("routes_money", "routes", "charged_amount", "caller_chosen_na
                    "unanswered_attempts", "unusable_replies", "tenant_limits", "unreported_usage_quota",
                    "quota_hold_on_cancel", "gateway_internal_usage", "snapshot_pricing", "cost_reporting",
                    "usage_counters", "spend_reconciles", "rag_upsert", "rag_chat", "keys_mode", "mcp_grants",
-                   "strict_bodies", "semantic_cache_opt_in", "reply_ids", "auto_tiers", "tenant_routing_configs",
+                   "mcp_fair_share", "vectors_held", "strict_bodies", "semantic_cache_opt_in", "reply_ids", "auto_tiers", "tenant_routing_configs",
                    "chat_contract", "billed_signal", "attribution", "retry_hints_and_attempts", "operator_surfaces",
                    "trace_correlation", "admin_api", "tenant_walls", "mcp_registrations_kept", "health_ready",
                    "openai_embeddings", "unusable_embeddings", "streaming", "fair_share", "see_failures",

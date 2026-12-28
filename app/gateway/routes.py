@@ -77,7 +77,14 @@ from app.gateway.models import (
     message_text,
 )
 from app.gateway.openai_format import chat_completion, routing_block
-from app.gateway.body import hold_vectors, let_others_run, read_chat_body, read_json_object
+from app.gateway.body import (
+    BODY_HOLD_STATE_KEY,
+    BodyHold,
+    hold_vectors,
+    let_others_run,
+    read_chat_body,
+    read_json_object,
+)
 from app.gateway.request_caps import check_chat_counts
 from app.gateway.streaming import ChatCompletionStream, EventStreamResponse, StreamResult
 from app.gateway.tenancy import upstream_id_for
@@ -1854,8 +1861,9 @@ async def mcp_invoke(tool_name: str, request: Request):
 
     from app.mcp.gateway import MCPToolError, MCPToolNotFound
     try:
+        body_hold: BodyHold | None = request.scope.get("state", {}).get(BODY_HOLD_STATE_KEY)
         result = await mcp_gateway.invoke(tool_name, payload, caller=upstream_id_for(principal.tenant_id),
-                                          deadline_s=deadline_s)
+                                          deadline_s=deadline_s, hold=body_hold and body_hold.grow_by)
         # Written here, not by FastAPI, which walks a returned dict value by value: 0.5 s of the event loop for 3 MB.
         return JSONResponse({"status": "ok", "tool": tool_name, "result": result})
     except MCPToolNotFound:
@@ -1873,7 +1881,7 @@ async def mcp_invoke(tool_name: str, request: Request):
 
 def _tool_unanswered(tool_name: str, error: Exception, deadline_s: float) -> GatewayError:
     """The reply for a tool call no tool server answered: it says whether the tool may have run."""
-    from app.mcp.gateway import MCPDeadline, MCPNoAnswer, MCPUnavailable
+    from app.mcp.gateway import MCPDeadline, MCPNoAnswer, MCPNoRoom, MCPUnavailable
     if isinstance(error, MCPNoAnswer):
         # Not for a client to repeat by itself: the SDKs obey x-should-retry over the status.
         what = (f"did not answer within the call's deadline of {deadline_s:g} s ({REQUEST_TIMEOUT_HEADER} asks for "
@@ -1881,6 +1889,12 @@ def _tool_unanswered(tool_name: str, error: Exception, deadline_s: float) -> Gat
         return GatewayError(504 if error.timed_out else 502,
                             f"The tool {tool_name!r} {what}. It may have run, so calling it again may run it twice",
                             error_type="server_error", code="tool_may_have_run", headers={SHOULD_RETRY_HEADER: "false"})
+    if isinstance(error, MCPNoRoom):
+        whose = "this tenant's calls in flight hold" if error.status == 429 else "the calls in flight hold"
+        return GatewayError(error.status, f"The tool {tool_name!r} ran, and its result was dropped: {whose} as much "
+                                          "memory as they may. Calling it again runs it again",
+                            error_type="rate_limit_error" if error.status == 429 else "server_error",
+                            code="tool_may_have_run", headers={SHOULD_RETRY_HEADER: "false"})
     if isinstance(error, MCPDeadline):
         return GatewayError(504, f"The tool {tool_name!r} was not reached within the call's deadline of "
                                  f"{deadline_s:g} s; it did not run", error_type="server_error",

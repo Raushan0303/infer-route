@@ -3,10 +3,13 @@
 Skipped unless INFERROUTE_TEST_POSTGRES_DSN names a throwaway server with pgvector (tests/postgres_server.py).
 """
 import asyncio
+import random
 
 import asyncpg
 import pytest
 
+from app.core.connection_share import PoolBusy
+from app.rag.degraded import watching_searches
 from app.rag.store import Document, VectorStore, _as_remembered, _keyword_entry, _memory_cost
 from tests.postgres_server import migrated
 from tests.rag.test_store_postgres import EARLIER_RAG_DOCUMENTS, _axis
@@ -183,5 +186,101 @@ async def test_what_leaves_while_it_is_loaded_is_loaded_again(fresh_dsn, monkeyp
         assert await _hits(store, "t_a", "kb", "policy") == set()
         monkeypatch.setattr(store, "_load", load)
         assert await _hits(store, "t_a", "kb", "policy") == {f"d{i}" for i in range(5)}
+    finally:
+        await db.close()
+
+
+@pytest.mark.asyncio
+async def test_tenants_that_search_at_once_and_do_not_fit_together_each_find_all_of_theirs(fresh_dsn):
+    """Eight tenants whose documents are four times what memory holds: 27 of 32 answers were a part, and none said so."""
+    db = await migrated(fresh_dsn)
+    try:
+        ample, tenants = VectorStore(db), [f"t_{i}" for i in range(8)]
+        for tenant in tenants:
+            await ample.upsert(tenant, "kb", [Document(id=f"d{i}", content=f"refund {tenant} " + "word " * (i % 7) + "text" * 100)
+                                              for i in range(120)])
+        small = VectorStore(db, max_total_bytes=ample._total_bytes // 4)  # room for any two of them, nearly
+        expected = [await ample.query_bm25(tenant, "kb", "refund word", top_k=1000) for tenant in tenants]
+        assert {len(found) for found in expected} == {120}
+        for _ in range(3):
+            with watching_searches() as search:
+                found = await asyncio.gather(*(small.query_bm25(tenant, "kb", "refund word", top_k=1000) for tenant in tenants))
+            assert found == expected and not search.degraded
+            assert small._total_bytes <= small._max_total_bytes
+    finally:
+        await db.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("cut", ["in the commit", "while memory takes them"])
+async def test_an_upsert_cut_off_after_its_commit_is_found_whole_by_the_next_search(fresh_dsn, monkeypatch, cut):
+    """Its deadline ended it: memory had the first of its documents, was held to have all, and was never put right.
+
+    Whether an upsert cut off in its COMMIT was stored is not known, so a document that only memory has stays then."""
+    db = await migrated(fresh_dsn)
+    try:
+        store = VectorStore(db)
+        await store.upsert("t_a", "kb", [Document(id=f"d{i}", content="the older policy") for i in range(3)])
+        assert await _hits(store, "t_a", "kb", "older") == {"d0", "d1", "d2"}  # all here, from now on
+        store._store["t_a:kb"]["d2"].persisted = False  # as one that Postgres did not take
+        persist, remember = store._persist, store._remember
+
+        async def persisted_and_cut(*args):
+            await persist(*args)
+            raise asyncio.CancelledError
+
+        async def remembered_and_cut(tenant, namespace, documents):
+            await remember(tenant, namespace, documents[:1])
+            raise asyncio.CancelledError
+
+        monkeypatch.setattr(store, *(("_persist", persisted_and_cut) if cut == "in the commit"
+                                     else ("_remember", remembered_and_cut)))
+        with pytest.raises(asyncio.CancelledError):
+            await store.upsert("t_a", "kb", [Document(id=f"d{i}", content="the newer policy") for i in range(1, 5)])
+        only_here = {"d2"} if cut == "in the commit" else set()
+        assert await _hits(store, "t_a", "kb", "newer") == {"d1", "d2", "d3", "d4"} - only_here
+        assert await _hits(store, "t_a", "kb", "older") == {"d0"} | only_here
+        assert store._total_bytes == sum(sum(costs.values()) for costs in store._remembered.values())
+    finally:
+        await db.close()
+
+
+@pytest.mark.asyncio
+async def test_after_any_mix_of_upserts_searches_and_cuts_a_search_finds_what_postgres_has(fresh_dsn):
+    """A few seeds of the review's random run. What is cut, and where, is the machine's; what must hold after it is not."""
+    db = await migrated(fresh_dsn)
+    try:
+        for seed in range(6):
+            rng = random.Random(seed)
+            store = VectorStore(db, max_total_bytes=600_000)
+            tenants = [f"s{seed}-{i}" for i in range(4)]
+
+            async def one_call(rng=rng, store=store, tenants=tenants):
+                tenant = rng.choice(tenants)
+                try:
+                    async with asyncio.timeout(rng.choice((0.001, 0.004, 0.02, 60, 60))):
+                        if rng.random() < 0.6:
+                            await store.query_bm25(tenant, "kb", "common")
+                        else:
+                            await store.upsert(tenant, "kb", [
+                                Document(id=str(rng.randrange(40)), content=f"common {rng.random()} " + "word " * 300)
+                                for _ in range(rng.randrange(1, 30))])
+                except (TimeoutError, PoolBusy):
+                    pass
+
+            calls = []
+            for _ in range(80):
+                calls.append(asyncio.create_task(one_call()))
+                await asyncio.sleep(rng.choice((0, 0, 0.002)))
+            await asyncio.gather(*calls)
+            async with (await db.get_pool()).acquire() as conn:
+                rows = {tenant: {row["id"]: row["content"] for row in await conn.fetch(
+                    "SELECT id, content FROM rag_documents WHERE tenant_id = $1", tenant)} for tenant in tenants}
+            found = await asyncio.gather(*(store.query_bm25(tenant, "kb", "common", top_k=100) for tenant in tenants))
+            assert [{doc_id for doc_id, _ in hits} for hits in found] == [rows[tenant].keys() for tenant in tenants]
+            for tenant in tenants:
+                held = store._store.get(f"{tenant}:kb", {})
+                assert {doc_id: doc.content for doc_id, doc in held.items()}.items() <= rows[tenant].items()
+            assert store._total_bytes == sum(sum(costs.values()) for costs in store._remembered.values())
     finally:
         await db.close()
