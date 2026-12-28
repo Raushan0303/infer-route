@@ -80,6 +80,10 @@
   "why": "The reconcile lock is named for its UTC date (budget:reconcile:YYYYMMDD), so a later night takes a new key whatever the old one's lifetime; the TTL only has to outlast the night that set it, and two days and two seconds does too. A tuning value, not a rule a caller or a bill sees (found once ci/mutate.py stopped skipping Redis's set())"
  },
  {
+  "id": "app/cache/embedding.py::EmbeddingService.__init__::constant::'20'->'21'#1",
+  "why": "How many idle connections are kept for the next calls. One more or less changes no answer, only how often a connection is opened anew."
+ },
+ {
   "id": "app/cache/exact_cache.py::apply_ttl_jitter::arithmetic::'+'->'-'#1",
   "why": "The jitter is drawn from -delta to delta, evenly: taking it away gives the same spread of lifetimes as adding it."
  },

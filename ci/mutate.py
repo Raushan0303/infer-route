@@ -31,6 +31,7 @@ from __future__ import annotations
 
 import argparse
 import ast
+import bisect
 import concurrent.futures
 import json
 import os
@@ -489,7 +490,10 @@ def _uncalled(path: str, scope: str) -> bool:
 def mutants_of(path: str) -> list[Mutant]:
     source = (ROOT / path).read_text()
     finder = _Finder(path, source)
-    finder.visit(ast.parse(source))
+    module = ast.parse(source)
+    finder.visit(module)
+    # Where each statement of the module ends: only the one that holds a mutant is parsed again.
+    ends = [0, *(finder.span(statement)[1] for statement in module.body)]
     seen: Counter[tuple[str, str, str, str]] = Counter()
     out = []
     for scope, kind, original, replacement, line, start, end in sorted(finder.found, key=lambda f: f[5]):
@@ -499,7 +503,8 @@ def mutants_of(path: str) -> list[Mutant]:
         seen[key] += 1
         mutant = Mutant(path, scope, kind, original, replacement, seen[key], line, start, end)
         try:
-            ast.parse(mutant.apply(source))
+            at = bisect.bisect_right(ends, start)
+            ast.parse(source[ends[at - 1]:start] + replacement + source[end:ends[at]])
         except SyntaxError:
             continue
         out.append(mutant)

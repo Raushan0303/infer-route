@@ -19,7 +19,7 @@ from app.budget.ledger import BudgetLedger, BudgetStoreUnavailable, budget_scope
 from app.core.config import settings
 from app.core.loop_lateness import A_CALLS_TURNS, DELAY_EVERY_S, LoopLateness, observe_delay
 from app.core.redis_store import RedisBreaker, RedisUnavailable, redis_client
-from app.observability.metrics import redis_late_loop_timeouts_total
+from app.observability.metrics import event_loop_delay, redis_late_loop_timeouts_total
 from tests.core.test_redis_store import Clock, _simple_answers
 from tests.virtual_time import run_in_virtual_time, stall
 
@@ -353,3 +353,8 @@ def test_the_metric_counts_every_turn_a_call_waits_and_not_only_one():
         return seen
 
     assert min(run_in_virtual_time(main())) >= 0.02 * A_CALLS_TURNS
+
+
+def test_the_metric_s_help_says_what_is_measured():
+    text = event_loop_delay._documentation
+    assert f"What {A_CALLS_TURNS} turns " in text and "twice a second" in text and DELAY_EVERY_S == 1 / 2

@@ -4,6 +4,7 @@ Some OpenAI-compatible servers send the finish reason and the usage, and then
 leave the connection open. The gateway waited for more until its read timeout
 and told the client that a whole answer had failed.
 """
+import json
 import time
 
 import httpx
@@ -11,7 +12,7 @@ import pytest
 
 from app.adapters import openai
 from app.adapters.errors import ProviderError
-from app.adapters.openai import OpenAIAdapter
+from app.adapters.openai import ChunkReader, OpenAIAdapter
 from app.adapters.stream_events import StreamEnd, TextDelta
 from tests.adapters.loopback_server import Abrupt, loopback
 from tests.adapters.test_openai_stream import USAGE, _body, _chunk, _req
@@ -50,6 +51,16 @@ async def test_an_answer_with_its_count_does_not_wait_for_a_done_that_never_come
     end = _whole(events)
     assert end.usage_reported and end.reply.usage.output_tokens == 4
     assert took < 10  # the read timeout is 30
+
+
+def test_an_answer_is_whole_once_it_has_its_finish_reason_and_its_count_and_not_with_one_of_them():
+    """Only a whole answer stops waiting: a count that comes 3 s after the finish reason is still what the call costs."""
+    for first, second in ((FINISH, COUNT), (COUNT, FINISH)):
+        reader = ChunkReader("openai", "gpt-4o")
+        for chunk, whole in ((TEXT, False), (first, False), (second, True)):
+            reader.feed(f"data: {json.dumps(chunk)}")
+            assert reader.whole is whole
+    assert openai.DONE_WAIT_S == 2.0  # as CHANGES-agents-gateway.md tells the owner
 
 
 @pytest.mark.asyncio
