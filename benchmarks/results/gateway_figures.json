@@ -1,6 +1,6 @@
 {
-  "measured_at": "2026-12-28T17:52:38+00:00",
-  "commit": "fd6eb9ba43a171416d93b0590482f1a741f535b2",
+  "measured_at": "2026-12-28T20:42:11+00:00",
+  "commit": "9c46b5289b83d95613ff5a82ac7ae44cca4dd50d",
   "uncommitted_changes": false,
   "machine": {
     "processor": "Apple M4 Pro",
@@ -10,7 +10,7 @@
     "python": "3.14.6"
   },
   "load_average_before": 2.8,
-  "load_average_after": 3.3,
+  "load_average_after": 4.1,
   "setup": {
     "gateway": "one process, app.serve, keys mode, Postgres key store",
     "on": [
@@ -37,50 +37,50 @@
       "rounds": [
         {
           "direct": {
-            "p50_ms": 53.81,
-            "p95_ms": 55.38
+            "p50_ms": 53.66,
+            "p95_ms": 54.47
           },
           "through_gateway": {
-            "p50_ms": 73.96,
-            "p95_ms": 82.43
+            "p50_ms": 66.47,
+            "p95_ms": 70.45
           },
-          "added_p50_ms": 20.15,
-          "added_p95_ms": 27.05,
-          "calls_a_second": 13.7,
-          "direct_calls_a_second": 18.6
-        },
-        {
-          "direct": {
-            "p50_ms": 53.64,
-            "p95_ms": 55.1
-          },
-          "through_gateway": {
-            "p50_ms": 74.48,
-            "p95_ms": 81.17
-          },
-          "added_p50_ms": 20.84,
-          "added_p95_ms": 26.07,
-          "calls_a_second": 13.5,
-          "direct_calls_a_second": 18.6
-        },
-        {
-          "direct": {
-            "p50_ms": 53.52,
-            "p95_ms": 54.9
-          },
-          "through_gateway": {
-            "p50_ms": 73.17,
-            "p95_ms": 80.59
-          },
-          "added_p50_ms": 19.65,
-          "added_p95_ms": 25.69,
-          "calls_a_second": 13.8,
+          "added_p50_ms": 12.81,
+          "added_p95_ms": 15.98,
+          "calls_a_second": 15.1,
           "direct_calls_a_second": 18.7
+        },
+        {
+          "direct": {
+            "p50_ms": 53.35,
+            "p95_ms": 54.32
+          },
+          "through_gateway": {
+            "p50_ms": 65.66,
+            "p95_ms": 69.64
+          },
+          "added_p50_ms": 12.31,
+          "added_p95_ms": 15.32,
+          "calls_a_second": 15.3,
+          "direct_calls_a_second": 18.7
+        },
+        {
+          "direct": {
+            "p50_ms": 53.39,
+            "p95_ms": 54.43
+          },
+          "through_gateway": {
+            "p50_ms": 65.76,
+            "p95_ms": 70.05
+          },
+          "added_p50_ms": 12.37,
+          "added_p95_ms": 15.62,
+          "calls_a_second": 15.2,
+          "direct_calls_a_second": 18.8
         }
       ],
-      "added_p50_ms": 20.15,
-      "added_p95_ms": 26.07,
-      "calls_a_second": 13.7
+      "added_p50_ms": 12.37,
+      "added_p95_ms": 15.62,
+      "calls_a_second": 15.2
     },
     {
       "at_a_time": 8,
@@ -88,50 +88,50 @@
       "rounds": [
         {
           "direct": {
-            "p50_ms": 53.41,
-            "p95_ms": 55.82
+            "p50_ms": 53.2,
+            "p95_ms": 55.02
           },
           "through_gateway": {
-            "p50_ms": 64.18,
-            "p95_ms": 76.1
+            "p50_ms": 63.04,
+            "p95_ms": 70.26
           },
-          "added_p50_ms": 10.77,
-          "added_p95_ms": 20.28,
-          "calls_a_second": 121.4,
-          "direct_calls_a_second": 148.8
+          "added_p50_ms": 9.84,
+          "added_p95_ms": 15.24,
+          "calls_a_second": 125.8,
+          "direct_calls_a_second": 150.0
         },
         {
           "direct": {
-            "p50_ms": 53.33,
-            "p95_ms": 55.36
+            "p50_ms": 53.36,
+            "p95_ms": 55.4
           },
           "through_gateway": {
-            "p50_ms": 61.79,
-            "p95_ms": 73.23
+            "p50_ms": 64.39,
+            "p95_ms": 70.3
           },
-          "added_p50_ms": 8.46,
-          "added_p95_ms": 17.87,
-          "calls_a_second": 125.5,
-          "direct_calls_a_second": 149.7
+          "added_p50_ms": 11.03,
+          "added_p95_ms": 14.9,
+          "calls_a_second": 124.5,
+          "direct_calls_a_second": 150.0
         },
         {
           "direct": {
-            "p50_ms": 53.63,
-            "p95_ms": 56.71
+            "p50_ms": 53.34,
+            "p95_ms": 56.81
           },
           "through_gateway": {
-            "p50_ms": 64.12,
-            "p95_ms": 73.86
+            "p50_ms": 62.44,
+            "p95_ms": 68.39
           },
-          "added_p50_ms": 10.49,
-          "added_p95_ms": 17.15,
-          "calls_a_second": 121.8,
-          "direct_calls_a_second": 148.3
+          "added_p50_ms": 9.1,
+          "added_p95_ms": 11.58,
+          "calls_a_second": 126.3,
+          "direct_calls_a_second": 149.0
         }
       ],
-      "added_p50_ms": 10.49,
-      "added_p95_ms": 17.87,
-      "calls_a_second": 121.8
+      "added_p50_ms": 9.84,
+      "added_p95_ms": 14.9,
+      "calls_a_second": 125.8
     },
     {
       "at_a_time": 32,
@@ -139,56 +139,56 @@
       "rounds": [
         {
           "direct": {
-            "p50_ms": 51.94,
-            "p95_ms": 56.19
+            "p50_ms": 53.44,
+            "p95_ms": 56.76
           },
           "through_gateway": {
-            "p50_ms": 93.09,
-            "p95_ms": 147.71
+            "p50_ms": 86.27,
+            "p95_ms": 132.14
           },
-          "added_p50_ms": 41.15,
-          "added_p95_ms": 91.52,
-          "calls_a_second": 321.2,
-          "direct_calls_a_second": 603.7
+          "added_p50_ms": 32.83,
+          "added_p95_ms": 75.38,
+          "calls_a_second": 342.6,
+          "direct_calls_a_second": 586.6
         },
         {
           "direct": {
-            "p50_ms": 51.84,
-            "p95_ms": 57.66
+            "p50_ms": 53.26,
+            "p95_ms": 56.25
           },
           "through_gateway": {
-            "p50_ms": 85.26,
-            "p95_ms": 132.81
+            "p50_ms": 86.83,
+            "p95_ms": 128.12
           },
-          "added_p50_ms": 33.42,
-          "added_p95_ms": 75.15,
-          "calls_a_second": 348.7,
-          "direct_calls_a_second": 599.6
+          "added_p50_ms": 33.57,
+          "added_p95_ms": 71.87,
+          "calls_a_second": 348.2,
+          "direct_calls_a_second": 592.0
         },
         {
           "direct": {
-            "p50_ms": 51.73,
-            "p95_ms": 58.64
+            "p50_ms": 53.05,
+            "p95_ms": 56.96
           },
           "through_gateway": {
-            "p50_ms": 84.39,
-            "p95_ms": 133.34
+            "p50_ms": 84.49,
+            "p95_ms": 136.29
           },
-          "added_p50_ms": 32.66,
-          "added_p95_ms": 74.7,
-          "calls_a_second": 348.8,
-          "direct_calls_a_second": 602.2
+          "added_p50_ms": 31.44,
+          "added_p95_ms": 79.33,
+          "calls_a_second": 349.4,
+          "direct_calls_a_second": 593.1
         }
       ],
-      "added_p50_ms": 33.42,
-      "added_p95_ms": 75.15,
-      "calls_a_second": 348.7
+      "added_p50_ms": 32.83,
+      "added_p95_ms": 75.38,
+      "calls_a_second": 348.2
     }
   ],
   "exact_hit": {
     "calls": 300,
-    "p50_ms": 3.26,
-    "p95_ms": 6.2
+    "p50_ms": 2.58,
+    "p95_ms": 3.9
   },
   "calls_in_flight": [
     {
@@ -199,9 +199,9 @@
       "answers": {
         "200": 166
       },
-      "added_p50_ms": 24.07,
-      "added_p95_ms": 35.38,
-      "cpu_ms_per_call": 13.99
+      "added_p50_ms": 18.23,
+      "added_p95_ms": 25.42,
+      "cpu_ms_per_call": 11.22
     },
     {
       "calls_a_second": 33.3,
@@ -211,9 +211,9 @@
       "answers": {
         "200": 333
       },
-      "added_p50_ms": 20.47,
-      "added_p95_ms": 29.23,
-      "cpu_ms_per_call": 10.61
+      "added_p50_ms": 16.0,
+      "added_p95_ms": 23.19,
+      "cpu_ms_per_call": 9.34
     },
     {
       "calls_a_second": 66.7,
@@ -223,9 +223,9 @@
       "answers": {
         "200": 666
       },
-      "added_p50_ms": 13.76,
-      "added_p95_ms": 22.33,
-      "cpu_ms_per_call": 6.66
+      "added_p50_ms": 12.02,
+      "added_p95_ms": 18.92,
+      "cpu_ms_per_call": 6.59
     },
     {
       "calls_a_second": 133.3,
@@ -233,12 +233,12 @@
       "in_flight": 400,
       "calls": 1333,
       "answers": {
-        "200": 1207,
-        "503 gateway_overloaded": 126
+        "200": 1189,
+        "503 gateway_overloaded": 144
       },
-      "added_p50_ms": 9.34,
-      "added_p95_ms": 21.33,
-      "cpu_ms_per_call": 4.01
+      "added_p50_ms": 8.22,
+      "added_p95_ms": 18.31,
+      "cpu_ms_per_call": 3.58
     }
   ],
   "calls_a_second": {
@@ -253,9 +253,9 @@
         "answers": {
           "200": 500
         },
-        "added_p50_ms": 14.15,
-        "added_p95_ms": 22.18,
-        "cpu_ms_per_call": 7.1
+        "added_p50_ms": 12.81,
+        "added_p95_ms": 20.02,
+        "cpu_ms_per_call": 7.36
       },
       {
         "calls_a_second": 100,
@@ -265,9 +265,9 @@
         "answers": {
           "200": 1000
         },
-        "added_p50_ms": 10.02,
-        "added_p95_ms": 16.52,
-        "cpu_ms_per_call": 4.69
+        "added_p50_ms": 8.77,
+        "added_p95_ms": 16.0,
+        "cpu_ms_per_call": 4.34
       },
       {
         "calls_a_second": 150,
@@ -277,9 +277,9 @@
         "answers": {
           "200": 1500
         },
-        "added_p50_ms": 7.68,
-        "added_p95_ms": 14.71,
-        "cpu_ms_per_call": 3.51
+        "added_p50_ms": 6.72,
+        "added_p95_ms": 12.02,
+        "cpu_ms_per_call": 2.9
       },
       {
         "calls_a_second": 200,
@@ -289,9 +289,9 @@
         "answers": {
           "200": 2000
         },
-        "added_p50_ms": 6.12,
-        "added_p95_ms": 17.15,
-        "cpu_ms_per_call": 2.76
+        "added_p50_ms": 5.64,
+        "added_p95_ms": 14.4,
+        "cpu_ms_per_call": 2.46
       },
       {
         "calls_a_second": 250,
@@ -301,9 +301,9 @@
         "answers": {
           "200": 2500
         },
-        "added_p50_ms": 9.14,
-        "added_p95_ms": 381.11,
-        "cpu_ms_per_call": 3.16
+        "added_p50_ms": 6.73,
+        "added_p95_ms": 294.37,
+        "cpu_ms_per_call": 2.54
       },
       {
         "calls_a_second": 250,
@@ -311,12 +311,11 @@
         "in_flight": 250,
         "calls": 2500,
         "answers": {
-          "200": 2478,
-          "503 gateway_overloaded": 22
+          "200": 2500
         },
-        "added_p50_ms": 20.61,
-        "added_p95_ms": 592.17,
-        "cpu_ms_per_call": 3.28
+        "added_p50_ms": 6.38,
+        "added_p95_ms": 262.33,
+        "cpu_ms_per_call": 2.51
       }
     ]
   },
@@ -332,10 +331,10 @@
           "statuses": {
             "200": 50
           },
-          "cpus_used": 0.26,
-          "cpu_us_per_chunk": 110.1,
-          "chunk_late_p50_ms": 1.6,
-          "chunk_late_p95_ms": 4.2,
+          "cpus_used": 0.3,
+          "cpu_us_per_chunk": 126.2,
+          "chunk_late_p50_ms": 1.4,
+          "chunk_late_p95_ms": 3.0,
           "first_chunk_p95_ms": 10.5
         },
         {
@@ -344,11 +343,104 @@
           "statuses": {
             "200": 100
           },
-          "cpus_used": 0.35,
-          "cpu_us_per_chunk": 79.5,
-          "chunk_late_p50_ms": 1.1,
-          "chunk_late_p95_ms": 5.7,
-          "first_chunk_p95_ms": 15.2
+          "cpus_used": 0.31,
+          "cpu_us_per_chunk": 69.9,
+          "chunk_late_p50_ms": 1.2,
+          "chunk_late_p95_ms": 4.4,
+          "first_chunk_p95_ms": 37.9
+        },
+        {
+          "streams": 150,
+          "whole": 150,
+          "statuses": {
+            "200": 150
+          },
+          "cpus_used": 0.33,
+          "cpu_us_per_chunk": 53.5,
+          "chunk_late_p50_ms": 1.2,
+          "chunk_late_p95_ms": 4.9,
+          "first_chunk_p95_ms": 11.4
+        },
+        {
+          "streams": 200,
+          "whole": 200,
+          "statuses": {
+            "200": 200
+          },
+          "cpus_used": 0.39,
+          "cpu_us_per_chunk": 48.8,
+          "chunk_late_p50_ms": 1.7,
+          "chunk_late_p95_ms": 3.6,
+          "first_chunk_p95_ms": 12.2
+        },
+        {
+          "streams": 300,
+          "whole": 300,
+          "statuses": {
+            "200": 300
+          },
+          "cpus_used": 0.52,
+          "cpu_us_per_chunk": 48.2,
+          "chunk_late_p50_ms": 2.7,
+          "chunk_late_p95_ms": 5.3,
+          "first_chunk_p95_ms": 16.3
+        },
+        {
+          "streams": 400,
+          "whole": 360,
+          "statuses": {
+            "200": 360,
+            "503": 40
+          },
+          "cpus_used": 0.61,
+          "cpu_us_per_chunk": 45.2,
+          "chunk_late_p50_ms": 2.7,
+          "chunk_late_p95_ms": 6.2,
+          "first_chunk_p95_ms": 20.1
+        },
+        {
+          "streams": 400,
+          "whole": 360,
+          "statuses": {
+            "200": 360,
+            "503": 40
+          },
+          "cpus_used": 0.6,
+          "cpu_us_per_chunk": 44.7,
+          "chunk_late_p50_ms": 3.0,
+          "chunk_late_p95_ms": 6.5,
+          "first_chunk_p95_ms": 18.3
+        }
+      ]
+    },
+    "claude": {
+      "keeps_up_means": "every stream whole, p95 of the first chunk's wait and of a later chunk's delay under 100 ms",
+      "chunks_a_second_each": 50,
+      "one_process_keeps_up_with": 200,
+      "steps": [
+        {
+          "streams": 50,
+          "whole": 50,
+          "statuses": {
+            "200": 50
+          },
+          "cpus_used": 0.29,
+          "cpu_us_per_chunk": 122.8,
+          "chunk_late_p50_ms": 1.6,
+          "chunk_late_p95_ms": 3.4,
+          "first_chunk_p95_ms": 10.7
+        },
+        {
+          "streams": 100,
+          "whole": 100,
+          "statuses": {
+            "200": 100
+          },
+          "cpus_used": 0.31,
+          "cpu_us_per_chunk": 71.1,
+          "chunk_late_p50_ms": 1.3,
+          "chunk_late_p95_ms": 3.6,
+          "first_chunk_p95_ms": 12.5
         },
         {
           "streams": 150,
@@ -357,115 +449,10 @@
             "200": 150
           },
           "cpus_used": 0.42,
-          "cpu_us_per_chunk": 66.5,
-          "chunk_late_p50_ms": 1.2,
-          "chunk_late_p95_ms": 3.1,
-          "first_chunk_p95_ms": 13.2
-        },
-        {
-          "streams": 200,
-          "whole": 200,
-          "statuses": {
-            "200": 200
-          },
-          "cpus_used": 0.47,
-          "cpu_us_per_chunk": 59.9,
-          "chunk_late_p50_ms": 1.3,
-          "chunk_late_p95_ms": 3.4,
-          "first_chunk_p95_ms": 15.5
-        },
-        {
-          "streams": 300,
-          "whole": 300,
-          "statuses": {
-            "200": 300
-          },
-          "cpus_used": 0.59,
-          "cpu_us_per_chunk": 54.7,
-          "chunk_late_p50_ms": 1.7,
-          "chunk_late_p95_ms": 4.8,
-          "first_chunk_p95_ms": 17.4
-        },
-        {
-          "streams": 400,
-          "whole": 360,
-          "statuses": {
-            "200": 360,
-            "503": 40
-          },
-          "cpus_used": 0.66,
-          "cpu_us_per_chunk": 49.0,
-          "chunk_late_p50_ms": 2.8,
-          "chunk_late_p95_ms": 7.1,
-          "first_chunk_p95_ms": 25.5
-        },
-        {
-          "streams": 400,
-          "whole": 360,
-          "statuses": {
-            "200": 360,
-            "503": 40
-          },
-          "cpus_used": 0.67,
-          "cpu_us_per_chunk": 49.9,
-          "chunk_late_p50_ms": 2.8,
-          "chunk_late_p95_ms": 6.7,
-          "first_chunk_p95_ms": 22.6
-        }
-      ]
-    },
-    "claude": {
-      "keeps_up_means": "every stream whole, p95 of the first chunk's wait and of a later chunk's delay under 100 ms",
-      "chunks_a_second_each": 50,
-      "one_process_keeps_up_with": 300,
-      "steps": [
-        {
-          "streams": 50,
-          "whole": 50,
-          "statuses": {
-            "200": 50
-          },
-          "cpus_used": 0.34,
-          "cpu_us_per_chunk": 147.6,
-          "chunk_late_p50_ms": 1.1,
-          "chunk_late_p95_ms": 3.1,
-          "first_chunk_p95_ms": 169.4
-        },
-        {
-          "streams": 50,
-          "whole": 50,
-          "statuses": {
-            "200": 50
-          },
-          "cpus_used": 0.31,
-          "cpu_us_per_chunk": 132.3,
-          "chunk_late_p50_ms": 1.1,
-          "chunk_late_p95_ms": 2.3,
-          "first_chunk_p95_ms": 11.7
-        },
-        {
-          "streams": 100,
-          "whole": 100,
-          "statuses": {
-            "200": 100
-          },
-          "cpus_used": 0.4,
-          "cpu_us_per_chunk": 90.1,
-          "chunk_late_p50_ms": 1.1,
-          "chunk_late_p95_ms": 2.9,
-          "first_chunk_p95_ms": 13.2
-        },
-        {
-          "streams": 150,
-          "whole": 150,
-          "statuses": {
-            "200": 150
-          },
-          "cpus_used": 0.46,
-          "cpu_us_per_chunk": 73.5,
-          "chunk_late_p50_ms": 1.1,
-          "chunk_late_p95_ms": 2.6,
-          "first_chunk_p95_ms": 13.9
+          "cpu_us_per_chunk": 67.4,
+          "chunk_late_p50_ms": 2.1,
+          "chunk_late_p95_ms": 4.1,
+          "first_chunk_p95_ms": 14.1
         },
         {
           "streams": 200,
@@ -474,10 +461,10 @@
             "200": 200
           },
           "cpus_used": 0.53,
-          "cpu_us_per_chunk": 67.4,
-          "chunk_late_p50_ms": 1.6,
-          "chunk_late_p95_ms": 3.9,
-          "first_chunk_p95_ms": 16.3
+          "cpu_us_per_chunk": 67.3,
+          "chunk_late_p50_ms": 2.2,
+          "chunk_late_p95_ms": 5.4,
+          "first_chunk_p95_ms": 17.2
         },
         {
           "streams": 300,
@@ -485,37 +472,23 @@
           "statuses": {
             "200": 300
           },
-          "cpus_used": 0.7,
-          "cpu_us_per_chunk": 65.6,
-          "chunk_late_p50_ms": 2.4,
-          "chunk_late_p95_ms": 5.8,
-          "first_chunk_p95_ms": 41.1
+          "cpus_used": 0.73,
+          "cpu_us_per_chunk": 68.2,
+          "chunk_late_p50_ms": 3.4,
+          "chunk_late_p95_ms": 9.1,
+          "first_chunk_p95_ms": 141.7
         },
         {
-          "streams": 400,
-          "whole": 360,
+          "streams": 300,
+          "whole": 300,
           "statuses": {
-            "200": 360,
-            "503": 40
+            "200": 300
           },
-          "cpus_used": 0.77,
-          "cpu_us_per_chunk": 59.3,
-          "chunk_late_p50_ms": 34.9,
-          "chunk_late_p95_ms": 64.3,
-          "first_chunk_p95_ms": 809.6
-        },
-        {
-          "streams": 400,
-          "whole": 360,
-          "statuses": {
-            "200": 360,
-            "503": 40
-          },
-          "cpus_used": 0.77,
-          "cpu_us_per_chunk": 59.6,
-          "chunk_late_p50_ms": 35.3,
-          "chunk_late_p95_ms": 57.9,
-          "first_chunk_p95_ms": 947.5
+          "cpus_used": 0.73,
+          "cpu_us_per_chunk": 68.7,
+          "chunk_late_p50_ms": 3.9,
+          "chunk_late_p95_ms": 9.5,
+          "first_chunk_p95_ms": 102.9
         }
       ]
     }
@@ -523,13 +496,13 @@
   "long_reply": {
     "openai": {
       "chunks": 2000,
-      "cpu_ms_whole": 19.9,
-      "cpu_ms_streamed": 215.6
+      "cpu_ms_whole": 13.6,
+      "cpu_ms_streamed": 250.2
     },
     "claude": {
       "chunks": 2000,
-      "cpu_ms_whole": 235.6,
-      "cpu_ms_streamed": 264.7
+      "cpu_ms_whole": 214.3,
+      "cpu_ms_streamed": 206.3
     }
   }
 }

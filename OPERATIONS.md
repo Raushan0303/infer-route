@@ -103,10 +103,10 @@ down. An instance is one process on one CPU, and three things bound it. Which co
 long your providers take to answer, and on how much of it is streamed:
 
 - **CPU**, when replies take a few seconds. One process kept up with 200 calls a second of 1 s replies (every call
-  answered, p95 of the added wait 17 ms), and no longer with 250 (381 to 592 ms, against a limit of 100). With 3 s
-  replies, 67 calls a second had 200 calls in flight and an added wait of 22 ms at p95. Measured on an Apple M4 Pro
+  answered, p95 of the added wait 14 ms), and no longer with 250 (262 to 294 ms, against a limit of 100). With 3 s
+  replies, 67 calls a second had 200 calls in flight and an added wait of 19 ms at p95. Measured on an Apple M4 Pro
   with limits, budget and exact cache on (`make figures`, `benchmarks/results/gateway_figures.json`); plan for half of
-  what you measure on your own machines. A call cost 2.8 ms of CPU at 200 a second and 14 ms at 17 a second, most
+  what you measure on your own machines. A call cost 2.5 ms of CPU at 200 a second and 11 ms at 17 a second, most
   likely because the laptop runs a mostly idle processor slowly: measure near the load you plan for, not at a trickle.
   Long prompts cost more. Add instances when
   `process_cpu_seconds_total` rises by more than 0.5 a second ([InferRouteCpuHigh](#inferroutecpuhigh) says so): at
@@ -114,19 +114,19 @@ long your providers take to answer, and on how much of it is streamed:
   waits, which `inferroute_event_loop_delay_seconds` measures and [InferRouteLateLoop](#inferroutelateloop) pages for.
 - **CPU again, for streams.** Every chunk is read, checked and written, so a stream costs CPU for as long as it
   lasts: live streams x chunks a second each x the CPU of a chunk. With 50 chunks a second each, one process kept
-  up with 300 live streams, on the OpenAI path and on Claude's (every reply whole; the first chunk, and the delay of a
-  later one, under 100 ms at p95), at 0.6 and 0.7 of a CPU. Of 400, 360 were served, all that one provider may hold while
-  another can serve; on Claude's path their first chunks were 0.9 s late, so its CPU ends near 300 too. A chunk cost 110 and
-  148 microseconds with 50 streams, 55 and 66 with 300 (the steps in the result
-  file have it for more). On a process that is behind, chunks that wait for one another leave together, so the caller
+  up with 360 live streams on the OpenAI path, at 0.6 of a CPU, and with 200 on Claude's, at 0.5 (every reply whole; the
+  first chunk, and the delay of a later one, under 100 ms at p95). The 360 are all that one provider may hold while
+  another can serve: 400 were sent. With 300 on Claude's path, at 0.7 of a CPU, every reply was whole too, but the first
+  chunk took 103 and 142 ms at p95 in two runs. A chunk cost 126 and 123 microseconds with 50 streams, 48 and 68 with
+  300 (the steps in the result file have it for more). On a process that is behind, chunks that wait for one another leave together, so the caller
   gets the same text later and in larger pieces.
   Read your own rate from `process_cpu_seconds_total`, and keep to the same 0.5 a second.
   **A long reply from Claude costs CPU without streaming too**, since the gateway always streams from Claude: a reply
-  of 2,000 chunks took 236 ms of CPU whole and 265 ms streamed; on the OpenAI path 20 ms and 216 ms.
+  of 2,000 chunks took 214 ms of CPU whole and 206 ms streamed; on the OpenAI path 14 ms and 250 ms.
 - **Calls in flight**, when replies take longer than about 3 s and few of them are streamed (or, from Claude, long):
   `INFERROUTE_GATEWAY_MAX_IN_FLIGHT` (512 at once, then 503 `gateway_overloaded`). In flight = calls a second x
   seconds a reply takes, so 30 s replies fill it at 17 calls a second. One provider gets at most 360 of them while another
-  can serve (`INFERROUTE_PROVIDER_IN_FLIGHT_SHARE`): with 400 sent to it at once, 126 of 1,333 calls got a 503. If nearly all your calls go to one, plan with 12 a second, or give
+  can serve (`INFERROUTE_PROVIDER_IN_FLIGHT_SHARE`): with 400 sent to it at once, 144 of 1,333 calls got a 503. If nearly all your calls go to one, plan with 12 a second, or give
   it a number of its own in `INFERROUTE_UPSTREAM_MAX_CONNECTIONS`. Add instances when
   `inferroute_gateway_calls_in_flight` stays near it or `inferroute_gateway_overloaded_total` rises. Raising it
   costs memory and open files, and helps only while there is CPU to spare. For streams the CPU above usually ends
