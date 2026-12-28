@@ -16,9 +16,10 @@ import pytest
 from mcp_types import HEADER_MISMATCH, INTERNAL_ERROR, ErrorData, JSONRPCError, JSONRPCRequest, JSONRPCResponse
 
 from app.core.config import settings
+from app.gateway.errors import GatewayError
 from app.mcp import connection
 from app.mcp.connection import Exchange
-from app.mcp.gateway import MCPGateway, MCPNoAnswer, MCPToolError
+from app.mcp.gateway import MCPGateway, MCPNoAnswer, MCPNoRoom, MCPToolError, MCPUnavailable
 from app.mcp.registry import MCPRegistry
 
 BOOKED = {"content": ["booked"]}
@@ -227,6 +228,56 @@ async def test_an_answer_the_sdk_resumed_for_is_an_answer():
 async def test_what_a_caller_writes_in_the_arguments_is_no_method(modern, text, answers, never_ran, end):
     """With "tools/list" as a value, an argument the tool refuses was "the tool may have run", and the replica's fault."""
     await _ends(ToolServer(modern, answers, never_ran), end, {text: text})
+
+
+@pytest.mark.asyncio
+async def test_a_server_that_drops_the_connection_before_the_call_has_failed():
+    """No call went out, as for one that cannot be written. The replica stayed healthy, and took every call first."""
+    drops = {"notifications/initialized": [cut_after(b"")] * 50}
+    await _ends(ToolServer(False, drops, (0,)), NEXT)
+    async with ToolServer(False, drops) as endpoint:
+        registry = MCPRegistry()
+        registry.register("book", "r1", endpoint)
+        gateway = MCPGateway(registry)
+        for _ in range(settings.mcp_circuit_breaker_threshold):
+            with pytest.raises(MCPUnavailable) as failed:
+                await gateway.invoke("book", {})
+            assert failed.value.retry_after_s is None
+        with pytest.raises(MCPUnavailable) as refused:
+            await gateway.invoke("book", {})
+        assert refused.value.retry_after_s > 0  # by the breaker
+
+
+def cut_error(status: int, headers: str = "") -> Callable[[dict], bytes]:
+    return cut_after(f"HTTP/1.1 {status} X\r\ncontent-type: application/json\r\ncontent-length: 500\r\n{headers}\r\n"
+                     '{"jsonrpc"'.encode())
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("modern", [False, True], ids=["2025-06-18", "2026-07-28"])
+@pytest.mark.parametrize("status, headers", [(400, ""), (401, ""), (404, ""), (429, ""), (503, RETRY)])
+async def test_an_error_whose_words_were_not_read_may_be_the_tools_own(modern, status, headers):
+    lost_session = status == 404 and not modern
+    await _ends(ToolServer(modern, call(cut_error(status, headers)), (0,) if lost_session else ()),
+                NEXT if lost_session else MAYBE)
+
+
+@pytest.mark.asyncio
+async def test_an_error_there_was_no_room_to_read_is_not_the_next_replicas_call():
+    def full(more: int) -> None:
+        if more > 10_000:
+            raise GatewayError(429, "full")
+
+    def error(message: dict) -> bytes:
+        return rpc(message, status=429, error={"code": -32000, "message": "x" * 50_000})
+    first, second = ToolServer(True, call(error)), ToolServer(True, {})
+    async with first as one, second as other:
+        registry = MCPRegistry()
+        registry.register("book", "r1", one)
+        registry.register("book", "r2", other)
+        with pytest.raises(MCPNoRoom):
+            await MCPGateway(registry).invoke("book", {}, hold=full)
+    assert (first.runs, second.runs) == (1, 0) and registry.get_status()[0]["healthy"]
 
 
 def _sent(message) -> bytes:

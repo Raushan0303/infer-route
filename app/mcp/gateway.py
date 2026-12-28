@@ -12,7 +12,8 @@ What a call's end means, by the rules the chat route has:
     HTTP reply: a 401, 404 or 429, a 503 with a Retry-After, a redirect that
     was not followed (Exchange.tool_never_got_it) -> the same
   * none went out, as it could not be written -> the next one is asked, and
-    that counts nowhere: it was the gateway's own doing, not the replica's
+    that counts nowhere: it was the gateway's own doing, not the replica's.
+    Had the replica dropped an earlier message, it is the replica's failure
   * the tool server answered, with a result or with a JSON-RPC error of any
     kind -> the replica works; the answer is the caller's (MCPToolError). So
     is any other HTTP 4xx to the only call sent: the handshake went through,
@@ -169,9 +170,11 @@ class _Attempt:
 
     @property
     def never_left(self) -> bool:
-        """Whether the call failed on this side of the connection, which says nothing of the replica."""
+        """Whether the call failed on this side of the connection, which says nothing of the replica. Not so when the
+        replica left an earlier message without a reply: then no call can follow it."""
         exchange = self.exchange
-        return self.sent and exchange.in_use and not exchange.calls and exchange.fault is None and not self.cut_off
+        return (self.sent and exchange.in_use and not exchange.calls and not exchange.unanswered
+                and exchange.fault is None and not self.cut_off)
 
     @property
     def failure(self) -> str:
