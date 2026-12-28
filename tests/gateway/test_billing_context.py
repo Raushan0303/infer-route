@@ -110,6 +110,24 @@ async def test_a_failure_never_takes_the_id_of_the_attempt_that_answered(billing
 
 
 @pytest.mark.asyncio
+async def test_a_reply_lost_before_it_was_served_has_one_row_and_a_crash_would_bill_nothing_more(billing):
+    """A cancel in the cache write: its row had an id of its own, so the next start billed the call again."""
+    lost = ProviderError.unusable_reply("openai", "cancelled", code="cancelled_after_reply", billed=reply())
+    with billing_scope(billing):  # the chat's retrieval, booked with the id of its own attempt
+        embedding = await billing.begin("openai", "text-embedding-3-small", 0.1)
+    embedding.answered = embedding.billed = True
+    await attempted(billing, CLAUDE, ProviderError.unavailable("anthropic", "refused"))
+    await attempted(billing, GPT, reply())
+    answered = billing.attempts[-1]
+    assert billing.row_id_for_failure(lost, "openai") == answered.row_id
+    assert billing.row_id_for_failure(lost, "openai") is billing.row_id_for_reply() is None  # one row, one id
+    billing.journal.end(embedding.row_id)
+    billing.journal.end(answered.row_id)  # as the writer does, once the row is kept
+    billing.end_unbilled_failures()
+    assert a_crash_would_bill(billing) == []
+
+
+@pytest.mark.asyncio
 async def test_each_of_two_unanswered_attempts_at_one_provider_gets_its_own_row(billing):
     first = await attempted(billing, CLAUDE, unanswered())
     second = await attempted(billing, CLAUDE, unanswered())

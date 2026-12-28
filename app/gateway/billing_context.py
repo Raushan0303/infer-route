@@ -133,10 +133,16 @@ class BillingContext:
             (a for a in reversed(candidates) if a.provider_id == provider_id), None)
 
     def row_id_for_failure(self, error: BaseException, provider_id: str) -> str | None:
-        """The row id for failed_attempt(), which is booked now."""
+        """The row id for failed_attempt(), which is booked now.
+
+        A reply that arrived and was lost before it was served (a cancel in
+        the cache write) is no failed attempt: its row is the reply's. With
+        an id of its own the attempt's line stayed open, and the next start
+        billed the call a second time, at its bound.
+        """
         match = self.failed_attempt(error, provider_id)
         if match is None:
-            return None
+            return self.row_id_for_reply() if getattr(error, "billed", None) is not None else None
         match.billed = True
         return match.row_id
 

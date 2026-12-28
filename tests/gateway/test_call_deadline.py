@@ -478,6 +478,7 @@ async def test_a_client_gone_after_a_request_went_out_is_not_logged_as_billed_no
             request_went_out()
             await asyncio.sleep(5)
     assert (caught.value.status, caught.value.billed) == (499, "maybe")
+    assert "may bill it" in str(caught.value) and "was billed" not in str(caught.value)
 
 
 _OVERLOADED = b'{"error":{"message":"overloaded","type":"server_error","code":"overloaded"}}'

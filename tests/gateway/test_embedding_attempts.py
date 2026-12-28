@@ -275,6 +275,7 @@ async def test_a_chats_deadline_covers_its_retrieval(harness, stream):
                                messages=[{"role": "user", "content": TEXT}])
     assert (r.status_code, r.headers["x-inferroute-billed"]) == (504, "no")
     assert r.json()["error"]["code"] == "request_deadline_exceeded"
+    assert "only the search of its namespace (one embedding) was billed" in r.json()["error"]["message"]
     assert adapter.requests == []
     assert [row["routing_decision"] for row in harness.usage_rows] == ["attempt:unanswered"]
     assert await month_ledger(harness) == (to_nanos(BOUND_TOKENS * USD_PER_TOKEN, round_up=True), 0)

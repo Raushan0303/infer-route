@@ -89,7 +89,8 @@ async def test_a_call_no_provider_got_costs_nothing_and_may_be_sent_again(harnes
     adapter = SlowAdapter(went_out=False)
     harness.providers(anthropic=(*SONNET, adapter))
     key = await _capped(harness)
-    assert _is_free(await _stopped(asyncio.create_task(harness.chat(key, max_tokens=50)), adapter.started, stop))
+    r = await _stopped(asyncio.create_task(harness.chat(key, max_tokens=50)), adapter.started, stop)
+    assert _is_free(r) and "so nothing was billed" in r.json()["error"]["message"]
     assert harness.usage_rows == [] and await _month(harness) == (0, 0)
 
 
@@ -221,7 +222,8 @@ async def test_a_chat_ended_in_its_retrieval_is_billed_no_and_its_embedding_is_b
     key = await _embeddings_key(harness)
     call = asyncio.create_task(harness.chat(key, namespace="kb", max_tokens=5,
                                             messages=[{"role": "user", "content": TEXT}]))
-    assert _is_free(await _stopped(call, store.searching, stop))
+    r = await _stopped(call, store.searching, stop)
+    assert _is_free(r) and "only the search of its namespace (one embedding) was billed" in r.json()["error"]["message"]  # not "nothing"
     assert adapter.requests == [] and [r["routing_decision"] for r in harness.usage_rows] == ["attempt:unanswered"]
 
 
