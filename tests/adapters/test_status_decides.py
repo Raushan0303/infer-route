@@ -464,12 +464,13 @@ GOOD = {"id": "c", "model": "m", "choices": [{"message": {"content": "hello"}, "
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("arrived", [1, 40], ids=["one byte", "most of it"])
 @pytest.mark.parametrize("encoding", ["gzip", "deflate"])
 @pytest.mark.parametrize("kind", ["openai", "anthropic", "embeddings"])
-async def test_a_200_whose_compression_ends_early_may_be_billed(kind, encoding):
+async def test_a_200_whose_compression_ends_early_may_be_billed(kind, encoding, arrived):
     # httpx hands over what it unpacked, as if it were all: to OpenAI's client it was "unreadable", free, and asked again.
     def server(library=None):
-        return cut_short(kind, encoding, slice(0, 40))
+        return cut_short(kind, encoding, slice(0, arrived))
 
     if kind == "embeddings":
         client = RAGEmbeddingService("http://t/v1", "k", transport=httpx.MockTransport(lambda request: server()))
@@ -493,9 +494,10 @@ async def test_a_whole_answer_whose_compression_lacks_its_last_bytes_is_served()
 @pytest.mark.asyncio
 async def test_a_200_that_is_whole_and_no_json_is_an_unreadable_reply_as_before():
     for headers in ({}, {"content-encoding": "gzip"}):
-        body = b"<html>" if not headers else packed(b"<html>")
-        error = await failure(adapter_for("openai", lambda library, headers=headers, body=body: library.Response(
-            200, headers=headers, content=body)), GPT, stream=False)
+        async def page(headers=headers):  # read off the wire, as a real one is: a body given whole counts no bytes
+            yield b"<html>" if not headers else packed(b"<html>")
+
+        error = await failure(adapter_answered_by("openai", 200, page, **headers)[0], GPT, stream=False)
         assert (error.status, error.billable) == (502, False) and "unreadable" in error.message
     empty = await failure(adapter_for("openai", lambda library: cut_short("openai", "gzip", slice(0, 0))), GPT, stream=False)
     assert not empty.billable
@@ -517,7 +519,7 @@ async def test_a_probe_judges_the_status_of_a_models_list_it_cannot_read(status,
 
 @pytest.mark.parametrize("status, hosted, self_hosted", [
     # A list that does not come in time is one the server did not give: vLLM's is needed, a hosted API's is not.
-    (200, True, False), (401, UNSURE, UNSURE), (429, True, True), (503, None, False)])
+    (200, True, False), (300, UNSURE, UNSURE), (401, UNSURE, UNSURE), (429, True, True), (503, None, False)])
 def test_a_probe_does_not_wait_for_the_body_of_an_answer_it_judges_by_its_status(status, hosted, self_hosted):
     async def never():
         yield b"{"

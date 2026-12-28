@@ -26,5 +26,7 @@ async def test_an_answer_with_unreadable_usage_uses_the_tokens_it_held(harness, 
     harness.quotas()
     key = await harness.issue("acme", limits=Limits(daily_tokens=1900))
     # Each call holds between 1000 and 1500 tokens: the second fits only if the first gave nearly all of them back.
-    got = [(await harness.chat(key, model="gpt-4o", max_tokens=1000, stream=stream)).status_code for _ in range(2)]
-    assert got == answers
+    got = [await harness.chat(key, model="gpt-4o", max_tokens=1000, stream=stream) for _ in range(2)]
+    assert [r.status_code for r in got] == answers
+    if answers[1] == 429:  # used, not still held: the caller waits for the day to end, not for a call to finish
+        assert got[1].json()["error"]["held_by_calls_in_flight"] is False

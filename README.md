@@ -147,7 +147,7 @@ make ci TEST_ENV=path/to/test-services.env
 make test-chaos TEST_ENV=path/to/test-services.env
 # What CI runs each night (.github/workflows/nightly.yml): two gateway processes on one Redis and one Postgres,
 # the previous commit against today's schema, the load tests, and mutation testing on the money, tenancy, cache,
-# streaming, failover and adapter code (90% killed):
+# streaming, failover and adapter code and on the request path (90% killed):
 make test-nightly TEST_ENV=path/to/test-services.env
 # The load tests alone: full pools, 400 calls in flight, a disk that stops, CPU per call against benchmarks/results/cpu_per_call.json
 make test-load TEST_ENV=path/to/test-services.env

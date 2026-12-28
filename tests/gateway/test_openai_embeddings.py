@@ -17,6 +17,7 @@ import openai
 import pytest
 
 from app.core.config import settings
+from app.gateway.embeddings import input_tokens_bound
 from app.gateway.tenancy import ANONYMOUS, upstream_id_for
 from app.main import app
 from app.rag.embeddings import RAGEmbeddingService
@@ -106,17 +107,21 @@ async def test_a_model_nobody_serves_is_a_404_before_any_call(harness, upstream,
 
 
 @pytest.mark.asyncio
-async def test_dimensions_are_forwarded_to_a_model_that_takes_them(harness, upstream):
+@pytest.mark.parametrize("model, dimensions", [
+    ("text-embedding-3-small", 256), ("text-embedding-3-small", 1), ("text-embedding-3-small", 1536),
+    ("text-embedding-3-large", 3072)])
+async def test_dimensions_are_forwarded_to_a_model_that_takes_them(harness, upstream, model, dimensions):
     fake = upstream()
-    r = await _embed(harness, input="hello", model="text-embedding-3-small", dimensions=256)
+    r = await _embed(harness, input="hello", model=model, dimensions=dimensions)
     assert r.status_code == 200, r.text
-    assert fake.bodies[0]["dimensions"] == 256
+    assert fake.bodies[0]["dimensions"] == dimensions
 
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("model,dimensions", [
     ("text-embedding-ada-002", 256),  # a fixed size: the field is refused
     ("text-embedding-3-small", 1537),  # past the model's own size
+    ("text-embedding-3-large", 3073),
     ("text-embedding-3-large", 0),
     ("text-embedding-3-large", "256"),
     ("text-embedding-3-large", True),
@@ -227,6 +232,20 @@ async def test_token_arrays_are_embedded_one_vector_each(harness, upstream, give
     assert r.status_code == 200, r.text
     assert fake.bodies[0]["input"] == sent
     assert [d["embedding"] for d in r.json()["data"]] == [VECTOR] * len(sent)
+
+
+@pytest.mark.asyncio
+async def test_token_arrays_at_the_limits_are_embedded(harness, upstream, monkeypatch):
+    monkeypatch.setattr(settings, "embedding_max_inputs", 2)
+    monkeypatch.setattr(settings, "embedding_max_input_bytes", 3)  # a token is at least a byte
+    fake = upstream()
+    r = await _embed(harness, input=[[1, 2, 3], [0]], model="text-embedding-3-small")
+    assert r.status_code == 200 and fake.bodies[0]["input"] == [[1, 2, 3], [0]]
+
+
+def test_a_text_is_bounded_by_its_bytes_at_the_rate_set_and_an_array_by_its_length():
+    assert [input_tokens_bound("abcdeé", bytes_per_token=rate) for rate in (1, 2, 3.5)] == [7, 4, 2]
+    assert input_tokens_bound([5, 6, 7], bytes_per_token=2) == 3
 
 
 @pytest.mark.asyncio

@@ -8,6 +8,7 @@ from app.core.config import settings
 from app.gateway.models import InferRouteRequest, InferRouteResponse, InferRouteUsage
 from app.resilience.failover import ProvidersExhausted
 from app.resilience.upstream_share import (
+    WEIGHT_HEADER,
     AccountPlace,
     AccountShare,
     Place,
@@ -260,9 +261,9 @@ def _tokens_used(service: RoutingService) -> float:
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("counts_cache_reads, counted", [(True, 900), (False, 100)])
-async def test_a_reply_counts_at_the_providers_own_count(monkeypatch, counts_cache_reads, counted):
-    usage = InferRouteUsage(input_tokens=900, output_tokens=5, cache_read_tokens=800)
+@pytest.mark.parametrize("counts_cache_reads, cached, counted", [(True, 800, 900), (False, 800, 100), (False, 900, 0)])
+async def test_a_reply_counts_at_the_providers_own_count(monkeypatch, counts_cache_reads, cached, counted):
+    usage = InferRouteUsage(input_tokens=900, output_tokens=5, cache_read_tokens=cached)
     # Room to spare: this is about what a call counts at, whatever allowance the budget hold adds to its prompt.
     service = _service(monkeypatch, Counts(usage), limit=100_000, limit_counts_cache_reads=counts_cache_reads)
     await service.route(_asking("m", 6_000), {TENANT_HEADER: "a"})
@@ -276,6 +277,31 @@ async def test_a_reply_counts_at_the_providers_own_count(monkeypatch, counts_cac
         pass
     await opened.aclose()
     assert _tokens_used(service) == 3 * counted
+
+
+@pytest.mark.asyncio
+async def test_a_call_that_names_no_weight_counts_as_the_lightest_plan(monkeypatch):
+    monkeypatch.setattr(settings, "upstream_requests_per_minute", "p=10")
+    service = _service(monkeypatch, Counts(InferRouteUsage(input_tokens=1, output_tokens=1)))
+    await service.route(_asking("m", 1), {TENANT_HEADER: "names none"})
+    served = 0
+    with pytest.raises(ProvidersExhausted):
+        while True:
+            await service.route(_asking("m", 1), {TENANT_HEADER: "names one", WEIGHT_HEADER: "1"})
+            served += 1
+    assert served == 4  # half of the pool of 8
+
+
+def test_the_router_warns_of_hosted_accounts_only(monkeypatch, caplog):
+    """A server of one's own (a flat price) has no account whose limit the tenants could use up."""
+    registry = ProviderRegistry(strategy_name="round_robin")
+    registry.register("p", None, "", default_model="m")
+    registry.register("vllm", None, "", default_model="n", flat_price=True)
+    monkeypatch.setattr(settings, "upstream_requests_per_minute", "elsewhere=5")
+    with caplog.at_level("WARNING", logger="inferroute"):
+        RoutingService(registry).warn_of_unshared_accounts()
+    lines = [record.getMessage() for record in caplog.records]
+    assert len(lines) == 2 and "for the p account" in lines[0] and "'elsewhere'" in lines[1]
 
 
 @pytest.mark.asyncio

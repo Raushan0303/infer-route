@@ -86,6 +86,17 @@ async def test_every_response_names_a_trace_with_tracing_off(harness):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("tracing_on, flags", [(True, "01"), (False, "00")])
+async def test_a_trace_the_gateway_starts_is_marked_recorded_only_when_it_records_it(harness, tracing_on, flags):
+    if tracing_on:
+        harness.set_state(tracing_ctx=TracingContext(backend=NoopBackend()))
+    harness.open_mode()
+    adapter = harness.sonnet()
+    await harness.chat()
+    assert upstream_trace(adapter)[3] == flags
+
+
+@pytest.mark.asyncio
 async def test_a_streamed_reply_names_the_caller_s_trace(harness):
     harness.open_mode()
     adapter = harness.sonnet()

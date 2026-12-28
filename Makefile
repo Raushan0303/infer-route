@@ -115,7 +115,7 @@ figures: ## The latency and capacity figures README and OPERATIONS.md publish, o
 smoke-image: ## Build the production image and prove it runs, with a fake provider (needs docker; ops/smoke_image.sh)
 	ops/smoke_image.sh
 
-mutate: ## Mutation testing (ci/mutate.py): 90% killed, every survivor listed; SHARD=2/4 runs the second of four parts
+mutate: ## Mutation testing (ci/mutate.py): 90% killed, every survivor listed; SHARD=2/6 runs the second of six parts
 	@$(load_test_env); $(PYTHON) ci/mutate.py $(if $(SHARD),--shard $(SHARD)) --report mutation-report.json
 
 golden: ## Record the golden replies meshloop's tests read again (tests/contract/golden), after a wire change

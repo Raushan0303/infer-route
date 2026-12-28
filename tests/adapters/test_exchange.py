@@ -84,6 +84,12 @@ async def test_a_kept_connection_closed_after_the_server_held_the_request_may_ha
 
 
 @pytest.mark.asyncio
+async def test_a_close_that_took_longer_than_any_round_trip_may_have_run_the_request():
+    # In seconds, not by the constant: a wider window sends again a call that a fast model had begun, and pays twice.
+    assert not (await _closed_before_its_answer(0.3)).closed_unread
+
+
+@pytest.mark.asyncio
 async def test_a_busy_loop_after_the_write_does_not_make_a_late_close_look_early():
     # The loop was busy for 0.9999 s after the request went out, so httpcore
     # reported it written that late; the close came 0.0001 s after the report,
@@ -126,6 +132,18 @@ async def test_a_close_after_part_of_the_answer_came_back_may_have_run_the_reque
 async def test_a_close_whose_reads_were_not_observed_may_have_run_the_request():
     # Nobody can say whether a byte came back: the cautious reading.
     assert not (await _closed_before_its_answer(0.0001, reads_observed=False)).closed_unread
+
+
+@pytest.mark.asyncio
+async def test_a_request_answered_before_it_was_all_sent_may_have_run():
+    """A server may start its 200 before it has the last of a long prompt, and drop the connection then."""
+    exchange = Exchange()
+    record = exchange.extensions["trace"]
+    await record("http11.send_request_headers.started", {})
+    await record("http11.send_request_body.failed", {"exception": httpcore.WriteError("broken pipe")})
+    await record("http11.receive_response_headers.started", {})
+    await record("http11.receive_response_headers.complete", {"return_value": (b"HTTP/1.1", 200, b"OK", [])})
+    assert not exchange.closed_unread and exchange.may_have_run
 
 
 # What a request may cost its call (RC1-P6-2): in doubt once it goes out, cleared by an answer that
