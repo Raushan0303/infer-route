@@ -24,7 +24,8 @@ from opentelemetry.trace import SpanKind, Status, StatusCode
 from app.adapters.errors import FailureKind, ProviderError
 from app.observability import genai
 from app.observability.access_log import note
-from app.observability.logs import EVENT_FIELDS, request_fields
+from app.observability.log_words import provider_said, reason
+from app.observability.logs import EVENT_FIELDS, current_request_state, request_fields
 from app.observability.metrics import (
     provider_attempt_duration,
     provider_attempts_total,
@@ -41,9 +42,7 @@ HELD_BACK = "held_back"
 # Why the gateway kept a call back, by the code its caller gets. Any other code is the gateway's own load.
 _HELD_BACK_CAUSES = {"rate_limit_exceeded": "rate_limited", "provider_overloaded": "overloaded",
                      "upstream_share_exhausted": "share_used_up", "no_provider_available": "unhealthy"}
-# A provider's error text is safe to show the caller (ProviderError.message);
-# the start of it says what went wrong.
-_MAX_DETAIL = 300
+_MAX_DETAIL = 300  # the start of an error says what went wrong
 
 
 def attempt_outcome(error: BaseException | None) -> str:
@@ -136,7 +135,8 @@ def _record(provider_id: str, model: str, error: BaseException | None, result: A
     status = getattr(error, "status", None)
     fields = {
         "event": "provider_attempt", "provider": provider_id, "model": model, "outcome": outcome,
-        "status": status, "code": getattr(error, "code", None), "duration_ms": round(seconds * 1000, 1),
+        "status": status, "code": reason(getattr(error, "code", None)),
+        "type": reason(getattr(error, "error_type", None)), "duration_ms": round(seconds * 1000, 1),
         "detail": _detail(error),
     }
     # An UNSUPPORTED refusal never left the gateway: the next provider is simply tried.
@@ -147,7 +147,7 @@ def _record(provider_id: str, model: str, error: BaseException | None, result: A
 
 def _detail(error: BaseException) -> str:
     if isinstance(error, ProviderError):
-        text = error.message or ""
+        text = provider_said(error, (current_request_state() or {}).get("principal"))
     else:
         text = type(error).__name__  # not a provider's answer: its text may name internal hosts
     return text[:_MAX_DETAIL]

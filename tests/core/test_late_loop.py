@@ -17,7 +17,7 @@ from redis.exceptions import TimeoutError as RedisTimeoutError
 
 from app.budget.ledger import BudgetLedger, BudgetStoreUnavailable, budget_scopes
 from app.core.config import settings
-from app.core.loop_lateness import LoopLateness
+from app.core.loop_lateness import A_CALLS_TURNS, DELAY_EVERY_S, LoopLateness, observe_delay
 from app.core.redis_store import RedisBreaker, RedisUnavailable, redis_client
 from app.observability.metrics import redis_late_loop_timeouts_total
 from tests.core.test_redis_store import Clock, _simple_answers
@@ -312,3 +312,44 @@ def test_a_timer_left_from_an_earlier_watch_of_the_same_loop_notes_no_stall(monk
         clock.now += 100
         one.run(watch(then_wait_s=0.2))  # both of its timers fire
         assert lateness.late_since(clock.now - 50) == 0
+
+
+@LOOPS
+def test_the_operator_s_metric_says_how_late_the_loop_is_and_nothing_of_an_idle_one(new_loop):
+    """An instance past one CPU made everybody wait for seconds, and nothing it exported said so (RUN-R1)."""
+    async def main():
+        seen: asyncio.Queue[float] = asyncio.Queue()
+        watch = asyncio.ensure_future(observe_delay(seen.put_nowait))
+        for _ in range(TRIES):
+            if await seen.get() < 0.05:
+                break
+        else:
+            pytest.fail("an idle loop was never on time")
+        time.sleep(DELAY_EVERY_S + 0.3)  # noqa: ASYNC251 - the loop is held past the next look: that is the test
+        assert 0.25 < await seen.get()
+        watch.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await watch
+        await asyncio.sleep(DELAY_EVERY_S + 0.1)
+        assert seen.empty()  # and it leaves no timer behind
+
+    run(new_loop, main())
+
+
+def test_the_metric_counts_every_turn_a_call_waits_and_not_only_one():
+    """At twice its load the loop was 20 ms late a turn, and its callers waited for seconds (RUN-R1)."""
+    async def main():
+        seen: list[float] = []
+
+        async def others():
+            while True:
+                stall(0.02)  # the other calls' steps, in every turn
+                await asyncio.sleep(0)
+
+        busy, watch = asyncio.ensure_future(others()), asyncio.ensure_future(observe_delay(seen.append))
+        await asyncio.sleep(10)
+        busy.cancel()
+        watch.cancel()
+        return seen
+
+    assert min(run_in_virtual_time(main())) >= 0.02 * A_CALLS_TURNS

@@ -5,15 +5,21 @@ answer may have come and not been read: the timer is only looked at when the
 loop gets round to it, and so is the socket. What was slow is then this
 process, not the server it asked. LoopLateness tells the two apart: a timer
 that should fire every TICK_S notes each stretch in which it could not.
+
+It watches only while somebody waits for Redis. observe_delay() measures for
+as long as the process runs, for the operator (RUN-R1).
 """
 import asyncio
 import time
 from collections import deque
+from collections.abc import Callable
 
 TICK_S = 0.05
 _NOISE_S = 0.005  # a timer is a little late on an idle loop too
 _REMEMBERED_S = 60.0
 _STOPS_AFTER_S = 5.0  # nobody has asked for this long: an idle process wakes up for nothing
+DELAY_EVERY_S = 0.5  # often enough for a rate over a minute, and nothing to an idle process
+A_CALLS_TURNS = 50  # about how often a call that is not streamed goes through the loop
 
 
 class LoopLateness:
@@ -58,3 +64,19 @@ class LoopLateness:
             self._due = None
         else:
             self._schedule(now)
+
+
+async def observe_delay(observe: Callable[[float], None]) -> None:
+    """Tell `observe` every DELAY_EVERY_S how many seconds A_CALLS_TURNS turns of the loop took, until cancelled.
+
+    A timer's lateness alone says little: it is one turn, and on a process far
+    past its CPU a turn takes 20 to 50 ms. But a call waits a turn at each of
+    its steps, one after another, so the same process adds seconds to it.
+    """
+    now = asyncio.get_running_loop().time
+    while True:
+        due = now() + DELAY_EVERY_S
+        await asyncio.sleep(DELAY_EVERY_S)
+        for _ in range(A_CALLS_TURNS):
+            await asyncio.sleep(0)
+        observe(max(0.0, now() - due))

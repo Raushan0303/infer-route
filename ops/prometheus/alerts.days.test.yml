@@ -15,6 +15,7 @@ group_eval_order:
   - inferroute-limits
   - inferroute-tracing
   - inferroute-backups
+  - inferroute-resources
 
 tests:
   # It looked back one day, so the ticket of a provider still out closed itself on the second.

@@ -11,18 +11,21 @@ which run here when promtool is on PATH (or INFERROUTE_TEST_PROMTOOL names it).
 from __future__ import annotations
 
 import json
+import math
 import os
 import re
 import shutil
 import subprocess
+import tempfile
 from functools import cache
 from pathlib import Path
 
 import pytest
 import yaml
-from prometheus_client import REGISTRY
+from prometheus_client import REGISTRY, CollectorRegistry, ProcessCollector
 
 import app.main  # noqa: F401 - registers every metric the gateway exports, the outbox gauge included
+from app.core.config import Settings
 from app.observability.access_log import CALLER_CAUSES, _routes_of, error_cause
 
 REPO = Path(__file__).resolve().parents[2]
@@ -36,11 +39,14 @@ OPERATIONS = REPO / "OPERATIONS.md"
 PROMETHEUS_SERIES = {"up"}
 # Series the backup job writes, not the gateway (ops/backup/pg_backup.sh, through node_exporter).
 BACKUP_SERIES = set(re.findall(r"^(inferroute_backup_\w+) ", (REPO / "ops/backup/pg_backup.sh").read_text(), re.M))
-OTHERS_SERIES = PROMETHEUS_SERIES | BACKUP_SERIES
+# Series of node_exporter, where ops/deploy/compose.yml turns the collector on (tests/ops/test_deploy_compose.py).
+HOST_SERIES = {"node_filesystem_avail_bytes": {"device"}, "node_filesystem_size_bytes": {"device"},
+               "node_memory_MemAvailable_bytes": set(), "node_memory_MemTotal_bytes": set()}
+OTHERS_SERIES = PROMETHEUS_SERIES | BACKUP_SERIES | set(HOST_SERIES)
 TARGET_LABELS = {"instance", "job", "le"}
 SEVERITIES = {"page", "ticket", "none"}  # none: the watchdog, which always fires
 
-_METRIC = re.compile(r"\b(inferroute_[a-z0-9_]+|up|python_info)\b(\{[^}]*\})?")
+_METRIC = re.compile(r"\b(inferroute_[a-z0-9_]+|process_[a-z0-9_]+|node_[A-Za-z0-9_]+|up|python_info)\b(\{[^}]*\})?")
 _MATCHER = re.compile(r'(\w+)\s*(=~|!~|!=|=)\s*"([^"]*)"')
 _GROUPING = re.compile(r"\b(?:by|without)\s*\(([^)]*)\)")
 
@@ -72,10 +78,21 @@ def _every_expr() -> list[tuple[str, str]]:
     return _rule_exprs() + _panel_exprs()
 
 
+def _process_series() -> list:
+    """What prometheus_client says of its own process on Linux, where the image runs: it reads /proc, so here a copy."""
+    with tempfile.TemporaryDirectory() as proc:
+        (Path(proc) / "self" / "fd").mkdir(parents=True)
+        (Path(proc) / "stat").write_text("btime 1798000000\n")
+        (Path(proc) / "self" / "stat").write_text("1 (python) S " + " ".join(["7"] * 40))
+        (Path(proc) / "self" / "limits").write_text("Max open files            1024  4096  files\n")
+        return list(ProcessCollector(proc=proc, pid=lambda: "self", registry=CollectorRegistry()).collect())
+
+
 @cache
 def exported() -> dict[str, frozenset[str]]:
     """Every series name the gateway exports (a counter's _total, a histogram's _bucket...), with its labels."""
-    names: dict[str, frozenset[str]] = {}
+    names = {family.name + ("_total" if family.type == "counter" else ""): frozenset()
+             for family in _process_series()}
     for collector in list(REGISTRY._collector_to_names):
         labels = frozenset(getattr(collector, "_labelnames", ()))
         for family in collector.describe() if hasattr(collector, "describe") else collector.collect():
@@ -256,6 +273,24 @@ def test_a_hang_of_the_whole_route_pages_once_and_silences_no_other_route():
         assert {source}.union(*(targets for targets, _ in _silenced_by(source))) <= named
 
 
+def test_nearly_gone_silences_running_low_for_the_same_instance_or_disk():
+    assert _silenced_by("InferRouteMemoryAlmostOut") == [({"InferRouteMemoryHigh"}, ["instance"])]
+    assert _silenced_by("HostDiskAlmostFull") == [({"HostDiskFilling"}, ["instance", "device"])]
+
+
+def test_the_cpu_ticket_and_the_sizing_text_name_the_same_number():
+    """OPERATIONS.md told the operator to watch the CPU by hand (RUN-R1)."""
+    [rule] = [rule for rule in _alerts() if rule["alert"] == "InferRouteCpuHigh"]
+    threshold = rule["expr"].rpartition(">")[2].strip()
+    assert f"more than {threshold} a second" in " ".join(OPERATIONS.read_text().split())
+
+
+def test_the_outbox_s_floor_pages_before_the_instance_is_not_ready():
+    [rule] = [rule for rule in _alerts() if rule["alert"] == "OutboxDiskLow"]
+    factors = rule["expr"].rpartition("<")[2].split("*")
+    assert math.prod(map(int, factors)) >= 2 * Settings.model_fields["usage_outbox_min_free_bytes"].default
+
+
 def test_the_watchdog_beats_often_and_never_reads_as_resolved():
     [route] = [one for one in yaml.safe_load(ALERTMANAGER.read_text())["route"]["routes"]
                if one["receiver"] == "watchdog"]
@@ -293,6 +328,16 @@ def test_the_dashboard_answers_the_runbook_s_first_questions():
     assert set(re.findall(r"\binferroute:[\w:]+", exprs)) <= recorded
     places = [(p["gridPos"]["x"], p["gridPos"]["y"]) for p in json.loads(DASHBOARD.read_text())["panels"]]
     assert len(places) == len(set(places))
+
+
+def test_the_dashboard_shows_what_the_process_runs_on():
+    """CPU, memory and disk were watched by no rule and shown on no panel (RUN-R1, RUN-R5)."""
+    exprs = " ".join(expr for _, expr in _panel_exprs())
+    for metric in ("process_cpu_seconds_total", "inferroute_event_loop_delay_seconds_sum",
+                   "process_resident_memory_bytes", "inferroute_memory_limit_bytes",
+                   "inferroute_usage_outbox_free_bytes", "node_filesystem_avail_bytes",
+                   "node_memory_MemAvailable_bytes"):
+        assert metric in exprs
 
 
 def test_prometheus_loads_the_rules_and_compose_mounts_them():

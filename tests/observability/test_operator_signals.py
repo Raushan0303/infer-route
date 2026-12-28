@@ -7,6 +7,8 @@
   only logged, so no alert could see the ledger falling behind.
 """
 import asyncio
+import os
+import shutil
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
@@ -20,7 +22,7 @@ from app.adapters.errors import ProviderError
 from app.budget.ledger import BudgetLedger
 from app.gateway import usage_writer
 from app.gateway.usage_outbox import UsageOutbox
-from app.observability.outbox_gauge import OLDEST_ROW_AGE, PENDING_BYTES, register_outbox_gauge
+from app.observability.outbox_gauge import FREE_BYTES, OLDEST_ROW_AGE, PENDING_BYTES, register_outbox_gauge
 from tests.budget.test_hold import DownRedis, hold_for
 
 
@@ -88,6 +90,32 @@ def test_a_new_process_reports_rows_an_earlier_one_left(tmp_path):
     registry = CollectorRegistry()
     register_outbox_gauge(lambda: UsageOutbox(path), registry)  # a fresh outbox object, as at startup
     assert _pending_bytes(registry) == path.stat().st_size
+
+
+def test_the_free_bytes_are_the_outbox_volume_s_before_its_folder_is_made_too(tmp_path, monkeypatch):
+    """RUN-R5: a disk that filled was seen only when a billing row had been lost."""
+    asked = []
+
+    def disk_usage(folder):
+        asked.append(Path(folder))
+        return shutil._ntuple_diskusage(100, 58, 42)
+
+    monkeypatch.setattr("app.gateway.usage_outbox.shutil.disk_usage", disk_usage)
+    registry = CollectorRegistry()
+    register_outbox_gauge(lambda: UsageOutbox(tmp_path / "not-made-yet" / "outbox.jsonl"), registry)
+    assert registry.get_sample_value(FREE_BYTES) == 42
+    assert set(asked) == {tmp_path}
+
+
+def test_a_volume_that_cannot_be_asked_costs_the_scrape_only_that_series(tmp_path, monkeypatch):
+    def gone(folder):
+        raise OSError(5, os.strerror(5))
+
+    monkeypatch.setattr("app.gateway.usage_outbox.shutil.disk_usage", gone)
+    registry = CollectorRegistry()
+    register_outbox_gauge(lambda: UsageOutbox(tmp_path / "outbox.jsonl"), registry)
+    assert registry.get_sample_value(FREE_BYTES) is None
+    assert _pending_bytes(registry) == 0 and registry.get_sample_value(OLDEST_ROW_AGE) == 0
 
 
 def test_the_gateway_exports_the_outbox_its_routes_write_to(monkeypatch, tmp_path):

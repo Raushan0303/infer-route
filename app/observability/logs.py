@@ -13,8 +13,11 @@ from the request's state, which the outermost middleware binds for the whole
 request (bind_request_state). A line written outside any request has none.
 
 The ids are the gateway's own: the opaque tenant id (never a tenant's name)
-and a key id (never a key). No line carries prompt or answer text: nothing
-here adds it, and the gateway's messages do not (package 9's rule).
+and a key id (never a key). No line carries prompt or answer text, unless the
+tenant is named in trace_content_tenants: the gateway's messages hold none, and
+an exception's text, which may quote it, is cut to known words when the line is
+written (app/observability/log_words.py). The names a caller chooses do stand
+in lines: the model, the path, a tool, a RAG namespace.
 """
 import asyncio
 import json
@@ -24,6 +27,8 @@ from collections.abc import Coroutine
 from contextvars import Context, ContextVar, Token
 from datetime import datetime, timezone
 from typing import Any
+
+from app.observability.log_words import without_request_text
 
 GATEWAY_LOGGER = "inferroute"
 LOG_FORMATS = ("json", "text")
@@ -89,10 +94,16 @@ class RequestContextFilter(logging.Filter):
         return True
 
 
+def _fit_to_write(record: logging.LogRecord) -> logging.LogRecord:
+    state = current_request_state()
+    return without_request_text(record, (state or {}).get("principal"), in_request=state is not None)
+
+
 class JsonFormatter(logging.Formatter):
     """One JSON object per line: time, level, logger, message, the request's ids, then the event's own fields."""
 
     def format(self, record: logging.LogRecord) -> str:
+        record = _fit_to_write(record)
         line: dict[str, Any] = {
             "time": datetime.fromtimestamp(record.created, timezone.utc).isoformat(timespec="milliseconds"),
             "level": record.levelname,
@@ -103,7 +114,7 @@ class JsonFormatter(logging.Formatter):
         line.update(getattr(record, EVENT_FIELDS, None) or {})
         if record.exc_info:
             line["error_type"] = record.exc_info[0].__name__ if record.exc_info[0] else None
-            line["traceback"] = self.formatException(record.exc_info)
+            line["traceback"] = record.exc_text or self.formatException(record.exc_info)
         # ASCII with escapes: a line holding a lone surrogate, or a stdout that is not UTF-8, still writes.
         # default=str: a field no JSON type holds (a datetime, an enum) is written as text, never dropped.
         return json.dumps(line, default=str)
@@ -116,6 +127,7 @@ class TextFormatter(logging.Formatter):
         super().__init__("%(asctime)s %(levelname)s %(name)s %(message)s")
 
     def format(self, record: logging.LogRecord) -> str:
+        record = _fit_to_write(record)
         text = super().format(record)
         fields = {**(getattr(record, "request", None) or {}), **(getattr(record, EVENT_FIELDS, None) or {})}
         return text + "".join(f" {name}={value}" for name, value in fields.items() if value is not None)

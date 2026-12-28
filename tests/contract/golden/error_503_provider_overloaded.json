@@ -25,12 +25,12 @@
     },
     "body": {
       "error": {
-        "message": "Every provider for this request is overloaded. Last: anthropic returned 529: the provider is overloaded. Its own message is kept in the gateway's log under this response's X-Request-Id",
+        "message": "Every provider for this request is overloaded. Last: anthropic returned 529: the provider is overloaded. The gateway's log says more under this response's X-Request-Id",
         "type": "server_error",
         "param": null,
         "code": "provider_overloaded"
       },
-      "detail": "Every provider for this request is overloaded. Last: anthropic returned 529: the provider is overloaded. Its own message is kept in the gateway's log under this response's X-Request-Id",
+      "detail": "Every provider for this request is overloaded. Last: anthropic returned 529: the provider is overloaded. The gateway's log says more under this response's X-Request-Id",
       "x_routing": {
         "attempts": [
           {

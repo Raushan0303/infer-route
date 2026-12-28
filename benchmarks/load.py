@@ -5,6 +5,7 @@ slower with the calls it holds (app/adapters/split_pool.py), and a caller
 that falls behind would be measured as the gateway.
 """
 import asyncio
+import json
 import os
 import signal
 import time
@@ -71,6 +72,65 @@ async def arriving(ask: Callable[[int], Awaitable[Answer]], a_second: float, cal
         await asyncio.sleep(max(0.0, started + number / a_second - time.perf_counter()))
         under_way.append(asyncio.create_task(ask(number)))
     return await asyncio.gather(*under_way)
+
+
+@dataclass(frozen=True)
+class Written:
+    """A "write" reply (benchmarks/slow_provider.py) as its caller got it."""
+    status: int  # 0: the connection broke
+    whole: bool  # every piece of text, in order, and [DONE] when it was streamed
+    first_piece_s: float  # from the request
+    late_s: list[float]  # each piece of a stream, against the one that came soonest for its place
+
+
+class _Reply(asyncio.Protocol):
+    """One request and its reply on a connection of its own, read with as little CPU as can be."""
+
+    def __init__(self, request: bytes) -> None:
+        self._request, self._rest = request, b""
+        self.done: asyncio.Future[None] = asyncio.get_running_loop().create_future()
+        self.lines: list[tuple[float, bytes]] = []  # (when it came, a line of the head or the body)
+
+    def connection_made(self, transport) -> None:
+        transport.write(self._request)
+
+    def data_received(self, data: bytes) -> None:
+        now = time.perf_counter()
+        *lines, self._rest = (self._rest + data).split(b"\n")
+        self.lines += [(now, line) for line in lines]
+
+    def connection_lost(self, error: Exception | None) -> None:
+        self.lines.append((time.perf_counter(), self._rest))
+        if not self.done.done():
+            self.done.set_result(None)
+
+
+async def write(port: int, key: str, model: str, *, pieces: int, gap_ms: float, stream: bool, number: str) -> Written:
+    """Have the gateway on `port` pass on a reply of `pieces` pieces of text, one every `gap_ms`."""
+    body = json.dumps({"model": model, "max_tokens": 2 * pieces, "stream": stream, "messages": [
+        {"role": "user", "content": f"write {pieces} {gap_ms} {number} ({RUN})"}]}).encode()
+    head = (f"POST /v1/chat/completions HTTP/1.1\r\nhost: gateway\r\nconnection: close\r\nauthorization: Bearer {key}"
+            f"\r\ncontent-type: application/json\r\ncontent-length: {len(body)}\r\n\r\n").encode()
+    asked = time.perf_counter()
+    try:
+        _, reply = await asyncio.get_running_loop().create_connection(lambda: _Reply(head + body), "127.0.0.1", port)
+    except OSError:
+        return Written(0, False, 0.0, [])
+    await asyncio.wait_for(reply.done, 300)
+    lines = reply.lines
+    status = int(lines[0][1].split()[1]) if lines[0][1].startswith(b"HTTP/") else 0
+    if stream:
+        came = [(at, json.loads(line[len(b"data: "):])) for at, line in lines if line.startswith(b"data: {")]
+        texts = [(at, choice["delta"].get("content") or "") for at, event in came for choice in event.get("choices", [])]
+        ended = any(line.startswith(b"data: [DONE]") for _, line in lines)
+    else:
+        texts = [(at, json.loads(line)["choices"][0]["message"]["content"]) for at, line in lines
+                 if line.startswith(b'{"') and status == 200]
+        ended = True
+    words = [(at, word) for at, text in texts for word in text.split()]
+    whole = ended and [word for _, word in words] == [f"w{piece}" for piece in range(pieces)]
+    on_time = [at - piece * gap_ms / 1000 for piece, (at, _) in enumerate(words)] if stream else []
+    return Written(status, whole, words[0][0] - asked if words else 0.0, [at - min(on_time) for at in on_time])
 
 
 def outcomes(answers: list[Answer]) -> dict[str, int]:

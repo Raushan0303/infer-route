@@ -285,3 +285,19 @@ def test_the_dependencies_are_checked_though_nobody_asks_for_readiness(productio
         watch = app.state.readiness_watch
         assert not watch.done()
     assert watch.cancelled()
+
+
+def test_the_event_loop_s_delay_is_measured_while_the_app_runs(production_keys):
+    """InferRouteLateLoop reads it, and an instance that is short of CPU has no caller who would measure it (RUN-R1)."""
+    def looks(client) -> float:
+        line = next(line for line in client.get("/metrics").text.splitlines()
+                    if line.startswith("inferroute_event_loop_delay_seconds_count"))
+        return float(line.split()[-1])
+
+    with TestClient(app, base_url="http://127.0.0.1") as client:
+        before, deadline = looks(client), time.monotonic() + 30
+        while looks(client) < before + 2:
+            assert time.monotonic() < deadline, "nobody measures it"
+            time.sleep(0.05)
+        watch = app.state.loop_watch
+    assert watch.cancelled()

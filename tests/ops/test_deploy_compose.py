@@ -112,6 +112,40 @@ def test_the_backup_runs_every_night_and_its_metric_reaches_prometheus():
     assert environment["BACKUP_METRICS_FILE"].endswith(".prom"), "the textfile collector reads no other name"
 
 
+def test_the_rules_about_the_host_have_a_collector_that_answers_them():
+    """The exporter ran with its default collectors off: a disk or memory rule would have read nothing (RUN-R5)."""
+    command = SERVICES["backup-metrics"]["command"]
+    asked = set(re.findall(r"\bnode_([a-z]+)_\w+", (REPO / "ops/prometheus/alerts.yml").read_text()))
+    assert asked == {"filesystem", "memory"}
+    assert {"--collector.filesystem", "--collector.meminfo"} <= set(command)
+    [excluded] = [flag.partition("=")[2].replace("$$", "$") for flag in command if "mount-points-exclude" in flag]
+    [mounted] = [volume.split(":")[1] for volume in SERVICES["backup-metrics"]["volumes"]]
+    assert not re.search(excluded, mounted), "the one mount that lies on the host's disk"
+    assert re.search(excluded, "/etc/hosts")  # Docker's own mounts: the same disk again, once for each
+
+
+def test_the_most_the_gateway_can_take_stays_under_the_memory_ticket_and_the_ticket_under_its_limit():
+    """OPERATIONS.md, Sizing: at 1 GiB the sum was the limit, so a full instance would have been killed unannounced."""
+    mib = 2**20
+    itself, small_bodies, rag_documents, one_call_written = 200 * mib, 128 * mib, 128 * mib, 250 * mib
+    most = itself + Settings.model_fields["max_body_bytes_in_flight"].default + small_bodies + rag_documents + one_call_written
+    [share] = re.findall(r"inferroute_memory_limit_bytes > (0\.\d+)\n(?:.*\n){1,3}.*severity: ticket",
+                         (REPO / "ops/prometheus/alerts.yml").read_text())
+    limit = SERVICES["gateway"]["mem_limit"]
+    assert limit.endswith("m") and most < float(share) * int(limit[:-1]) * mib
+
+
+def test_the_dashboard_the_runbook_starts_from_is_there():
+    """OPERATIONS.md sent people to a dashboard only the development compose file had (RUN-R6)."""
+    grafana = SERVICES["grafana"]
+    targets = {mount.split(":")[0]: mount.split(":")[1] for mount in grafana["volumes"]}
+    provider = _config("ops/grafana/provisioning/dashboards/inferroute.yml")["providers"][0]
+    assert targets["../grafana/dashboards"] == provider["options"]["path"]
+    assert targets["../grafana/provisioning"] == "/etc/grafana/provisioning"
+    [source] = _config("ops/grafana/provisioning/datasources/prometheus.yml")["datasources"]
+    assert source["url"] == "http://prometheus:9090" and "prometheus" in SERVICES
+
+
 def test_every_file_it_mounts_from_the_repo_is_there():
     mounts = [mount for service in SERVICES.values() for mount in service.get("volumes", []) if mount.startswith(".")]
     assert mounts

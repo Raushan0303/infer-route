@@ -1,4 +1,4 @@
-"""A provider's own error text stays in the gateway's log; the caller reads a fixed text (SEC-G18).
+"""A provider's own error text never reaches the caller, who reads a fixed text (SEC-G18).
 
 At 720cead (probe through the real app) a provider error naming an internal
 host, an org id and a key reached the caller word for word on a 400, a 404,
@@ -32,7 +32,7 @@ def serve(harness, *replies):
     (503, 503, "is unavailable"),
     (401, 502, "refused the gateway's credentials"),
 ])
-async def test_the_providers_words_never_reach_the_caller_and_go_to_the_log(harness, caplog, status, answered,
+async def test_the_providers_words_never_reach_the_caller_and_the_log_says_why(harness, caplog, status, answered,
                                                                              words):
     serve(harness, ProviderError.from_status("vllm", status, SECRET_TEXT, error_type="invalid_request_error",
                                              code="model_missing", param="model"))
@@ -43,7 +43,9 @@ async def test_the_providers_words_never_reach_the_caller_and_go_to_the_log(harn
     assert words in r.json()["error"]["message"]
     if answered < 500:  # the caller's error keeps what it acts on, in its own fields
         assert (r.json()["error"]["code"], r.json()["error"]["param"]) == ("model_missing", "model")
-    assert any("org-SECRET42" in record.getMessage() for record in caplog.records)  # the operator can see why
+    logged = [record.getMessage() for record in caplog.records]
+    assert any("model … not found" in line and "code model_missing" in line for line in logged)  # the operator can see why
+    assert not any("SECRET42" in line for line in logged)  # nor do they stand in the log (test_no_request_text_in_logs.py)
 
 
 @pytest.mark.asyncio

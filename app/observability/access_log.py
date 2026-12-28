@@ -28,6 +28,7 @@ from starlette.datastructures import Headers
 from starlette.routing import Match, get_route_path
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
+from app.observability.log_words import reason
 from app.observability.logs import EVENT_FIELDS, bind_request_state, current_request_state, unbind_request_state
 from app.observability.metrics import http_request_duration, http_responses_total
 
@@ -221,7 +222,7 @@ class _AccessLine:
             "route": route_template(self.scope),
             "status": status,
             "duration_ms": round(self.seconds * 1000, 1),
-            "error_code": error_code,
+            "error_code": reason(error_code),  # a provider's own code may be here
             "cause": cause,
             "provider": provider,
             "model": self.outcome.get("model"),

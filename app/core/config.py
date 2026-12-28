@@ -175,7 +175,8 @@ class Settings(BaseSettings):
     # rows waiting at a crash are lost with it.
     usage_outbox_path: str = ".inferroute/usage_outbox.jsonl"
     # While Postgres is away an instance stays ready (app/gateway/readiness.py)
-    # as long as the outbox's volume has at least this much free. A row is
+    # as long as the outbox's volume has at least this much free; below it, rows
+    # that wait make the instance not ready, Postgres or no Postgres. A row is
     # well under 2 KB: 256 MiB is more than 100,000 calls.
     usage_outbox_min_free_bytes: int = Field(default=256 * 1024 * 1024, ge=0)
     # Every usage row goes to the outbox first, and the writer moves them to
@@ -244,8 +245,9 @@ class Settings(BaseSettings):
     # 429 tenant_concurrency_limit; past the total, which counts what has come
     # in, a 503 gateway_overloaded. One body alone always fits, and one of up to
     # 256 KiB (as counted) is never refused for the total.
-    # In the 1 GiB an instance is advised, the total leaves room for the process
-    # itself (about 200 MiB), the small bodies beside it (128 MiB at most) and
+    # In the 1.5 GiB an instance is advised, the total leaves room for the process
+    # itself (about 200 MiB), the small bodies beside it (128 MiB at most), the
+    # RAG documents (128 MiB) and
     # what one call takes for a moment while it is written for its provider
     # (about 250 MiB for 32 MiB of text with an emoji). Raise it with the memory.
     max_body_bytes_in_flight_per_tenant: int = Field(default=128 * 1024 * 1024, gt=0)
@@ -610,7 +612,7 @@ class Settings(BaseSettings):
     # (the keyword index). Past it the oldest leave, of the tenants that used
     # theirs longest ago first; a keyword search loads its tenant's back.
     # More tenants searching at once than fit here load theirs over and over.
-    # 128 MiB is some 80,000 documents of 300 letters, and what the 1 GiB an
+    # 128 MiB is some 80,000 documents of 300 letters, and what the 1.5 GiB an
     # instance is advised has left beside the bodies in flight (above).
     rag_memory_max_bytes: int = Field(default=128 * 1024 * 1024, gt=0)
     # What one tenant's may hold of it, never more than nine tenths. Past either
@@ -666,6 +668,7 @@ class Settings(BaseSettings):
     # caller, open mode included. Empty = none: a trace store has its own
     # access rules and retention, and every tenant's traces share it, so
     # message text is opt-in (as the OpenTelemetry GenAI conventions advise).
+    # The log follows it too, for error texts that may quote a request (app/observability/log_words.py).
     trace_content_tenants: str = ""
 
     # Langfuse settings

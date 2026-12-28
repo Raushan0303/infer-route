@@ -34,13 +34,13 @@ from app.gateway.streaming import drain_finishing_streams
 from app.gateway.errors import GatewayError, add_framework_error_handlers, gateway_error_handler
 from app.gateway.in_flight import InFlightLimitMiddleware
 from app.gateway.middleware import (
+    AuthMiddleware,
     BodySizeLimitMiddleware,
+    RateLimitMiddleware,
     RequestIdMiddleware,
     TraceContextMiddleware,
-    auth_middleware,
+    TracingMiddleware,
     cors_options,
-    rate_limit_middleware,
-    tracing_middleware,
 )
 from app.core.config import settings
 from app.adapters.openai import OpenAIAdapter
@@ -76,9 +76,12 @@ from app.mcp.gateway import MCPGateway
 from app.observability.access_log import AccessLogMiddleware
 from app.observability.build import VERSION
 from app.observability.logs import configure_logging, start_outside_request
+from app.observability.memory_gauge import register_memory_limit_gauge
+from app.observability.metrics import event_loop_delay
 from app.observability.outbox_gauge import register_outbox_gauge
 from app.observability.tracing import TracingContext
 from app.core.database import SchemaBehind, db
+from app.core.loop_lateness import observe_delay
 
 from prometheus_client import generate_latest
 from fastapi import Response
@@ -565,6 +568,7 @@ async def lifespan(app: FastAPI):
         standard_checks(settings, db=db, limits_redis=limits_redis, key_registry=app.state.key_registry),
         timeout_s=settings.ready_check_timeout_s, ride_out=postgres_ride_out(settings, app.state.key_registry))
     app.state.readiness_watch = start_outside_request(app.state.readiness.watch())
+    app.state.loop_watch = start_outside_request(observe_delay(event_loop_delay.observe))
     if settings.auth_mode == "keys":  # so that no valid key is held back as unknown, its first use here included
         loaders.append(start_outside_request(_load_from_postgres(
             "API key hashes", app.state.auth.learn_known_keys, db.reconnect_backoff_s)))
@@ -655,6 +659,7 @@ async def lifespan(app: FastAPI):
         ("RAG embeddings", rag_embedding and rag_embedding.close),
         ("health checker", health_checker.stop),
         ("readiness watch", lambda: _cancel([app.state.readiness_watch])),  # before the stores it asks close
+        ("event loop watch", lambda: _cancel([app.state.loop_watch])),
         ("provider clients", app.state.routing_service.close),
         ("tracing flush", tracing_ctx and tracing_ctx.flush),
         ("budget reconcile", reconcile.stop if reconcile else None),  # before the ledger Redis closes
@@ -709,7 +714,7 @@ app = FastAPI(
     description="Production-grade LLM inference control plane",
     version=VERSION,
     lifespan=lifespan,
-    # tracing_middleware records each request's span, with its LLM fields, in
+    # TracingMiddleware records each request's span, with its LLM fields, in
     # the trace X-Trace-Id names. FastAPI's own spans (on whenever a tracer
     # provider is set) would be a second server span around it, in a trace of
     # their own whenever the caller sends no traceparent.
@@ -727,11 +732,11 @@ add_framework_error_handlers(app)  # FastAPI's own errors in OpenAI's shape too
 # browser can read a 401 or 429. request-id is outermost but for the access log, so every response,
 # a crash's 500 included, carries X-Request-Id; trace-context sits outside
 # auth and rate limiting so their 401s and 429s carry X-Trace-Id too.
-app.middleware("http")(tracing_middleware)
-app.middleware("http")(rate_limit_middleware)
+app.add_middleware(TracingMiddleware)
+app.add_middleware(RateLimitMiddleware)
 # Inside auth, which names the tenant, and before any route reads a body.
 app.add_middleware(InFlightLimitMiddleware)
-app.middleware("http")(auth_middleware)
+app.add_middleware(AuthMiddleware)
 app.add_middleware(BodySizeLimitMiddleware)
 app.add_middleware(TraceContextMiddleware)
 app.add_middleware(CORSMiddleware, **cors_options(settings.cors_allow_origins))
@@ -751,6 +756,7 @@ app.include_router(usage_export_router)
 # The outbox's depth, measured on disk at each scrape. Read through the routes
 # module at each scrape, so it is the outbox the routes write to.
 register_outbox_gauge(lambda: usage_writer._outbox)
+register_memory_limit_gauge()
 
 
 # A plain def, so FastAPI runs it in its thread pool: rendering every series
