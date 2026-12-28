@@ -72,7 +72,7 @@ def _gateway(*names: str) -> list[str]:
 
 _MCP = ["tests/mcp/test_endings.py", "tests/mcp/test_connection.py", "tests/mcp/test_gateway.py",
         "tests/mcp/test_fair_tools.py", "tests/mcp/test_what_a_call_leaves.py", "tests/mcp/test_tenant_edges.py",
-        *_gateway("mcp_fair_share", "mcp_grants", "mcp_registrations_kept")]
+        *_gateway("mcp_fair_share", "mcp_grants", "mcp_registrations_kept", "busy_is_not_hung")]
 
 
 # The usage rows: what each attempt is written as, the file that keeps a row Postgres did not take, and the
