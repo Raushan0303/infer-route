@@ -2,6 +2,7 @@
 
     data: {"object": "chat.completion.chunk", ... "delta": {"role": "assistant", "content": ""}}
     data: {... "delta": {"content": "Hel"}}                     text, as it arrives
+    data: {... "delta": {"annotations": [...]}}                 the pages OpenAI's web search cites
     data: {... "delta": {"reasoning_details": [...]}}           Claude's thinking, whole, before any tool call
     data: {... "delta": {"tool_calls": [{"index": 0, "id", "type", "function": {"name", "arguments": ""}}]}}
     data: {... "delta": {"tool_calls": [{"index": 0, "function": {"arguments": "{\\"ci"}}]}}
@@ -55,6 +56,7 @@ from starlette.types import Receive, Scope, Send
 
 from app.adapters.errors import FailureKind, ProviderError
 from app.adapters.stream_events import (
+    AnnotationsDelta,
     ReasoningDelta,
     RefusalDelta,
     StreamEnd,
@@ -187,6 +189,8 @@ class ChunkFormatter:
             return self._delta({"tool_calls": [self._tool_call(event)]})
         if isinstance(event, RefusalDelta):
             return self._delta({"refusal": event.text})
+        if isinstance(event, AnnotationsDelta):
+            return self._delta({"annotations": [a.model_dump(mode="json") for a in event.annotations]})
         if isinstance(event, ReasoningDelta):
             return self._delta({"reasoning_details": [d.model_dump(mode="json", exclude_none=True)
                                                       for d in event.details]})

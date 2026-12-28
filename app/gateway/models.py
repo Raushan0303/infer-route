@@ -682,6 +682,27 @@ class ModelUsage(InferRouteUsage):
     model: str
 
 
+class UrlCitation(BaseModel):
+    """A web page that `content[start_index:end_index]` cites."""
+
+    start_index: int
+    end_index: int
+    title: str
+    url: str
+
+    @field_validator("title", "url")
+    @classmethod
+    def _can_be_written(cls, text: str) -> str:
+        return writable_text(text)  # here, not with the reply's: a stream sends it before there is a reply
+
+
+class Annotation(BaseModel):
+    """OpenAI's message annotation: its web search writes one per citation."""
+
+    type: Literal["url_citation"]
+    url_citation: UrlCitation
+
+
 class InferRouteResponse(BaseModel):
     id: str = ""
     content: str | None = None
@@ -708,6 +729,8 @@ class InferRouteResponse(BaseModel):
     adjusted_params: dict[str, str] = Field(default_factory=dict)
     # The reply's reasoning (Claude's thinking blocks), for the client to send back.
     reasoning_details: list[ReasoningDetail] | None = None
+    # The pages an answer cites (OpenAI's web search): kept with a cached reply, so a hit names its sources too.
+    annotations: list[Annotation] | None = None
     # OpenAI's own reply fields, passed on as OpenAI sent them.
     system_fingerprint: str | None = None
     service_tier: str | None = None

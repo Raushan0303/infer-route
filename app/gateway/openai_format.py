@@ -21,6 +21,8 @@ def assistant_message(response: InferRouteResponse) -> dict:
         message["tool_calls"] = [call.model_dump(mode="json") for call in response.tool_calls]
     if response.refusal:
         message["refusal"] = response.refusal
+    if response.annotations:
+        message["annotations"] = [annotation.model_dump(mode="json") for annotation in response.annotations]
     if response.reasoning_details:
         message["reasoning_details"] = reasoning_details_block(response)
     return message

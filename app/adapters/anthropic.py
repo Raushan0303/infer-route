@@ -23,7 +23,7 @@ import logging
 import re
 import time
 import traceback
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Iterable
 from contextvars import ContextVar
 
 import anthropic
@@ -87,6 +87,25 @@ from app.gateway.models import (
 
 logger = logging.getLogger("inferroute")
 
+# Rules by model (claude-api skill). tests/adapters/test_claude_model_rules.py holds
+# a reviewed row for every Claude model in the catalog, so a model added there
+# fails that test until somebody has read what it accepts.
+#
+# Lines that take no new models (3.x, 4.x) are matched by prefix. The others are
+# matched by name (_is_one_of): "claude-opus-5" once lent its rules to
+# claude-opus-5-6, and every reasoning_effort "none" to it was a 400 (WIRE-C1).
+_NEXT_VERSION = re.compile(r"-\d{1,2}(?!\d)")
+
+
+def _is_one_of(model: str, names: Iterable[str]) -> bool:
+    """Whether `model` is one of `names`, or a dated or suffixed form of one ("claude-opus-5-5-20260801").
+
+    Never a later version of one: "claude-opus-5-6" is not "claude-opus-5".
+    """
+    return any(model == name or (model.startswith(name + "-") and not _NEXT_VERSION.match(model, len(name)))
+               for name in names)
+
+
 # Sampling parameters (temperature/top_p/top_k): on API version 2026-10-21 and
 # later they are a 400 on every model, even at their defaults
 # (claude-api skill, shared/api-version-migration.md, change 1). On
@@ -106,32 +125,32 @@ def accepts_sampling(model: str, api_version: str = SDK_API_VERSION) -> bool:
 
 
 # Server-side refusal fallbacks (shared/model-migration.md): recommended for
-# every caller of these models. Claude Haiku 5.5 has none ("don't add the
-# fallbacks parameter to its requests"), so it is not listed.
+# every caller of these models. Each with the models "fallbacks": "default" can
+# send a declined request to, so what else may bill for it: the permitted
+# targets in each model's own section ("Safeguards and fallback").
+# Left out on purpose: Claude Haiku 5.5 has none ("don't add the fallbacks
+# parameter to its requests"), Claude Mythos 5 declines nothing, and the
+# reference does not ask for it on Claude Fable 5, Sonnet 5 or older models.
 FALLBACK_BETA = "server-side-fallback-2026-07-01"
-_FALLBACK_FAMILIES = (
-    "claude-opus-5", "claude-sonnet-5-5",
-    "claude-fable-5-1", "claude-fable-5-2", "claude-mythos-5-1", "claude-mythos-5-2",
-)
-
-
-def offers_server_fallback(model: str) -> bool:
-    return model.startswith(_FALLBACK_FAMILIES)
-
-
-# Where "fallbacks": "default" can send a declined request, so what else may
-# bill for it (shared/model-migration.md: the permitted targets are Claude
-# Opus 4.8 and Claude Opus 5; Claude Sonnet 5.5 falls back to Claude Sonnet 5).
-_FALLBACK_TARGETS = ("claude-opus-4-8", "claude-opus-5")
-_SONNET_5_5_FALLBACK_TARGETS = ("claude-sonnet-5",)
+_FALLBACK_TARGETS = {
+    "claude-opus-5-6": ("claude-opus-5-5", "claude-opus-5", "claude-opus-4-8"),
+    "claude-opus-5-5": ("claude-opus-4-8", "claude-opus-5"),
+    "claude-opus-5": ("claude-opus-4-8", "claude-opus-5"),
+    "claude-sonnet-5-6": ("claude-sonnet-5-5", "claude-sonnet-5"),
+    "claude-sonnet-5-5": ("claude-sonnet-5",),
+    "claude-fable-5-2": ("claude-fable-5-1", "claude-opus-4-8", "claude-opus-5"),
+    "claude-mythos-5-2": ("claude-fable-5-1", "claude-opus-4-8", "claude-opus-5"),
+    "claude-fable-5-1": ("claude-opus-4-8", "claude-opus-5"),
+    "claude-mythos-5-1": ("claude-opus-4-8", "claude-opus-5"),
+}
 
 
 def server_fallback_targets(model: str) -> tuple[str, ...]:
-    if not offers_server_fallback(model):
-        return ()
-    if model.startswith("claude-sonnet-5-5"):
-        return _SONNET_5_5_FALLBACK_TARGETS
-    return _FALLBACK_TARGETS
+    return next((targets for name, targets in _FALLBACK_TARGETS.items() if _is_one_of(model, (name,))), ())
+
+
+def offers_server_fallback(model: str) -> bool:
+    return bool(server_fallback_targets(model))
 
 
 # Message shapes that only some models accept (claude-api skill). A request
@@ -140,9 +159,11 @@ def server_fallback_targets(model: str) -> tuple[str, ...]:
 
 # A role "system" message inside `messages` (shared/prompt-caching.md,
 # "Mid-conversation system messages"). Not Claude Sonnet 5, nor older models.
-_MID_CONVERSATION_SYSTEM_FAMILIES = (
-    "claude-opus-5", "claude-opus-4-8", "claude-fable-5", "claude-mythos-5",
-    "claude-sonnet-5-5", "claude-haiku-5-5",
+_MID_CONVERSATION_SYSTEM_MODELS = (
+    "claude-opus-5-6", "claude-opus-5-5", "claude-opus-5", "claude-opus-4-8",
+    "claude-fable-5-2", "claude-fable-5-1", "claude-fable-5",
+    "claude-mythos-5-2", "claude-mythos-5-1", "claude-mythos-5",
+    "claude-sonnet-5-6", "claude-sonnet-5-5", "claude-haiku-5-5",
 )
 # A trailing assistant message, read as a prefill to continue from. Opus 4.6+,
 # Sonnet 4.6+, the 5.x family and Haiku 5.5 return a 400 for one
@@ -153,14 +174,14 @@ _PREFILL_FAMILIES = (
 )
 # tool_choice "any" / "tool" (shared/error-codes.md: 'tool_choice: type "tool"
 # and "any" are not supported for this model.').
-_NO_FORCED_TOOL_FAMILIES = (
-    "claude-opus-5-5", "claude-sonnet-5-5",
+_NO_FORCED_TOOL_MODELS = (
+    "claude-opus-5-6", "claude-opus-5-5", "claude-sonnet-5-6", "claude-sonnet-5-5",
     "claude-fable-5-1", "claude-fable-5-2", "claude-mythos-5-1", "claude-mythos-5-2",
 )
 
 
 def accepts_mid_conversation_system(model: str) -> bool:
-    return model.startswith(_MID_CONVERSATION_SYSTEM_FAMILIES)
+    return _is_one_of(model, _MID_CONVERSATION_SYSTEM_MODELS)
 
 
 def accepts_prefill(model: str) -> bool:
@@ -168,7 +189,7 @@ def accepts_prefill(model: str) -> bool:
 
 
 def accepts_forced_tool_choice(model: str) -> bool:
-    return not model.startswith(_NO_FORCED_TOOL_FAMILIES)
+    return not _is_one_of(model, _NO_FORCED_TOOL_MODELS)
 
 
 # The documented fallback for an operator instruction a model cannot take as
@@ -195,29 +216,53 @@ _FINISH_REASONS = {
 # output_config.effort as they are. How each model is asked not to think
 # (claude-api reference, shared/error-codes.md and shared/model-migration.md):
 _THINKING_OFF_EFFORTS = frozenset({"none", "minimal"})
-# {"type": "between_tools"}: Claude Sonnet 5.5's lowest setting ("disabled" is a 400 there).
-_BETWEEN_TOOLS_FAMILIES = ("claude-sonnet-5-5",)
+# {"type": "between_tools"}: Claude Sonnet 5.5's lowest setting ("disabled" is a 400 there, and this one a 400
+# on every other model).
+_BETWEEN_TOOLS_MODELS = ("claude-sonnet-5-5",)
 # Thinking cannot be turned off ("disabled" is a 400 at every effort): the lowest effort stands in.
-_ALWAYS_THINKING_FAMILIES = ("claude-opus-5-5", "claude-fable-5", "claude-mythos-5")
-# Thinking on by default; {"type": "disabled"} is accepted at effort high or below, so no effort is sent.
-_THINKS_BY_DEFAULT_FAMILIES = ("claude-opus-5", "claude-sonnet-5", "claude-haiku-5-5")
+_ALWAYS_THINKING_MODELS = (
+    "claude-opus-5-6", "claude-opus-5-5", "claude-sonnet-5-6",
+    "claude-fable-5-2", "claude-fable-5-1", "claude-fable-5",
+    "claude-mythos-5-2", "claude-mythos-5-1", "claude-mythos-5",
+)
+# Claude 4.x and older think only when asked to: sending nothing turns it off.
+_THINKS_WHEN_ASKED_FAMILIES = ("claude-3", "claude-haiku-4-", "claude-sonnet-4-", "claude-opus-4-")
 _LOWEST_EFFORT = "low"
 
 
 def thinking_off(model: str) -> tuple[dict | None, str | None]:
     """The `thinking` parameter and the effort that ask `model` not to think, as far as it can.
 
-    The prefixes overlap ("claude-opus-5" and "claude-opus-5-5"), so the
-    order of the checks matters. A model none of them names (Claude 4.x and
-    older) thinks only when asked to: sending nothing turns it off.
+    Claude Opus 5, Sonnet 5 and Haiku 5.5 think by default and take
+    {"type": "disabled"} (at effort high or below, so no effort is sent). A
+    model none of the tables names gets it too: one that cannot stop
+    thinking refuses it, where sending nothing would think and not say so.
     """
-    if model.startswith(_BETWEEN_TOOLS_FAMILIES):
+    if _is_one_of(model, _BETWEEN_TOOLS_MODELS):
         return {"type": "between_tools"}, None
-    if model.startswith(_ALWAYS_THINKING_FAMILIES):
+    if _is_one_of(model, _ALWAYS_THINKING_MODELS):
         return None, _LOWEST_EFFORT
-    if model.startswith(_THINKS_BY_DEFAULT_FAMILIES):
-        return {"type": "disabled"}, None
-    return None, None
+    if model.startswith(_THINKS_WHEN_ASKED_FAMILIES):
+        return None, None
+    return {"type": "disabled"}, None
+
+
+# The efforts (output_config.effort) an older model takes; every later one takes all five, low to max. The
+# parameter came with Claude Opus 4.5, "max" with the 4.6 models and "xhigh" with Claude Opus 4.7 (the reference's
+# "Thinking & Effort" table); any other value is a 400.
+_OLDER_MODELS_EFFORTS: dict[str, tuple[str, ...]] = {
+    "claude-3": (), "claude-haiku-4-5": (),
+    "claude-sonnet-4-0": (), "claude-sonnet-4-2": (), "claude-sonnet-4-5": (),
+    "claude-opus-4-0": (), "claude-opus-4-1": (), "claude-opus-4-2": (),
+    "claude-opus-4-5": ("low", "medium", "high"),
+    "claude-opus-4-6": ("low", "medium", "high", "max"),
+    "claude-sonnet-4-6": ("low", "medium", "high", "max"),
+}
+
+
+def accepts_effort(model: str, effort: str) -> bool:
+    return all(effort in efforts for family, efforts in _OLDER_MODELS_EFFORTS.items() if model.startswith(family))
+
 
 _DATA_URL = re.compile(r"data:(?P<media>[\w.+-]+/[\w.+-]+);base64,(?P<data>.+)", re.DOTALL)
 _IMAGE_TYPES = frozenset({"image/jpeg", "image/png", "image/gif", "image/webp"})
@@ -854,11 +899,14 @@ class AnthropicAdapter:
         if choice is not None or request.parallel_tool_calls is False:
             params["tool_choice"] = tool_choice
 
-    @staticmethod
-    def _thinking_and_effort(request: InferRouteRequest, model: str) -> tuple[dict | None, str | None]:
+    def _thinking_and_effort(self, request: InferRouteRequest, model: str) -> tuple[dict | None, str | None]:
         """The `thinking` parameter (None: the model's default) and output_config.effort for the request."""
         if request.reasoning_effort in _THINKING_OFF_EFFORTS:
             return thinking_off(model)
+        if request.reasoning_effort is not None and not accepts_effort(model, request.reasoning_effort):
+            raise ProviderError.unsupported(
+                self._provider_id, f"{model} does not support reasoning_effort {request.reasoning_effort}",
+                param="reasoning_effort")
         return None, request.reasoning_effort
 
     def _output_config(self, request: InferRouteRequest, effort: str | None) -> dict:

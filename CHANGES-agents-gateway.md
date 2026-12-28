@@ -3611,6 +3611,68 @@ A review of lane share found that its rule for hung backends also refused calls 
 - Default taken 2026-12-28, owner to confirm: a backend looks hung after 30 calls (`UNANSWERED_CALLS`, a sixteenth of the places) and 1 s (`SILENT_FOR_S`) without an answer; constants in `app/resilience/in_flight.py`, no settings.
 - Default taken 2026-12-28, owner to confirm: 768 bytes for each vector (`HELD_BYTES_PER_VECTOR` in `app/rag/embeddings.py`).
 
+## Lane models (2026-12-29): what changed and why
+
+The gaps are those of the independent score of e052aba. "The reference" is the claude-api skill's, whose model table is dated 10 Dec 2026, read again on 29 Dec.
+
+**The two newest Claude models got older models' rules (WIRE-C1)**
+
+- Claude Opus 5.6 and Sonnet 5.6 were listed and priced, and the adapter's tables did not name them. A table matched by prefix, so `claude-opus-5-6` was taken for `claude-opus-5`, and `claude-sonnet-5-6` for `claude-sonnet-5`.
+- Against a loopback Claude that keeps the documented rules, `reasoning_effort: "none"` was a 400 on both. It is a 200 now, at effort `low`, and `adjusted_params` says so. A forced `tool_choice` was sent on for Claude to refuse; it is refused before the call, by name.
+- Sonnet 5.6 was sent without `fallbacks`, and its later system messages went as reminders in the user turn. Both are as on Sonnet 5.5 now.
+- The reference describes both models in every table, so no rule had to be taken from an older one.
+- A name now matches only itself and its dated or suffixed forms (`claude-opus-5-5-20260801`), never a later version. Only the 3.x and 4.x lines, which take no new models, still match by prefix. A Claude model that no table names gets no special rule. "Do not think" is asked of it outright, so one that cannot stop thinking says so in a 400.
+- `tests/adapters/test_claude_model_rules.py` holds a row for each of the 21 Claude models of the catalog, written from the reference: forced tools, system messages, thinking off, fallbacks, efforts, prefill, sampling. A model added to the catalog without a row fails it.
+
+Read for the other models at the same time:
+
+- Claude Fable 5.2 and Mythos 5.2 may fall back to Claude Fable 5.1, which bills twice what Opus 5 does. The budget's hold counted only the two Opus models. It counts Fable 5.1 too.
+- An effort an older model does not have was sent on, and came back as a 400 without a name. It is refused before the call with `param: "reasoning_effort"`, so `"auto"` can ask another provider: any effort on Haiku 4.5, `xhigh` and `max` on Opus 4.5, `xhigh` on Opus 4.6 and Sonnet 4.6.
+- The retired Claude Sonnet 4 and Haiku 3.5 were said to take a JSON schema. The reference does not list them, so the catalog says no.
+
+**The pages a web search cites were lost (WIRE-C2)**
+
+- `web_search_options` went to OpenAI, and `message.annotations` was never read. The caller paid for a search and got the text without its sources, and nothing said so.
+- They come through in OpenAI's shape now: in a plain reply, in a stream as `delta.annotations`, and from the exact cache. The official SDK reads all three in `tests/gateway/test_citations.py`.
+- One that is not shaped as a `url_citation` is left out, and the answer beside it is kept. A Claude reply has none: the README says so.
+
+**Large prompts to the two newest models were held for too much (MONEY-T2)**
+
+- The catalog had no context window for them, so the hold was not capped there. A prompt of 1.5 MB was held as 1,500,497 tokens, $8.27 on Opus 5.6. It is 1,000,000 and $5.52 now, as on Opus 5.5 (without the fallback's part). `/v1/models` shows 1M and 128K for both.
+
+**More cached tokens than prompt tokens was billed as a price (MONEY-T1)**
+
+- 1,000 prompt tokens of which 5,000 were cached cost $0.00975, `priced`. OpenAI counts cached tokens within the prompt, so from OpenAI that is no count now: the cost is `unknown`, and a capped tenant pays the call's bound ($0.0022 in the probe), as for every other impossible count.
+- Other OpenAI-compatible servers are read as before: some report `prompt_tokens` without the cached ones, and there more cached than prompt is right. The price table itself also refuses to price such a count, wherever it came from.
+
+**The model table was in no test (part of QUAL-R4-REST-OF-APP)**
+
+- With every GPT model marked as unable to use tools, only an unrelated test failed, though `"auto"` would then never send OpenAI a call with tools. The table is compared with a copy written by hand (`tests/routing/reviewed_models.py`), as the prices are. The same planted bug fails 10 tests.
+- `app/routing/model_catalog.py` is a target of `ci/mutate.py`; `app/routing/pricing.py` already was. All 87 bugs planted in the first are found, and in the second all but 7 that change nothing (listed with their reasons).
+
+**What an existing caller will notice**
+
+- `message.annotations` and `delta.annotations` on OpenAI answers that cite pages.
+- On Claude Opus 5.6 and Sonnet 5.6: `reasoning_effort: "none"` works, a forced `tool_choice` is a 400 that names the field, and a declined call to Sonnet 5.6 can be answered by Sonnet 5.5 or 5, so `fallback_from` can appear.
+- A capped tenant has more held for a call to Claude Sonnet 5.6, Fable 5.2 or Mythos 5.2 (the fallback's part), so it can get a 402 sooner; with a token quota, Sonnet 5.6 counts twice, as Sonnet 5.5 does. For a prompt over 1 MB to the 5.6 models less is held for each attempt.
+
+**Left**
+
+- WIRE-C3: a stop of only blank space (`"\n"`), and tool-call ids with `.` or `:` in them, are still sent to Claude as they are. Neither the reference nor the SDK's types say that Claude refuses them. One live call for each settles it. If it does refuse: name `stop` in a 400, and map the ids both ways within a request.
+- The rules are the reference's, not seen in a live call: no paid calls were made.
+- The OpenAI and Groq rows of the reviewed model table are the catalog's own readings of 25 Dec: their pages could not be opened again.
+- An OpenAI-compatible server that leaves cached tokens out of `prompt_tokens` is only noticed when they are more than the rest. Below that its calls are billed for too little. That is as it was.
+
+**Tests**
+
+- New: `tests/adapters/test_claude_model_rules.py`, `tests/gateway/test_citations.py`, `tests/routing/test_reviewed_models.py`. New cases in `test_openai_unusable_replies.py`, `test_cost_arithmetic.py` and `test_estimate.py`. Each fix was undone in a copy, and a test failed each time.
+
+**Defaults taken**
+
+- Default taken 2026-12-29, owner to confirm: Claude Sonnet 5.6 is sent `fallbacks: "default"`, as the reference advises and as Sonnet 5.5 is. `INFERROUTE_ANTHROPIC_REFUSAL_FALLBACKS=false` turns it off for all models.
+- Default taken 2026-12-29, owner to confirm: Claude Fable 5 is still sent no `fallbacks`. It takes them, but it is not among the models the reference says to send them for.
+- Default taken 2026-12-29, owner to confirm: an effort the model does not have is refused, not left out, because it changes the answer.
+
 ## What an existing caller will notice (changed on purpose)
 
 1. A call without an `ir_` key gets a 401. For local use, `INFERROUTE_AUTH_MODE=open`.
