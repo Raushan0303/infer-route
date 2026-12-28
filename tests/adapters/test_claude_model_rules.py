@@ -121,6 +121,26 @@ def test_the_5_6_models_are_asked_only_for_what_they_take(model):
     assert (refused.value.kind, refused.value.param) == (FailureKind.UNSUPPORTED, "tool_choice")
 
 
+LATER_SYSTEM = [{"role": "user", "content": "hi"}, {"role": "system", "content": "Be terse."}]
+
+
+@pytest.mark.parametrize("model", [model for model, accepts in REVIEWED.items() if accepts.fallbacks])
+def test_a_fallback_that_takes_no_system_message_is_not_offered_a_request_with_one(model):
+    # Claude Sonnet 5.6's section: "Name claude-sonnet-5-5 if the request has role: "system" messages, which
+    # claude-sonnet-5 doesn't support." For Sonnet 5.5, whose only target is Sonnet 5, it says nothing.
+    params = _params(model=model, messages=LATER_SYSTEM)
+    assert params["messages"][-1] == LATER_SYSTEM[-1]
+    named = [{"model": "claude-sonnet-5-5"}] if model == "claude-sonnet-5-6" else "default"
+    assert (params["fallbacks"], params["betas"]) == (named, ["server-side-fallback-2026-07-01"])
+
+
+def test_a_system_message_that_went_into_a_user_turn_leaves_the_choice_to_claude():
+    turns = [*LATER_SYSTEM, {"role": "user", "content": "and now?"}]  # it may not stand between two user turns
+    for messages in (turns, [LATER_SYSTEM[1], LATER_SYSTEM[0]]):
+        params = _params(model="claude-sonnet-5-6", messages=messages)
+        assert {turn["role"] for turn in params["messages"]} == {"user"} and params["fallbacks"] == "default"
+
+
 @pytest.mark.parametrize("model, effort", [("claude-haiku-4-5", "low"), ("claude-opus-4-5", "max"),
                                            ("claude-sonnet-4-6", "xhigh")])
 def test_an_effort_the_model_would_refuse_is_refused_before_the_call(model, effort):

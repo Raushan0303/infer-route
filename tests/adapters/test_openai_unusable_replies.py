@@ -194,17 +194,48 @@ async def test_openai_counts_cached_tokens_within_the_prompt_so_more_of_them_is_
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("stream", [False, True])
-@pytest.mark.parametrize("cached, billed", [(5000, None), (1000, 1000)])
-async def test_a_reply_openai_wrote_nothing_in_is_billed_only_by_counts_that_can_be(stream, cached, billed):
-    usage = {"prompt_tokens": 1000, "completion_tokens": 100, "prompt_tokens_details": {"cached_tokens": cached}}
-    response = _sse(_chunk({}), _chunk(usage=usage)) if stream else _ok(usage=usage, choices=[])
-    adapter = _adapter(Upstream(response), openai_fields=True)
+@pytest.mark.parametrize("cached, tokens, billed", [(5000, None, "maybe"), (1000, 1000, "yes")])
+async def test_a_reply_openai_wrote_nothing_in_is_billed_only_by_counts_that_can_be(stream, cached, tokens, billed):
+    adapter = _adapter(Upstream(_nothing_said(stream, cached)), openai_fields=True)
     with pytest.raises(ProviderError) as failed:
         if stream:
             [event async for event in adapter.stream(_req())]
         else:
             await adapter.complete(_req(stream=False))
-    assert (failed.value.billed.usage.input_tokens if failed.value.billed else None) == billed
+    error = failed.value
+    assert (error.billed.usage.input_tokens if error.billed else None) == tokens
+    assert (from_stream_failure(error) if stream else from_routing_failure(error)).billed == billed
+    # A stream had started, so its accounting has the call; a plain one is told as an answer that never came.
+    assert (error.status, error.unanswered) == (502, not stream and billed == "maybe")
+
+
+def _nothing_said(stream: bool, cached: int) -> httpx.Response:
+    usage = {"prompt_tokens": 1000, "completion_tokens": 100, "prompt_tokens_details": {"cached_tokens": cached}}
+    return _sse(_chunk({}), _chunk(usage=usage)) if stream else _ok(usage=usage, choices=[])
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stream", [False, True])
+async def test_no_choice_beside_a_count_that_cannot_be_is_paid_for_once(harness, stream):  # noqa: F811
+    # It was told as "not billed", sent to a second provider and paid for twice, with no row for the first run.
+    first, second = Upstream(_nothing_said(stream, 5000)), FakeAdapter(reply(model="gpt-4o", provider="openai_eu"))
+    harness.providers(openai=("gpt-4o", ("gpt-4o*",), _adapter(first, openai_fields=True)),
+                      openai_eu=("gpt-4o", ("gpt-4o*",), second))
+    harness.keys_mode()
+    harness.budgets()
+    key = await harness.issue("acme", limits=Limits(monthly_usd=10))
+    r = await harness.chat(key, model="gpt-4o", max_tokens=200, stream=stream)
+    assert (len(first.requests), second.requests) == (1, [])
+    [row] = harness.usage_rows
+    spent, held = await month_ledger(harness)
+    assert spent > 200 * 10_000 and held == 0  # the bound: 200 output tokens at $10 per million, and the input
+    if stream:
+        assert '"code":"stream_cut_off_maybe_billed"' in r.text and '"billed":"maybe"' in r.text
+        assert (row["provider"], row["cost_status"]) == ("openai", "estimated")
+    else:
+        assert (r.status_code, r.json()["error"]["code"]) == (502, "upstream_disconnected_maybe_billed")
+        assert (r.headers["x-inferroute-billed"], r.headers["x-should-retry"]) == ("maybe", "false")
+        assert (row["provider"], row["cost_status"]) == ("openai", "unknown")
 
 
 @pytest.mark.asyncio
