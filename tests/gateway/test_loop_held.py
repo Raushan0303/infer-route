@@ -7,16 +7,20 @@ import json
 import random
 import re
 import time
+import tracemalloc
+from array import array
 
 import httpx
 import pytest
 
 from app.budget import estimate
+from app.gateway.embeddings import EmbeddingRequest, embeddings_reply
 from app.gateway.models import InferRouteRequest
-from app.rag.embeddings import VECTORS_PER_STEP, RAGEmbeddingService, _vectors
+from app.rag.embeddings import HELD_BYTES_PER_NUMBER, VECTORS_PER_STEP, RAGEmbeddingService, _Reply, _vectors
 from app.rag.store import SEARCHED_CHARS, Document, VectorStore
 from app.resilience.circuit_breaker import CircuitBreaker
 from app.routing.complexity_classifier import ComplexityClassifier
+from app.routing.pricing import CallCost
 from app.routing.provider_registry import ProviderRegistry
 from app.routing.routing_service import RoutingService
 from app.routing.strategies import CLASSIFIED_CHARS, COMPLEXITY_KEYWORDS, IntelligenceAware
@@ -221,7 +225,7 @@ async def test_the_largest_embeddings_reply_does_not_hold_the_loop(harness, step
     body = answer.json()
     assert [entry["index"] for entry in body["data"]] == list(range(2048))
     if encoding_format == "float":
-        assert body["data"][2047]["embedding"] == json.loads(raw)["data"][2047]["embedding"]
+        assert array("f", body["data"][2047]["embedding"]) == array("f", json.loads(raw)["data"][2047]["embedding"])
 
 
 @pytest.mark.asyncio
@@ -230,29 +234,81 @@ async def test_a_large_provider_reply_is_read_in_steps(steps):
     await steps.begin()
     vectors, tokens = await _embeddings_from(raw).embed_with_usage(["x"] * 2048, model="text-embedding-3-large")
     assert await steps.longest_s() < 0.3  # 0.6 s and more at once
-    assert tokens == 2048 and list(map(list, vectors)) == [entry["embedding"] for entry in json.loads(raw)["data"]]
+    assert tokens == 2048 and vectors == [array("f", entry["embedding"]) for entry in json.loads(raw)["data"]]
+
+
+async def _read(raw: bytes, pieces_of: int) -> object:
+    reply = _Reply()
+    for at in range(0, len(raw), pieces_of):
+        await reply.feed(raw[at:at + pieces_of])
+    return reply.value()
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("pieces_of", [10**9, 65_536, 997])
 @pytest.mark.parametrize("change", [
     lambda raw: raw,
-    lambda raw: raw.replace(b'"model": "m"', b'"model": "[' + b"1, " * 600 + b'1]"'),  # numbers inside a text
-    lambda raw: raw.replace(b'"model": "m"', b'"model": "m", "x": [' + b" " * 2000 + b"]"),
+    lambda raw: raw.replace(b'"model": "m"', b'"model": "m] [", "x": [[1, [2]], [' + b" " * 2000 + b"]]"),
+    lambda raw: raw.replace(b", ", b",").replace(b"[0.0", b"[ 0.0"),
 ])
-async def test_what_a_large_reply_says_is_read_as_it_stands(change):
-    from app.rag import embeddings
-
-    raw = change(_provider_reply(200, 1536))
-    assert len(raw) > MIB
-    read = json.dumps(await embeddings._parsed(raw), default=list)  # a vector is an array there
-    assert json.loads(read) == json.loads(raw)
+async def test_what_a_reply_says_is_read_as_it_stands_however_it_is_cut(change, pieces_of):
+    raw = change(_provider_reply(40, 1536))
+    read = json.loads(json.dumps(await _read(raw, pieces_of), default=list))  # a vector is an array there
+    said = json.loads(raw)
+    for entry, float32s in zip(said["data"], read["data"], strict=True):
+        assert float32s["embedding"] == list(array("f", entry["embedding"]))
+        entry["embedding"] = float32s["embedding"] = None
+    assert read == said
 
 
 @pytest.mark.asyncio
-async def test_a_large_reply_that_is_not_json_is_an_error_as_before():
-    from app.rag import embeddings
+@pytest.mark.parametrize("broken", [
+    lambda raw: raw[:-1],
+    lambda raw: raw[:len(raw) // 2],
+    lambda raw: raw.replace(b", ", b",, ", 1),
+    lambda raw: raw.replace(b'"model": "m"', b'"model": "[' + b"1, " * 600 + b'1]"'),  # numbers inside a text
+])
+async def test_a_reply_that_is_not_json_is_an_error(broken):
+    with pytest.raises(ValueError):
+        await _read(broken(_provider_reply(20, 1536)), 65_536)
 
-    raw = _provider_reply(200, 1536)
-    for broken in (raw[:-1], raw.replace(b"0.0123456789, ", b"0.0123456789,, ", 1)):
-        with pytest.raises(json.JSONDecodeError):
-            await embeddings._parsed(broken)
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("encoding_format", ["float", "base64"])
+async def test_an_embeddings_call_holds_what_it_counts_for_and_never_a_whole_reply(encoding_format):
+    """2,048 vectors of 3,072 numbers, asked for with 10 KB, took 300 of the 320 MiB all bodies together may (SHARE-N2).
+
+    By a server on a socket that writes as it is read, as OpenAI's is. Counted with tracemalloc: bytes, not time.
+    """
+    count, size = 500, 3072
+    raw = _provider_reply(count, size)
+
+    async def serve(reader, writer):
+        await reader.readuntil(b"\r\n\r\n")
+        writer.write(b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nConnection: close\r\n\r\n")
+        for at in range(0, len(raw), 65_536):
+            writer.write(raw[at:at + 65_536])
+            await writer.drain()
+        writer.close()
+
+    server = await asyncio.start_server(serve, "127.0.0.1", 0)
+    host, port = server.sockets[0].getsockname()
+    client = RAGEmbeddingService(base_url=f"http://{host}:{port}", api_key="k")
+    asked = EmbeddingRequest(model="m", dimensions=None, encoding_format=encoding_format, user=None)
+
+    async def call() -> int:
+        vectors, _ = await client.embed_with_usage(["x"] * count)
+        return sum([len(piece) async for piece in embeddings_reply(vectors, asked, prompt_tokens=1,
+                                                                   cost=CallCost(1.0, "priced"))])
+
+    await call()  # what the first call loads is not the vectors'
+    tracemalloc.start(1)
+    try:
+        written = await call()
+        _, peak = tracemalloc.get_traced_memory()
+    finally:
+        tracemalloc.stop()
+        server.close()
+        await client.close()
+    assert written > count * size * HELD_BYTES_PER_NUMBER  # so the reply was not held whole either
+    assert peak < count * size * HELD_BYTES_PER_NUMBER + MIB

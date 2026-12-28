@@ -27,12 +27,9 @@ _PROVIDER = "openai"
 # 2,048 vectors of 3,072 numbers are a reply of 77 MiB: read, checked and written at once they held the event loop,
 # and every other tenant's calls, for 5 s (SEC-R1). So this many vectors at a time, with the loop let go in between.
 VECTORS_PER_STEP = 16
-# A reply this large is read in steps. Below it a parse holds the loop for a few milliseconds.
-_LARGE_REPLY_BYTES = 1024 * 1024
-# What a call holds in memory for each number of its reply: about 20 bytes of the reply's text and 8 of the vector...
-HELD_BYTES_PER_NUMBER = 30
-# ...and the text once more when it is written out for the client (/v1/embeddings).
-HELD_BYTES_PER_NUMBER_SENT_ON = 50
+# What a call holds in memory for each number of its vectors: 4 bytes, and what is around them. Its reply is never held
+# whole, nor is the client's: kept as text and as Python floats, 2,048 long vectors took 300 MiB (SHARE-N2).
+HELD_BYTES_PER_NUMBER = 5
 _LONG_VECTOR = re.compile(rb"\[[-+.0-9eE,\s]{1024,}\]")
 
 
@@ -86,7 +83,8 @@ class RAGEmbeddingService:
 
     async def embed_with_usage(self, texts: Sequence[str | list[int]], *, model: str | None = None, dimensions: int | None = None,
                                user: str | None = None) -> tuple[list[array], int | None]:
-        """The embeddings, in input order, and the tokens the provider billed (None when it does not say).
+        """The embeddings, in input order, as float32 (which they are made of), and the tokens the provider billed
+        (None when it does not say).
 
         Each of `texts` is a text, or its token ids (/v1/embeddings takes both).
         `model` defaults to the RAG model: RAG's stored vectors are all of it.
@@ -117,8 +115,16 @@ class RAGEmbeddingService:
 
     async def _post_embeddings(self, body: dict, answer: Refusal) -> dict:
         """The embeddings API's JSON reply to `body`; any failure to get one, as a ProviderError."""
+        reply, readable = _Reply(), True
         try:
-            resp = await self._get_client().post("/embeddings", json=body, extensions=answer.extensions)
+            async with self._get_client().stream("POST", "/embeddings", json=body, extensions=answer.extensions) as resp:
+                if resp.status_code < 300:  # an error's body has been read (error_status_decides)
+                    async for piece in resp.aiter_bytes():
+                        try:
+                            await reply.feed(piece)
+                        except ValueError:
+                            readable = False
+                            break
         except (httpx.ConnectError, httpx.ConnectTimeout):
             raise ProviderUnreachable(_PROVIDER) from None
         except httpx.ReadTimeout:
@@ -138,7 +144,7 @@ class RAGEmbeddingService:
         if resp.status_code >= 300:
             raise status_error(_PROVIDER, resp, self._api_key, overflow_param="input")
         try:
-            data = await _parsed(resp.content)
+            data = reply.value() if readable else None
         except (ValueError, RecursionError):  # not JSON, or nested past what the stack holds
             if compression_cut_short(resp):
                 raise _not_unpacked(body) from None
@@ -159,36 +165,48 @@ def _not_unpacked(body: dict) -> ProviderError:
                                    model=body.get("model"), status=502)
 
 
-async def _parsed(raw: bytes) -> Any:
-    """json.loads(raw), the vectors of a large reply read some at a time with the loop let go in between.
+class _Reply:
+    """The API's reply as it comes in: each long vector is taken out of the text once it is whole, 4 bytes a number.
 
-    As a large request body is read (app/gateway/body.py _loads_in_steps):
-    each vector is lifted out and a number nobody can guess left in its place,
-    for parse_float to put the vector back.
+    As a large request body is read (app/gateway/body.py _loads_in_steps): a
+    number nobody can guess is left in the vector's place, for parse_float to
+    put the vector back.
     """
-    if len(raw) < _LARGE_REPLY_BYTES:
-        return json.loads(raw)
-    mark = f"0.{secrets.randbits(128)}"
-    lifted: dict[str, array] = {}  # 8 bytes a number: as Python floats a full reply's took 100 to 200 MiB
-    rest, end = [], 0
 
-    def vector_or_number(literal: str) -> array | float:
-        vector = lifted.pop(literal, None)
-        return float(literal) if vector is None else vector
+    def __init__(self) -> None:
+        self._mark = f"0.{secrets.randbits(128)}"
+        self._vectors: dict[str, array] = {}
+        self._rest: list[bytes] = []  # the reply without them
+        self._open: list[bytes] = []  # from the last bracket on, which may open a vector whose end is still to come
 
-    try:
-        for number, found in enumerate(_LONG_VECTOR.finditer(raw)):
-            name = f"{mark}e{number}"
-            lifted[name] = array("d", json.loads(found[0]))
-            rest += [raw[end:found.start()], name.encode()]
+    async def feed(self, piece: bytes) -> None:
+        """Raises ValueError for a vector that is not JSON."""
+        self._open.append(piece)
+        if b"]" not in piece:
+            return
+        text = b"".join(self._open)
+        end = 0
+        for found in _LONG_VECTOR.finditer(text):
+            name = f"{self._mark}e{len(self._vectors)}"
+            self._vectors[name] = array("f", json.loads(found[0]))
+            self._rest += [text[end:found.start()], name.encode()]
             end = found.end()
-            if number % VECTORS_PER_STEP == 0:
+            if len(self._vectors) % VECTORS_PER_STEP == 0:
                 await asyncio.sleep(0)
-        rest.append(raw[end:])
-        data = json.loads(b"".join(rest), parse_float=vector_or_number)
-    except (ValueError, OverflowError):
-        return json.loads(raw)  # not JSON, or no vector: said of the reply as it came
-    return json.loads(raw) if lifted else data  # left over: it stood inside a text, which is no vector
+        opens_at = text.rfind(b"[", end)
+        self._open = [text[opens_at:]] if opens_at >= 0 else []
+        self._rest.append(text[end:opens_at] if opens_at >= 0 else text[end:])
+
+    def value(self) -> Any:
+        """The whole reply, or a ValueError when it is not JSON (or holds a vector inside a text, which is no vector)."""
+        def vector_or_number(literal: str) -> array | float:
+            vector = self._vectors.pop(literal, None)
+            return float(literal) if vector is None else vector
+
+        read = json.loads(b"".join([*self._rest, *self._open]), parse_float=vector_or_number)
+        if self._vectors:
+            raise ValueError("numbers in brackets inside a text")
+        return read
 
 
 def _billed_tokens(data: dict) -> int | None:
@@ -213,23 +231,18 @@ async def _vectors(data: dict, count: int) -> list[array] | None:
         return None
     if [entry["index"] for entry in entries] != list(range(count)):
         return None
-    for start in range(0, count, VECTORS_PER_STEP):
-        some = slice(start, start + VECTORS_PER_STEP)
-        if not all(map(_is_vector, vectors[some])):
+    for at, vector in enumerate(vectors):
+        if not isinstance(vector, list | array) or not vector:
             return None
-        vectors[some] = [array("d", vector) for vector in vectors[some]]
-        await asyncio.sleep(0)
+        try:
+            vectors[at] = array("f", vector) if isinstance(vector, list) else vector
+        except (TypeError, OverflowError):
+            return None
+        if not math.isfinite(sum(vectors[at])):  # one NaN or Infinity in it makes the sum one
+            return None
+        if at % VECTORS_PER_STEP == 0:
+            await asyncio.sleep(0)
     return vectors
-
-
-def _is_vector(value: object) -> bool:
-    """A list of numbers that fit float32, which a vector is made of. In C: a reply can hold six million of them."""
-    if not isinstance(value, list | array) or not value:
-        return False
-    try:
-        return math.isfinite(sum(array("f", value)))  # one NaN or Infinity in it makes the sum one
-    except (TypeError, OverflowError):
-        return False
 
 
 def _unusable(data: dict, tokens: int | None, model: str) -> ProviderError:

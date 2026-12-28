@@ -109,15 +109,20 @@ class BreakerBoard:
     def state_of(self, provider_id: str, model: str | None = None) -> CircuitBreakerState:
         """The state the deployment's callers meet: the shared breaker's, or a tenant's own when no call is answered.
 
+        Half-open too: with one tenant calling a provider that is down, no
+        second one's failure opens the shared breaker again, and an operator
+        must hear of it all the same.
+
         Changes nothing, and iterates over copies: the metrics scrape asks from another thread.
         """
         shared = self._registered.get(provider_id) if model is None else self._deployments.get((provider_id, model))
         if shared is None:
             return CircuitBreakerState.CLOSED
-        if shared.state_now is not CircuitBreakerState.CLOSED or shared.answering:
-            return shared.state_now
+        state = shared.state_now
+        if state is CircuitBreakerState.CLOSED and shared.answering:
+            return state
         own = self._tenants_of.get((provider_id, model or ""), {})
-        return _worst([breaker.state_now for breaker in list(own.values())])
+        return _worst([state, *(breaker.state_now for breaker in list(own.values()))])
 
     def _state_of_family(self, provider_id: str, family: str) -> CircuitBreakerState:
         return _worst([self.state_of(provider, model) for provider, model in list(self._deployments)

@@ -7,7 +7,8 @@ from pathlib import Path
 import pytest
 
 from app.core import connection_share
-from app.core.connection_share import KEPT_FREE, PoolBusy, none_free, shared_connection, tenant_connection
+from app.core.config import Settings
+from app.core.connection_share import PoolBusy, none_free, shared_connection, tenant_connection
 
 APP = Path(__file__).parents[2] / "app"
 
@@ -110,17 +111,81 @@ async def test_a_tenant_has_two_reads_and_one_write_at_a_time_and_all_tenants_ha
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("size", [10, 3, 1])
-async def test_the_last_connections_are_never_shared(size):
+@pytest.mark.parametrize("size, shared", [(10, 8), (3, 1), (1, 1)])
+async def test_the_last_connections_are_never_shared(size, shared):
     database = CountedDatabase(size)
-    jobs = Jobs(database)
-    for number in range(12):
-        await jobs.start("sum", shared_connection(database, within_s=None))
-        await jobs.start("read", tenant_connection(database, f"t{number}"))
-    assert database._pool.in_use == max(1, size - KEPT_FREE)
+    for _ in range(2):  # the second time, what the first has given back is counted
+        jobs = Jobs(database)
+        for number in range(12):
+            await jobs.start("sum", shared_connection(database, within_s=None))
+            await jobs.start("read", tenant_connection(database, f"t{number}"))
+        assert database._pool.in_use == shared
+        assert none_free(database)
+        await jobs.finish()
+        assert not none_free(database)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("size, reads, writes", [(10, 5, 2), (8, 4, 1), (7, 3, 1), (5, 2, 1)])
+async def test_all_tenants_reads_have_half_the_pool_and_their_writes_a_fifth(size, reads, writes):
+    for many_rows, places in ((False, reads), (True, writes)):
+        database = CountedDatabase(size)
+        jobs = Jobs(database)
+        for number in range(size):
+            await jobs.start("job", tenant_connection(database, f"t{number}", many_rows=many_rows))
+        assert database._pool.in_use == places
+        await jobs.finish()
+
+
+@pytest.mark.asyncio
+async def test_in_the_smallest_pool_tenants_have_one_read_waiting_ahead_of_a_counters_sum_at_most():
+    database = CountedDatabase(3)  # one connection to share
+    done = []
+
+    async def work(name, taken, end):
+        async with taken:
+            done.append(name)
+            await end.wait()
+
+    first_ends, end = asyncio.Event(), asyncio.Event()
+    end.set()
+    tasks = []
+    for name, taken, until in (("read", tenant_connection(database, "a"), first_ends),
+                               ("next read", tenant_connection(database, "b"), end),
+                               ("sum", shared_connection(database), end)):
+        tasks.append(asyncio.create_task(work(name, taken, until)))
+        await asyncio.sleep(0.01)
+    first_ends.set()
+    await asyncio.gather(*tasks)
+    assert done == ["read", "sum", "next read"]
+
+
+@pytest.mark.asyncio
+async def test_a_pool_that_others_hold_whole_is_busy_and_says_nothing_of_postgres():
+    """Key lookups and usage rows take theirs from the pool itself."""
+    database = CountedDatabase()
+    end = asyncio.Event()
+
+    async def lookup():
+        async with database._pool.acquire():
+            await end.wait()
+
+    lookups = [asyncio.create_task(lookup()) for _ in range(10)]
+    await asyncio.sleep(0.01)
     assert none_free(database)
-    await jobs.finish()
+    with pytest.raises(PoolBusy):
+        async with shared_connection(database, within_s=0.01):
+            pass
+    end.set()
+    await asyncio.gather(*lookups)
     assert not none_free(database)
+
+
+def test_a_write_that_finds_no_place_is_told_so_before_its_requests_deadline():
+    """Past that the caller would get a 504 that says the write may have been stored. It waits for a place among the
+    writes, for one among the tenants, and for one of the shared ones and its connection."""
+    longest = 2 * connection_share.WRITE_PLACE_WAIT_S + 2 * connection_share.POOL_ACQUIRE_TIMEOUT_S
+    assert longest < Settings.model_fields["tenant_write_deadline_s"].default
 
 
 @pytest.mark.asyncio

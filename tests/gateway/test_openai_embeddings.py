@@ -10,6 +10,7 @@ OpenAI: nothing leaves the process.
 import base64
 import json
 import struct
+from array import array
 
 import httpx
 import httpx2
@@ -17,7 +18,7 @@ import openai
 import pytest
 
 from app.core.config import settings
-from app.gateway.embeddings import input_tokens_bound
+from app.gateway.embeddings import _encoded, input_tokens_bound
 from app.gateway.tenancy import ANONYMOUS, upstream_id_for
 from app.main import app
 from app.rag.embeddings import RAGEmbeddingService
@@ -150,6 +151,15 @@ async def test_the_provider_is_sent_the_tenants_upstream_id_as_user_never_the_ca
     fake = upstream()
     assert (await _embed(harness, input="hi", user="end-user-7")).status_code == 200
     assert fake.bodies[0]["user"] == upstream_id_for(ANONYMOUS)
+
+
+@pytest.mark.parametrize("numbers, text", [
+    ([0.3, -1.5, 2.0], "[0.3,-1.5,2]"),  # as short as OpenAI writes them, not 0.300000012
+    ([0.3, 1 / 3], "[0.300000012,0.333333343]")])
+def test_a_vector_is_written_with_the_digits_that_make_its_float32s_again_and_no_more(numbers, text):
+    vector = array("f", numbers)
+    assert _encoded(vector, "float") == text and array("f", json.loads(text)) == vector
+
 
 
 @pytest.mark.asyncio

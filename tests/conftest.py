@@ -161,3 +161,9 @@ def healthy_providers(mock_adapter):
             ewma_latency=2100, in_flight=8, weight=0.2,
         ),
     ]
+
+
+@pytest.fixture
+def every_close_is_soon(monkeypatch):
+    """The server closes at once, however late a busy machine sees it. How long the window is: test_exchange.py."""
+    monkeypatch.setattr("app.adapters.exchange.IDLE_CLOSE_WINDOW_S", 3600.0)

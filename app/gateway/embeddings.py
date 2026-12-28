@@ -25,22 +25,27 @@ import base64
 import json
 import math
 import struct
-from collections.abc import Iterator, Sequence
+from collections.abc import AsyncIterator, Iterator, Sequence
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass
 from typing import Any, Literal, Protocol
 
+from app.adapters.errors import ProviderError
 from app.auth.authenticator import Principal
 from app.gateway.errors import GatewayError
 from app.gateway.models import InferRouteUsage
 from app.observability import genai
 from app.observability.attempts import observed
+from app.observability.metrics import gateway_overloaded_total
 from app.rag.embeddings import VECTORS_PER_STEP, EmbeddingCall
+from app.resilience.in_flight import backend_full, enter_backend
 from app.routing.pricing import CallCost
 
 # The provider behind every embedding: its usage rows, metrics and errors name it.
 EMBEDDING_PROVIDER = "openai"
+
+_BACKEND = "embeddings"  # as the gateway's places are shared out (app/resilience/in_flight.py)
 
 EncodingFormat = Literal["float", "base64"]
 _ENCODING_FORMATS: tuple[EncodingFormat, ...] = ("float", "base64")
@@ -194,38 +199,46 @@ def _user(value: object) -> str | None:
     return value
 
 
-def _encoded(vector: Sequence[float], encoding_format: EncodingFormat) -> list[float] | str:
-    if encoding_format == "float":
-        return list(vector)
-    # OpenAI's base64 is the vector's float32 values, little-endian: what the
-    # SDKs decode (numpy.frombuffer(..., dtype="float32")).
-    return base64.b64encode(struct.pack(f"<{len(vector)}f", *vector)).decode("ascii")
+def _encoded(vector: Sequence[float], encoding_format: EncodingFormat) -> str:
+    """The vector as JSON."""
+    if encoding_format == "base64":
+        # OpenAI's base64 is the vector's float32 values, little-endian: what the
+        # SDKs decode (numpy.frombuffer(..., dtype="float32")).
+        return f'"{base64.b64encode(struct.pack(f"<{len(vector)}f", *vector)).decode("ascii")}"'
+    # The digits that make a float32 again: always 9, or 7 where they do (0.1, not 0.100000001).
+    digits = 7 if all(struct.pack("f", float(f"{x:.7g}")) == struct.pack("f", x) for x in vector) else 9
+    written = ",".join([f"%.{digits}g"] * len(vector)) % tuple(vector)
+    if "n" in written:
+        raise ValueError("NaN and Infinity cannot be written as JSON")
+    return f"[{written}]"
 
 
 async def embeddings_reply(vectors: Sequence[Sequence[float]], request: EmbeddingRequest, *, prompt_tokens: int,
-                           cost: CallCost) -> bytes:
-    """OpenAI's embeddings list as JSON, with InferRoute's cost_usd and x_routing.
+                           cost: CallCost) -> AsyncIterator[bytes]:
+    """OpenAI's embeddings list as JSON, with InferRoute's cost_usd and x_routing, a piece at a time.
 
     `prompt_tokens` is what the call was charged for: the provider's own
     count, or the bound when it gave none (cost status "estimated").
 
     Written here and not by FastAPI, which walks a returned dict number by
     number and then writes it in one go: 4.6 s of the event loop for the
-    largest reply (SEC-R1). Some vectors at a time, the loop is let go in between.
+    largest reply (SEC-R1), and 80 MiB of text. A vector at a time, sent
+    before the next is written, with the loop let go now and then.
     """
-    written = []
-    for start in range(0, len(vectors), VECTORS_PER_STEP):
-        written.append(_json([
-            {"object": "embedding", "index": index, "embedding": _encoded(vector, request.encoding_format)}
-            for index, vector in enumerate(vectors[start:start + VECTORS_PER_STEP], start)])[1:-1])
-        await asyncio.sleep(0)
+    head = '{"object":"list","data":['
+    for index, vector in enumerate(vectors):
+        yield (f'{head}{{"object":"embedding","index":{index},'
+               f'"embedding":{_encoded(vector, request.encoding_format)}}}').encode()
+        head = ","
+        if index % VECTORS_PER_STEP == 0:
+            await asyncio.sleep(0)
     after = _json({
         "model": request.model,
         "usage": {"prompt_tokens": prompt_tokens, "total_tokens": prompt_tokens},
         "cost_usd": cost.usd,
         "x_routing": {"provider": "openai", "model": request.model, "cost_status": cost.status},
     })
-    return b"".join([b'{"object":"list","data":[', b",".join(written), b"],", after[1:]])
+    yield b"]," + after[1:]
 
 
 def _json(value: Any) -> bytes:
@@ -298,14 +311,22 @@ class ObservedEmbeddings:
 
     async def embed_with_usage(self, texts: list[str], *, model: str | None = None, dimensions: int | None = None,
                                user: str | None = None) -> tuple[Sequence[Sequence[float]], int | None]:
+        """Raises ProviderError.share_full, with nothing sent, when the API has all the calls one backend may have now."""
         asked = model or self._client.model
+        if backend_full(_BACKEND):
+            gateway_overloaded_total.labels(cause="provider_share").inc()
+            raise ProviderError.share_full(EMBEDDING_PROVIDER)
+        leave = enter_backend(_BACKEND)
 
         async def call(_provider: _Provider) -> _Embedded:
             vectors, tokens = await self._client.embed_with_usage(texts, model=asked, dimensions=dimensions, user=user)
             return _Embedded(vectors, tokens, asked)
 
-        answered = await observed(call, model_for=lambda _provider: asked,
-                                  operation=genai.EMBEDDINGS)(_Provider(EMBEDDING_PROVIDER))
+        try:
+            answered = await observed(call, model_for=lambda _provider: asked,
+                                      operation=genai.EMBEDDINGS)(_Provider(EMBEDDING_PROVIDER))
+        finally:
+            leave()
         collected = _answered.get()
         if collected is not None:
             collected.append(EmbeddingCall(answered.tokens))

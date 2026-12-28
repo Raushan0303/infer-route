@@ -115,3 +115,18 @@ async def test_a_reset_breaker_shows_closed():
     assert breaker_gauge("cb_reset") == 1
     cb.reset()
     assert breaker_gauge("cb_reset") == 0
+
+
+@pytest.mark.asyncio
+async def test_a_reset_breaker_starts_again_from_the_first_cooldown():
+    clock = FakeClock()
+    cb = CircuitBreaker("test_provider", failure_threshold=1, cooldown_seconds=15, clock=clock)
+    for _ in range(2):  # opens, and opens again for twice as long
+        clock.advance(cb.cooldown_s)
+        assert await cb.can_execute()
+        await cb.record_failure()
+    assert cb.cooldown_s == 30
+    cb.reset()
+    assert cb.cooldown_s == 15
+    await cb.record_failure()
+    assert cb.cooldown_s == 15

@@ -53,6 +53,10 @@ HELD_BYTES_PER_VALUE = 64
 # ...and an object, a list or a named field much more: a short chat message (one object, two fields) is about
 # 1,000 bytes, a small tool or tool call about 3,000.
 HELD_BYTES_PER_OBJECT_OR_FIELD = 288
+# A tenant may hold at most this many times what the whole limit leaves free (as app/resilience/in_flight.py shares the
+# places): one alone up to three quarters of it, two 137 MiB each and three 96 MiB, of 320. However many there are, some
+# stays free for the next, where a few with large bodies used to leave nothing (SHARE-N2).
+TIMES_WHAT_IS_FREE = 3
 # The gateway's own limit never refuses a body that takes no more than this: the calls in flight
 # (gateway_max_in_flight, 512) already hold all of those together to 128 MiB. Without it a few tenants with large
 # bodies had every other tenant's small chat refused for as long as their calls ran.
@@ -319,15 +323,15 @@ class BodyHold:
     def grow_to(self, *, announced: int, arrived: int) -> None:
         """Hold this much, or raise the 429 (the tenant's limit) or 503 (the process's) and hold what it did.
 
-        A body alone always fits, whatever its size: the limits bound how
-        many are held together, and each endpoint's byte cap bounds one.
+        A tenant's only body is not held to the tenant's limit, nor the only
+        one of all to any: each endpoint's byte cap bounds one.
         """
         others_of_caller = self._bodies.held_by(self._caller) - self._announced
         if others_of_caller and others_of_caller + announced > settings.max_body_bytes_in_flight_per_tenant:
             raise _tenant_full(self._principal)
-        others = self._bodies.total - self._arrived
-        small = max(announced, arrived) <= SMALL_BODY_BYTES
-        if others and others + arrived > settings.max_body_bytes_in_flight and not small:
+        others, whole = self._bodies.total - self._arrived, max(announced, arrived)
+        free = settings.max_body_bytes_in_flight - others - whole  # once all of it is here
+        if others and whole > SMALL_BODY_BYTES and others_of_caller + whole > TIMES_WHAT_IS_FREE * free:
             raise _gateway_full()
         self._set(announced, arrived)
 
@@ -371,7 +375,7 @@ def _tenant_full(principal: Principal | None) -> GatewayError:
     return GatewayError(429, f"This tenant's calls in flight already hold as much of its {limit} bytes of request "
                              "bodies as leaves no room for this one (plain text counts twice its size, an image three "
                              "times, text with an emoji about six times, and each number of an embedding asked for "
-                             "30 to 50 bytes); send it when one ends",
+                             "5 bytes); send it when one ends",
                         error_type="rate_limit_error", code="tenant_concurrency_limit",
                         headers=_RETRY_AFTER, extra={"limit": limit})
 
@@ -491,8 +495,8 @@ async def read_chat_body(request: Request) -> dict:
 
 
 def hold_vectors(request: Request, numbers: int, bytes_per_number: int) -> None:
-    """Count the vectors a call asks for with its body: 2,048 of them are 90 MiB or more, asked for with 20 KB, and a
-    tenant's 30 calls in flight took the whole process's memory. Before the call is made, so a refused one costs nothing."""
+    """Count the vectors a call asks for with its body: 2,048 of them are 15 to 30 MiB, asked for with 20 KB, and a
+    tenant may have 30 such calls in flight. Before the call is made, so a refused one costs nothing."""
     hold: BodyHold | None = request.scope.get("state", {}).get(BODY_HOLD_STATE_KEY)
     if hold is not None:
         hold.grow_by(numbers * bytes_per_number)

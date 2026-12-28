@@ -368,7 +368,7 @@ class ProviderError(Exception):
 
     @classmethod
     def share_full(cls, provider_id: str) -> "ProviderError":
-        """The provider's calls take all that one provider's may of the gateway, and others need the rest (ROUTE-B1)."""
+        """The provider has all the calls one backend may have while so few places are free (app/resilience/in_flight.py)."""
         error = cls.held_back(provider_id, 503, "the provider already has as many of the gateway's calls in flight as "
                               "one may have", code="gateway_overloaded", retry_after_s=1)
         error.full = "provider_share"

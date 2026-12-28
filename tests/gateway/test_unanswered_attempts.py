@@ -199,6 +199,7 @@ _GPT_4O_REPLY = {"id": "chatcmpl-1", "object": "chat.completion", "model": "gpt-
 
 
 @pytest.mark.asyncio
+@pytest.mark.usefixtures("every_close_is_soon")
 async def test_a_request_the_server_closed_a_kept_connection_on_is_answered_and_charged_once(harness):
     # A real server that closes each connection on its second request, unread:
     # its keep-alive timer firing as the request arrives. It never ran the

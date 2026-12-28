@@ -56,6 +56,7 @@ from app.mcp.registry import MCPRegistry, MCPReplica
 from app.observability.metrics import mcp_tool_invoke_total
 from app.resilience.breakers import BreakerBoard, Gate
 from app.resilience.circuit_breaker import CircuitBreaker
+from app.resilience.in_flight import backend_full, enter_backend
 
 logger = logging.getLogger("inferroute")
 
@@ -74,6 +75,10 @@ class MCPUnavailable(RuntimeError):
     def __init__(self, message: str, *, retry_after_s: float | None = None):
         super().__init__(message)
         self.retry_after_s = retry_after_s
+
+
+class MCPBusy(MCPUnavailable):
+    """The tool's servers have all the calls one backend may have now (app/resilience/in_flight.py): it did not run."""
 
 
 class MCPNoAnswer(RuntimeError):
@@ -218,8 +223,13 @@ class MCPGateway:
         tried: list[str] = []
         last_error: Exception | str | None = None
         breaker_waits: list[float] = []
+        busy = False
 
         for replica in replicas:
+            backend = f"tool:{replica.endpoint}"  # one server answers for all its tools
+            if backend_full(backend):
+                busy = True
+                continue
             gate = self._gate(tool_name, replica.replica_id, caller)
             if not await gate.admit():
                 logger.debug("Skipping replica %s: breaker open", replica.replica_id)
@@ -227,6 +237,7 @@ class MCPGateway:
                 continue
 
             tried.append(replica.replica_id)
+            leave_backend = enter_backend(backend)
             self._registry.increment_in_flight(tool_name, replica.replica_id)
             try:
                 attempt = await self._attempt(replica, arguments, meta, ends_at, hold)
@@ -235,6 +246,7 @@ class MCPGateway:
                 raise
             finally:
                 self._registry.decrement_in_flight(tool_name, replica.replica_id)
+                leave_backend()
 
             if isinstance(attempt.error, NoRoomForResult) and not attempt.sent:
                 await gate.no_verdict()  # not even for the handshake's answer: the tool did not run
@@ -261,7 +273,9 @@ class MCPGateway:
                 raise MCPDeadline(f"No replica of tool '{tool_name}' was reached in {deadline_s:g} s. Tried: {tried}")
 
         if not tried:
-            mcp_tool_invoke_total.labels(tool_name=tool_name, status="no_replicas").inc()
+            mcp_tool_invoke_total.labels(tool_name=tool_name, status="busy" if busy else "no_replicas").inc()
+            if busy:
+                raise MCPBusy(f"The servers of tool '{tool_name}' have all the calls they may have now", retry_after_s=1)
         raise MCPUnavailable(f"All replicas for tool '{tool_name}' failed. Tried: {tried}. Last error: {last_error}",
                              retry_after_s=min(breaker_waits, default=None) if not tried else None)
 

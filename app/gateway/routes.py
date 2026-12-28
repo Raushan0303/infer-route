@@ -11,7 +11,7 @@ from typing import Any
 import anyio
 from contextlib import asynccontextmanager
 from fastapi import APIRouter, Depends, HTTPException, Request, Response
-from fastapi.responses import JSONResponse
+from fastapi.responses import JSONResponse, StreamingResponse
 from pydantic import ValidationError
 from app.adapters.errors import ProviderError
 from app.auth.authenticator import Principal, default_tenant_limits
@@ -105,6 +105,7 @@ from app.gateway.usage_writer import _kept_in_one_write, _log_usage
 from app.gateway.write_deadline import WriteDeadline
 from app.observability.log_words import may_quote
 from app.observability.metrics import (
+    gateway_overloaded_total,
     quota_exceeded_total,
     request_total,
     request_duration,
@@ -118,7 +119,7 @@ from app.observability.trace_context import TraceContext
 from app.observability.usage_metrics import record_billed_usage
 from app.core.database import db
 from app.core.config import settings
-from app.rag.embeddings import HELD_BYTES_PER_NUMBER, HELD_BYTES_PER_NUMBER_SENT_ON, EmbeddingCall
+from app.rag.embeddings import HELD_BYTES_PER_NUMBER, EmbeddingCall
 from app.rag.fencing import context_prefix, fenced_documents
 from app.rag.store import DocumentIdTaken
 from app.ratelimit.outage import LimitsUnavailable, outage_mode
@@ -1734,7 +1735,7 @@ async def create_embeddings(request: Request):
 
     known = EMBEDDING_MODELS.get(asked.model)  # any other is the configured one
     size = asked.dimensions or (known.dimensions if known else settings.rag_embedding_dim)
-    hold_vectors(request, len(texts) * size, HELD_BYTES_PER_NUMBER_SENT_ON)
+    hold_vectors(request, len(texts) * size, HELD_BYTES_PER_NUMBER)
 
     def embed():
         return _embed_texts(rag_embedding, texts, model=asked.model, dimensions=asked.dimensions,
@@ -1744,8 +1745,10 @@ async def create_embeddings(request: Request):
                                                embed=embed)
     mark_billed("yes")  # a failure from here on loses embeddings the provider billed
     assert charge is not None  # embed() always makes a call: only a cached retrieval makes none
-    return Response(await embeddings_reply(vectors, asked, prompt_tokens=charge.tokens, cost=charge.cost),
-                    media_type="application/json")
+    written = embeddings_reply(vectors, asked, prompt_tokens=charge.tokens, cost=charge.cost)
+    if len(vectors) == 1:
+        return Response(b"".join([piece async for piece in written]), media_type="application/json")
+    return StreamingResponse(written, media_type="application/json")  # each vector's text gone before the next is made
 
 
 def _body_namespace(body: dict) -> str:
@@ -1881,7 +1884,7 @@ async def mcp_invoke(tool_name: str, request: Request):
 
 def _tool_unanswered(tool_name: str, error: Exception, deadline_s: float) -> GatewayError:
     """The reply for a tool call no tool server answered: it says whether the tool may have run."""
-    from app.mcp.gateway import MCPDeadline, MCPNoAnswer, MCPNoRoom, MCPUnavailable
+    from app.mcp.gateway import MCPBusy, MCPDeadline, MCPNoAnswer, MCPNoRoom, MCPUnavailable
     if isinstance(error, MCPNoAnswer):
         # Not for a client to repeat by itself: the SDKs obey x-should-retry over the status.
         what = (f"did not answer within the call's deadline of {deadline_s:g} s ({REQUEST_TIMEOUT_HEADER} asks for "
@@ -1899,6 +1902,11 @@ def _tool_unanswered(tool_name: str, error: Exception, deadline_s: float) -> Gat
         return GatewayError(504, f"The tool {tool_name!r} was not reached within the call's deadline of "
                                  f"{deadline_s:g} s; it did not run", error_type="server_error",
                             code="request_deadline_exceeded")
+    if isinstance(error, MCPBusy):
+        gateway_overloaded_total.labels(cause="provider_share").inc()
+        return GatewayError(503, f"The server of the tool {tool_name!r} already has as many of the gateway's calls in "
+                                 "flight as one may have now; the tool did not run", error_type="server_error",
+                            code="gateway_overloaded", headers={"Retry-After": "1"})
     if isinstance(error, MCPUnavailable) and error.retry_after_s is not None:
         return GatewayError(503, f"The tool {tool_name!r} is unavailable: its recent calls went unanswered. Try again "
                                  "after the Retry-After seconds", error_type="server_error", code="tool_unavailable",

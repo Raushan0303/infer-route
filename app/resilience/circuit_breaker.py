@@ -23,7 +23,8 @@ def _wall_clock() -> float:
 
 @dataclass(frozen=True)
 class Admission:
-    """A call of `source` the breaker let through. `test_round` names the half-open round whose test slot it took, if any.
+    """A call of `source` the breaker let through at `at`. `test_round` names the half-open round whose test slot it
+    took, if any.
 
     Only the call holding a test slot may hand it back (record_no_verdict):
     a call let in while the breaker was closed, still running when it
@@ -33,6 +34,7 @@ class Admission:
 
     test_round: int | None = None
     source: str | None = None
+    at: float = 0.0
 
 
 # The values the inferroute_circuit_breaker_state gauge documents.
@@ -138,9 +140,10 @@ class CircuitBreaker:
     the breaker for a new test after the cooldown.
 
     `half_open_max_calls` test calls may be out at once, the last of them
-    never of a tenant that has one out already, and the first to succeed
-    closes it. With one, everybody waited for that one: a plain call of 100 s
-    lengthened an outage that was over by 100 s (ROUTE-B2).
+    never of a tenant that has one out already, and any that succeeds closes
+    it, even when others of its round failed first and opened it again. With
+    one, everybody waited for that one: a plain call of 100 s lengthened an
+    outage that was over by 100 s (ROUTE-B2).
 
     A passing health probe does not close it: the probe is a models-list
     call, which passes while chat calls fail or hang (overload), and closing
@@ -168,9 +171,13 @@ class CircuitBreaker:
       at least half of `minimum_calls` and fail at the rate as well. Without
       the first, ten bad calls one tenant had in flight at once and a single
       failed call of another's opened it: one of one is 100%.
-    - half-open: the tenant whose test call did not close it leaves the next
-      test to the others for one base cooldown, so its own bad calls cannot
-      keep a provider that works for them shut.
+    - half-open: a tenant whose test call failed gives its slot to the
+      others, and leaves the tests to them for one base cooldown, now and
+      each time the breaker is half-open again until it closes. Only failed
+      tests of two tenants open it again, for twice as long. One was enough:
+      a tenant whose calls failed at once ended each round while another's
+      good test call was still out, and kept a provider that worked shut for
+      everybody, five minutes at a time (SHARE-N1).
 
     Without a source (one tenant's own breaker, an MCP replica's) every
     failure counts alike.
@@ -207,14 +214,12 @@ class CircuitBreaker:
         self._closed_at = clock()
         self._streak: Counter[str | None] = Counter()  # failures in a row, by whose calls they were
         self._last_failure_time = 0.0  # the one that opened it, which its cooldown runs from
-        self._half_open_calls = 0
         self._test_round = 0  # counts the half-open rounds, so a slot is handed back only to its own round
         # Test calls of rounds before this one are overtaken by a later
         # failure verdict (each opening sets it), so their success no longer closes.
         self._first_live_round = 1
-        self._test_started_at = 0.0  # when the oldest test call still out took its slot
-        self._last_test: tuple[int, str | None] = (0, None)  # the round and source of the last test call let out
-        self._testers: Counter[str | None] = Counter()  # this round's test calls that are out, by whose they are
+        self._tests: list[Admission] = []  # while half-open: this round's test calls that are out, oldest first
+        self._failed_tests: dict[str | None, float] = {}  # since it last closed: each tenant's last failed test call
         self._state = CircuitBreakerState.CLOSED
         # False for a breaker whose name must not become a metric label (a tenant, a model name a caller typed).
         if report_state:
@@ -255,8 +260,6 @@ class CircuitBreaker:
         now = self.state_now
         if self._state == CircuitBreakerState.OPEN and now == CircuitBreakerState.HALF_OPEN:
             self._state = now
-            self._half_open_calls = 0
-            self._testers.clear()
             self._test_round += 1
             logger.info("Circuit breaker %s: OPEN → HALF_OPEN", self.provider_id)
         elif self._state == CircuitBreakerState.HALF_OPEN and now == CircuitBreakerState.OPEN:
@@ -290,28 +293,29 @@ class CircuitBreaker:
         return self.seconds_until_admitted()
 
     def _head_start_for_others(self, source: str | None) -> float:
-        """How long after the cooldown a test of `source` waits: 0, unless the last test was its own and failed."""
-        round_, tester = self._last_test
-        return float(self._cooldown) if source is not None and source == tester and round_ > 0 else 0.0
+        """How long a test of `source` waits after the others' may go: 0, unless its last one failed."""
+        return float(self._cooldown) if source is not None and source in self._failed_tests else 0.0
 
     def _turn_in(self, source: str | None) -> float:
         """Seconds until a half-open breaker takes a test call of `source`."""
-        if self._last_test[0] == self._test_round:
-            return 0.0  # its test call is this round's: another may follow it (half_open_max_calls)
-        since_opened = self._clock() - self._last_failure_time
-        return max(0.0, self._open_for + self._head_start_for_others(source) - since_opened)
+        others_go_from = max(self._half_open_since, self._failed_tests.get(source, 0.0))
+        return max(0.0, others_go_from + self._head_start_for_others(source) - self._clock())
+
+    @property
+    def _half_open_since(self) -> float:
+        return self._last_failure_time + self._open_for
 
     def _tests_out(self, source: str | None) -> bool:
         """Whether every test call this tenant may make now is out already."""
-        kept_for_others = 1 if source is not None and self._testers[source] > 0 else 0
-        return self._half_open_calls >= self._half_open_max - kept_for_others
+        kept_for_others = 1 if source is not None and any(test.source == source for test in self._tests) else 0
+        return len(self._tests) >= self._half_open_max - kept_for_others
 
     def _test_overdue(self) -> bool:
-        return self._half_open_calls > 0 and self._clock() - self._test_started_at >= self._half_open_timeout
+        return bool(self._tests) and self._clock() - self._tests[0].at >= self._half_open_timeout
 
     def _reopen(self) -> None:
         self._last_failure_time = self._clock()
-        self._half_open_calls = 0
+        self._tests.clear()
         self._state = CircuitBreakerState.OPEN
 
     @property
@@ -328,12 +332,9 @@ class CircuitBreaker:
             return Admission()
         if state == CircuitBreakerState.OPEN or self._tests_out(source) or self._turn_in(source) > 0:
             return None
-        if self._half_open_calls == 0:
-            self._test_started_at = self._clock()
-        self._half_open_calls += 1
-        self._last_test = (self._test_round, source)
-        self._testers[source] += 1
-        return Admission(self._test_round, source)
+        test = Admission(self._test_round, source, self._clock())
+        self._tests.append(test)
+        return test
 
     async def record_no_verdict(self, admission: Admission) -> None:
         """An admitted call ended without showing whether the provider works: give back its test slot, if it holds one.
@@ -344,11 +345,7 @@ class CircuitBreaker:
         no slot of the current round, and hands nothing back: else every such
         call ending at once (a shutdown) would let one more test call out.
         """
-        if (admission.test_round == self._test_round and self._state == CircuitBreakerState.HALF_OPEN
-                and self._half_open_calls > 0):
-            self._half_open_calls -= 1
-            self._testers[admission.source] -= 1
-            self._last_test = (0, None)  # it proved nothing, so its tenant may be the next test too
+        self._tests = [test for test in self._tests if test is not admission]
 
     async def record_success(self, admission: Admission | None = None, source: str | None = None) -> None:
         """The provider answered the call `admission` let through.
@@ -377,7 +374,6 @@ class CircuitBreaker:
         else:
             return
         self._streak.clear()
-        self._half_open_calls = 0
 
     def _is_the_verdict(self, admission: Admission | None) -> bool:
         """Whether a result decides this opening: a test call's, from a round no verdict has overtaken."""
@@ -393,9 +389,15 @@ class CircuitBreaker:
         lengthens its cooldown, as its success would not close it.
         """
         if self._state == CircuitBreakerState.HALF_OPEN and self._is_the_verdict(admission):
+            self._tests = [test for test in self._tests if test is not admission]
+            self._failed_tests[source] = self._clock()
+            failed = [tenant for tenant, at in self._failed_tests.items() if at >= self._half_open_since]
+            if source is not None and len(failed) < 2:
+                logger.info("Circuit breaker %s: a test call failed; the others' decide", self.provider_id)
+                return
             self._trip()
-            logger.warning("Circuit breaker %s: HALF_OPEN → OPEN (probe failed; open for %.0fs)",
-                           self.provider_id, self._open_for)
+            logger.warning("Circuit breaker %s: HALF_OPEN → OPEN (test calls of %d tenant(s) failed; open for %.0fs)",
+                           self.provider_id, len(failed), self._open_for)
         if self._state != CircuitBreakerState.CLOSED:
             return
         self._streak[source] += 1
@@ -448,26 +450,29 @@ class CircuitBreaker:
         return every.calls > every.failures
 
     def _trip(self) -> None:
-        """Open, for twice as long as last time unless it stayed closed for a whole window since."""
+        """Open, for twice as long as last time unless it stayed closed for a whole window since.
+
+        The test calls of the round it ends are still out, and the success of one closes it: a newer
+        answer than the failures. Those of the rounds before are not.
+        """
         now = self._clock()
         if self._state == CircuitBreakerState.CLOSED and now - self._closed_at >= self._window_s:
             self._trips = 0
         self._trips += 1
         self._open_for = min(self._cooldown * 2 ** (self._trips - 1), self._max_cooldown)
-        self._first_live_round = self._test_round + 1
+        self._first_live_round = self._test_round + (self._state == CircuitBreakerState.CLOSED)
         self._last_failure_time = now
-        self._half_open_calls = 0
+        self._tests.clear()
         self._state = CircuitBreakerState.OPEN
 
     def _close(self) -> None:
         self._closed_at = self._clock()
         self._window.clear()  # what failed before the opening has been judged already
-        self._last_test = (0, None)
+        self._failed_tests.clear()
         self._state = CircuitBreakerState.CLOSED
 
     def reset(self) -> None:
         self._streak.clear()
-        self._half_open_calls = 0
         self._trips = 0
         self._open_for = float(self._cooldown)
         self._close()

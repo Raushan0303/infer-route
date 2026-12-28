@@ -87,12 +87,14 @@ _ROUTES = _gateway("routes_money", "routes", "charged_amount", "caller_chosen_na
                    "unanswered_attempts", "unusable_replies", "tenant_limits", "unreported_usage_quota",
                    "quota_hold_on_cancel", "gateway_internal_usage", "snapshot_pricing", "cost_reporting",
                    "usage_counters", "spend_reconciles", "rag_upsert", "rag_chat", "keys_mode", "mcp_grants",
-                   "mcp_fair_share", "vectors_held", "strict_bodies", "semantic_cache_opt_in", "reply_ids", "auto_tiers", "tenant_routing_configs",
+                   "mcp_fair_share", "vectors_held", "backend_share", "strict_bodies", "semantic_cache_opt_in", "reply_ids",
+                   "auto_tiers", "tenant_routing_configs",
                    "chat_contract", "billed_signal", "attribution", "retry_hints_and_attempts", "operator_surfaces",
                    "trace_correlation", "admin_api", "tenant_walls", "mcp_registrations_kept", "health_ready",
                    "openai_embeddings", "unusable_embeddings", "streaming", "fair_share", "see_failures",
                    "cancelled_attempts", "embedding_attempts", "body_cost", "llm_span", "trace_content") + [
-                       "tests/ratelimit/test_outage_modes.py", "tests/experiments/test_ab_routing_e2e.py"]
+                       "tests/ratelimit/test_outage_modes.py", "tests/experiments/test_ab_routing_e2e.py",
+                       "tests/chaos/test_error_table.py"]
 # Each target module, and the tests that pin it, the closest first (a run stops at its first failure).
 TARGETS: dict[str, list[str]] = {
     "app/budget/estimate.py": ["tests/budget/test_estimate.py", "tests/budget/test_true_bound.py", "tests/budget",
@@ -166,6 +168,7 @@ TARGETS: dict[str, list[str]] = {
                                    "tests/resilience/test_fair_breakers.py", *_FAILOVER],
     "app/resilience/circuit_breaker.py": ["tests/resilience/test_circuit_breaker.py",
                                           "tests/resilience/test_breaker_slots_and_waits.py",
+                                          "tests/resilience/test_one_tenants_tests.py",
                                           "tests/resilience/test_shared_breakers.py", *_FAILOVER],
     # The wire: what a provider is asked, and the tokens, finish and error its answer is read as.
     "app/adapters/openai.py": ["tests/adapters/test_openai_wire.py", "tests/adapters/test_openai_adapter.py",
@@ -182,13 +185,15 @@ TARGETS: dict[str, list[str]] = {
     # Who is served when a process is full, and what a failure of Redis means then.
     "app/adapters/pool.py": ["tests/adapters/test_probe_and_pool.py", "tests/adapters/test_split_pool.py"],
     "app/adapters/split_pool.py": ["tests/adapters/test_split_pool.py", "tests/adapters/test_probe_and_pool.py"],
-    "app/resilience/in_flight.py": ["tests/gateway/test_fair_share.py", "tests/gateway/test_tenant_limits.py",
-                                    "tests/gateway/test_operator_surfaces.py", "tests/gateway/test_held_back_calls.py"],
+    "app/resilience/in_flight.py": _gateway("backend_share", "fair_share", "tenant_limits", "operator_surfaces",
+                                            "held_back_calls", "provider_share"),
     "app/resilience/upstream_share.py": ["tests/resilience/test_upstream_share.py", "tests/gateway/test_fair_share.py",
                                          "tests/chaos/test_error_table.py"],
     "app/core/redis_store.py": ["tests/core/test_redis_store.py", "tests/core/test_late_loop.py",
                                 "tests/gateway/test_redis_outage.py", "tests/chaos/test_outage_table.py"],
     "app/core/loop_lateness.py": ["tests/core/test_late_loop.py"],
+    # Who may hold Postgres's few connections: a tenant that takes them all stops everyone's writes.
+    "app/core/connection_share.py": ["tests/core/test_connection_share.py", *_gateway("rag_share_postgres")],
     # The request path. What an attempt that failed cost is read from how far its exchange got.
     "app/adapters/exchange.py": ["tests/adapters/test_exchange.py", "tests/adapters/test_kept_connection_partial_head.py",
                                  "tests/adapters/test_status_decides.py", "tests/adapters/test_kept_connections.py",
@@ -208,13 +213,15 @@ TARGETS: dict[str, list[str]] = {
                                        "tests/routing/test_model_pinning.py",
                                        "tests/resilience/test_upstream_share.py",
                                        "tests/resilience/test_shared_breakers.py",
-                                       *_gateway("fair_share", "held_back_calls", "stream_lifecycle", "streaming"),
+                                       *_gateway("fair_share", "held_back_calls", "provider_share", "backend_share", "stream_lifecycle",
+                                                 "streaming"),
                                        "tests/chaos/test_error_table.py"],
     "app/gateway/routes.py": _ROUTES,
     "app/routing/replicas.py": ["tests/routing/test_replicas.py", "tests/routing/test_busy_wave.py",
                                 "tests/adapters/test_status_decides.py"],
     "app/gateway/embeddings.py": _gateway("openai_embeddings", "embedding_attempts", "embedding_metering",
-                                          "unusable_embeddings", "routes_money", "gateway_internal_usage", "loop_held"),
+                                          "unusable_embeddings", "routes_money", "gateway_internal_usage", "loop_held", "vectors_held",
+                                          "backend_share"),
     "app/gateway/errors.py": [*_gateway("error_replies", "normalized_errors", "provider_error_text",
                                         "errors_repeat_little", "strict_bodies", "openai_fields", "chat_contract", "billed_signal",
                                         "retry_hints_and_attempts", "budget_routes", "held_back_calls", "routes",
@@ -487,7 +494,8 @@ def _uncalled(path: str, scope: str) -> bool:
     return any(scope == name or scope.startswith(name + ".") for name in UNCALLED.get(path, {}))
 
 
-def mutants_of(path: str) -> list[Mutant]:
+def mutants_of(path: str, among: set[str] | None = None) -> list[Mutant]:
+    """The mutants of the module at `path`; with `among`, only those of these ids (each costs a parse of the module)."""
     source = (ROOT / path).read_text()
     finder = _Finder(path, source)
     module = ast.parse(source)
@@ -502,6 +510,8 @@ def mutants_of(path: str) -> list[Mutant]:
         key = (scope, kind, original, replacement)
         seen[key] += 1
         mutant = Mutant(path, scope, kind, original, replacement, seen[key], line, start, end)
+        if among is not None and mutant.id not in among:
+            continue
         try:
             at = bisect.bisect_right(ends, start)
             ast.parse(source[ends[at - 1]:start] + replacement + source[end:ends[at]])

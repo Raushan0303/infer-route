@@ -28,6 +28,7 @@ from app.resilience.call_progress import tracking_attempt
 from app.resilience.circuit_breaker import CircuitBreaker
 from app.resilience.retry_budget import RetryBudget
 from app.resilience.failover import FailoverChain, NoProviderAvailable
+from app.resilience.in_flight import backend_full, enter_backend
 from app.resilience.upstream_share import (
     WEIGHT_HEADER,
     AccountPlace,
@@ -105,6 +106,11 @@ class RouteInputs:
     """
     complexity: str | None = None
     config: RoutingConfig | None = None
+
+
+def _backend_of(provider: ProviderHealth) -> str:
+    """What its calls wait for, as the places are shared out: one account's entries hang together."""
+    return f"chat:{provider.account}"
 
 
 def _health_wait() -> float:
@@ -445,27 +451,32 @@ class RoutingService:
                 "those it has succeeds", code="no_provider_available", retry_after_s=1)
 
     def _refuse_past_its_share(self, provider: ProviderHealth) -> None:
-        """Hold the call back when its provider's calls have their share of the gateway, and others may need the rest.
+        """Hold the call back when its provider has as many calls as one backend may have now, and others may need the rest.
 
         A provider that hung took every place until its breaker could open,
         after the first read timeout (120 s), and the tenants of a healthy one
         were refused (ROUTE-B1). At once, not after the wait for a connection:
-        the call that waits holds a place too. A lone provider has them all.
+        the call that waits holds a place too. The rule is every backend's
+        (app/resilience/in_flight.py). A lone provider has all the places.
         """
         if provider.provider_id in self._own_ceilings:
             return
-        ceiling = max(1, int(settings.gateway_max_in_flight * settings.provider_in_flight_share))
-        if (self._registry.account_in_flight(provider.account) >= ceiling
-                and self._registry.another_may_serve(provider.account)):
+        if backend_full(_backend_of(provider), alone=not self._registry.another_may_serve(provider.account)):
             raise ProviderError.share_full(provider.provider_id)
 
-    def _enter(self, provider_id: str) -> None:
+    def _enter(self, provider: ProviderHealth) -> Callable[[], None]:
+        """Count an attempt at `provider`; what comes back says it has ended."""
+        provider_id = provider.provider_id
         self._registry.increment_in_flight(provider_id)
         provider_in_flight.labels(provider=provider_id).inc()
+        leave_backend = enter_backend(_backend_of(provider))
 
-    def _leave(self, provider_id: str) -> None:
-        self._registry.decrement_in_flight(provider_id)
-        provider_in_flight.labels(provider=provider_id).dec()
+        def leave() -> None:
+            leave_backend()
+            self._registry.decrement_in_flight(provider_id)
+            provider_in_flight.labels(provider=provider_id).dec()
+
+        return leave
 
     def warn_of_unshared_accounts(self) -> None:
         """At startup, with every provider registered (app/resilience/upstream_share.py)."""
@@ -547,7 +558,7 @@ class RoutingService:
             self._refuse_past_the_unproven(provider)
             self._refuse_past_its_share(provider)
             place = self._take_upstream_share(provider, plan, extra_headers)
-            self._enter(provider.provider_id)
+            leave = self._enter(provider)
             try:
                 with _own_failures_told_apart(provider.provider_id, plan.model_for(provider)):
                     response = await provider.adapter.complete(plan.request_for(provider),
@@ -561,7 +572,7 @@ class RoutingService:
                 self._give_back_if_unsent(provider, place, error)
                 raise
             finally:
-                self._leave(provider.provider_id)
+                leave()
 
         return await self._execute(plan, action, extra_headers)
 
@@ -588,7 +599,7 @@ class RoutingService:
         self._refuse_past_the_unproven(provider)
         self._refuse_past_its_share(provider)
         place = self._take_upstream_share(provider, plan, extra_headers)
-        self._enter(provider_id)
+        leave = self._enter(provider)
         events = provider.adapter.stream(request, extra_headers=extra_headers)
         try:
             with _own_failures_told_apart(provider_id, plan.model_for(provider)):
@@ -598,7 +609,7 @@ class RoutingService:
         except BaseException as error:
             with anyio.CancelScope(shield=True):
                 await events.aclose()
-            self._leave(provider_id)
+            leave()
             self._give_back_if_unsent(provider, place, error)
             raise
         model = plan.model_at(provider)
@@ -607,7 +618,7 @@ class RoutingService:
         async def on_close(error: BaseException | None) -> None:
             # No update_latency here: a stream's duration is the reply's
             # length, not the provider's speed, and would skew latency routing.
-            self._leave(provider_id)
+            leave()
             if error is not None and _charges_breaker(error):
                 await self._breakers.gate(provider_id, model, tenant).failed()
 

@@ -242,9 +242,11 @@ class Settings(BaseSettings):
     # three times for an image, up to six times for text with an emoji, about
     # 1 KB for a message however short (app/gateway/body.py).
     # Past its own share, which counts a body's announced size, a tenant gets a
-    # 429 tenant_concurrency_limit; past the total, which counts what has come
-    # in, a 503 gateway_overloaded. One body alone always fits, and one of up to
-    # 256 KiB (as counted) is never refused for the total.
+    # 429 tenant_concurrency_limit; past three times what is still free of the
+    # total, which counts what has come in, a 503 gateway_overloaded, so a few
+    # tenants cannot take all of it. One body alone always fits, and one of up to
+    # 256 KiB (as counted) is never refused for the total. The vectors a call
+    # asks for count as well, 5 bytes a number (app/rag/embeddings.py).
     # In the 1.5 GiB an instance is advised, the total leaves room for the process
     # itself (about 200 MiB), the small bodies beside it (128 MiB at most), the
     # RAG documents (128 MiB) and
@@ -423,8 +425,9 @@ class Settings(BaseSettings):
     circuit_breaker_failure_threshold: int = Field(default=5, gt=0)
     circuit_breaker_cooldown_seconds: int = Field(default=15, gt=0)
     # Test calls out at once after a cooldown (one tenant never has them all, above 1): the first to succeed closes
-    # the breaker, and every other call is refused meanwhile. With 1 a finished outage goes on for as long as that call
-    # takes; more also send a provider that still hangs more calls, which it may bill.
+    # the breaker, and every other call is refused meanwhile. One that fails gives its place to another call; the
+    # breaker opens again when those of two tenants have failed. With 1 a finished outage goes on for as long as that
+    # call takes; more also send a provider that still hangs more calls, which it may bill.
     circuit_breaker_half_open_max_calls: int = Field(default=3, gt=0)
     # A half-open test call with no verdict for this long reopens the breaker,
     # for a new test after the cooldown. It bounds a lost test call (one that
@@ -500,9 +503,11 @@ class Settings(BaseSettings):
     # "anthropic=800,vllm=64" (app/adapters/pool.py), for vLLM on each
     # replica. A provider not listed has gateway_max_in_flight, so every call let in finds one.
     upstream_max_connections: str = ""
-    # The most of gateway_max_in_flight that one provider account's calls take while another account can serve: one
-    # that hangs, until its breaker opens (upstream_read_timeout_s), otherwise fills the gateway for the tenants of
-    # the others. Past it a call goes to its next provider, or gets a 503 gateway_overloaded at once. A provider in
+    # The most of gateway_max_in_flight that calls to one backend (a chat provider's account, an MCP tool server, the
+    # embeddings API) take when no other is busy: one that hangs, until its breaker opens (upstream_read_timeout_s),
+    # otherwise fills the gateway for the tenants of the others. It is held as a multiple of the places that are free,
+    # share / (1 - share), so that several that hang leave some too (app/resilience/in_flight.py). Past it a call goes
+    # to its next provider, or gets a 503 gateway_overloaded at once. A lone chat provider may take every place, one in
     # upstream_max_connections has that number instead, and 1 turns this off.
     provider_in_flight_share: float = Field(default=0.75, gt=0, le=1)
     # A provider that answers 429 or "overloaded" with a Retry-After gets no

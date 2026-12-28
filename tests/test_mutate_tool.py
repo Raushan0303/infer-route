@@ -131,8 +131,9 @@ def test_the_verdict_needs_the_bar_and_every_survivor_listed():
 def test_every_listed_equivalent_is_a_mutant_the_tool_still_plants():
     # An entry whose code changed no longer names a mutant: it must go, not linger to excuse nothing (or,
     # after a later edit, the wrong thing). Each also says why.
-    planted_ids = {m.id for path in mutate.TARGETS for m in mutate.mutants_of(path)}
     entries = json.loads(mutate.EQUIVALENT.read_text())
+    listed = {e["id"] for e in entries}  # and only these are looked for: all of them take a minute of CPU
+    planted_ids = {m.id for path in mutate.TARGETS for m in mutate.mutants_of(path, listed)}
     assert [e["id"] for e in entries if e["id"] not in planted_ids] == []
     assert all(len(e["why"]) > 40 for e in entries)
     assert len({e["id"] for e in entries}) == len(entries)

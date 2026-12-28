@@ -343,9 +343,8 @@ async def test_a_tenant_whose_test_call_failed_leaves_the_next_test_to_the_other
     gateway.fails["a"] = _server_error()
     gateway.clock.advance(COOLDOWN_S)
     assert await gateway.call("a") == "failed"  # the test call
-    gateway.clock.advance(2 * COOLDOWN_S)
-    assert gateway.shared.state is HALF_OPEN
-    assert await gateway.call("a") == "refused"  # the next test is the others'
+    assert gateway.shared.state is HALF_OPEN  # one tenant's failure is not the provider's
+    assert await gateway.call("a") == "refused"  # the next test is the others', and they need not wait for it
     assert await gateway.call("b") == "ok"
     assert gateway.shared.state is CLOSED
 
@@ -357,10 +356,8 @@ async def test_with_no_other_tenant_calling_it_gets_its_turn_one_cooldown_later_
     gateway.fails["a"] = _server_error()
     gateway.clock.advance(COOLDOWN_S)
     await gateway.call("a")
-    assert gateway.shared.seconds_until_admitted("a") == 3 * COOLDOWN_S  # its 30 s cooldown, then the others' 15 s
-    assert gateway.shared.seconds_until_admitted("b") == 2 * COOLDOWN_S
-    gateway.clock.advance(2 * COOLDOWN_S)
     assert gateway.shared.seconds_until_admitted("a") == COOLDOWN_S
+    assert gateway.shared.seconds_until_admitted("b") == 0
     gateway.clock.advance(COOLDOWN_S)
     del gateway.fails["a"]
     assert await gateway.call("a") == "ok"

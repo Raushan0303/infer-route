@@ -123,10 +123,6 @@ class ProviderRegistry:
             return False
         return provider.proved_at is None or provider.proved_at < provider.unhealthy_since
 
-    def account_in_flight(self, account: str) -> int:
-        """The calls in flight on one provider account: of every entry that uses it."""
-        return sum(p.in_flight for p in self._providers.values() if p.account == account)
-
     def another_may_serve(self, account: str) -> bool:
         """Whether a provider on another account may be called now (routable())."""
         return any(p.account != account and (p.status == STATUS_HEALTHY or p.may_serve)
