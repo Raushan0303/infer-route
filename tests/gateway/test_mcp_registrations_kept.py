@@ -52,6 +52,15 @@ async def test_registering_a_server_keeps_every_tool_it_lists(harness):
 
 
 @pytest.mark.asyncio
+async def test_a_server_registered_where_nothing_keeps_it_is_not_called_persisted(harness):
+    harness.keys_mode()
+    harness.set_state(mcp_registry=None, mcp_gateway=DiscoveringGateway(MCPRegistry()))
+    r = await harness.request("POST", "/v1/mcp/servers/register", key=ADMIN_TOKEN,
+                              json={"replica_id": "r1", "endpoint": "http://mcp.internal:9000"})
+    assert r.status_code == 200 and r.json()["persisted"] is False
+
+
+@pytest.mark.asyncio
 async def test_a_registry_without_postgres_keeps_nothing():
     assert await MCPRegistry().keep(["search"], "r1", "http://mcp.internal:9000") is False
 

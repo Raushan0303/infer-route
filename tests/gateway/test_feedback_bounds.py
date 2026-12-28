@@ -7,6 +7,8 @@ import pytest
 
 from app.core.config import settings
 from app.evals.feedback import FeedbackStore
+from app.gateway.tenancy import tenant_id_for_name
+from tests.gateway.app_harness import ADMIN_TOKEN
 
 
 @pytest.mark.asyncio
@@ -45,6 +47,37 @@ async def test_a_comment_up_to_the_limit_is_kept(harness, feedback):
 
 
 @pytest.mark.asyncio
+async def test_a_trace_id_as_long_as_its_column_is_kept(harness, feedback):
+    assert (await _submit(harness, trace_id="a" * 64)).status_code == 200
+    assert [entry.trace_id for entry in feedback.get_entries()] == ["a" * 64]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("body", [{"thumbs": "sideways"}, {"thumbs": None}, {"trace_id": ""}])
+async def test_feedback_that_names_no_trace_or_no_verdict_is_a_400_and_nothing_is_kept(harness, feedback, body):
+    assert (await _submit(harness, **body)).status_code == 400
+    assert feedback.get_entries() == []
+
+
+@pytest.mark.asyncio
+async def test_a_tenant_reads_its_own_feedback_and_the_operator_everyones_or_one_tenants(harness):
+    harness.keys_mode()
+    harness.set_state(feedback_store=FeedbackStore())
+    acme, beta = await harness.issue("acme"), await harness.issue("beta")
+    for key, thumbs in ((acme, "up"), (acme, "down"), (beta, "up")):
+        body = {"trace_id": "t1", "thumbs": thumbs}
+        assert (await harness.request("POST", "/v1/feedback", key=key, json=body)).status_code == 200
+    seen = {}
+    for who, key, query in (("acme", acme, ""), ("the operator", ADMIN_TOKEN, ""),
+                            ("the operator, of beta", ADMIN_TOKEN, "?tenant=beta"),
+                            ("the operator, of beta by id", ADMIN_TOKEN, f"?tenant_id={tenant_id_for_name('beta')}")):
+        seen[who] = (await harness.request("GET", f"/v1/feedback/stats{query}", key=key)).json()["total"]
+    assert seen == {"acme": 2, "the operator": 3, "the operator, of beta": 1, "the operator, of beta by id": 1}
+    others = await harness.request("GET", "/v1/feedback/stats?tenant=beta", key=acme)
+    assert others.status_code == 403
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("body, param", [
     ({"comment": "x" * (settings.feedback_max_comment_chars + 1)}, "comment"),
     ({"comment": {"nested": "object"}}, "comment"),
@@ -72,3 +105,11 @@ async def test_a_lone_surrogate_is_a_400_and_nothing_is_kept(harness, feedback, 
     assert r.status_code == 400, r.text
     assert (r.json()["error"]["code"], r.json()["error"]["param"]) == ("invalid_value", param)
     assert feedback.get_entries() == []
+
+
+@pytest.mark.asyncio
+async def test_a_gateway_that_keeps_no_feedback_counts_none_and_takes_none(harness):
+    harness.open_mode()
+    harness.set_state(feedback_store=None)
+    assert (await harness.request("GET", "/v1/feedback/stats")).json() == {"total": 0}
+    assert (await _submit(harness)).status_code == 503

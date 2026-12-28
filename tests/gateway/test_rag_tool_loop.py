@@ -56,6 +56,21 @@ async def test_turn_two_of_a_tool_loop_sends_the_question_with_the_same_context(
     assert json.loads(adapter.requests[1].messages[1].tool_calls[0].function.arguments) == {"order": 7}
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("results", [1, 2, 3])
+async def test_the_question_is_found_behind_any_number_of_tool_results(harness, results):
+    adapter, retrieval = harness.sonnet(), Retrieval()
+    harness.set_state(rag_service=retrieval)
+    harness.open_mode()
+    calls = [{"id": f"c{i}", "type": "function", "function": {"name": "lookup", "arguments": "{}"}}
+             for i in range(results)]
+    history = [QUESTION, {"role": "assistant", "content": None, "tool_calls": calls},
+               *({"role": "tool", "tool_call_id": call["id"], "content": "ok"} for call in calls)]
+    assert (await harness.chat(messages=history, tools=TOOLS, namespace="docs")).status_code == 200
+    assert retrieval.queries == ["refund time for order 7?"]
+    assert adapter.requests[0].messages[0].content.startswith(PREAMBLE)
+
+
 # -- with Claude's thinking carried (G1 + G4) -----------------------------------
 
 class ChangingRetrieval:

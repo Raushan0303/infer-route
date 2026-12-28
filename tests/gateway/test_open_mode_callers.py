@@ -53,6 +53,15 @@ async def test_a_caller_that_is_not_on_this_machine_is_refused(open_gateway, cas
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("interface", ["192.168.1.20", "[fe80::1]", "[fe80::1%25en0]"])
+async def test_a_call_that_reached_a_network_interface_is_refused_whatever_it_says_of_itself(open_gateway, interface):
+    """Bound to 0.0.0.0 by mistake: the socket's own address gives it away when the rest of the request looks local."""
+    r = await post(base_url=f"http://{interface}:8070", headers={"Host": "localhost:8070"})
+    assert r.status_code == 403 and "reached a network interface" in r.json()["error"]["message"]
+    assert open_gateway.requests == []
+
+
+@pytest.mark.asyncio
 async def test_a_page_the_operator_lists_may_call(open_gateway, monkeypatch):
     monkeypatch.setattr(settings, "cors_allow_origins", "http://localhost:3000")
     assert (await post(headers={"Origin": "http://localhost:3000"})).status_code == 200

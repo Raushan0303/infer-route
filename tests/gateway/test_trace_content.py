@@ -95,6 +95,15 @@ async def test_a_tenant_that_opted_in_gets_its_text_on_the_span(harness, ended_s
 
 
 @pytest.mark.asyncio
+async def test_a_trace_keeps_2000_characters_of_each_text(harness, ended_spans, monkeypatch):
+    harness.open_mode()
+    monkeypatch.setattr(settings, "trace_content_tenants", "*")
+    harness.sonnet(reply(content="b" * 3000))
+    await harness.chat(messages=[{"role": "user", "content": "a" * 3000}])
+    assert (ended_spans[0].prompt, ended_spans[0].completion) == ("a" * 2000, "b" * 2000)
+
+
+@pytest.mark.asyncio
 async def test_another_tenant_s_opt_in_does_not_cover_this_one(harness, ended_spans, exported, monkeypatch):
     harness.keys_mode()
     monkeypatch.setattr(settings, "trace_content_tenants", "beta")

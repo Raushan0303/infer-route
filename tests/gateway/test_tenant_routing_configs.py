@@ -261,6 +261,21 @@ async def test_a_config_the_gateway_cannot_honour_is_the_admins_400(harness, bod
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("body", [[], "cfg", {}, {"tenant": "acme", "config_id": ""}])
+async def test_a_config_with_no_id_is_a_400_and_nothing_is_kept(harness, body):
+    from tests.gateway.app_harness import ADMIN_TOKEN
+
+    class KeepsNothing(Configs):
+        async def create(self, config):
+            raise AssertionError("it was kept")
+
+    harness.keys_mode()
+    harness.set_state(config_registry=KeepsNothing())
+    r = await harness.request("POST", "/v1/routing/configs", key=ADMIN_TOKEN, json=body)
+    assert r.status_code == 400 and "config_id" in r.json()["error"]["message"]
+
+
+@pytest.mark.asyncio
 async def test_a_tenant_reads_its_config_as_an_object(harness, acme):
     harness.set_state(config_registry=Configs(_config(("anthropic", "claude-haiku-5-5"), retry_attempts=2)))
     r = await harness.request("GET", "/v1/routing/configs/cfg", key=acme)

@@ -3211,7 +3211,6 @@ One party crowding out the others, again: a review found the third shared resour
 - More tenants searching at once than fit in the memory limit load their documents again and again, about 0.3 s of the loop's time, in short steps, for 2,000 documents. Not measured with real traffic.
 - The places, shares and memory are per process.
 - An upsert refused with a 503 has paid for its embeddings.
-- `app/gateway/usage_writer.py` still takes its connection with no time limit (lane watch has the file).
 
 **Defaults taken**
 
@@ -3279,6 +3278,34 @@ An independent scoring found states that hurt callers or lose money while no ale
 **Started for real**
 
 - The whole one-host deployment, from the image at f204054 with a fake provider: every service up, both scrape targets answering, the rules all loaded with only Watchdog firing, the host's memory and disk and the container's own limit (1.5 GiB) read, and every query of the dashboard accepted. The alerts' receivers are still placeholders, so nothing was delivered.
+
+## Lane gate, the request path (2026-12-28): what changed and why
+
+**The request path in the mutation gate (QUAL-R3-REQUEST-PATH)**
+
+The gate of `ci/mutate.py` held the code that prices, streams, fails over and talks to the providers, and left out the code every call goes through first: the middleware, the routes, the router. A review planted two bugs there, and all 4,653 tests passed. No bug was found in the code itself; what was missing is tests.
+
+- The first: a stream that fails to start was never taken off the provider's count of calls in flight. The provider looks busier with each one, so calls go elsewhere, and an unhealthy one that is let through a few calls at a time gets none. (`tests/routing/test_routing_service.py`)
+- The second: open mode's check that a call came in on the loopback interface. Without it, a gateway in open mode that listens on a network interface serves anyone whose call says it is local. (`tests/gateway/test_open_mode_callers.py`)
+
+| Module | Mutants | Killed | Listed as equivalent |
+|---|---|---|---|
+| `app/adapters/exchange.py` | 103 | 99 (96.1%) | 4 |
+| `app/gateway/middleware.py` | 222 | 215 (96.8%) | 7 |
+| `app/routing/routing_service.py` | 174 | 169 (97.1%) | 5 |
+| `app/gateway/routes.py` | 574 | 558 (97.2%) | 16 |
+| `app/routing/replicas.py` | 204 | 192 (94.1%) | 12 |
+| `app/gateway/embeddings.py` | 83 | 81 (97.6%) | 2 |
+| `app/gateway/errors.py` | 228 | 222 (97.4%) | 6 |
+
+- Other bugs that no test would have noticed, and that fail one now: a call refused at its key's token quota that kept the tenant's tokens until the hold ran out, and the same for a stream refused before a provider was asked, a reply from the cache, and a search the RAG cache answered; a retrieval's attempt line left open, which bills a call nobody made after a crash; a call that timed out charged at the provider's default model, not the one it named; a reply nobody could use, missing from the spend metrics; a provider priced as another one; a key without the `rag` scope reading documents through a chat; a body of exactly the size limit refused; a trace marked as recorded when it was not; and an experiment told of cached replies, which cost nothing and take no time.
+- The gate now holds 5,581 mutants. The nightly runs them in six parts, where it was four (`make mutate SHARD=2/6`), so each part has about 930 mutants (it was 1,000 in four parts, and would have been 1,400).
+- Every one of the 52 survivors is listed in `tests/mutation/equivalent.json` with the reason nothing can tell it from the code.
+- A test of the write deadline gave an upsert 0.2 s to reach its embedding call. On a busy machine it did not, and failed. It has 1 s now. (`tests/gateway/test_embedding_attempts.py`)
+
+**Defaults taken**
+
+- Default taken 2026-12-28, owner to confirm: six parallel mutation jobs a night.
 
 ## What an existing caller will notice (changed on purpose)
 

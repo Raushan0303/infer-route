@@ -630,5 +630,209 @@
  {
   "id": "app/resilience/upstream_share.py::AccountShare.settle::boolean::'and'->'or'#1",
   "why": "Both are there or neither: a place among the tokens is held exactly when its account limits them."
+ },
+ {
+  "id": "app/adapters/exchange.py::Exchange.__init__::constant::'False'->'True'#4",
+  "why": "Its one reader, may_have_run, first needs sent_at, and the step that sets sent_at sets refused to False just before."
+ },
+ {
+  "id": "app/adapters/exchange.py::Exchange._record::drop-call::'_READING_HEAD.set(None)'->'pass'#1",
+  "why": "A read reported after the head is of the body, to an exchange that is `answered`: closed_unread returns on that before it looks at head_read or answer_began, and the next request on the task sets an exchange of its own."
+ },
+ {
+  "id": "app/adapters/exchange.py::Exchange._record::drop-call::'_READING_HEAD.set(None)'->'pass'#2",
+  "why": "httpcore closes a connection whose head failed and reads it no more, and the next request on the task (the one resend too) sets an exchange of its own before it reads."
+ },
+ {
+  "id": "app/adapters/exchange.py::_ObservedBackend.sleep::drop-call::'await self._backend.sleep(seconds)'->'pass'#1",
+  "why": "httpcore sleeps only between its own connection retries, and every pool here has retries=0, httpx's default: nothing calls it."
+ },
+ {
+  "id": "app/routing/routing_service.py::RoutePlan::constant::'False'->'True'#2",
+  "why": "init=False of a private field: nobody passes _input to RoutePlan, so whether it could be passed changes nothing."
+ },
+ {
+  "id": "app/routing/routing_service.py::RoutePlan::constant::'False'->'True'#3",
+  "why": "repr=False of a private field: no code prints or logs a RoutePlan."
+ },
+ {
+  "id": "app/routing/routing_service.py::RoutingService._auto_plan::boolean::'or'->'and'#2",
+  "why": "Every strategy picks out of the list it is given (`capable`) or returns None, and None is not in that list: the two clauses are true together or not at all."
+ },
+ {
+  "id": "app/routing/routing_service.py::RoutingService._auto_plan::boolean::'and'->'or'#1",
+  "why": "`complexity` is set exactly when `tiered` is: the lines above work it out for a tiered strategy and leave it None for any other."
+ },
+ {
+  "id": "app/routing/routing_service.py::RoutingService._auto_plan::boolean::'and'->'or'#2",
+  "why": "`complexity` is set exactly when `tiered` is: the lines above work it out for a tiered strategy and leave it None for any other."
+ },
+ {
+  "id": "app/gateway/middleware.py::RequestIdMiddleware.__call__::constant::'500'->'501'#1",
+  "why": "The status sent is the 500 of the JSONResponse beside it; the error is made for its body only, which holds no status."
+ },
+ {
+  "id": "app/gateway/middleware.py::_rate_limited::constant::'429'->'430'#1",
+  "why": "The status sent is the 429 of the JSONResponse beside it; the error is made for its body only, which holds no status."
+ },
+ {
+  "id": "app/gateway/middleware.py::BodySizeLimitMiddleware.__call__::constant::'0'->'1'#1",
+  "why": "A body of no stated length is announced as 2 bytes, not 0, until its first 2 bytes are in: the counts that is added to are held against limits of megabytes."
+ },
+ {
+  "id": "app/gateway/middleware.py::_host_name::constant::'1'->'2'#2",
+  "why": "It splits a name that holds exactly one colon, so at most once either way."
+ },
+ {
+  "id": "app/gateway/middleware.py::_take_token::constant::'False'->'True'#1",
+  "why": "The default is never used: check() returns a RateLimitResult, which always has failed_open."
+ },
+ {
+  "id": "app/gateway/middleware.py::_take_token::constant::'False'->'True'#2",
+  "why": "The default is never used: check() returns a RateLimitResult, which always has counted_locally."
+ },
+ {
+  "id": "app/gateway/routes.py::_log_call::constant::'True'->'False'#1",
+  "why": "_charged_by_part() returns one charge for each part, so the two lists always have one length and strict has nothing to refuse."
+ },
+ {
+  "id": "app/gateway/routes.py::_charged_by_part::constant::'1e-8'->'2e-08'#1",
+  "why": "A charge that is the parts' sum rounded to 8 decimals is at most 5e-9 from it, inside both. Any other charge (a whole hold) is told apart by both unless it is within two hundred-millionths of a dollar of the sum, and then the rows come to it either way."
+ },
+ {
+  "id": "app/gateway/routes.py::_last_user_message::constant::'1'->'2'#2",
+  "why": "One step more looks at index -1, the last message again, which was the first one looked at."
+ },
+ {
+  "id": "app/gateway/routes.py::_build_rag_transform::constant::'0'->'1'#2",
+  "why": "The first context_tokens is never shown: x_rag and the trace take the block only when documents were retrieved, and their count was written over it by then."
+ },
+ {
+  "id": "app/gateway/routes.py::_build_rag_transform::constant::'False'->'True'#1",
+  "why": "The first cache_hit is never shown: the route writes the real one over it before x_rag goes into a reply."
+ },
+ {
+  "id": "app/gateway/routes.py::_note_attempt_cost::constant::'8'->'9'#1",
+  "why": "Both numbers have at most 8 decimals (total_cost, embedding_cost and this line round them), so their sum has too, and rounding it to 9 gives the same float."
+ },
+ {
+  "id": "app/gateway/routes.py::_chat_completions::boolean::'and'->'or'#2",
+  "why": "A call always has a billing context, and for a reply from the cache row_id_for_reply() finds no answered attempt in it and returns None, as the else does."
+ },
+ {
+  "id": "app/gateway/routes.py::_compact_json_bytes::arithmetic::'+'->'-'#4",
+  "why": "It only stops early at a text that cannot fit. One let through here is encoded and counted, and the check on the total below refuses it."
+ },
+ {
+  "id": "app/gateway/routes.py::_compact_json_bytes::arithmetic::'-'->'+'#2",
+  "why": "It only stops early at a text that cannot fit. One let through here is encoded and counted, and the check on the total below refuses it."
+ },
+ {
+  "id": "app/gateway/routes.py::_charged_embedding::constant::'True'->'False'#2",
+  "why": "Only row_id_for_reply() reads it, and takes the newest answered attempt: a chat's own call, which begins after its retrieval's embedding. A request that only embeds never asks."
+ },
+ {
+  "id": "app/gateway/routes.py::_classify::boolean::'and'->'or'#1",
+  "why": "Without a registry, or with a strategy that classifies nothing, the call inside raises an AttributeError, and the except below leaves the complexity medium, as a skipped call does."
+ },
+ {
+  "id": "app/routing/replicas.py::Replica::constant::'False'->'True'#2",
+  "why": "may_serve is read only beside failed_probe, and a health check sets the two together: until one failed, may_serve decides nothing."
+ },
+ {
+  "id": "app/routing/replicas.py::Replica::constant::'0.0'->'1.0'#2",
+  "why": "It is a time of the monotonic clock, held against now: a replica counts as busy only while that clock, which runs from the machine's start, is under one second."
+ },
+ {
+  "id": "app/routing/replicas.py::prefix_key::arithmetic::'+='->'-='#1",
+  "why": "The length only ends the loop early, once enough text is read. The key is cut to prefix_chars after it, so it is the same text."
+ },
+ {
+  "id": "app/routing/replicas.py::prefix_key::compare::'>='->'>'#1",
+  "why": "The length only ends the loop early, once enough text is read. The key is cut to prefix_chars after it, so it is the same text."
+ },
+ {
+  "id": "app/routing/replicas.py::_hash64::constant::'8'->'9'#1",
+  "why": "One byte more at the low end of every hash: two hashes that differ in their first eight bytes compare as they did, so the ring has the same order."
+ },
+ {
+  "id": "app/routing/replicas.py::ReplicaPool::constant::'2048'->'2049'#1",
+  "why": "The gateway never uses the default: app/main.py passes INFERROUTE_PREFIX_CHARS."
+ },
+ {
+  "id": "app/routing/replicas.py::ReplicaPool::constant::'100'->'101'#1",
+  "why": "One point more per replica on the ring. Some prefixes get another owner, as after any change to the ring, and they are spread as evenly (a test holds each replica to a fair share)."
+ },
+ {
+  "id": "app/routing/replicas.py::ReplicaPool::constant::'False'->'True'#1",
+  "why": "init=False of a private field: nobody passes _rr_next to ReplicaPool, so whether it could be passed changes nothing."
+ },
+ {
+  "id": "app/routing/replicas.py::ReplicaPool.waiting::constant::'0'->'1'#2",
+  "why": "The or is for the type checker: a refusal that is not None names the seconds left of a wait, which are more than 0."
+ },
+ {
+  "id": "app/routing/replicas.py::ReplicaPool.waiting::constant::'0'->'1'#3",
+  "why": "The or is for the type checker: a refusal that is not None names the seconds left of a wait, which are more than 0."
+ },
+ {
+  "id": "app/routing/replicas.py::ReplicaPool._round_robin::constant::'0'->'1'#1",
+  "why": "Never reached: the loop above goes once round all the replicas, and the candidates are among them."
+ },
+ {
+  "id": "app/routing/replicas.py::VLLMReplicaAdapter._next::compare::'<'->'<='#1",
+  "why": "_goes_elsewhere() ends the call once max_attempts replicas were tried, so _next() is never asked with that many."
+ },
+ {
+  "id": "app/gateway/embeddings.py::<module>::constant::'1536'->'1537'#2",
+  "why": "ada-002's size is never read: it does not take dimensions, and any it is sent are refused before the size is looked at."
+ },
+ {
+  "id": "app/gateway/embeddings.py::_json::constant::'False'->'True'#1",
+  "why": "The same JSON value: a character past ASCII, only possible in the name of a model the operator configured, goes out as its \\u escape."
+ },
+ {
+  "id": "app/gateway/errors.py::from_http_exception::compare::'>='->'>'#1",
+  "why": "This is the rule for a status that is not in the table above, and 500 is in it."
+ },
+ {
+  "id": "app/gateway/errors.py::from_http_exception::constant::'500'->'501'#1",
+  "why": "This is the rule for a status that is not in the table above, and 500 is in it."
+ },
+ {
+  "id": "app/gateway/errors.py::from_validation_error::constant::'False'->'True'#1",
+  "why": "It adds a link to pydantic's docs to each error, under a key nothing here reads."
+ },
+ {
+  "id": "app/gateway/errors.py::_labels::boolean::'or'->'and'#1",
+  "why": "It leaves plain types (str, int, float) without a kind. Pydantic's label for each is one _looks_like_type_label() drops as well, and nothing lies below a plain value, so the member it stands for is not needed."
+ },
+ {
+  "id": "app/gateway/errors.py::<module>::constant::'500'->'501'#1",
+  "why": "The rule for a status that is not in the table gives 500 the same type and code as its row does, and 501 too."
+ },
+ {
+  "id": "app/gateway/errors.py::_item_type::boolean::'and'->'or'#1",
+  "why": "An index in a location stands only below a list, and get_args() of a list that does not say what it holds is empty, which is no type either way."
+ },
+ {
+  "id": "app/gateway/routes.py::_record_llm_trace::constant::'0'->'1'#1",
+  "why": "The usage of zeros is never used: a reply always has a usage (a required field of InferRouteResponse), and a stream hands its own over."
+ },
+ {
+  "id": "app/gateway/routes.py::_record_llm_trace::constant::'0'->'1'#2",
+  "why": "The usage of zeros is never used: a reply always has a usage (a required field of InferRouteResponse), and a stream hands its own over."
+ },
+ {
+  "id": "app/gateway/routes.py::_record_llm_trace::constant::'0'->'1'#3",
+  "why": "The default is never used: _build_rag_transform() makes the block with every key in it."
+ },
+ {
+  "id": "app/gateway/routes.py::_record_llm_trace::constant::'0'->'1'#4",
+  "why": "The default is never used: _build_rag_transform() makes the block with every key in it."
+ },
+ {
+  "id": "app/gateway/routes.py::_record_llm_trace::boolean::'or'->'and'#1",
+  "why": "Both or neither: TracingMiddleware gives every request that is not a health check or a scrape a span when the app has a tracing context, and none without one."
  }
 ]

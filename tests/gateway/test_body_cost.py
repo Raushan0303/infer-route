@@ -507,6 +507,28 @@ async def test_a_declared_body_is_its_callers_whole_from_the_first_chunk_and_the
 
 
 @pytest.mark.asyncio
+async def test_a_body_there_is_no_room_for_is_refused_before_its_json_is_looked_at(monkeypatch, every_body_is_large):
+    """The caller hears that its share is full, and may send the body again, not what is wrong with its first piece."""
+    limits(monkeypatch, 10_000, 100_000)
+    monkeypatch.setattr(settings, "max_json_depth", 3)
+    bodies, refused = BodiesInFlight(), []
+    bodies.add("", announced=100, arrived=100)  # another body of the same caller
+
+    async def receive():
+        return {"type": "http.request", "body": b"[" * 10, "more_body": True}
+
+    async def app(scope, receive, send):
+        with pytest.raises(GatewayError) as caught:
+            await receive()
+        refused.append((caught.value.status, caught.value.code))
+
+    for declared in (b"5000", b"10"):
+        scope = {"type": "http", "path": CHAT, "headers": [(b"content-length", declared)], "state": {}}
+        await BodySizeLimitMiddleware(app, bodies=bodies)(scope, receive, None)
+    assert refused == [(429, "tenant_concurrency_limit"), (400, "json_too_deep")]
+
+
+@pytest.mark.asyncio
 async def test_the_refusal_is_the_same_when_the_body_is_read_on():
     errors = []
 
@@ -596,9 +618,10 @@ async def test_the_time_is_the_whole_bodys_not_each_chunks(monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_a_call_may_wait_for_its_client_to_leave_longer_than_a_body_may_take(monkeypatch):
+@pytest.mark.parametrize("last", [{"more_body": False}, {}], ids=["said to be the last", "not said to have more"])
+async def test_a_call_may_wait_for_its_client_to_leave_longer_than_a_body_may_take(monkeypatch, last):
     monkeypatch.setattr(settings, "body_read_timeout_s", 0.01)
-    messages = [{"type": "http.request", "body": b"{}", "more_body": False}]
+    messages = [{"type": "http.request", "body": b"{}", **last}]
 
     async def receive():
         if messages:

@@ -15,6 +15,7 @@ from app.adapters.stream_events import StreamStart
 from app.adapters.vllm import VLLMAdapter
 from app.gateway.errors import from_routing_failure
 from app.gateway.models import InferRouteMessage, InferRouteRequest, InferRouteResponse, InferRouteUsage
+from app.observability.metrics import circuit_breaker_state
 from app.resilience.breakers import TENANT_HEADER, is_one_replicas
 from app.resilience.circuit_breaker import CircuitBreaker, CircuitBreakerState
 from app.resilience.failover import NoProviderAvailable, ProvidersExhausted
@@ -69,6 +70,13 @@ def test_prefix_key_ignores_text_past_prefix_chars():
     assert prefix_key(req("short", "a").messages, 2048) != prefix_key(req("short", "b").messages, 2048)
 
 
+@pytest.mark.parametrize("chars", [1, 5, 20, 21, 22, 23, 40, 60, 1000])
+def test_a_prefix_key_is_the_prompts_first_characters_wherever_they_are_cut(chars):
+    messages = req("be brief", "what is it").messages
+    whole = "<|system|>be brief\n<|user|>what is it\n"
+    assert prefix_key(messages, chars) == whole[:chars]
+
+
 def test_prefix_aware_spreads_different_prefixes():
     p = pool(4)
     owners = [p.owner_of(req(f"agent {i} system prompt")) for i in range(400)]
@@ -102,12 +110,23 @@ def test_ring_moves_only_about_one_nth_when_a_replica_is_removed():
     assert moved / len(keys) < 0.35
 
 
+def test_a_prefix_goes_on_to_the_replica_that_would_own_it_without_its_owner():
+    """So one that dies hands its prefixes to replicas that keep them once it is taken out of the list."""
+    full, reduced = HashRing(["r0", "r1", "r2", "r3"]), HashRing(["r0", "r1", "r2"])
+    for key in (f"prefix-{i}" for i in range(200)):
+        order = list(full.walk(key))
+        assert sorted(order) == ["r0", "r1", "r2", "r3"]  # each once
+        assert [rid for rid in order if rid != "r3"] == list(reduced.walk(key))
+
+
 def test_down_replica_is_skipped_until_cooldown_ends():
     now = [0.0]
     p = pool(2, "least_outstanding", cooldown_s=10, clock=lambda: now[0])
     p.mark_down(p.replicas[0])
     assert p.pick(req("s")).replica_id == "r1"
-    now[0] = 11
+    now[0] = 9.5
+    assert p.pick(req("s")).replica_id == "r1"
+    now[0] = 10
     assert p.pick(req("s")).replica_id == "r0"
 
 
@@ -155,7 +174,8 @@ async def test_kill_one_replica_zero_failed_requests(policy):
     failures = [r for r in results if isinstance(r, Exception)]
     assert failures == []
     assert all(r.provider == "vllm" for r in results)
-    assert replicas[0].served == 0
+    assert [r.served for r in replicas[:1]] == [0] and sum(r.served for r in replicas) == 200
+    assert replicas[0].connect_errors == adapter.retries
     # Once marked down, the dead replica is skipped: retries stay small.
     assert 1 <= adapter.retries <= 10, adapter.retries
     assert all(r.in_flight == 0 for r in replicas)
@@ -185,7 +205,7 @@ async def test_stream_fails_over_before_first_chunk():
     adapter = VLLMReplicaAdapter(ReplicaPool(replicas=replicas, policy="round_robin"))
     events = [e async for e in adapter.stream(req("s"))]
     assert events[-1].reply.content == "hi" and events[-1].reply.provider == "vllm"
-    assert adapter.retries == 1
+    assert adapter.retries == 1 and [r.served for r in replicas] == [0, 1]
     assert all(r.in_flight == 0 for r in replicas)
 
 
@@ -204,6 +224,48 @@ async def test_stream_never_replays_on_another_replica_once_it_started():
             seen.append(event)
     assert [type(e).__name__ for e in seen] == ["StreamStart", "TextDelta"]
     assert adapter.retries == 0  # the reply had started: a retry would send it twice
+
+
+@pytest.mark.asyncio
+async def test_a_stream_that_started_is_not_replayed_whatever_it_ends_with():
+    class Vanishes(Server):
+        async def stream(self, request, extra_headers=None):
+            self.calls += 1
+            yield StreamStart("s", "m")
+            raise ProviderUnreachable("vllm")
+
+    first, second = Vanishes(), Vanishes()
+    _, adapter = _provider(first, second)
+    with pytest.raises(ProviderUnreachable):
+        async for _ in adapter.stream(req("s")):
+            pass
+    assert first.calls + second.calls == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stream", [False, True])
+async def test_a_call_no_replica_could_be_reached_for_ends_with_the_last_ones_own_error(stream):
+    server = Server(error=ProviderUnreachable("vllm", "connection refused"))
+    _, adapter = _provider(server)
+    with pytest.raises(ProviderUnreachable) as failed:
+        if stream:
+            await anext(adapter.stream(req("s")))
+        else:
+            await adapter.complete(req("s"))
+    assert failed.value is server.error
+
+
+@pytest.mark.asyncio
+async def test_closing_the_provider_closes_every_replicas_connections():
+    closed = []
+
+    class Closes(Server):
+        async def close(self):
+            closed.append(self)
+
+    servers = [Closes(), Closes()]
+    await _provider(*servers)[1].close()
+    assert closed == servers
 
 
 class _BreaksOff(httpx.AsyncByteStream):
@@ -677,6 +739,44 @@ async def test_a_call_no_replica_may_take_yet_is_held_back_and_charges_nobody(wa
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("first", [0, 1])
+async def test_a_call_held_back_gets_the_answer_of_the_replica_that_is_back_first(first):
+    replicas = [Busy(503, 60), Busy(429, 20)]
+    service, adapter = _provider(*(replicas if first else reversed(replicas)))
+    _on_a_fake_clock(service, adapter)
+    for request in (_mapped_to(adapter.pool, "r0"), _mapped_to(adapter.pool, "r1")):
+        await _status(service, request, "a")
+    with pytest.raises(ProviderError) as refused:
+        await adapter.complete(req("s"), {TENANT_HEADER: "a"})
+    assert (refused.value.status, refused.value.retry_after_s) == (429, 20)
+
+
+@pytest.mark.asyncio
+async def test_a_shut_replicas_wait_is_not_told_as_the_reason():
+    """Its breaker keeps the call from it, to its last second, and that counts against the provider: a wait does not."""
+    _, adapter = _provider(Server())
+    [replica] = adapter.pool.replicas
+    adapter.pool.note_wait(replica, "a", ProviderError.from_status("vllm", 503, "busy", retry_after_s=60))
+    now = await _shut(adapter.pool, replica)
+    now[0] += settings.circuit_breaker_cooldown_seconds - 0.5
+    with pytest.raises(ProviderUnreachable):
+        await adapter.complete(req("s"), {TENANT_HEADER: "a"})
+    now[0] += 0.5
+    with pytest.raises(ProviderError) as refused:
+        await adapter.complete(req("s"), {TENANT_HEADER: "a"})
+    assert refused.value.kind == FailureKind.HELD_BACK
+
+
+@pytest.mark.asyncio
+async def test_a_replicas_breaker_is_no_series_of_the_breaker_gauge():
+    """The gauge and its alert are by provider: a replica's name is an internal address, and its breaker is not one's."""
+    p = pool(1)
+    await _shut(p, p.replicas[0])
+    assert not [sample for metric in circuit_breaker_state.collect() for sample in metric.samples
+                if "r0" in sample.labels["provider"]]
+
+
+@pytest.mark.asyncio
 async def test_one_replica_ready_among_others_that_are_not_is_enough():
     busy = Busy(503, 60)
     service, adapter = _provider(Server(), Server(), busy)
@@ -732,6 +832,18 @@ def test_a_busy_replica_comes_last_only_while_the_others_have_room(policy):
         chosen.append(replica.replica_id)
     assert set(chosen[:2]) == {"r1", "r2"}  # they have room: the busy one waits
     assert max(r.in_flight for r in others) <= math.ceil(1.25 * 9 / 3) and busy.in_flight >= 1
+
+
+def test_a_busy_replica_is_as_good_as_any_the_moment_its_cooldown_ends():
+    p = pool(2, "least_outstanding")
+    clock = p.clock = FakeClock()
+    later, sooner = p.replicas
+    p.note_wait(sooner, "a", ProviderError.from_status("vllm", 429, "busy"))
+    clock.advance(1)
+    p.note_wait(later, "a", ProviderError.from_status("vllm", 429, "busy"))
+    assert p.pick(req("s"), tenant="b") is later  # both are busy: the first of the least loaded
+    clock.advance(p.cooldown_s - 1)
+    assert p.pick(req("s"), tenant="b") is sooner
 
 
 @pytest.mark.parametrize("policy, chosen", [("prefix_aware", "r2"), ("round_robin", "r1"), ("least_outstanding", "r0")])
@@ -792,6 +904,20 @@ async def test_a_call_held_back_is_told_when_the_first_replica_may_take_it_not_o
     clock.advance(left_s)
     assert await _status(service, _mapped_to(adapter.pool, "r1"), "c") == (200, None)
     assert (failing.calls, busy.calls) == (1, 2)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("named_s, told", [(60, 1), (None, None)])
+async def test_a_busy_replica_beside_one_that_is_back_in_a_second_is_told_as_the_providers(named_s, told):
+    busy = Server(error=ProviderError.from_status("vllm", 429, "busy", retry_after_s=named_s))
+    _, adapter = _provider(Server(), busy)
+    adapter.pool.clock = FakeClock()
+    adapter.pool.cooldown_s = 1.0
+    adapter.pool.mark_down(adapter.pool.replicas[0])
+    with pytest.raises(ProviderError) as failed:
+        await adapter.complete(_mapped_to(adapter.pool, "r1"), {TENANT_HEADER: "a"})
+    assert failed.value is busy.error and failed.value.retry_after_s == told
+    assert not is_one_replicas(failed.value)  # no other would take the call now, so the provider hears of it
 
 
 @pytest.mark.asyncio

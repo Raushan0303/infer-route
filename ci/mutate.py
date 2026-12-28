@@ -4,7 +4,7 @@ that a test fails (Q-03).
     python ci/mutate.py                    # every mutant of every target; exit 1 below the bar
     python ci/mutate.py --list             # the mutants, without running them
     python ci/mutate.py --only app/budget/hold.py --workers 4 --report mutation.json
-    python ci/mutate.py --shard 2/4        # the second of four parts of about the same size (the nightly jobs)
+    python ci/mutate.py --shard 2/6        # the second of six parts of about the same size (the nightly jobs)
 
 A mutant is one small change to one target module: a comparison flipped (< to <=, == to !=), + to -,
 and to or, a `not` dropped, an if's condition negated, a number moved by one, True to False, min to
@@ -80,6 +80,18 @@ _FAILOVER = ["tests/resilience",
                        "normalized_errors", "unanswered_attempts", "unusable_replies", "cancelled_attempts",
                        "stream_lifecycle", "call_deadline"),
              "tests/routing/test_busy_wave.py", "tests/routing/test_replicas.py", "tests/chaos/test_error_table.py"]
+# What a call holds, settles and writes down, and who is refused before anything is spent.
+_ROUTES = _gateway("routes_money", "routes", "charged_amount", "caller_chosen_names", "budget_routes", "embedding_metering",
+                   "feedback_bounds", "rag_inputs", "rag_tool_loop", "true_charges", "openai_stream_billing",
+                   "unanswered_attempts", "unusable_replies", "tenant_limits", "unreported_usage_quota",
+                   "quota_hold_on_cancel", "gateway_internal_usage", "snapshot_pricing", "cost_reporting",
+                   "usage_counters", "spend_reconciles", "rag_upsert", "rag_chat", "keys_mode", "mcp_grants",
+                   "strict_bodies", "semantic_cache_opt_in", "reply_ids", "auto_tiers", "tenant_routing_configs",
+                   "chat_contract", "billed_signal", "attribution", "retry_hints_and_attempts", "operator_surfaces",
+                   "trace_correlation", "admin_api", "tenant_walls", "mcp_registrations_kept", "health_ready",
+                   "openai_embeddings", "unusable_embeddings", "streaming", "fair_share", "see_failures",
+                   "cancelled_attempts", "embedding_attempts", "body_cost", "llm_span", "trace_content") + [
+                       "tests/ratelimit/test_outage_modes.py", "tests/experiments/test_ab_routing_e2e.py"]
 # Each target module, and the tests that pin it, the closest first (a run stops at its first failure).
 TARGETS: dict[str, list[str]] = {
     "app/budget/estimate.py": ["tests/budget/test_estimate.py", "tests/budget/test_true_bound.py", "tests/budget",
@@ -176,6 +188,37 @@ TARGETS: dict[str, list[str]] = {
     "app/core/redis_store.py": ["tests/core/test_redis_store.py", "tests/core/test_late_loop.py",
                                 "tests/gateway/test_redis_outage.py", "tests/chaos/test_outage_table.py"],
     "app/core/loop_lateness.py": ["tests/core/test_late_loop.py"],
+    # The request path. What an attempt that failed cost is read from how far its exchange got.
+    "app/adapters/exchange.py": ["tests/adapters/test_exchange.py", "tests/adapters/test_kept_connection_partial_head.py",
+                                 "tests/adapters/test_status_decides.py", "tests/adapters/test_kept_connections.py",
+                                 *_gateway("unanswered_attempts", "openai_embeddings", "embedding_attempts"),
+                                 "tests/adapters/test_probe_and_pool.py", "tests/adapters/test_split_pool.py",
+                                 "tests/adapters/test_anthropic_adapter.py"],
+    # Who is refused before a route runs: by address, key, path, size, time and rate.
+    "app/gateway/middleware.py": [*_gateway("middleware", "open_mode_callers", "body_limit", "body_held", "cors",
+                                            "trusted_proxies", "keys_mode", "operator_surfaces", "tenant_limits",
+                                            "trace_correlation", "internal_errors", "body_cost", "see_failures",
+                                            "write_deadline", "route_access", "redis_outage")],
+    # Which providers may be asked, in what order, and what a call takes of their limits.
+    "app/routing/routing_service.py": ["tests/routing/test_routing_service.py",
+                                       *_gateway("auto_tiers", "auto_capabilities", "auto_failover",
+                                                 "tenant_routing_configs"),
+                                       "tests/routing/test_probe_against_calls.py",
+                                       "tests/routing/test_model_pinning.py",
+                                       "tests/resilience/test_upstream_share.py",
+                                       "tests/resilience/test_shared_breakers.py",
+                                       *_gateway("fair_share", "held_back_calls", "stream_lifecycle", "streaming"),
+                                       "tests/chaos/test_error_table.py"],
+    "app/gateway/routes.py": _ROUTES,
+    "app/routing/replicas.py": ["tests/routing/test_replicas.py", "tests/routing/test_busy_wave.py",
+                                "tests/adapters/test_status_decides.py"],
+    "app/gateway/embeddings.py": _gateway("openai_embeddings", "embedding_attempts", "embedding_metering",
+                                          "unusable_embeddings", "routes_money", "gateway_internal_usage", "loop_held"),
+    "app/gateway/errors.py": [*_gateway("error_replies", "normalized_errors", "provider_error_text",
+                                        "errors_repeat_little", "strict_bodies", "openai_fields", "chat_contract", "billed_signal",
+                                        "retry_hints_and_attempts", "budget_routes", "held_back_calls", "routes",
+                                        "tenant_routing_configs", "see_failures"),
+                              "tests/chaos/test_error_table.py"],
 }
 
 # Functions of a target that nothing in app/ calls: tests use them to set a scope up or read it back, and
@@ -471,7 +514,7 @@ def shard(paths: list[str], spec: str) -> list[str]:
     try:
         k, n = (int(part) for part in spec.split("/"))
     except ValueError:
-        raise SystemExit(f"--shard {spec!r}: give K/N, such as 2/4") from None
+        raise SystemExit(f"--shard {spec!r}: give K/N, such as 2/6") from None
     if not 1 <= k <= n:
         raise SystemExit(f"--shard {spec!r}: K goes from 1 to N")
     parts: list[list[str]] = [[] for _ in range(n)]

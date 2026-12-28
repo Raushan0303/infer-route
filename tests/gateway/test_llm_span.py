@@ -44,6 +44,15 @@ async def test_the_span_carries_the_call_s_tokens_and_cost(harness, ended_spans)
 
 
 @pytest.mark.asyncio
+async def test_the_span_of_an_auto_call_says_how_hard_its_prompt_was_judged(harness, ended_spans):
+    harness.sonnet(reply())
+    r = await harness.chat(model="auto")
+    await harness.chat()  # a named model: nobody judged the prompt
+    assert [span.complexity for span in ended_spans] == [r.json()["x_routing"]["complexity"], ""]
+    assert ended_spans[0].complexity
+
+
+@pytest.mark.asyncio
 async def test_an_unpriced_model_s_span_has_an_unknown_cost_not_zero(harness, ended_spans):
     harness.providers(local=("house-model", (), FakeAdapter(reply(model="house-model", provider="local"))))
     r = await harness.chat(model="house-model")
