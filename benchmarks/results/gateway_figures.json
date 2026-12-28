@@ -1,0 +1,309 @@
+{
+  "measured_at": "2026-12-28T08:40:52+00:00",
+  "commit": "50f4e984dceef11015a52b1a91ad2a00a2cd8f05",
+  "uncommitted_changes": false,
+  "machine": {
+    "processor": "Apple M4 Pro",
+    "cpus": 12,
+    "architecture": "arm64",
+    "system": "macOS-26.5.1-arm64-arm-64bit-Mach-O",
+    "python": "3.14.6"
+  },
+  "load_average_before": 2.6,
+  "load_average_after": 2.5,
+  "setup": {
+    "gateway": "one process, app.serve, keys mode, Postgres key store",
+    "on": [
+      "rate limit",
+      "in-flight limit",
+      "token quota",
+      "USD budget",
+      "exact cache",
+      "usage rows and outbox"
+    ],
+    "off": [
+      "semantic cache (its default)",
+      "tracing export",
+      "RAG",
+      "MCP"
+    ],
+    "stub_provider_ms": 50.0,
+    "note": "provider, gateway, stores and callers share the machine"
+  },
+  "added_latency": [
+    {
+      "at_a_time": 1,
+      "calls_a_round": 100,
+      "rounds": [
+        {
+          "direct": {
+            "p50_ms": 54.99,
+            "p95_ms": 56.06
+          },
+          "through_gateway": {
+            "p50_ms": 76.03,
+            "p95_ms": 82.47
+          },
+          "added_p50_ms": 21.04,
+          "added_p95_ms": 26.41,
+          "calls_a_second": 13.4,
+          "direct_calls_a_second": 18.2
+        },
+        {
+          "direct": {
+            "p50_ms": 54.45,
+            "p95_ms": 55.73
+          },
+          "through_gateway": {
+            "p50_ms": 76.58,
+            "p95_ms": 81.12
+          },
+          "added_p50_ms": 22.13,
+          "added_p95_ms": 25.39,
+          "calls_a_second": 13.2,
+          "direct_calls_a_second": 18.4
+        },
+        {
+          "direct": {
+            "p50_ms": 54.64,
+            "p95_ms": 55.65
+          },
+          "through_gateway": {
+            "p50_ms": 76.2,
+            "p95_ms": 82.81
+          },
+          "added_p50_ms": 21.56,
+          "added_p95_ms": 27.16,
+          "calls_a_second": 13.2,
+          "direct_calls_a_second": 18.4
+        }
+      ],
+      "added_p50_ms": 21.56,
+      "added_p95_ms": 26.41,
+      "calls_a_second": 13.2
+    },
+    {
+      "at_a_time": 8,
+      "calls_a_round": 400,
+      "rounds": [
+        {
+          "direct": {
+            "p50_ms": 55.07,
+            "p95_ms": 56.34
+          },
+          "through_gateway": {
+            "p50_ms": 69.38,
+            "p95_ms": 78.83
+          },
+          "added_p50_ms": 14.31,
+          "added_p95_ms": 22.49,
+          "calls_a_second": 112.1,
+          "direct_calls_a_second": 145.2
+        },
+        {
+          "direct": {
+            "p50_ms": 55.14,
+            "p95_ms": 58.26
+          },
+          "through_gateway": {
+            "p50_ms": 67.47,
+            "p95_ms": 76.74
+          },
+          "added_p50_ms": 12.33,
+          "added_p95_ms": 18.48,
+          "calls_a_second": 117.7,
+          "direct_calls_a_second": 144.8
+        },
+        {
+          "direct": {
+            "p50_ms": 54.78,
+            "p95_ms": 56.54
+          },
+          "through_gateway": {
+            "p50_ms": 71.42,
+            "p95_ms": 77.84
+          },
+          "added_p50_ms": 16.64,
+          "added_p95_ms": 21.3,
+          "calls_a_second": 109.2,
+          "direct_calls_a_second": 145.9
+        }
+      ],
+      "added_p50_ms": 14.31,
+      "added_p95_ms": 21.3,
+      "calls_a_second": 112.1
+    },
+    {
+      "at_a_time": 32,
+      "calls_a_round": 1200,
+      "rounds": [
+        {
+          "direct": {
+            "p50_ms": 52.99,
+            "p95_ms": 55.15
+          },
+          "through_gateway": {
+            "p50_ms": 100.19,
+            "p95_ms": 133.53
+          },
+          "added_p50_ms": 47.2,
+          "added_p95_ms": 78.38,
+          "calls_a_second": 304.6,
+          "direct_calls_a_second": 594.1
+        },
+        {
+          "direct": {
+            "p50_ms": 52.94,
+            "p95_ms": 59.06
+          },
+          "through_gateway": {
+            "p50_ms": 101.18,
+            "p95_ms": 160.3
+          },
+          "added_p50_ms": 48.24,
+          "added_p95_ms": 101.24,
+          "calls_a_second": 297.5,
+          "direct_calls_a_second": 594.3
+        },
+        {
+          "direct": {
+            "p50_ms": 52.83,
+            "p95_ms": 59.35
+          },
+          "through_gateway": {
+            "p50_ms": 100.96,
+            "p95_ms": 136.18
+          },
+          "added_p50_ms": 48.13,
+          "added_p95_ms": 76.83,
+          "calls_a_second": 303.8,
+          "direct_calls_a_second": 585.4
+        }
+      ],
+      "added_p50_ms": 48.13,
+      "added_p95_ms": 78.38,
+      "calls_a_second": 303.8
+    }
+  ],
+  "exact_hit": {
+    "calls": 300,
+    "p50_ms": 7.73,
+    "p95_ms": 10.84
+  },
+  "calls_in_flight": [
+    {
+      "calls_a_second": 16.7,
+      "reply_s": 3.0,
+      "in_flight": 50,
+      "calls": 166,
+      "answers": {
+        "200": 166
+      },
+      "added_p50_ms": 28.0,
+      "added_p95_ms": 37.17,
+      "cpu_ms_per_call": 15.72
+    },
+    {
+      "calls_a_second": 33.3,
+      "reply_s": 3.0,
+      "in_flight": 100,
+      "calls": 333,
+      "answers": {
+        "200": 333
+      },
+      "added_p50_ms": 21.18,
+      "added_p95_ms": 34.9,
+      "cpu_ms_per_call": 11.24
+    },
+    {
+      "calls_a_second": 66.7,
+      "reply_s": 3.0,
+      "in_flight": 200,
+      "calls": 666,
+      "answers": {
+        "200": 666
+      },
+      "added_p50_ms": 15.83,
+      "added_p95_ms": 29.13,
+      "cpu_ms_per_call": 7.2
+    },
+    {
+      "calls_a_second": 133.3,
+      "reply_s": 3.0,
+      "in_flight": 400,
+      "calls": 1333,
+      "answers": {
+        "200": 1333
+      },
+      "added_p50_ms": 10.92,
+      "added_p95_ms": 108.64,
+      "cpu_ms_per_call": 4.45
+    }
+  ],
+  "calls_a_second": {
+    "keeps_up_means": "every call answered, and p95 of the added wait under 100 ms",
+    "one_process_keeps_up_with": 150,
+    "steps": [
+      {
+        "calls_a_second": 50,
+        "reply_s": 1.0,
+        "in_flight": 50,
+        "calls": 500,
+        "answers": {
+          "200": 500
+        },
+        "added_p50_ms": 16.11,
+        "added_p95_ms": 31.74,
+        "cpu_ms_per_call": 7.87
+      },
+      {
+        "calls_a_second": 100,
+        "reply_s": 1.0,
+        "in_flight": 100,
+        "calls": 1000,
+        "answers": {
+          "200": 1000
+        },
+        "added_p50_ms": 11.0,
+        "added_p95_ms": 30.18,
+        "cpu_ms_per_call": 5.0
+      },
+      {
+        "calls_a_second": 150,
+        "reply_s": 1.0,
+        "in_flight": 150,
+        "calls": 1500,
+        "answers": {
+          "200": 1500
+        },
+        "added_p50_ms": 8.9,
+        "added_p95_ms": 96.37,
+        "cpu_ms_per_call": 3.8
+      },
+      {
+        "calls_a_second": 200,
+        "reply_s": 1.0,
+        "in_flight": 200,
+        "calls": 2000,
+        "answers": {
+          "200": 2000
+        },
+        "added_p50_ms": 8.78,
+        "added_p95_ms": 163.16,
+        "cpu_ms_per_call": 3.31
+      },
+      {
+        "calls_a_second": 200,
+        "reply_s": 1.0,
+        "in_flight": 200,
+        "calls": 2000,
+        "answers": {
+          "200": 2000
+        },
+        "added_p50_ms": 8.72,
+        "added_p95_ms": 177.66,
+        "cpu_ms_per_call": 3.36
+      }
+    ]
+  }
+}

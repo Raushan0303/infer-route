@@ -2958,7 +2958,7 @@ At 150 calls a second, in the same runs, the quiet tenant's slowest call went fr
 **No current figures (PERF-15)**
 
 - `make figures` measures added latency at 1, 8 and 32 at a time, an exact hit, a curve of calls in flight and the calls a second one process keeps up with, with the limits, a USD cap and the exact cache on. The result has the machine, the load, the date and the commit.
-- README and OPERATIONS.md have the text, with `TO-FILL(<field of the JSON>)` where a number goes: to be run on a quiet machine. "Sizing" no longer says that 512 in flight is what bounds an instance. With replies of a few seconds it is CPU.
+- Run on 2026-12-28 at 50f4e98 (load 2.6 on 12 cores); README and OPERATIONS.md have the figures. A run just before, on a busier machine (3.6), gave nearly the same and was not kept. One process keeps up with 150 calls a second, only just. "Sizing" no longer says that 512 in flight is what bounds an instance: with replies of a few seconds it is CPU. The advice to add instances is now at 0.5 s of CPU a second, not 0.6, because the limit was met at 0.57.
 
 **What the independent check found (2026-12-28), fixed**
 

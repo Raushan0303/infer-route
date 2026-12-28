@@ -99,14 +99,17 @@ and run at least two behind the load balancer, so a deploy or a lost node never 
 down. An instance is one process on one CPU, and three things bound it. Which comes first depends on how
 long your providers take to answer:
 
-- **CPU**, when replies take a few seconds. A call costs about TO-FILL(calls_in_flight[3].cpu_ms_per_call) ms of
-  it, whether 50 or 400 others are in flight. One process kept up with
-  TO-FILL(calls_a_second.one_process_keeps_up_with) calls a second (TO-FILL(machine.processor), limits, budget and
-  exact cache on: `make figures`, `benchmarks/results/gateway_figures.json`); plan for half of what you measure on
-  your own machines. Streams and long prompts cost more. Add instances when `process_cpu_seconds_total`
-  rises by more than 0.6 a second. Past one CPU the event loop falls behind and every call on the instance waits:
+- **CPU**, when replies take a few seconds. One process kept up with 150 calls a second of 1 s replies, only just
+  (p95 of the added wait 96 ms, against a limit of 100), and at 100 a second with room to spare (30 ms). With 3 s
+  replies and 400 calls in flight, 133 a second was just over that limit (109 ms). Every call was answered in all of
+  them, and at 200 a second too. Measured on an Apple M4 Pro with limits, budget and exact cache on (`make figures`,
+  `benchmarks/results/gateway_figures.json`); plan for half of what you measure on your own machines. A call cost 3.8 ms
+  of CPU at 150 a second and 15.7 ms at 17 a second, most likely because the laptop runs a mostly idle processor
+  slowly: measure near the load you plan for, not at a trickle. Streams and long prompts cost more. Add instances when
+  `process_cpu_seconds_total` rises by more than 0.5 a second: at 0.57 the figures above were at their limit. Past
+  that the event loop falls behind and every call on the instance waits:
   `inferroute_redis_late_loop_timeouts_total` rises when it is late by a quarter of a second or more.
-- **Calls in flight**, when replies take longer than about TO-FILL(512 / one_process_keeps_up_with) s:
+- **Calls in flight**, when replies take longer than about 3 s:
   `INFERROUTE_GATEWAY_MAX_IN_FLIGHT` (512 at once, then 503 `gateway_overloaded`). In flight = calls a second x
   seconds a reply takes, so 30 s replies fill it at 17 calls a second. Add instances when
   `inferroute_gateway_calls_in_flight` stays near it or `inferroute_gateway_overloaded_total` rises. Raising it

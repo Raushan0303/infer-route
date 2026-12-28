@@ -543,7 +543,7 @@ The complexity classifier has two tiers:
 
 | Cache | What it catches | Latency | Hit rate |
 |---|---|---|---|
-| **Exact-match** | Identical requests | <1ms | not measured |
+| **Exact-match** | Identical requests | <1 ms for the lookup, about 8 ms through the whole gateway | not measured |
 | **Semantic** (off by default) | A last question that means the same (cosine similarity ≥ 0.95), everything before it identical | a scan of at most 200 entries, + embedding call; to be measured again | not measured |
 
 The exact cache is a simple Redis string lookup — O(1), sub-millisecond. It catches the case where two users ask the exact same question.
@@ -646,9 +646,9 @@ Every number below has a script; results are saved under `benchmarks/results/`. 
 | Replica failover (kill test) | one of 3 replicas refusing connections: 200/200 requests served, every policy | `pytest tests/routing/test_replicas.py` |
 | Prefix-aware routing | **simulated only**: KV-cache hit rate 43.5% (round-robin) → 67.1% (prefix-aware), p50 TTFT 211 → 80 ms. Real vLLM numbers pending a GPU run | `python -m benchmarks.prefix_routing --simulate` / `--urls ...` |
 | Routing quality (accuracy + cost) | n=500 (GSM8K+MMLU): Haiku 5.5 95.2% vs Sonnet 5.5 95.6% (paired diff not significant) at 7.6% of the cost. The heuristic router sent 98.6% to Sonnet and **saved 0%**: "medium" prompts went to the standard tier, then premium, and the Claude pair has no standard tier. "medium" now goes to `INFERROUTE_ROUTING_MEDIUM_TIER` (cheap); the rerun that measures it is `benchmarks/rerun_routing_quality.sh` (paid, about $1.5, capped at $2.50), not yet run. | `python -m benchmarks.routing_quality` |
-| Gateway overhead, production settings | added p50 / p95 against a 50 ms stub: TO-FILL(added_latency[0].added_p50_ms) / TO-FILL(added_latency[0].added_p95_ms) ms with 1 call at a time, TO-FILL(added_latency[1].added_p50_ms) / TO-FILL(added_latency[1].added_p95_ms) ms with 8, TO-FILL(added_latency[2].added_p50_ms) / TO-FILL(added_latency[2].added_p95_ms) ms with 32. Limits, budget and exact cache on; TO-FILL(machine.processor), TO-FILL(measured_at), stub, stores and callers on the same machine | `make figures` |
-| Exact cache hit through the whole gateway | TO-FILL(exact_hit.p50_ms) ms p50, TO-FILL(exact_hit.p95_ms) ms p95 (same run) | `make figures` |
-| Calls a second, one process | TO-FILL(calls_a_second.one_process_keeps_up_with) with replies that take 1 s, at about TO-FILL(calls_in_flight[3].cpu_ms_per_call) ms of CPU a call (same run; [Sizing](OPERATIONS.md)) | `make figures` |
+| Gateway overhead, production settings | added p50 / p95 against a 50 ms stub: 22 / 26 ms with 1 call at a time, 14 / 21 ms with 8, 48 / 78 ms with 32 sent back to back. Limits, budget and exact cache on; Apple M4 Pro, 2026-12-28, stub, stores and callers on the same machine. One at a time is slower than 8, most likely because the laptop slows down a processor that is mostly idle (a call also costs more CPU then: see the result file) | `make figures` |
+| Exact cache hit through the whole gateway | 7.7 ms p50, 10.8 ms p95 (same run) | `make figures` |
+| Calls a second, one process | 150 with replies that take 1 s, just inside the limit set for it (p95 of the added wait 96 ms, limit 100 ms); 30 ms at 100 a second. At 200 every call was still answered, with a p95 of 163 to 178 ms (same run; [Sizing](OPERATIONS.md)) | `make figures` |
 
 ### Replica routing (new in v1.1)
 
