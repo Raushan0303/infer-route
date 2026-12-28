@@ -552,7 +552,7 @@ Calls got a 503 `gateway_overloaded` with `Retry-After`: this process was full. 
 refused from 480 on, so that a quiet one still gets in), `attempts_in_flight`
 (`INFERROUTE_RETRY_BUDGET_MAX_CONCURRENT`, 512), `connection_pool` (a provider's connections:
 `INFERROUTE_UPSTREAM_MAX_CONNECTIONS`), `provider_share` (one chat provider, one MCP tool server or the embeddings
-API has all the calls it may have: 360, or fewer while a backend looks hung, `INFERROUTE_PROVIDER_IN_FLIGHT_SHARE`),
+API has all the calls it may have: 360, or fewer while it looks hung, `INFERROUTE_PROVIDER_IN_FLIGHT_SHARE`),
 `body_bytes` (request bodies, MCP results, and the vectors asked for, held at once: a tenant has more than three times
 what is still free of `INFERROUTE_MAX_BODY_BYTES_IN_FLIGHT`, 320 MiB) or `postgres_connections`
 (a write got no pooled connection in time: `INFERROUTE_POSTGRES_POOL_MAX_SIZE`, below).
@@ -573,7 +573,7 @@ are served however much it sends:
 | Shared by all tenants | One tenant's most | All tenants together |
 |---|---|---|
 | Calls in flight (512) | its plan's `max_in_flight`, by default at most half | 480, then 32 more for tenants with at most one |
-| Calls at one backend: a chat provider's account, an MCP tool server, the embeddings API | as above | 360 each while they answer. One that looks hung (30 calls taken since its last answer, and none for 1 s): three quarters of what the calls to the others leave, so 360 when one hangs, 206 each when two do, 144 when three do; a healthy one beside them still gets 90, 51 or 36 at once, and the last 32 places on top. Until its first answer a backend counts as hung, so a cold burst above these numbers is refused in part for that long. A lone chat provider has every place |
+| Calls at one backend: a chat provider's account, an MCP tool server, the embeddings API | as above | 360 each while they answer. One that looks hung (30 calls taken since its last answer, and none for 1 s): three quarters of what the calls to the others leave, so 360 when one hangs, 206 each when two do, 144 when three do; 120, 68 or 48 are left for those that answer, and the last 32 places on top. Until its first answer a backend counts as hung, so a burst above these numbers to one that was idle is refused in part for as long as its first reply takes. A lone chat provider has every place |
 | Memory of bodies and vectors in flight | 128 MiB, and three times what is still free | 320 MiB |
 | Memory of RAG documents | 64 MiB, 2,000 documents | 128 MiB; the longest unused leave, and are loaded back when searched |
 | Postgres connections (10) | 2 reads and 1 RAG upsert at a time; 1 `/v1/usage` read | 5, of them 2 for upserts; 2 for `/v1/usage`; 2 are left alone for key lookups and usage rows |

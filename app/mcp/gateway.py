@@ -260,8 +260,9 @@ class MCPGateway:
             backend = f"tool:{replica.endpoint}"  # one server answers for all its tools
             if backend_full(backend):
                 busy = True
-                if replica is trial:  # and it was not made: the next call's
-                    replica.trial_at, replica.trial_wait_s = 0.0, replica.trial_wait_s / 2
+                if replica is trial:  # and it was not made: due from now on, after those that were due before
+                    replica.trial_at -= replica.trial_wait_s
+                    replica.trial_wait_s /= 2
                 continue
             gate = self._gate(tool_name, replica.replica_id, caller)
             if not await gate.admit():

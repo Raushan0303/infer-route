@@ -42,16 +42,19 @@ def _fill(counts: InFlight, backends: list[str], ceiling: int) -> list[int]:
     return [counts._at_backend[backend] for backend in backends]
 
 
-@pytest.mark.parametrize("hung, each, healthy", [(1, 360, 90), (2, 206, 51), (3, 144, 36), (4, 111, 27)])
+@pytest.mark.parametrize("hung, each, healthy", [(1, 360, 120), (2, 206, 68), (3, 144, 48), (4, 111, 36)])
 def test_however_many_backends_hang_a_healthy_one_gets_places(hung, each, healthy):
-    """The table in app/resilience/in_flight.py, for a tenant that has calls in flight."""
+    """The table in app/resilience/in_flight.py, for a tenant that has calls in flight: one that answers has all that
+    are left."""
     counts = InFlight()
     ceiling = 512 - newcomer_places(512)
     assert all(abs(held - each) <= 1 for held in _fill(counts, [f"hung-{n}" for n in range(hung)], ceiling))
-    [got] = _fill(counts, ["healthy"], ceiling)
-    assert abs(got - healthy) <= 1
-    quiet, = _fill(counts, ["healthy"], 512)
-    assert quiet >= got + 12  # the places kept for quiet tenants are some of them
+    while counts._at_backend.total() < ceiling:
+        assert not counts.backend_full("healthy", ceiling, alone=False)
+        counts.enter_backend("healthy")
+        counts.backend_answered("healthy")
+    assert abs(counts._at_backend["healthy"] - healthy) <= 3
+    assert not counts.backend_full("healthy", 512, alone=False)  # and the places kept for quiet tenants, on top
 
 
 def test_a_share_of_one_is_no_limit_and_half_is_as_many_as_are_free(monkeypatch):

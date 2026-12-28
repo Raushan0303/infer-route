@@ -183,7 +183,8 @@ class MCPRegistry:
         trial = None
         # Were all unhealthy, calls would reach them all, and none is spared.
         if any(r.healthy for r in replicas) and (full or deadline_s > settings.upstream_connect_timeout_s):
-            trial = next((r for r in replicas if not r.healthy and r.trial_at <= due and not r.in_flight), None)
+            may_be = [r for r in replicas if not r.healthy and r.trial_at <= due and not r.in_flight]
+            trial = min(may_be, key=lambda r: r.trial_at, default=None)  # the longest due: none keeps others out
         if trial is not None:
             trial.trial_wait_s = min(2 * trial.trial_wait_s, _TRIAL_AT_LEAST_EVERY_S)
             trial.trial_at = now + trial.trial_wait_s
