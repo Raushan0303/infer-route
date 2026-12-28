@@ -504,8 +504,14 @@ class OpenAIAdapter:
             return self._read_choice(data, model, latency_ms)
         except _MALFORMED:
             service_tier = _string(data.get("service_tier")) if self._openai_fields else None
-            raise _without_usable_choice(self._provider_id, data, model, latency_ms, service_tier,
-                                         from_openai=self._openai_fields) from None
+            failure = _without_usable_choice(self._provider_id, data, model, latency_ms, service_tier,
+                                             from_openai=self._openai_fields)
+            if failure.billed is None and _reported_usage(data.get("usage")) is not None:
+                # It counted tokens, so it ran; more of them cached than sent cannot be, so what it bills is not
+                # known. Told as "not billed", the call went to the next provider and was paid for twice.
+                failure = ProviderError.no_answer(self._provider_id, "the reply has no usable choice, and a token "
+                                                  "count that cannot be", model=model, status=502)
+            raise failure from None
 
     def _read_choice(self, data: dict, model: str, latency_ms: float) -> InferRouteResponse:
         choice = data["choices"][0]
@@ -582,6 +588,10 @@ class OpenAIAdapter:
             await resp.aclose()
         end = reader.end((time.monotonic() - start) * 1000)
         end.reply.dropped_params = self._dropped_params(request)
+        if end.reply.annotations:
+            # All in one delta: the official SDK's stream helper cannot join a second list of them to the first
+            # (their entries have no "index"), and ended the caller's stream part-way through a paid answer.
+            yield AnnotationsDelta(end.reply.annotations)
         yield end
 
     @staticmethod
@@ -787,10 +797,7 @@ class ChunkReader:
         if isinstance(refusal, str) and refusal:
             self._refusal.append(refusal)
             events.append(RefusalDelta(refusal))
-        citations = _citations(delta.get("annotations"))
-        if citations:
-            self._annotations += citations
-            events.append(AnnotationsDelta(citations))
+        self._annotations += _citations(delta.get("annotations"))  # stream() sends them, once, when all are in
         for call in delta.get("tool_calls") or []:
             events.extend(self._tool_call(call))
         if choice.get("finish_reason"):

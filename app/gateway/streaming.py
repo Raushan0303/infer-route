@@ -2,10 +2,10 @@
 
     data: {"object": "chat.completion.chunk", ... "delta": {"role": "assistant", "content": ""}}
     data: {... "delta": {"content": "Hel"}}                     text, as it arrives
-    data: {... "delta": {"annotations": [...]}}                 the pages OpenAI's web search cites
     data: {... "delta": {"reasoning_details": [...]}}           Claude's thinking, whole, before any tool call
     data: {... "delta": {"tool_calls": [{"index": 0, "id", "type", "function": {"name", "arguments": ""}}]}}
     data: {... "delta": {"tool_calls": [{"index": 0, "function": {"arguments": "{\\"ci"}}]}}
+    data: {... "delta": {"annotations": [...]}}                 the pages OpenAI's web search cites: once, all of them
     data: {... "delta": {}, "finish_reason": "tool_calls"}      stop | length | tool_calls | content_filter
     data: {... "choices": [], "usage": {...}, "cost_usd", "x_routing"}   only with stream_options.include_usage
     data: [DONE]

@@ -5,10 +5,11 @@
                     so up to this event the gateway may still fail over.
     TextDelta       answer text, as it arrives
     ToolCallDelta   a tool call: its id and name first, then its arguments in pieces
-    AnnotationsDelta  the web pages the text cites (OpenAI's web search)
     RefusalDelta    the provider declined; the text says why
     ReasoningDelta  the reply's reasoning, whole, once it is known which of it
                     the client may send back (before the tool calls)
+    AnnotationsDelta  the web pages the text cites (OpenAI's web search): at most
+                    once, all of them, just before the end of a finished reply
     StreamEnd       exactly once, last: the whole reply, as complete() returns it
 
 The gateway turns these into OpenAI chat.completion.chunk objects

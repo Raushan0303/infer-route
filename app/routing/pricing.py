@@ -33,7 +33,8 @@ Sources (USD per 1M tokens):
     claude-opus-4-7, claude-opus-4-6, claude-opus-4-5 ($5 / $25), claude-sonnet-4-6
       ($3 / $15; also shared/model-migration.md line 1194), claude-opus-5-6 and
       claude-sonnet-5-6 (as Opus 5.5 and Sonnet 5.5, cache reads 0.05x; the
-      reference predates them): https://platform.claude.com/docs/en/about-claude/pricing,
+      reference's shared/models.md, read 29 Dec 2026, says the same):
+      https://platform.claude.com/docs/en/about-claude/pricing,
       "Model pricing". Every cache rate there is the 0.1x / 1.25x rule unless a row says otherwise.
     gpt-4.1, gpt-4.1-mini: https://developers.openai.com/api/docs/pricing, "legacy and older models".
     gpt-5, gpt-5-mini, o1, o3, o3-mini, o4-mini, chatgpt-4o-latest: not on that

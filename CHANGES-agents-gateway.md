@@ -3620,6 +3620,7 @@ The gaps are those of the independent score of e052aba. "The reference" is the c
 - Claude Opus 5.6 and Sonnet 5.6 were listed and priced, and the adapter's tables did not name them. A table matched by prefix, so `claude-opus-5-6` was taken for `claude-opus-5`, and `claude-sonnet-5-6` for `claude-sonnet-5`.
 - Against a loopback Claude that keeps the documented rules, `reasoning_effort: "none"` was a 400 on both. It is a 200 now, at effort `low`, and `adjusted_params` says so. A forced `tool_choice` was sent on for Claude to refuse; it is refused before the call, by name.
 - Sonnet 5.6 was sent without `fallbacks`, and its later system messages went as reminders in the user turn. Both are as on Sonnet 5.5 now.
+- One difference: a request to Sonnet 5.6 that still has a system message among its turns names its fallback, `[{"model": "claude-sonnet-5-5"}]`, in place of `"default"`. The reference asks for that, because Sonnet 5 takes no such message. The hold already counted Sonnet 5.5. Sonnet 5.5 itself can only fall back to Sonnet 5, and the reference does not say what to do there, so it keeps `"default"`.
 - The reference describes both models in every table, so no rule had to be taken from an older one.
 - A name now matches only itself and its dated or suffixed forms (`claude-opus-5-5-20260801`), never a later version. Only the 3.x and 4.x lines, which take no new models, still match by prefix. A Claude model that no table names gets no special rule. "Do not think" is asked of it outright, so one that cannot stop thinking says so in a 400.
 - `tests/adapters/test_claude_model_rules.py` holds a row for each of the 21 Claude models of the catalog, written from the reference: forced tools, system messages, thinking off, fallbacks, efforts, prefill, sampling. A model added to the catalog without a row fails it.
@@ -3633,7 +3634,8 @@ Read for the other models at the same time:
 **The pages a web search cites were lost (WIRE-C2)**
 
 - `web_search_options` went to OpenAI, and `message.annotations` was never read. The caller paid for a search and got the text without its sources, and nothing said so.
-- They come through in OpenAI's shape now: in a plain reply, in a stream as `delta.annotations`, and from the exact cache. The official SDK reads all three in `tests/gateway/test_citations.py`.
+- They come through in OpenAI's shape now: in a plain reply, in a stream as `delta.annotations`, and from the exact cache. `tests/gateway/test_citations.py` reads each with the official SDK, streams both with `create(stream=True)` and with its `chat.completions.stream()` helper.
+- A stream sends them once, all in one delta, just before its finish chunk. Passed on as they came, two chunks of them broke the helper ("Expected list delta entry to have an `index` key"): it joins lists by each entry's `index`, and citations have none. The caller lost a paid answer part-way. A stream that breaks off sends none: it ends in its error.
 - One that is not shaped as a `url_citation` is left out, and the answer beside it is kept. A Claude reply has none: the README says so.
 
 **Large prompts to the two newest models were held for too much (MONEY-T2)**
@@ -3642,7 +3644,8 @@ Read for the other models at the same time:
 
 **More cached tokens than prompt tokens was billed as a price (MONEY-T1)**
 
-- 1,000 prompt tokens of which 5,000 were cached cost $0.00975, `priced`. OpenAI counts cached tokens within the prompt, so from OpenAI that is no count now: the cost is `unknown`, and a capped tenant pays the call's bound ($0.0022 in the probe), as for every other impossible count.
+- 1,000 prompt tokens of which 5,000 were cached cost $0.00975, `priced`. OpenAI counts cached tokens within the prompt, so from OpenAI that is no count now: the cost is `unknown` in a plain reply, `estimated` (from the text sent) in a stream, and in both a capped tenant pays the call's bound ($0.0022 in the probe), as for every other impossible count.
+- Such a count beside no usable choice (`choices: []`) still says that the call ran. It is a 502, billed `maybe`: one usage row `unknown`, the bound charged, and no second provider. The first version of this change told it as "not billed", so it was sent on and paid for twice. A stream was never sent on: it had started, so it ends in `stream_cut_off_maybe_billed`, with one row.
 - Other OpenAI-compatible servers are read as before: some report `prompt_tokens` without the cached ones, and there more cached than prompt is right. The price table itself also refuses to price such a count, wherever it came from.
 
 **The model table was in no test (part of QUAL-R4-REST-OF-APP)**
@@ -3658,8 +3661,11 @@ Read for the other models at the same time:
 
 **Left**
 
+- A plain 200 from OpenAI with no usable choice, whose token count is broken in another way (a negative number, text), is still read as "not billed" and sent on to the next provider, as before.
 - WIRE-C3: a stop of only blank space (`"\n"`), and tool-call ids with `.` or `:` in them, are still sent to Claude as they are. Neither the reference nor the SDK's types say that Claude refuses them. One live call for each settles it. If it does refuse: name `stop` in a 400, and map the ids both ways within a request.
 - The rules are the reference's, not seen in a live call: no paid calls were made.
+- The hold covers one fallback, the dearest target. The reference does not say outright that `"default"` tries only one. If it tried several and each billed, a call could cost more than its hold: for Fable 5.2 up to 1.6 times, for Opus 5.6 twice.
+- Claude Sonnet 5.5 with a later system message and `fallbacks: "default"`: whether Claude takes it, or a declined one can then be answered by Sonnet 5, is not in the reference. One live call shows the first.
 - The OpenAI and Groq rows of the reviewed model table are the catalog's own readings of 25 Dec: their pages could not be opened again.
 - An OpenAI-compatible server that leaves cached tokens out of `prompt_tokens` is only noticed when they are more than the rest. Below that its calls are billed for too little. That is as it was.
 
@@ -3669,7 +3675,7 @@ Read for the other models at the same time:
 
 **Defaults taken**
 
-- Default taken 2026-12-29, owner to confirm: Claude Sonnet 5.6 is sent `fallbacks: "default"`, as the reference advises and as Sonnet 5.5 is. `INFERROUTE_ANTHROPIC_REFUSAL_FALLBACKS=false` turns it off for all models.
+- Default taken 2026-12-29, owner to confirm: Claude Sonnet 5.6 is sent `fallbacks: "default"` (or Sonnet 5.5 by name, see above), as the reference advises and as Sonnet 5.5 is. `INFERROUTE_ANTHROPIC_REFUSAL_FALLBACKS=false` turns it off for all models.
 - Default taken 2026-12-29, owner to confirm: Claude Fable 5 is still sent no `fallbacks`. It takes them, but it is not among the models the reference says to send them for.
 - Default taken 2026-12-29, owner to confirm: an effort the model does not have is refused, not left out, because it changes the answer.
 

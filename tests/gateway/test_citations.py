@@ -18,6 +18,7 @@ from app.cache.exact_cache import ExactMatchCache
 from app.cache.pipeline import CachePipeline
 from app.gateway.models import InferRouteRequest
 from app.main import app
+from tests.adapters.test_openai_stream import Upstream, _chunk, _sse
 
 FIRST = {"type": "url_citation",
          "url_citation": {"start_index": 0, "end_index": 5, "title": "Forecast", "url": "https://a.example/paris"}}
@@ -53,12 +54,12 @@ class Search:
         return httpx.Response(200, headers={"content-type": "text/event-stream"}, content=body.encode())
 
 
-def _adapter(search: Search) -> OpenAIAdapter:
+def _adapter(search) -> OpenAIAdapter:
     return OpenAIAdapter("https://api.openai.test/v1", "sk-test", openai_fields=True,
                          transport=httpx.MockTransport(search))
 
 
-def _sdk(harness, search: Search) -> openai.AsyncOpenAI:
+def _sdk(harness, search) -> openai.AsyncOpenAI:
     harness.open_mode()
     service = harness.providers(openai=("gpt-4o", ("gpt-*",), _adapter(search)))
     harness.set_state(cache_pipeline=CachePipeline(ExactMatchCache(harness.redis), None, RequestCoalescer(), service))
@@ -77,11 +78,64 @@ async def test_a_plain_reply_and_its_cached_copy_name_their_sources(harness):
 
 
 @pytest.mark.asyncio
-async def test_a_stream_names_them_as_they_come(harness):
+async def test_a_stream_names_them_all_at_once_just_before_it_finishes(harness):
     stream = await _sdk(harness, Search(FIRST, SECOND)).chat.completions.create(**ASK, stream=True)
-    deltas = [chunk.choices[0].delta.model_dump(exclude_unset=True) async for chunk in stream if chunk.choices]
-    assert [d["annotations"] for d in deltas if "annotations" in d] == [[FIRST], [SECOND]]
+    choices = [chunk.choices[0] async for chunk in stream if chunk.choices]
+    deltas = [choice.delta.model_dump(exclude_unset=True) for choice in choices]
+    assert deltas[-2:] == [{"annotations": [FIRST, SECOND]}, {}] and choices[-1].finish_reason == "stop"
+    assert not any("annotations" in delta for delta in deltas[:-2])
     assert "".join(d.get("content") or "" for d in deltas) == "Sunny, 21 C."
+
+
+TEXT = {"role": "assistant", "content": "Sunny, 21 C."}
+CALL = {"tool_calls": [{"index": 0, "id": "t1", "type": "function", "function": {"name": "ls", "arguments": "{}"}}]}
+USED = _chunk(usage=USAGE)
+# Two lists of citations, wherever OpenAI may put them around the rest of a stream.
+STREAMS = {
+    "one chunk each": [_chunk(TEXT), _chunk({"annotations": [FIRST]}), _chunk({"annotations": [SECOND]}),
+                       _chunk({}, "stop"), USED],
+    "the last beside the finish reason": [_chunk(TEXT), _chunk({"annotations": [FIRST]}),
+                                          _chunk({"annotations": [SECOND]}, "stop"), USED],
+    "beside the text": [_chunk({**TEXT, "annotations": [FIRST]}), _chunk({"content": "", "annotations": [SECOND]}),
+                        _chunk({}, "stop"), USED],
+    "around a tool call": [_chunk(TEXT), _chunk({"annotations": [FIRST]}), _chunk(CALL),
+                           _chunk({"annotations": [SECOND]}), _chunk({}, "tool_calls"), USED],
+    "after the finish reason": [_chunk(TEXT), _chunk({"annotations": [FIRST]}), _chunk({}, "stop"),
+                                _chunk({"annotations": [SECOND]}), USED],
+    "beside the usage": [_chunk(TEXT), _chunk({"annotations": [FIRST]}),
+                         _chunk({"annotations": [SECOND]}, "stop", usage=USAGE)],
+}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("chunks", STREAMS.values(), ids=STREAMS)
+@pytest.mark.parametrize("asked", [{}, {"stream_options": {"include_usage": True}}], ids=["", "usage"])
+async def test_the_sdks_stream_helper_reads_a_stream_with_citations_to_its_end(harness, chunks, asked):
+    # It joins the lists of two deltas by each entry's "index", and OpenAI's citations have none: a second list
+    # ended the caller's stream with a RuntimeError, part-way through an answer it had paid for.
+    client = _sdk(harness, Upstream(_sse(*chunks)).handler)
+    async with client.chat.completions.stream(**ASK, **asked) as stream:
+        said = (await stream.get_final_completion()).choices[0]
+    assert said.message.content == "Sunny, 21 C." and len(said.message.tool_calls or []) == (CALL in _deltas(chunks))
+    assert [a.model_dump() for a in said.message.annotations] == [FIRST, SECOND]
+
+
+def _deltas(chunks: list[dict]) -> list[dict]:
+    return [choice["delta"] for chunk in chunks for choice in chunk["choices"]]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("last", [[], [{"error": {"message": "overloaded", "type": "server_error"}}]],
+                         ids=["no finish reason", "an error"])
+async def test_a_stream_that_breaks_off_ends_in_its_error_and_names_no_pages(harness, last):
+    chunks = [_chunk(TEXT), _chunk({"annotations": [FIRST]}), _chunk({"annotations": [SECOND]}), *last]
+    client = _sdk(harness, Upstream(_sse(*chunks, done=False)).handler)
+    deltas = []
+    with pytest.raises(openai.APIError) as broke:
+        async for chunk in await client.chat.completions.create(**ASK, stream=True):
+            deltas.append(chunk.choices[0].delta.model_dump(exclude_unset=True))
+    assert broke.value.code == "stream_cut_off_maybe_billed"
+    assert deltas == [{"role": "assistant", "content": ""}, {"content": "Sunny, 21 C."}]
 
 
 @pytest.mark.asyncio

@@ -126,9 +126,12 @@ def accepts_sampling(model: str, api_version: str = SDK_API_VERSION) -> bool:
 
 
 # Server-side refusal fallbacks (shared/model-migration.md): recommended for
-# every caller of these models. Each with the models "fallbacks": "default" can
-# send a declined request to, so what else may bill for it: the permitted
-# targets in each model's own section ("Safeguards and fallback").
+# every caller of these models. Each with its permitted fallback targets, so
+# every model that "fallbacks": "default" could send a declined request to, and
+# that may bill for it too. Each model's own section there names them: the 5.6
+# and Fable 5.2 ones as "the permitted fallback targets", Fable 5.1's under
+# "Fallbacks", Opus 5.5's as what to expect, Sonnet 5.5's as where "default"
+# retries, and Opus 5's from the targets of the refusal section.
 # Left out on purpose: Claude Haiku 5.5 has none ("don't add the fallbacks
 # parameter to its requests"), Claude Mythos 5 declines nothing, and the
 # reference does not ask for it on Claude Fable 5, Sonnet 5 or older models.
@@ -152,6 +155,22 @@ def server_fallback_targets(model: str) -> tuple[str, ...]:
 
 def offers_server_fallback(model: str) -> bool:
     return bool(server_fallback_targets(model))
+
+
+def server_fallbacks(model: str, turns: list[dict]) -> str | list[dict]:
+    """The `fallbacks` parameter for `turns` sent to `model`, one that offers a fallback.
+
+    "default" lets Claude choose by the reason for the decline. With a system
+    message among the turns, a target that takes none is no fallback, so those
+    that do are named: Claude Sonnet 5.5, not Sonnet 5, for a request to Sonnet
+    5.6 (its section, "Safeguards and fallback"). Claude Sonnet 5.5's only
+    target is Sonnet 5, and the reference has no advice for it: "default" stays.
+    """
+    targets = server_fallback_targets(model)
+    able = [target for target in targets if accepts_mid_conversation_system(target)]
+    if able and len(able) < len(targets) and any(turn["role"] == "system" for turn in turns):
+        return [{"model": target} for target in able]
+    return "default"
 
 
 # Message shapes that only some models accept (claude-api skill). A request
@@ -576,7 +595,7 @@ class AnthropicAdapter:
         dropped += [field for field in _OPENAI_NEUTRAL_FIELDS if getattr(request, field) is not None]
         self._add_cache_breakpoints(params, system, request)
         if self._refusal_fallbacks and offers_server_fallback(model):
-            params["fallbacks"] = "default"
+            params["fallbacks"] = server_fallbacks(model, messages)
             params["betas"] = [FALLBACK_BETA]
         return params, dropped
 

@@ -118,6 +118,16 @@ def test_a_server_side_fallback_adds_its_dearest_targets_attempt():
                                            + attempt_usd(price_for("claude-opus-5"), *tokens))
 
 
+def test_the_hold_covers_the_fallback_named_for_a_later_system_message():
+    adapter = anthropic("claude-sonnet-5-6")
+    asked = request(max_tokens=1000, messages=[{"role": "user", "content": "x" * 5000},
+                                               {"role": "system", "content": "Be terse."}])
+    [named] = adapter.build_params(asked)[0]["fallbacks"]
+    bound = call_bound(asked, [provider(adapter=adapter, default_model="claude-sonnet-5-6")], **BOUND)
+    both = [attempt_usd(price_for(m), bound.input_tokens, 1000) for m in ("claude-sonnet-5-6", named["model"])]
+    assert named["model"] in adapter.server_fallback_models("auto") and bound.usd >= sum(both) > both[0]
+
+
 def test_anthropic_hints_follow_its_settings():
     adapter = anthropic("claude-sonnet-5-5", default_max_tokens=12000)
     assert adapter.default_max_tokens == 12000
