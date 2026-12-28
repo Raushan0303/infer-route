@@ -48,7 +48,7 @@ async def test_an_adapter_bug_behind_a_failover_names_no_exception_text(harness)
 
 
 class DeadReplicas:
-    async def invoke(self, tool_name, payload, *, caller=None):
+    async def invoke(self, tool_name, payload, *, caller=None, deadline_s=None):
         raise RuntimeError(f"All replicas for tool '{tool_name}' failed. Tried: ['crm-1']. Last error: "
                            "connect to http://crm-mcp.internal:9000/mcp?token=s3cr3t refused")
 

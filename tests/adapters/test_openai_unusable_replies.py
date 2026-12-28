@@ -2,6 +2,8 @@
 
 - A 200 with usage and no usable choice was run and billed: it is paid for
   once, and never sent to the next provider as if it had cost nothing.
+- A 200 that is not JSON, or a stream whose first chunk is not, may be billed:
+  it is charged as such and never sent on (MONEY-S1).
 - An answer with a broken usage field is still the answer: its cost is unknown.
 - An SSE line ends at \\n, \\r\\n or \\r only (WIRE-P4).
 - Two streamed tool calls that share an index stay two calls (WIRE-P5).
@@ -17,6 +19,7 @@ from app.adapters.stream_events import StreamEnd, TextDelta, ToolCallDelta
 from app.gateway.errors import from_routing_failure, from_stream_failure
 from tests.adapters.test_openai_stream import Upstream, _adapter, _chunk, _req, _sse
 from tests.gateway.app_harness import FakeAdapter, Limits, reply
+from tests.gateway.test_budget_routes import month_ledger
 from tests.gateway.conftest import harness  # noqa: F401 - the fixture
 
 USAGE = {"prompt_tokens": 90_000, "completion_tokens": 3_000}
@@ -76,6 +79,39 @@ async def test_an_answer_or_a_finish_reason_makes_a_reply(message, finish_reason
     got = await _adapter(Upstream(body)).complete(_req(stream=False))
     assert (got.content, got.finish_reason, got.stop_reason) == (
         message.get("content"), finish_reason or "stop", finish_reason)
+
+
+# --- A 200 nobody can read ---------------------------------------------
+
+UNREADABLE = {"a page": b"<html>busy</html>", "cut short": b'{"choices": [{"message": {"content": "Hel', "nothing": b""}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("body", UNREADABLE.values(), ids=UNREADABLE)
+async def test_a_200_that_is_not_json_is_charged_and_not_sent_to_another_provider(harness, body):  # noqa: F811
+    first, second = Upstream(httpx.Response(200, content=body)), FakeAdapter(reply(model="gpt-4o", provider="openai_eu"))
+    harness.providers(openai=("gpt-4o", ("gpt-4o*",), _adapter(first)), openai_eu=("gpt-4o", ("gpt-4o*",), second))
+    harness.keys_mode()
+    harness.budgets()
+    key = await harness.issue("acme", limits=Limits(monthly_usd=10))
+    r = await harness.chat(key, model="gpt-4o")
+    assert (r.status_code, r.json()["error"]["code"]) == (502, "upstream_disconnected_maybe_billed")
+    assert (r.headers["x-inferroute-billed"], r.headers["x-should-retry"]) == ("maybe", "false")
+    assert (len(first.requests), second.requests) == (1, [])
+    [row] = harness.usage_rows
+    assert (row["provider"], row["cost_status"]) == ("openai", "unknown")
+    spent, held = await month_ledger(harness)
+    assert spent > 0 and held == 0  # the bound that was held for the call, now charged
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("line", ["<html>", "[1]", '{"choices": [{"delta": 7}]}', "[" * 200_000])
+async def test_a_stream_whose_first_chunk_nobody_can_read_may_be_billed(line):
+    sse = httpx.Response(200, headers={"content-type": "text/event-stream"}, content=f"data: {line}\n\n".encode())
+    with pytest.raises(ProviderError) as failed:
+        [event async for event in _adapter(Upstream(sse)).stream(_req())]
+    assert (failed.value.status, failed.value.unanswered, failed.value.model) == (502, True, "gpt-4o")
+    assert from_routing_failure(failed.value).billed == "maybe"
 
 
 @pytest.mark.asyncio

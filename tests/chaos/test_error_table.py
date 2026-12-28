@@ -27,6 +27,7 @@ from app.core.redis_store import redis_client
 from app.evals.feedback import FeedbackStore
 from app.gateway.tenancy import tenant_id_for_name
 from app.main import app
+from app.mcp.gateway import MCPNoAnswer, MCPUnavailable
 from app.mcp.registry import MCPRegistry
 from tests.adapters.anthropic_fake import FakeAnthropic, error_response, message, text
 from tests.adapters.loopback_server import Abrupt
@@ -348,6 +349,38 @@ async def test_404_a_tool_the_caller_was_not_granted_or_mcp_turned_off(harness, 
     r = await harness.request("POST", "/v1/mcp/tools/crm_lookup/invoke", key=await tenant(harness), json={"payload": {}})
     expect(r, 404, cause)
     assert tools.calls == []
+
+
+class LostTools:
+    """An MCP gateway whose calls end as `error`."""
+
+    def __init__(self, error):
+        self.error = error
+
+    async def invoke(self, tool_name, payload, **_):
+        raise self.error
+
+
+async def _lost_tool_call(harness, error):
+    harness.set_state(mcp_registry=MCPRegistry(), mcp_gateway=LostTools(error))
+    key = await tenant(harness, Limits(mcp_tools=("crm_*",)))
+    return await harness.request("POST", "/v1/mcp/tools/crm_lookup/invoke", key=key, json={"payload": {}})
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("timed_out, status", [(True, 504), (False, 502)])
+@proves((502, 504), "tool_may_have_run")
+async def test_502_504_a_tool_that_got_the_call_and_never_answered(harness, timed_out, status):
+    r = await _lost_tool_call(harness, MCPNoAnswer("crm-1 at http://crm.internal/", timed_out=timed_out))
+    assert "may have run" in expect(r, status, "tool_may_have_run")["message"]
+    assert r.headers["x-should-retry"] == "false" and "crm.internal" not in r.text
+
+
+@pytest.mark.asyncio
+@proves(503, "tool_unavailable")
+async def test_503_a_tool_whose_circuit_breakers_are_open(harness):
+    r = await _lost_tool_call(harness, MCPUnavailable("Tried: []", retry_after_s=7.2))
+    expect(r, 503, "tool_unavailable", 8)
 
 
 @pytest.mark.asyncio

@@ -127,10 +127,10 @@ async def test_a_call_that_shares_anothers_rate_limited_answer_names_the_provide
     service = harness.providers(anthropic=(*SONNET, adapter))
 
     class SeenJoin(RequestCoalescer):
-        async def join(self, key, factory, then=None):
+        async def join(self, key, factory, then=None, **rules):
             if key in self._in_flight:
                 joined.set()
-            return await super().join(key, factory, then)
+            return await super().join(key, factory, then, **rules)
 
     harness.set_state(cache_pipeline=CachePipeline(ExactMatchCache(harness.redis), None, SeenJoin(), service))
     harness.open_mode()

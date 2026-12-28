@@ -1,0 +1,211 @@
+"""One tenant's tool calls take nothing from another's (28 December, "missed" by the four reviewers).
+
+Before: three calls with an argument the tool fails on, by one tenant, opened
+the replica's one breaker, and every tenant's next call was refused; calls
+to a tool had no deadline; and a call whose connection dropped ran again on
+the next replica. The replicas are in-process MCP servers of the SDK's.
+"""
+import asyncio
+
+import mcp_types as types
+import pytest
+from mcp import Client, MCPError
+from mcp.server.lowlevel import Server
+from mcp.shared.exceptions import ConnectionClosedError
+
+from app.core.config import settings
+from app.mcp.gateway import MCPDeadline, MCPGateway, MCPNoAnswer, MCPToolError, MCPUnavailable
+from app.mcp.registry import MCPRegistry
+from tests.chaos.test_error_table import until
+
+
+class Tool:
+    """An MCP server with one tool, "search", that does what its argument `do` says, and counts its runs."""
+
+    def __init__(self):
+        self.runs = 0
+        self.release = asyncio.Event()
+        self.server = Server("s", on_list_tools=self._list, on_call_tool=self._call)
+
+    async def _list(self, ctx, params):
+        return types.ListToolsResult(tools=[types.Tool(name="search", input_schema={"type": "object"})])
+
+    async def _call(self, ctx, params):
+        self.runs += 1
+        do = (params.arguments or {}).get("do")
+        if do == "crash":
+            raise ValueError("this argument breaks the tool")
+        if do == "refuse":
+            raise MCPError(code=types.INVALID_PARAMS, message="no such field")
+        if do == "drop":  # as the SDK's client tells of a connection that closed under the call
+            raise ConnectionClosedError(code=types.CONNECTION_CLOSED, message="Connection closed")
+        if do == "hang":
+            await self.release.wait()
+        return types.CallToolResult(content=[types.TextContent(text="ok")], structured_content={"r": "ok"})
+
+
+class Dropping(Client):
+    """The client of a replica whose connection drops in the middle of each call."""
+
+    async def call_tool(self, *args, **kwargs):
+        await super().call_tool(*args, **kwargs)
+        raise ConnectionClosedError(code=types.CONNECTION_CLOSED, message="Connection closed")
+
+
+def gateway_of(**replicas) -> MCPGateway:
+    """`name=client or exception`, in the order they are asked."""
+    registry = MCPRegistry()
+    for name in replicas:
+        registry.register("search", name, name)
+
+    def connect(endpoint):
+        made = replicas[endpoint]()
+        if isinstance(made, Exception):
+            raise made
+        return made
+    return MCPGateway(registry, connect)
+
+
+async def fails(gateway, error, caller="u_noisy", times=1, do="ok", **options):
+    for _ in range(times):
+        with pytest.raises(error) as raised:
+            await asyncio.wait_for(gateway.invoke("search", {"do": do}, caller=caller, **options), 5)
+    return raised.value
+
+
+OK = {"r": "ok"}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("do", ["crash", "refuse"])
+async def test_an_error_the_tool_server_answered_counts_against_nobody_and_runs_once(do):
+    tool, other = Tool(), Tool()
+    gateway = gateway_of(r1=lambda: Client(tool.server), r2=lambda: Client(other.server))
+    await fails(gateway, MCPToolError, do=do, times=10)
+    assert (tool.runs, other.runs) == (10, 0)  # an answer is final: no other replica runs it again
+    for caller in ("u_noisy", "u_quiet", None):
+        assert await gateway.invoke("search", {}, caller=caller) == OK
+    assert all(replica["healthy"] for replica in gateway._registry.get_status())
+
+
+@pytest.mark.asyncio
+async def test_one_tenants_unanswered_calls_stop_its_own_calls_and_no_other_tenants(monkeypatch):
+    monkeypatch.setattr(settings, "request_deadline_s", 0.05)
+    tool = Tool()
+    gateway = gateway_of(r1=lambda: Client(tool.server))
+    await fails(gateway, MCPNoAnswer, do="hang", times=settings.mcp_circuit_breaker_threshold)
+    refused = await fails(gateway, MCPUnavailable)  # its own breaker: the tool is not asked
+    assert 0 < refused.retry_after_s <= settings.mcp_circuit_breaker_cooldown
+    assert tool.runs == settings.mcp_circuit_breaker_threshold
+    assert await gateway.invoke("search", {}, caller="u_quiet") == OK
+    # Two tenants it does not answer are evidence for everyone.
+    await fails(gateway, MCPNoAnswer, caller="u_a", do="hang", times=2)
+    await fails(gateway, MCPNoAnswer, caller="u_b", do="hang")
+    await fails(gateway, MCPUnavailable, caller="u_new")
+
+
+@pytest.mark.asyncio
+async def test_a_deadline_the_caller_made_short_proves_nothing_about_the_replica():
+    tool = Tool()
+    gateway = gateway_of(r1=lambda: Client(tool.server))
+    for caller in ("u_a", "u_b"):
+        error = await fails(gateway, MCPNoAnswer, caller=caller, do="hang", times=5, deadline_s=0.02)
+        assert error.timed_out
+    assert await gateway.invoke("search", {}, caller="u_a") == OK
+    assert gateway._registry.get_status()[0]["healthy"] and gateway._registry.get_status()[0]["in_flight"] == 0
+
+
+@pytest.mark.asyncio
+async def test_a_call_that_was_sent_and_not_answered_is_not_sent_to_another_replica():
+    tool, other = Tool(), Tool()
+    gateway = gateway_of(r1=lambda: Dropping(tool.server), r2=lambda: Client(other.server))
+    error = await fails(gateway, MCPNoAnswer)
+    assert not error.timed_out
+    assert (tool.runs, other.runs) == (1, 0)
+    assert await gateway.invoke("search", {}, caller="u_quiet") == OK  # r1 goes last from now on
+    assert (tool.runs, other.runs) == (1, 1)
+
+
+class Silent:
+    """A replica that takes the connection and never answers the handshake."""
+
+    async def __aenter__(self):
+        await asyncio.Event().wait()
+
+    async def __aexit__(self, *_):
+        return None
+
+
+@pytest.mark.asyncio
+async def test_a_replica_that_hangs_in_the_handshake_costs_its_limit_and_the_next_one_answers(monkeypatch):
+    monkeypatch.setattr(settings, "upstream_connect_timeout_s", 0.05)
+    tool = Tool()
+    gateway = gateway_of(r1=Silent, r2=lambda: Client(tool.server))
+    assert await asyncio.wait_for(gateway.invoke("search", {}, caller="u_a"), 5) == OK
+    assert {r["replica_id"]: r["healthy"] for r in gateway._registry.get_status()} == {"r1": False, "r2": True}
+
+
+@pytest.mark.asyncio
+async def test_a_deadline_that_passes_before_any_replica_was_reached_says_the_tool_did_not_run():
+    tool = Tool()
+    gateway = gateway_of(r1=Silent, r2=lambda: Client(tool.server))
+    await fails(gateway, MCPDeadline, deadline_s=0.05)
+    assert tool.runs == 0
+    assert gateway._registry.get_status()[0]["healthy"]
+
+
+@pytest.mark.asyncio
+async def test_a_server_that_never_lists_its_tools_does_not_hold_the_operators_call(monkeypatch):
+    monkeypatch.setattr(settings, "request_deadline_s", 0.05)
+    gateway = gateway_of(r1=Silent)
+    began = asyncio.get_running_loop().time()
+    with pytest.raises(TimeoutError):
+        await asyncio.wait_for(gateway.discover("r1", "r1"), 5)
+    assert asyncio.get_running_loop().time() - began < 2  # its own limit, not the 5 s of this test
+
+
+class SlowToClose(Client):
+    async def __aexit__(self, *exc):
+        try:
+            await asyncio.Event().wait()
+        finally:
+            await super().__aexit__(*exc)
+
+
+@pytest.mark.asyncio
+async def test_a_result_in_hand_is_not_lost_to_a_connection_that_will_not_close(monkeypatch):
+    monkeypatch.setattr("app.mcp.gateway._CLOSE_WITHIN_S", 0.05)
+    tool = Tool()
+    gateway = gateway_of(r1=lambda: SlowToClose(tool.server))
+    assert await asyncio.wait_for(gateway.invoke("search", {}, caller="u_a"), 5) == OK
+    assert tool.runs == 1
+
+
+@pytest.mark.asyncio
+async def test_a_cancelled_call_gives_back_its_place_and_the_breakers_test_slot(monkeypatch):
+    monkeypatch.setattr(settings, "mcp_circuit_breaker_threshold", 1)
+    tool = Tool()
+    replies = [ConnectionError("refused")]
+    gateway = gateway_of(r1=lambda: replies.pop() if replies else Client(tool.server))
+    await fails(gateway, MCPUnavailable, caller=None)
+    breaker = gateway._get_breaker("search", "r1")
+    breaker._last_failure_time -= breaker.cooldown_s + 1  # half-open: the next call is the test
+    call = asyncio.create_task(gateway.invoke("search", {"do": "hang"}))
+    await until(lambda: tool.runs)
+    call.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await call
+    assert gateway._registry.get_status()[0]["in_flight"] == 0
+    assert await gateway.invoke("search", {}) == OK
+
+
+@pytest.mark.asyncio
+async def test_a_busy_replica_is_asked_after_an_idle_one():
+    busy, idle = Tool(), Tool()
+    gateway = gateway_of(r1=lambda: Client(busy.server), r2=lambda: Client(idle.server))
+    slow = asyncio.create_task(gateway.invoke("search", {"do": "hang"}, caller="u_noisy"))
+    await until(lambda: busy.runs)
+    assert await gateway.invoke("search", {}, caller="u_quiet") == OK
+    assert (busy.runs, idle.runs) == (1, 1)
+    busy.release.set()
+    assert await slow == OK

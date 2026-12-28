@@ -124,7 +124,9 @@ its own gets it: the admin API's reply and the log warn, with the places left fo
 Of the 1 GiB, the process takes about 200 MiB and the bodies in flight up to `INFERROUTE_MAX_BODY_BYTES_IN_FLIGHT`
 (320 MiB in memory, which is about five prompts or three images of 28 MiB at once); past it, large bodies get the same 503,
 counted under `cause="body_bytes"`. The rest is for small bodies and for the call being written to its
-provider. With more memory, raise the setting by as much. One event loop serves every tenant of an
+provider. With more memory, raise the setting by as much. With MCP tools on, a tool's result adds to it: up to
+`INFERROUTE_MCP_MAX_RESULT_BYTES` (4 MiB) for each tool call in flight, and many times that once parsed when the
+result is made of tiny parts. Lower it when your tools answer with less. One event loop serves every tenant of an
 instance: the largest legal request holds it for up to about 0.3 s of CPU (a 28 MiB text with an
 emoji, or a RAG upsert full of metadata; CHANGES-agents-gateway.md, SEC-R1), so a tenant that sends such
 requests one after the other slows the others' calls on that instance. Size the stores from the instance count:
@@ -142,8 +144,10 @@ provider. Each vLLM replica has a pool of that size of its own: `vllm=64` with 4
 
 Strict JSON schemas are checked in up to 2 small child processes, started at first use and killed when a
 check passes `INFERROUTE_STRICT_SCHEMA_CHECK_LIMIT_S` (2 s): a log line says so. Each tenant has one check
-running at a time. When several tenants send slow schemas at once, everyone's strict calls on Claude wait
-their turn: a call that waited 5 s before it was sent gets a 503 `schema_check_unavailable`.
+running at a time, and those whose last check was killed wait behind everyone else and share one of the two
+processes, until a check of their own ends in time. So a tenant can slow the others once, not again and again. A call that waited
+5 s before it was sent gets a 503 `schema_check_unavailable`: with many calls waiting, that is nearly always a
+tenant whose schemas are slow.
 
 ## Health: live and ready
 

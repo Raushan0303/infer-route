@@ -4,6 +4,7 @@ import logging
 from typing import TYPE_CHECKING
 
 from app.adapters.errors import ProviderError
+from app.gateway.errors import refused_by_own_limits
 from app.gateway.models import InferRouteRequest, InferRouteResponse
 from app.cache.exact_cache import ExactMatchCache, request_hash
 from app.cache.semantic_cache import QuestionEmbedding, SemanticCache, semantic_eligible
@@ -195,9 +196,11 @@ class CachePipeline:
             cache_miss_total.inc()
             return response, "upstream"
 
-        # 3. Coalesce + call upstream
+        # 3. Coalesce + call upstream. The waiting callers may have another key than the first, with a
+        # budget and a quota of its own: its refusal, once retrieval has made the call larger, is not theirs.
         coalesce_key = f"{tenant_id}:{request_hash(keyed)}"
-        response, is_leader = await self._coalescer.join(coalesce_key, call_upstream, then=keep)
+        response, is_leader = await self._coalescer.join(coalesce_key, call_upstream, then=keep,
+                                                          leaders_own=refused_by_own_limits)
         if not is_leader:
             coalesced_requests_total.inc()
             return response, "coalesced"

@@ -20,6 +20,7 @@ import time
 from collections.abc import AsyncIterator
 from typing import Any
 
+import anyio
 import httpx
 
 from app.adapters.base import Verdict, shows_up, upstream_headers
@@ -102,9 +103,14 @@ OUTPUT_CAP_FIELDS = ("max_tokens", "max_completion_tokens")
 # (Exchange.closed_unread), and an answer whose head is not HTTP (unreadable,
 # not still running). A 200 whose compression is broken (DecodingError, which
 # httpx does not count among its transport errors) breaks off like a dropped one.
+# So does a 200 whose body arrived whole and is not JSON: the provider took the call, whatever it wrote.
 # An error status is none of these, whatever becomes of its body (error_status_decides).
 _UNANSWERED = (httpx.ReadTimeout, httpx.ReadError, httpx.RemoteProtocolError, httpx.DecodingError)
 _CLOSED = (httpx.ReadError, httpx.RemoteProtocolError)  # the connection closed under the request
+
+# How long a stream that has sent its finish reason and its usage may take to say [DONE]. The answer is whole by
+# then; some servers leave the connection open after it, and the answer was lost to the read timeout (WIRE-W2).
+DONE_WAIT_S = 2.0
 
 
 def build_payload(request: InferRouteRequest, model: str, output_cap_field: str = "max_tokens",
@@ -429,7 +435,7 @@ class OpenAIAdapter:
     def _unanswered(self, error: Exception, model: str, exchange: Exchange) -> ProviderError:
         if exchange.unreadable:
             # The answer came and is not HTTP: the provider is not still on
-            # the request, and it is as unreadable as a reply that is not JSON.
+            # the request, and no 200 says that it took it.
             return ProviderError.unavailable(self._provider_id, "unreadable reply from the provider")
         return self._no_answer(error, model)
 
@@ -447,8 +453,9 @@ class OpenAIAdapter:
             data = None
         if data is None and compression_cut_short(resp):
             raise self._no_answer(httpx.DecodingError("cut short"), model)
-        if not isinstance(data, dict):
-            raise ProviderError.unavailable(self._provider_id, "unreadable reply from the provider")
+        if not isinstance(data, dict):  # a 200, so the call was taken: it may be billed (MONEY-S1)
+            raise ProviderError.no_answer(self._provider_id, "unreadable reply from the provider", model=model,
+                                          status=502)
         return data
 
     def _status_error(self, resp) -> ProviderError:
@@ -508,15 +515,20 @@ class OpenAIAdapter:
         try:
             if resp.status_code >= 300:  # its body is read by now (error_status_decides)
                 raise self._status_error(resp)
-            async for line in sse_lines(resp.aiter_bytes()):
+            lines = sse_lines(resp.aiter_bytes())
+            async for line in lines:
                 for event in reader.feed(line):
                     yield event
-                if reader.done:
+                if reader.done or reader.whole:
                     break
+            if not reader.done:
+                for event in await self._last_lines(lines, reader):
+                    yield event
         except _UNANSWERED as e:
             if not reader.started:  # once it has, the gateway's stream accounting has the call
                 raise self._no_answer(e, model) from None
-            raise self._broke_off(e) from None
+            if not reader.finished:  # else the whole answer is in hand, and only its usage may be missing
+                raise self._broke_off(e) from None
         except httpx.TransportError as e:
             raise self._broke_off(e) from None
         except asyncio.CancelledError:
@@ -528,6 +540,17 @@ class OpenAIAdapter:
         end = reader.end((time.monotonic() - start) * 1000)
         end.reply.dropped_params = self._dropped_params(request)
         yield end
+
+    @staticmethod
+    async def _last_lines(lines: AsyncIterator[str], reader: "ChunkReader") -> list[StreamEvent]:
+        """What a stream still says once its answer is whole: [DONE], nearly always at once. DONE_WAIT_S at most."""
+        events: list[StreamEvent] = []
+        with anyio.move_on_after(DONE_WAIT_S):
+            async for line in lines:
+                events += reader.feed(line)
+                if reader.done:
+                    break
+        return events
 
     def _broke_off(self, error: Exception) -> ProviderError:
         if isinstance(error, httpx.TimeoutException):
@@ -567,6 +590,10 @@ class _CallParts:
         self.arguments: list[str] = []
 
 
+class _BadChunk(ValueError):
+    """A chunk nobody can use; `str()` says why."""
+
+
 class ChunkReader:
     """An OpenAI-compatible SSE stream in, provider-neutral stream events out.
 
@@ -599,6 +626,16 @@ class ChunkReader:
         """The reply has begun: its first chunk arrived."""
         return self._started
 
+    @property
+    def finished(self) -> bool:
+        """The finish reason arrived: nothing more of the answer is to come."""
+        return self._finish_reason is not None
+
+    @property
+    def whole(self) -> bool:
+        """The answer has finished, and so has its count: a server may leave out the [DONE] that follows."""
+        return self.finished and self._usage is not None
+
     def feed(self, line: str) -> list[StreamEvent]:
         """The events one line of the stream becomes."""
         if not line.startswith("data:"):
@@ -609,11 +646,15 @@ class ChunkReader:
             return []
         if not data:
             return []
-        chunk = self._parse(data)
+        began = self._started
         try:
-            return self._read_chunk(chunk)
-        except _MALFORMED:
-            raise ProviderError.unavailable(self._provider_id, "unreadable chunk in the provider's stream") from None
+            return self._read_chunk(self._parse(data))
+        except (*_MALFORMED, RecursionError) as error:
+            what = str(error) if isinstance(error, _BadChunk) else "unreadable chunk in the provider's stream"
+            if began:  # the gateway's stream accounting has the call
+                raise ProviderError.unavailable(self._provider_id, what) from None
+            # Nothing of it was passed on, so nothing else books it: a 200 that may be billed (MONEY-S1).
+            raise ProviderError.no_answer(self._provider_id, what, model=self._model, status=502) from None
 
     def _read_chunk(self, chunk: dict) -> list[StreamEvent]:
         events = self._start(chunk)
@@ -662,12 +703,9 @@ class ChunkReader:
         return StreamEnd(reply, usage_reported=usage is not None)
 
     def _parse(self, data: str) -> dict:
-        try:
-            chunk = json.loads(data)
-        except (ValueError, RecursionError):
-            raise ProviderError.unavailable(self._provider_id, "unreadable chunk in the provider's stream") from None
+        chunk = json.loads(data)
         if not isinstance(chunk, dict):
-            raise ProviderError.unavailable(self._provider_id, "unreadable chunk in the provider's stream")
+            raise ValueError("not an object")
         if chunk.get("error"):
             raise self._stream_error(chunk["error"])
         return chunk
@@ -699,7 +737,7 @@ class ChunkReader:
 
     def _tool_call(self, call: object) -> list[StreamEvent]:
         if not isinstance(call, dict):
-            raise ProviderError.unavailable(self._provider_id, "malformed tool call in the provider's stream")
+            raise _BadChunk("malformed tool call in the provider's stream")
         function = call.get("function") or {}
         index, call_id, name = call.get("index"), _string(call.get("id")), _string(function.get("name"))
         events: list[StreamEvent] = []
@@ -707,8 +745,7 @@ class ChunkReader:
         if parts is None:
             if not call_id or not name:
                 # The client needs both to run the call and answer it.
-                raise ProviderError.unavailable(self._provider_id,
-                                                "the provider streamed a tool call without an id or name")
+                raise _BadChunk("the provider streamed a tool call without an id or name")
             parts = _CallParts(len(self._calls), call_id, name)
             self._calls.append(parts)
             events.append(ToolCallDelta(index=parts.index, id=parts.id, name=parts.name))

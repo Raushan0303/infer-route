@@ -138,11 +138,11 @@ class JoinCountingCoalescer(RequestCoalescer):
         self.joined = 0
         self.both_joined = asyncio.Event()
 
-    async def join(self, key, factory, then=None):
+    async def join(self, key, factory, then=None, **rules):
         self.joined += 1
         if self.joined >= 2:
             self.both_joined.set()
-        return await super().join(key, factory, then=then)
+        return await super().join(key, factory, then=then, **rules)
 
 
 class HeldUpstream:

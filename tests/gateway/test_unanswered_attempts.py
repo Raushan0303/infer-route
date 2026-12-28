@@ -270,9 +270,9 @@ class _CountingCoalescer(RequestCoalescer):
         super().__init__()
         self.joined = 0
 
-    async def join(self, key, factory, then=None):
+    async def join(self, key, factory, then=None, **rules):
         self.joined += 1  # then, with no await between, a follower finds the leader's call in flight
-        return await super().join(key, factory, then=then)
+        return await super().join(key, factory, then=then, **rules)
 
 
 class _AnswersLate:
