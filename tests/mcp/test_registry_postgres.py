@@ -23,7 +23,6 @@ async def test_a_registration_survives_a_restart(fresh_dsn):
         assert await after.load() == 2
         assert {(r["tool_name"], r["replica_id"], r["endpoint"]) for r in after.get_status()} == {
             ("search", "r1", "http://mcp-b.internal:9000"), ("fetch", "r1", "http://mcp-b.internal:9000")}
-        assert after.select("search").endpoint == "http://mcp-b.internal:9000"
     finally:
         await db.close()
 

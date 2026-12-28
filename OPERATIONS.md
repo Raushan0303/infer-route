@@ -771,7 +771,8 @@ call to the replica went. Its calls go to the tool's other replicas; with none l
 CallerRequestsFailing. Check the replica. If the gauge is 0 on one instance only, look at that instance's network.
 
 Once it works again the alert ends by itself on a tool that is called, within about 5 minutes, or 15 when its last
-trial got no answer. While other replicas answer, one call asks the unhealthy one first after
+trial got no answer (5 more where every caller asks for a shorter deadline than the gateway's: such a call is a trial
+only when no other came for 5 minutes). While other replicas answer, one call asks the unhealthy one first after
 `INFERROUTE_MCP_CIRCUIT_BREAKER_COOLDOWN` (10 s), then after twice that, and so on up to 5 minutes. What such a trial
 can cost its caller, in each gateway process:
 

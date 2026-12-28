@@ -11,9 +11,13 @@ from collections import Counter
 from collections.abc import Callable
 from dataclasses import dataclass
 
+import httpx2
 import pytest
+from mcp_types import HEADER_MISMATCH, INTERNAL_ERROR, ErrorData, JSONRPCError, JSONRPCRequest, JSONRPCResponse
 
 from app.core.config import settings
+from app.mcp import connection
+from app.mcp.connection import Exchange
 from app.mcp.gateway import MCPGateway, MCPNoAnswer, MCPToolError
 from app.mcp.registry import MCPRegistry
 
@@ -40,6 +44,10 @@ def plain(status: int, **options) -> Callable[[dict], bytes]:
 
 def cut_after(sent: bytes) -> Callable[[dict], bytes]:
     return lambda message: sent  # and the connection closes, as after every reply
+
+
+def headers_refused(message: dict) -> bytes:
+    return rpc(message, status=400, error={"code": HEADER_MISMATCH, "message": "the headers do not fit the tool"})
 
 
 def more_input(message: dict) -> bytes:
@@ -159,6 +167,7 @@ def then_list(answer) -> dict:
     pytest.param(call(json_error(200)), (0,), ANSWERED, id="an error in JSON-RPC"),
     pytest.param(call(plain(413)), (0,), ANSWERED, id="413"),
     pytest.param(call(plain(307, headers=HERE), plain(413)), (0, 1), ANSWERED, id="307, then 413"),
+    pytest.param(call(plain(307, headers=HERE), json_error(400)), (0, 1), ANSWERED, id="307, then 400 in JSON-RPC"),
     pytest.param({}, (), BOOKED, id="a result"),
     pytest.param(call(plain(307, headers=HERE)), (0,), BOOKED, id="307, then a result"),
     pytest.param(then_list(plain(307, headers=HERE)), (), BOOKED, id="a result, then 307"),
@@ -167,13 +176,13 @@ async def test_a_call_that_may_have_run_is_not_sent_again_and_one_that_did_not_i
     await _ends(ToolServer(modern, answers, never_ran), end)
 
 
-async def _ends(first: ToolServer, end) -> None:
+async def _ends(first: ToolServer, end, arguments: dict | None = None) -> None:
     second = ToolServer(False, {})
     async with first as one, second as other:
         registry = MCPRegistry()
         registry.register("book", "r1", one)
         registry.register("book", "r2", other)
-        call = MCPGateway(registry).invoke("book", {"to": "Pune"}, caller="u_a")
+        call = MCPGateway(registry).invoke("book", arguments or {"to": "Pune"}, caller="u_a")
         if end in (NEXT, BOOKED):
             assert await asyncio.wait_for(call, 20) == BOOKED
         else:
@@ -181,6 +190,7 @@ async def _ends(first: ToolServer, end) -> None:
                 await asyncio.wait_for(call, 20)
     ran = end in (MAYBE, BOOKED) or not first.never_ran
     assert (first.runs, second.runs) == (ran, end is NEXT)
+    assert registry.get_status()[0]["healthy"] == (end in (ANSWERED, BOOKED))
 
 
 @pytest.mark.asyncio
@@ -207,6 +217,107 @@ async def test_an_answer_the_sdk_resumed_for_is_an_answer():
     late = b'event: message\ndata: {"jsonrpc":"2.0","id":2,"error":{"code":-32600,"message":"no such field"}}\n\n'
     resumed = {"resume": [plain(200, body=late, kind="text/event-stream")]}
     await _ends(ToolServer(False, call(cut_after(RESUMABLE)) | resumed, ()), ANSWERED)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("modern", [False, True], ids=["2025-06-18", "2026-07-28"])
+@pytest.mark.parametrize("text", ["tools/list", "tools/call", '"method":"tools/list"'])
+@pytest.mark.parametrize("answers, never_ran, end", [
+    (call(json_error(200)), (0,), ANSWERED), (call(plain(401)), (0,), NEXT), (call(plain(502)), (), MAYBE)])
+async def test_what_a_caller_writes_in_the_arguments_is_no_method(modern, text, answers, never_ran, end):
+    """With "tools/list" as a value, an argument the tool refuses was "the tool may have run", and the replica's fault."""
+    await _ends(ToolServer(modern, answers, never_ran), end, {text: text})
+
+
+def _sent(message) -> bytes:
+    return message.model_dump_json(by_alias=True, exclude_unset=True).encode()  # as the SDK writes it
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("body, calls", [
+    (_sent(JSONRPCRequest(jsonrpc="2.0", id=1, method="tools/call", params={"name": "a"})), 1),
+    (_sent(JSONRPCRequest(jsonrpc="2.0", id='a"b', method="tools/call")), 1),
+    (_sent(JSONRPCRequest(jsonrpc="2.0", id=1, method="tools/list", params={"cursor": "tools/call"})), 0),
+    # The gateway's reply to a request of the server's, which chose the id.
+    (_sent(JSONRPCResponse(jsonrpc="2.0", id="tools/call", result={})), 0),
+    (_sent(JSONRPCResponse(jsonrpc="2.0", id='","method":"tools/call', result={})), 0),
+    (_sent(JSONRPCError(jsonrpc="2.0", id=-7, error=ErrorData(code=INTERNAL_ERROR, message="tools/call"))), 0),
+    (_sent(JSONRPCError(jsonrpc="2.0", id=None, error=ErrorData(code=INTERNAL_ERROR, message=""))), 0),
+    # Nobody can say what this asks for, so the tool may have run.
+    (b'{"id":1,"jsonrpc":"2.0","method":"tools/list"}', 1),
+    (b'[]', 1),
+])
+async def test_the_method_is_read_from_its_place_and_an_unreadable_message_may_be_a_call(body, calls):
+    exchange = Exchange()
+    await exchange.look_ahead(httpx2.Request("POST", "http://127.0.0.1/mcp", content=body))
+    assert exchange.calls == calls and exchange.tool_never_got_it == (not calls)
+
+
+CALLS, LISTS = (_sent(JSONRPCRequest(jsonrpc="2.0", id=3, method=method)) for method in ("tools/call", "tools/list"))
+REPLIES = _sent(JSONRPCResponse(jsonrpc="2.0", id=1, result={}))
+
+
+async def _goes(exchange: Exchange, body: bytes, status: int = 200) -> None:
+    """One request of the SDK's and its HTTP reply."""
+    request = httpx2.Request("POST", "http://127.0.0.1/mcp", content=body)
+    await exchange.look_ahead(request)
+    await exchange.look_at(httpx2.Response(status, headers={"content-type": "application/json"}, content=b"{}",
+                                           request=request))
+
+
+@pytest.mark.asyncio
+async def test_a_reply_to_the_servers_ping_changes_nothing_that_is_known_of_the_call():
+    """It goes out whenever the SDK comes to it: here, while the tools are asked for after the result."""
+    exchange = Exchange()
+    await _goes(exchange, CALLS)
+    assert not exchange.after_the_result and not exchange.headers_refused
+    await exchange.look_ahead(httpx2.Request("POST", "http://127.0.0.1/mcp", content=LISTS))
+    await _goes(exchange, REPLIES, 202)
+    assert exchange.after_the_result and exchange.fault is None and exchange.reply == "HTTP 202, JSON"
+    await _goes(exchange, LISTS, 401)
+    await _goes(exchange, REPLIES, 202)
+    assert exchange.after_the_result and exchange.fault.status == 401 and not exchange.fault.of_the_arguments
+    assert (exchange.calls, exchange.refusals) == (1, 0)
+
+
+@pytest.mark.asyncio
+async def test_a_202_brings_no_answer_whatever_its_type():
+    exchange = Exchange()
+    await _goes(exchange, CALLS, 202)
+    assert exchange.fault.status == 202 and not exchange.fault.of_the_arguments
+
+
+@pytest.mark.asyncio
+async def test_a_list_asked_for_after_a_refused_call_is_not_after_a_result():
+    exchange = Exchange()
+    await _goes(exchange, CALLS, 401)
+    await _goes(exchange, LISTS)
+    assert not exchange.after_the_result and exchange.tool_never_got_it
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("answers, never_ran, end", [
+    (call(headers_refused), (0,), BOOKED),
+    (call(headers_refused) | then_list(plain(401)), (0,), NEXT),
+    (call(headers_refused, plain(401)), (0, 1), NEXT),
+    (call(headers_refused, plain(502)), (0,), MAYBE),
+    (call(headers_refused, headers_refused), (0, 1), ANSWERED),
+    (call(headers_refused) | {"tools/list": [None, plain(401)]}, (0,), BOOKED),
+    (call(more_input, headers_refused) | then_list(plain(401)), (1,), MAYBE),
+], ids=["then a result", "then no list", "then 401", "then 502", "twice", "its list is asked for once", "after more input"])
+async def test_a_call_whose_headers_do_not_fit_the_tool_never_ran(answers, never_ran, end):
+    """The server says so before it runs a tool, and the SDK asks for the list and calls again."""
+    await _ends(ToolServer(True, answers, never_ran), end)
+
+
+@pytest.mark.asyncio
+async def test_an_error_to_the_handshake_is_no_answer_to_the_call():
+    await _ends(ToolServer(False, _at_the_door(json_error(400)), (0,)), NEXT)
+
+
+@pytest.mark.asyncio
+async def test_in_the_older_protocol_such_an_error_is_the_answer():
+    await _ends(ToolServer(False, call(headers_refused), (0,)), ANSWERED)
 
 
 # -- what the operator reads of it ------------------------------------------------------------
@@ -301,3 +412,157 @@ async def test_the_result_among_events_is_counted_and_limited_whole(monkeypatch,
     monkeypatch.setattr(settings, "mcp_max_result_bytes", size)
     with pytest.raises(MCPToolError, match="larger than this gateway takes"):
         await _held(lambda message: _events(message, reports=reports, text="x" * size))
+
+
+def _stream(message: dict, *others: dict, between: str = "") -> bytes:
+    """`others`, then the result, as events."""
+    result = {"jsonrpc": "2.0", "id": message["id"], "result": {"content": [{"type": "text", "text": "booked"}]}}
+    events = [f"data: {json.dumps({'jsonrpc': '2.0', **one})}\n\n{between}" for one in [*others, result]]
+    return http(200, "".join(events).encode(), "text/event-stream")
+
+
+def _pings(number: int, **params) -> list[dict]:
+    return [{"id": f"p{n}", "method": "ping", "params": params} for n in range(number)]
+
+
+@pytest.mark.asyncio
+async def test_what_a_server_asks_in_a_stream_is_counted_together():
+    """400 pings of 1 MB were 391 MiB of memory, counted as 4: the SDK keeps each until its reply is sent."""
+    size = 50_000
+    _, one = await _held(lambda message: _stream(message, *_pings(1, pad="x" * size)))
+    result, ten = await _held(lambda message: _stream(message, *_pings(10, pad="x" * size)))
+    assert result == BOOKED and ten - one > 9 * 2 * size  # as it came, and as Python has it
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("limit, value, params", [("mcp_max_result_bytes", 200_000, {"pad": "x" * 50_000}),
+                                                  ("max_json_values", 2000, {"pad": [{}] * 250})])
+@pytest.mark.parametrize("escaped", [False, True])
+async def test_what_a_server_asks_in_a_stream_has_one_limit(monkeypatch, limit, value, params, escaped):
+    monkeypatch.setattr(settings, limit, value)
+
+    def answer(pings: int, message: dict) -> bytes:
+        said = _stream(message, *_pings(pings, **params))
+        return said.replace(b'"method"', b'"\\u006dethod"').replace(b'"id"', b'"\\u0069\\u0064"') if escaped else said
+
+    if not escaped:
+        assert (await _held(lambda message: answer(2, message)))[0] == BOOKED
+    with pytest.raises(MCPToolError, match="larger than this gateway takes"):
+        await _held(lambda message: answer(9, message))
+
+
+@pytest.mark.asyncio
+async def test_what_a_server_asks_beside_its_reports_leaves_each_report_its_own_limit(monkeypatch):
+    monkeypatch.setattr(settings, "mcp_max_result_bytes", 200_000)
+    # A log line with fields named as a request's own, and what a request brings after its id.
+    log = {"method": "notifications/message", "params": {"level": "info", "data": {"id": 1, "method": "ping",
+                                                                                   "text": "x" * 50_000}}}
+    def answer(message: dict) -> bytes:  # "data:" may have a space after it or none
+        return _stream(message, *[log] * 50, *_pings(1), *[log] * 50).replace(b"data: ", b"data:", 60)
+
+    result, held = await _held(answer)
+    assert result == BOOKED
+    _, one = await _held(lambda message: _stream(message, log))
+    assert held - one < 5000  # the ping's
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("limit", ["mcp_max_result_bytes", "max_json_values"])
+async def test_a_result_as_large_as_the_limit_is_taken_and_one_more_is_not(monkeypatch, limit):
+    said: list[bytes] = []
+
+    def answer(message: dict) -> bytes:
+        rows = {"rows": [[1]] * 300, "text": "x" * 2000}
+        said.append(rpc(message, result={"content": [], "structuredContent": rows}))
+        return said[-1]
+
+    await _held(answer)
+    body = said[0].partition(b"\r\n\r\n")[2]
+    scan = connection.JsonScan(max_values=10_000, max_depth=100)
+    scan.feed(body)
+    size = len(body) if limit == "mcp_max_result_bytes" else scan.values
+    monkeypatch.setattr(settings, limit, size)
+    await _held(answer)
+    monkeypatch.setattr(settings, limit, size - 1)
+    with pytest.raises(MCPToolError, match="larger than this gateway takes"):
+        await _held(answer)
+
+
+@pytest.mark.asyncio
+async def test_a_stream_counts_the_same_however_it_is_cut_into_chunks():
+    ping, log, answer = (b'data: {"jsonrpc":"2.0",%b}\n\n' % rest for rest in (
+        b'"id":"a","method":"ping","params":{"n":[1,2]}', b'"method":"notifications/message","params":{"data":"x"}',
+        b'"id":3,"result":{"content":[{"type":"text","text":"%b"}]}' % (b"x" * 300)))
+    stream = ping + b": keep\n\n:\n\n" + log + answer
+
+    def takes(event: bytes) -> int:
+        scan = connection.JsonScan(max_values=1000, max_depth=100)
+        scan.feed(event)
+        return len(event) + scan.held_bytes + 2 * scan.held_by_texts
+
+    class Chunks(httpx2.AsyncByteStream):
+        def __init__(self, *chunks: bytes):
+            self.chunks = chunks
+
+        async def __aiter__(self):
+            for chunk in self.chunks:
+                yield chunk
+
+    for cut in range(len(stream)):
+        asked: list[int] = []
+        exchange = Exchange(asked.append)
+        response = httpx2.Response(200, headers={"content-type": "text/event-stream"}, request=httpx2.Request("GET", "http://a/"),
+                                   stream=Chunks(stream[:cut], stream[cut:]))
+        await exchange.look_at(response)
+        assert await response.aread() == stream
+        assert (sum(asked), exchange.kept_bytes, exchange.kept_values) == (takes(ping) + takes(answer), len(ping), 13), cut
+
+
+def test_room_is_asked_for_only_past_the_most_that_was_held():
+    asked: list[int] = []
+    exchange = Exchange(asked.append)
+    for more in (5, -5, 5, 2, -7, 8):
+        exchange.takes(more)
+    assert asked == [5, 2, 1]
+
+
+@pytest.mark.asyncio
+async def test_a_ping_every_few_seconds_of_a_long_call_stays_far_from_the_limits():
+    result, held = await _held(lambda message: _stream(message, *_pings(100)))  # one in 3 s, for 300 s
+    assert result == BOOKED
+    assert held < settings.mcp_max_result_bytes / 10
+    pings = json.dumps(_pings(100))
+    assert len(pings) < settings.mcp_max_result_bytes / 100 and pings.count(":") < settings.max_json_values / 100
+
+
+@pytest.mark.asyncio
+async def test_the_reports_of_a_stream_that_was_resumed_are_gone_as_the_others_are():
+    """Each part's largest event was added up: 300 polls of 200 KB counted as 128 MiB."""
+    size = 50_000
+    log = {"jsonrpc": "2.0", "method": "notifications/message", "params": {"level": "info", "data": "x" * size}}
+    part = RESUMABLE + f"id: 2\ndata: {json.dumps(log)}\n\ndata: {json.dumps(log)[:-1]}".encode()  # and one cut short
+    held: list[int] = []
+    last = {"jsonrpc": "2.0", "id": 2, "result": {"content": [{"type": "text", "text": "booked"}]}}
+    end = plain(200, body=f"data: {json.dumps(last)}\n\n".encode(), kind="text/event-stream")
+    async with ToolServer(False, call(cut_after(part)) | {"resume": [cut_after(part)] * 10 + [end]}) as endpoint:
+        registry = MCPRegistry()
+        registry.register("book", "r1", endpoint)
+        result = await asyncio.wait_for(MCPGateway(registry).invoke("book", {}, caller="u_a", hold=held.append), 20)
+    assert result == BOOKED and sum(held) < 6 * size
+
+
+@pytest.mark.asyncio
+async def test_the_comments_that_keep_a_stream_open_are_passed_over(monkeypatch):
+    """Each of `:` and a blank line was counted as an event: 42 ms of the event loop for 64 KiB of them."""
+    scans: list[int] = []
+
+    class Counted(connection.JsonScan):
+        def __init__(self, **limits):
+            scans.append(1)
+            super().__init__(**limits)
+
+    monkeypatch.setattr(connection, "JsonScan", Counted)
+    monkeypatch.setattr(settings, "max_json_values", 100)
+    ping = {"method": "notifications/progress", "params": {"progressToken": 1, "progress": 1}}
+    result, _ = await _held(lambda message: _stream(message, *[ping] * 3, between=":\n\n: {\"a\": [1, 2]}\r\n\r\n" * 5000))
+    assert result == BOOKED and len(scans) < 100

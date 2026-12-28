@@ -147,6 +147,14 @@ async def test_a_replica_that_hangs_in_the_handshake_costs_its_limit_and_the_nex
 
 
 @pytest.mark.asyncio
+async def test_an_error_in_the_words_of_the_protocol_before_the_call_is_no_answer_to_it():
+    refusal = MCPError(code=types.INVALID_PARAMS, message="unsupported protocol version")
+    gateway = gateway_of(r1=lambda: refusal, r2=lambda: Client(Tool().server))
+    assert await gateway.invoke("search", {}, caller="u_a") == OK
+    assert not gateway._registry.get_status()[0]["healthy"]
+
+
+@pytest.mark.asyncio
 async def test_a_deadline_that_passes_before_any_replica_was_reached_says_the_tool_did_not_run():
     tool = Tool()
     gateway = gateway_of(r1=Silent, r2=lambda: Client(tool.server))
@@ -185,6 +193,7 @@ async def test_a_result_in_hand_is_not_lost_to_a_connection_that_will_not_close(
 @pytest.mark.asyncio
 async def test_a_cancelled_call_gives_back_its_place_and_the_breakers_test_slot(monkeypatch):
     monkeypatch.setattr(settings, "mcp_circuit_breaker_threshold", 1)
+    monkeypatch.setattr(settings, "circuit_breaker_half_open_max_calls", 1)
     tool = Tool()
     replies = [ConnectionError("refused")]
     gateway = gateway_of(r1=lambda: replies.pop() if replies else Client(tool.server))
@@ -317,9 +326,59 @@ async def test_a_call_with_little_time_is_no_trial(clock):
     gateway = gateway_of(r1=lambda: tries.append(1) or ConnectionError("refused"), r2=lambda: Client(Tool().server))
     assert await gateway.invoke("search", {}) == OK
     clock.now += 10_000
-    short = settings.request_deadline_s - 1
-    assert await gateway.invoke("search", {}, deadline_s=short) == OK and len(tries) == 1
+    assert await gateway.invoke("search", {}, deadline_s=settings.upstream_connect_timeout_s) == OK and len(tries) == 1
     assert await gateway.invoke("search", {}, deadline_s=settings.request_deadline_s) == OK and len(tries) == 2
+
+
+@pytest.mark.asyncio
+async def test_where_every_caller_asks_for_less_time_a_trial_waits_five_minutes_and_then_takes_one(clock):
+    """No call was ever the trial, so a replica that was repaired got none for as long as the other answered."""
+    tries, short = [], settings.upstream_connect_timeout_s + 1
+    down = [ConnectionError("refused")] * 2
+
+    def connect():
+        tries.append(clock.now)
+        return down.pop() if down else Client(Tool().server)
+    gateway = gateway_of(r1=connect, r2=lambda: Client(Tool().server))
+    assert await gateway.invoke("search", {}, deadline_s=short) == OK
+    begun = clock.now
+    while clock.now < begun + 700:
+        clock.now += 1
+        assert await gateway.invoke("search", {}, deadline_s=short) == OK
+    assert [at - begun for at in tries[1:3]] == [10 + 300, 310 + 20 + 300] and health("r1") == 1
+
+
+@pytest.mark.asyncio
+async def test_a_trial_a_short_call_got_no_answer_from_is_the_last_for_fifteen_minutes(clock):
+    hung = Tool()
+    gateway = gateway_of(r1=lambda: Client(hung.server), r2=lambda: Client(Tool().server))
+    gateway._registry.mark_unhealthy("search", "r1")
+    clock.now += 10 + 300
+    with pytest.MonkeyPatch.context() as patched:
+        patched.setattr(settings, "upstream_connect_timeout_s", 0.9)
+        await fails(gateway, MCPNoAnswer, do="hang", deadline_s=1)
+    assert hung.runs == 1 and health("r1") == 0
+    clock.now += 899
+    assert await gateway.invoke("search", {}) == OK and hung.runs == 1
+    clock.now += 1
+    assert await gateway.invoke("search", {}) == OK and hung.runs == 2
+
+
+@pytest.mark.asyncio
+async def test_a_replica_registered_again_counts_its_own_calls_only():
+    """The end of a call from before was taken off the count of the calls since: 0, with one still out."""
+    tool = Tool()
+    gateway = gateway_of(r1=lambda: Client(tool.server))
+    before = asyncio.create_task(gateway.invoke("search", {"do": "hang"}))
+    await until(lambda: tool.runs == 1)
+    gateway._registry.register("search", "r1", "r1")
+    since = asyncio.create_task(gateway.invoke("search", {"do": "hang"}))
+    await until(lambda: tool.runs == 2)
+    before.cancel()
+    await asyncio.wait({before})
+    assert gateway._registry.get_status()[0]["in_flight"] == 1
+    tool.release.set()
+    assert await since == OK and gateway._registry.get_status()[0]["in_flight"] == 0
 
 
 @pytest.mark.asyncio

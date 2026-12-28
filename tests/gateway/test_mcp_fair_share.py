@@ -65,6 +65,20 @@ async def test_one_tenants_bad_arguments_leave_the_tool_on_for_another(harness, 
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("body, param", [(rb'{"do": "\ud83d"}', None), (rb'{"payload": {"a": [{"\udfff": 1}]}}', "payload")])
+async def test_half_an_emoji_in_the_arguments_is_refused_before_a_tool_is_asked(harness, tool, body, param):
+    """It was a 502 that said the tool may have run, and switched the replica off for everyone."""
+    key = await issue(harness, "noisy")
+    for _ in range(5):
+        r = await harness.request("POST", "/v1/mcp/tools/search/invoke", key=key, content=body)
+        assert (r.status_code, r.json()["error"]["code"], r.json()["error"]["param"]) == (400, "invalid_value", param)
+        assert "lone surrogate" in r.json()["error"]["message"] and r.headers["x-inferroute-billed"] == "no"
+    assert tool.runs == 0
+    whole = await harness.request("POST", "/v1/mcp/tools/search/invoke", key=key, content=rb'{"do": "\ud83d\ude00\u0000"}')
+    assert whole.status_code == 200 and tool.runs == 1
+
+
+@pytest.mark.asyncio
 async def test_a_tool_call_ends_at_the_deadline_the_caller_asked_for(harness, tool):
     key = await issue(harness, "acme")
     r = await invoke(harness, key, "hang", x_request_timeout="0.05")

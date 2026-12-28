@@ -15,6 +15,7 @@ from collections.abc import Iterable
 from typing import Annotated, Any, TypeVar
 
 from pydantic import BaseModel, ConfigDict, Field, StringConstraints, ValidationError
+from pydantic_core import PydanticSerializationError, to_json
 
 from app.gateway.errors import GatewayError, from_validation_error
 
@@ -73,8 +74,16 @@ def tool_arguments(body: dict) -> dict:
     """The arguments of an MCP tools/call: `{"payload": {...}}`, or the body itself.
 
     With "payload", nothing else may stand beside it: a second field was
-    silently dropped before.
+    silently dropped before. Half of a surrogate pair (an emoji cut in two)
+    cannot be written to the tool server: the call failed there, was said to
+    have run, and counted against the replica.
     """
+    try:
+        to_json(body)  # as the MCP client will write it: a walk in Python would hold the event loop
+    except PydanticSerializationError:
+        raise GatewayError(400, "The tool's arguments hold a lone surrogate (\\ud800-\\udfff), which is no character "
+                                "and cannot be sent to the tool", code="invalid_value",
+                           param="payload" if "payload" in body else None) from None
     if "payload" not in body:
         return body
     extra = sorted(set(body) - {"payload"})
