@@ -1,6 +1,8 @@
 """What each request meets before its route: who is refused, with what answer, and what every response carries."""
 import json
 import logging
+from contextlib import nullcontext
+from types import SimpleNamespace
 
 import httpx
 import pytest
@@ -10,9 +12,11 @@ from app.auth.keys import Limits
 from app.auth.store import KeyStoreError
 from app.core.config import settings
 from app.gateway.middleware import (
+    AuthMiddleware,
     BodySizeLimitMiddleware,
     RequestIdMiddleware,
     TraceContextMiddleware,
+    TracingMiddleware,
     UntrustedProxyNotice,
 )
 from app.main import app
@@ -39,7 +43,7 @@ async def _through(layer, inner, *, body: bytes = b"", declared: bool = False, *
 
 
 @pytest.mark.asyncio
-@LAYERS
+@pytest.mark.parametrize("layer", [*LAYERS.args[1], AuthMiddleware, TracingMiddleware])
 async def test_a_connection_that_is_not_http_goes_through(layer):
     """The server's start and stop are such a connection: held back here, the gateway never opens its stores."""
     seen = []
@@ -74,6 +78,46 @@ async def test_a_failure_after_the_reply_began_ends_the_connection_and_starts_no
 
 
 # -- a body over a limit ---------------------------------------------------------------------------------
+
+
+class _Spans:
+    """A tracing context that writes down what becomes of the one span."""
+
+    def __init__(self):
+        self.said: list = []
+
+    def start_span(self, **fields):
+        return SimpleNamespace(span_id="5" * 16, provider=None, request_model=None)
+
+    def end_span(self, span):
+        self.said.append("ended")
+
+    def set_llm_attributes(self, span, **fields):
+        self.said.append(fields.get("status_code"))
+
+    def active(self, span):
+        return nullcontext()
+
+
+@pytest.mark.asyncio
+async def test_a_span_ends_as_the_reply_begins_and_a_later_failure_is_no_second_status():
+    spans, seen_at_the_body = _Spans(), []
+
+    async def inner(scope, receive, send):
+        await send({"type": "http.response.start", "status": 200, "headers": []})
+        seen_at_the_body.extend(spans.said)
+        raise RuntimeError("the body broke off")
+
+    async def send(message):
+        pass
+
+    scope = {"type": "http", "method": "GET", "scheme": "http", "path": "/v1/models", "root_path": "", "headers": [],
+             "query_string": b"", "server": ("gateway", 80), "app": SimpleNamespace(state=SimpleNamespace(tracing_ctx=spans)),
+             "state": {"trace": SimpleNamespace(trace_id="7" * 32, parent_id=None, span_id=None)}}
+    with pytest.raises(RuntimeError):
+        await TracingMiddleware(inner)(scope, None, send)
+    assert seen_at_the_body == [200, "ended"]  # not when the last byte has gone: only a stream's cost is worth that wait
+    assert spans.said == [200, "ended"]
 
 
 async def _reads_its_body(scope, receive, send):
