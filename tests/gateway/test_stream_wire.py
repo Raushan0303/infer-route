@@ -372,3 +372,57 @@ async def test_what_came_before_an_event_the_gateway_cannot_write_still_goes_out
     writes, result = await _written(monkeypatch, behind=True)
     assert "w6 " in "".join(writes) and "w8 " not in "".join(writes) and '"error"' in writes[-1]
     assert result.outcome == "upstream_error" and isinstance(result.error, RuntimeError)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("taken,relayed", [(1, 0), (2, 0), (3, len("first"))])
+async def test_a_write_the_client_left_in_counts_as_nothing_it_got(taken, relayed):
+    """Up to 64 events leave in one write, and all of them were counted, and billed by, before it went out."""
+    more, never = asyncio.Event(), asyncio.Event()
+
+    async def provider():
+        yield TextDelta("first")
+        await more.wait()
+        for _ in range(20):
+            yield TextDelta("lost ")
+        await never.wait()
+
+    async def on_close(error):
+        pass
+
+    stream = ChatCompletionStream(OpenedStream("p", StreamStart("r", "m"), provider(), on_close), Books(),
+                                  include_usage=False, started_at=time.monotonic(), finish_after_client_leaves=False)
+    body = stream.body()
+    for number in range(taken):  # the role, "first", then the twenty in one write
+        if number == 2:
+            more.set()
+            await asyncio.sleep(0.01)
+        chunk = await anext(body)
+    assert chunk.count("lost") == (20 if taken == 3 else 0)
+    await body.aclose()  # the client left while the last of them was going out
+    await stream.close()
+    assert stream.result.relayed_bytes == relayed
+
+
+@pytest.mark.asyncio
+async def test_the_usage_chunk_and_the_books_see_the_same_bytes():
+    """A half letter goes out with the closing chunks, whose usage chunk may state a cost by the bytes."""
+    seen = []
+
+    class Seeing(Books):
+        def summary(self, result):
+            seen.append(result.relayed_bytes)
+            return super().summary(result)
+
+    async def provider():
+        yield TextDelta("ab\ud83d")
+        yield StreamEnd(InferRouteResponse(content="x", model="m", provider="p", usage=USAGE), usage_reported=False)
+
+    async def on_close(error):
+        pass
+
+    stream = ChatCompletionStream(OpenedStream("p", StreamStart("r", "m"), provider(), on_close), Seeing(),
+                                  include_usage=True, started_at=time.monotonic())
+    assert "[DONE]" in "".join([part async for part in stream.body()])
+    await stream.close()
+    assert seen == [stream.result.relayed_bytes] and seen[0] > 2

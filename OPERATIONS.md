@@ -389,7 +389,7 @@ are floors, not a restore time objective: time the drill on a copy of production
 | The outbox disk full, or not writable | Calls still served while Postgres takes the rows. When it does not, usage rows are lost while Postgres is also away or refuses them, until the instance is unready (about 30 s) and its load balancer stops sending; where nothing reads readiness, for as long as it lasts | [OutboxDiskLow](#outboxdisklow) before it is full, InferRouteNotReady (usage_rows), [UsageRowsDropped](#usagerowsdropped) | Free the volume; find out why Postgres refuses rows |
 | The host's disk filling (one host: `ops/deploy/compose.yml`) | Nothing until it is full. Then Postgres takes no rows and the outbox has no room for them, both at once: calls go on and are not billed, until Postgres or the ledger Redis stops and they are refused | [HostDiskFilling and HostDiskAlmostFull](#outboxdisklow), OutboxDiskLow | Free space before it is full: old images, old backups, Prometheus's history |
 | The gateway out of CPU | Every call on the instance waits, for seconds; new connections wait longest, and some fail | [InferRouteCpuHigh](#inferroutecpuhigh), [InferRouteLateLoop](#inferroutelateloop) | Add instances; find a tenant that sends far more than before |
-| The gateway out of memory | The kernel kills it: calls in flight are cut off, and the next ones are refused until it is back | [InferRouteMemoryHigh](#inferroutememoryhigh), then [CallsInterrupted](#callsinterrupted) and, if it goes on, [InferRouteRestarting](#inferrouterestarting) | Give it more, or lower what it may hold |
+| The gateway out of memory | The kernel kills it: calls in flight are cut off, and the next ones are refused until it is back | [InferRouteMemoryHigh](#inferroutememoryhigh), then [CallsInterrupted](#callsinterrupted) and, if it goes on, [InferRouteRestarting](#inferrouterestarting) or [InferRouteOftenAway](#inferrouteoftenaway) | Give it more, or lower what it may hold |
 | Postgres refusing rows (not away: a bad row) | Nothing | UsageRowsDropped, the log line "Usage row for request ... LOST" or "refused" | The log names the request and the reason; fix the cause, then re-insert from the log if needed |
 | An instance killed with SIGKILL (no drain) | Requests in flight on it are cut off | [CallsInterrupted](#callsinterrupted), from `inferroute_usage_attempts_interrupted_total`: each call a provider had is billed at its bound, as an `attempt:interrupted` row with `cost_status` `unconfirmed`, from the attempt journal on the outbox volume, once a gateway runs on that volume again | Give the container its stop grace period (above), and start the next one on the same volume |
 | The gateway full | 503 `gateway_overloaded` with Retry-After | [GatewayOverloaded](#gatewayoverloaded), CallerRequestsFailing | Add instances; find what got slow |
@@ -595,12 +595,23 @@ grow, look for what did: streams and long replies (`inferroute_gateway_calls_in_
 
 ### InferRouteLateLoop
 
-For 5 minutes, every step of every call on this instance has waited for the CPU, and a whole call for a quarter of
+For 5 minutes, every step of every call on this instance has waited for the CPU, and a whole call for a tenth of
 a second or more on top of what its provider took. Twice a second the gateway times 50 turns of its event loop, about
-what one call takes, and `inferroute_event_loop_delay_seconds` holds the result: up to about 0.07 s in our tests with
-room left, and 0.27 to 1.3 s with callers waiting for seconds. A caller can wait much longer than it says: the process
-takes one new connection a turn, so callers who open one for each call queue outside it, where no metric of the
-gateway's sees them. That is why the page comes at a quarter of a second (default taken 2026-12-28, owner to confirm).
+what one call takes, and `inferroute_event_loop_delay_seconds` holds the result. A caller can wait much longer than it
+says: the process takes one new connection a turn, so callers who open one for each call queue outside it, where no
+metric of the gateway's sees them, and some cannot connect at all. That is why the page comes at a tenth of a second
+(default taken 2026-12-28, owner to confirm). One process on a shared laptop, replies of 1 s, 70 s of each load (the
+200 a second: 12 s; the streams: 37 s of 50 chunks a second each):
+
+| Load | CPU | Delay, on average | What callers got |
+|---|---|---|---|
+| 200 calls a second, a connection each | not read | 0.04 s | all answered, 1.3 s at p95 |
+| 220 calls a second | 0.88 | 0.25 s | 11% could not connect; 7.8 s at p95 |
+| 250 calls a second | 0.90 | 0.18 s | 6% could not connect; 7.8 s at p95 |
+| 300 calls a second | 0.96 | 0.22 s | 14% could not connect; 7.8 s at p95 |
+| 200 live streams | 0.79 | 0.02 s | all whole, the first chunk within 0.1 s at p95 |
+| 300 live streams | 0.85 | 0.38 s | all whole, the first chunk within 0.6 s at p95 |
+| 400 live streams | 0.75 | 0.76 s | all whole, the first chunk within 4.7 s at p95 |
 
 1. CPU near its limit (the dashboard's last row)? The instance has more work than it can do: add instances now, then
    find who sends it, as under [InferRouteCpuHigh](#inferroutecpuhigh).
@@ -638,14 +649,26 @@ back every other alert from that instance while this one fires.
 ### InferRouteRestarting
 
 The process started more than 3 times in 30 minutes: it crashes and comes back, and is never away for the 2
-minutes InferRouteDown waits for. Every restart cuts off the calls in flight. Read the end of the log of
-the process before (`docker compose logs gateway`) and the container's exit code: 137 is a kill, most often
+minutes InferRouteDown waits for. (One that does so more slowly is [InferRouteOftenAway](#inferrouteoftenaway).)
+Every restart cuts off the calls in flight. Read the end of the log of the process before (`docker compose logs gateway`) and the container's exit code: 137 is a kill, most often
 out of memory ([InferRouteMemoryHigh](#inferroutememoryhigh)); 1 with a traceback is a crash, and the last deploy is
-the first suspect ([rollback](#upgrade-and-rollback)). More than 3 deploys of one instance in half an hour fire it too.
+the first suspect ([rollback](#upgrade-and-rollback)). A fourth deploy of one instance within half an hour fires it too,
+and is meant to: Prometheus cannot tell a deploy from a crash, and four restarts cost callers the same. Whoever deploys
+that often silences this alert for the instance first. A platform that gives each new instance a new name never sees it.
+
+### InferRouteOftenAway
+
+An instance is away again and again, too slowly for the page above: it missed more than 5% of the last hour's scrapes,
+or its process started more than 5 times in 3 hours. A process that is away one minute in ten refuses a tenth of its
+calls for as long as that goes on, and one killed for its memory every 20 minutes cuts off its calls each time. Look for
+the reason as under [InferRouteRestarting](#inferrouterestarting). With few restarts and missed scrapes, the process
+lives and does not answer in time: look at its CPU ([InferRouteLateLoop](#inferroutelateloop)) and at the network between
+Prometheus and it. After one outage of more than 3 minutes it stays up for the rest of the hour.
 
 ### InferRouteNotReady
 
-A dependency has failed its check for 2 minutes. `/v1/health/ready` says whether the instance still
+A dependency has failed its check for 2 minutes, or for the third time in 15 minutes: one that comes back each time
+before the 2 minutes are over still refuses or delays calls. `/v1/health/ready` says whether the instance still
 takes traffic without it; when it answers 503, the load balancer sends the instance nothing. Without
 Postgres (`postgres`, `key_store` with the Postgres store, `schema`) a running instance goes on
 serving the keys it knows, for `INFERROUTE_KEY_CACHE_STALE_S` (10 minutes) less the 30 s key cache at
@@ -734,9 +757,16 @@ the alert after a week. One that has never been healthy raises nothing: vLLM is 
 
 ### MCPReplicaDown
 
-A replica of an MCP tool has failed its health check for 10 minutes, as at least one instance sees it. Its calls go
-to the tool's other replicas; with none left they fail, and count in CallerRequestsFailing. Check the
-replica. If `inferroute_mcp_replica_health` is 0 on one instance only, look at that instance's network.
+A replica of an MCP tool has answered no call for 10 minutes, as at least one instance sees it, and the tool is in use
+(called within the hour). There is no separate health check: `inferroute_mcp_replica_health` is how the instance's last
+call to the replica went. Its calls go to the tool's other replicas; with none left they fail, and count in
+CallerRequestsFailing. Check the replica. If the gauge is 0 on one instance only, look at that instance's network.
+
+Once it works again the alert ends by itself, within about 5 minutes on a tool that is called: while other replicas
+answer, one call asks the unhealthy one first after `INFERROUTE_MCP_CIRCUIT_BREAKER_COOLDOWN` (10 s), then after twice
+that, and so on up to 5 minutes. When it is still down, that call waits for the connection to fail (at most
+`INFERROUTE_UPSTREAM_CONNECT_TIMEOUT_S`, 10 s) and goes on to the next replica. A replica that takes the call and then
+drops it costs that caller a 502 `tool_may_have_run`: take such a one out (`DELETE /v1/mcp/replicas/{replica_id}`).
 
 ### UsageRowsDropped
 
@@ -766,10 +796,12 @@ Before replacing the instance, make sure the new one mounts the same volume.
 
 ### OutboxDiskLow
 
-The disk that keeps usage rows Postgres has not taken has less than 512 MiB left. Nothing is lost yet: below
-256 MiB (`INFERROUTE_USAGE_OUTBOX_MIN_FREE_BYTES`) an instance whose rows wait is not ready, and at 0, with a
-Postgres that does not take rows, each call is served and its row is lost. An outbox volume smaller than about 1 GiB
-fires this for good: give it more.
+The disk that keeps usage rows Postgres has not taken has less left than twice
+`INFERROUTE_USAGE_OUTBOX_MIN_FREE_BYTES` (256 MiB, so 512 MiB), or cannot be read at all, which shows as 0 bytes. Nothing
+is lost yet: below the setting itself an instance whose rows wait is not ready, and at 0, with a Postgres that does not
+take rows, each call is served and its row is lost. An outbox volume that small when it is healthy fires this for good:
+give it more, or lower the setting, which the alert reads from each instance
+(`inferroute_usage_outbox_min_free_bytes`). At 0 there is no floor and no alert.
 
 **HostDiskFilling** (a ticket, under 20% left for 15 minutes) and **HostDiskAlmostFull** (a page, under 10% for 5) say
 the same of the whole disk of the one-host deployment, where the outbox, Postgres, the ledger Redis, the backups,

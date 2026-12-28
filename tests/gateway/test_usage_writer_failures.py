@@ -9,7 +9,8 @@ import json
 import threading
 import weakref
 from contextlib import asynccontextmanager
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
+from types import SimpleNamespace
 
 import asyncpg
 import pytest
@@ -19,6 +20,7 @@ from app.budget.ledger import budget_scopes
 from app.core.config import settings
 from app.core.database import DatabaseUnavailable
 from app.gateway import group_commit, routes, usage_writer
+from app.gateway.usage_outbox import UsageOutbox
 from app.gateway.usage_row import OUTBOX_LINE_VERSION, outbox_file
 from tests.virtual_time import run_in_virtual_time
 
@@ -120,12 +122,28 @@ async def test_a_pass_cut_short_counts_the_rows_it_wrote_and_the_rows_that_wait(
         await log(request_id)
     assert await usage_writer.flush_usage() == 2
     assert ledger.requests == ["req_a", "req_b"] and moved() == [2, 1, 2]
-    assert "2 usage rows wait" in caplog.text and "requests req_c, req_d" in caplog.text
+    assert "Postgres did not take 2 usage rows" in caplog.text and "requests req_c, req_d" in caplog.text
     ledger.answers = None
     assert await usage_writer.flush_usage() == 2
     assert ledger.requests == ["req_a", "req_b", "req_c", "req_d"]  # each once
     # Nothing is remembered of an outage that is over: a long one would leave an id behind for every call.
     assert not usage_writer._spooled
+
+
+@pytest.mark.parametrize("lost_s_ago, oldest_waits_s, stuck", [
+    (None, None, False), (None, 29.9, False), (None, 30, True),  # none waits, only for its batch, for long enough
+    (59.9, None, True), (60, None, False), (60, 30, True),  # a lost row counts for a minute
+])
+def test_postgres_takes_no_rows_when_one_waited_long_or_was_just_lost(monkeypatch, tmp_path, lost_s_ago, oldest_waits_s,
+                                                                      stuck):
+    now, outbox = datetime(2026, 12, 28, 12, tzinfo=timezone.utc), UsageOutbox(tmp_path / "outbox.jsonl")
+    if oldest_waits_s is not None:
+        outbox.append({"row": {}, "created_at": (now - timedelta(seconds=oldest_waits_s)).isoformat()})
+    monkeypatch.setattr(usage_writer, "_outbox", outbox)
+    monkeypatch.setattr(usage_writer, "datetime", SimpleNamespace(now=lambda tz: now))
+    monkeypatch.setattr(usage_writer, "time", SimpleNamespace(monotonic=lambda: 1000.0))
+    monkeypatch.setattr(usage_writer, "_lost_at", None if lost_s_ago is None else 1000.0 - lost_s_ago)
+    assert usage_writer.usage_rows_stuck(30) is stuck
 
 
 @pytest.mark.asyncio

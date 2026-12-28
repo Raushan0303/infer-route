@@ -396,7 +396,7 @@
   "why": "The size of one read while copying (1 MiB). Another size copies the same bytes."
  },
  {
-  "id": "app/gateway/usage_writer.py::_RowsCutShort.__init__::drop-call::'super().__init__(str(error))'->'pass'#1",
+  "id": "app/gateway/usage_writer.py::_RowsCutShort.__init__::drop-call::'super().__init__(told(error))'->'pass'#1",
   "why": "_replay_pass, the only place that catches a _RowsCutShort, reads .done, .added and .error; nothing prints this message."
  },
  {
@@ -834,5 +834,9 @@
  {
   "id": "app/gateway/routes.py::_record_llm_trace::boolean::'or'->'and'#1",
   "why": "Both or neither: TracingMiddleware gives every request that is not a health check or a scrape a span when the app has a tracing context, and none without one."
+ },
+ {
+  "id": "app/observability/log_words.py::<module>::constant::'4000'->'4001'#1",
+  "why": "Tuning: how much of a long text is read. The words said of it stop at 300 characters."
  }
 ]

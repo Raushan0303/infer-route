@@ -110,8 +110,9 @@ class StreamResult:
     usage_reported: bool = False
     outcome: StreamOutcome = "client_closed"  # until it is known to be otherwise
     error: Exception | None = None
-    # UTF-8 bytes of text, refusal and tool-call arguments sent to the client:
-    # what a stream that broke off is known to have produced.
+    # UTF-8 bytes of text, refusal and tool-call arguments in the writes that
+    # went out to the client: what a stream that broke off is known to have
+    # produced. A write the client left in counts nothing.
     relayed_bytes: int = 0
 
     @property
@@ -287,6 +288,7 @@ class ChatCompletionStream:
         self._include_usage = include_usage
         self._chunks = ChunkFormatter(opened.start, include_usage=include_usage)
         self._letters = _WholeLetters()
+        self._unsent_bytes = 0  # of content in the write that is going out
         self.result = StreamResult(provider_id=opened.provider_id, start=opened.start, started_at=started_at)
         self._closed = False
         self._keepalive_s = settings.stream_keepalive_s if keepalive_s is None else keepalive_s
@@ -305,7 +307,7 @@ class ChatCompletionStream:
     async def body(self):
         """The SSE lines. Serve them with EventStreamResponse: it calls close() however they end."""
         self._start_reading()
-        try:
+        try:  # the server takes the next chunk once the one before is written, so what follows a yield is sent
             yield self._chunks.role()
             last_write = time.monotonic()
             while True:
@@ -317,13 +319,16 @@ class ChatCompletionStream:
                 chunks, ended = self._ready_chunks(item)
                 if chunks:
                     yield chunks
+                    self._count_as_relayed()
                     last_write = time.monotonic()
                 if ended is not None:
                     self._body_ended = True
                     if ended.error is not None:
                         raise ended.error
                     break
-            yield "".join(self._content_chunk(event) or "" for event in self._letters.left_over()) + self._closing_chunks()
+            left_over = "".join(self._content_chunk(event) or "" for event in self._letters.left_over())
+            self._count_as_relayed()  # now: the usage chunk of this write states the cost, and the bill must be the same
+            yield left_over + self._closing_chunks()
             self.result.outcome = "finished"  # the last chunk went out
         except Exception as exc:
             self._body_ended = True
@@ -353,13 +358,17 @@ class ChatCompletionStream:
         return "".join(chunks), item
 
     def _content_chunk(self, event: StreamEvent | None) -> str | None:
-        """The chunk for one content event, counted as sent; None when there is nothing to send."""
+        """The chunk for one content event, whose bytes count once it is written; None when there is nothing to send."""
         chunk = self._chunks.event(event) if event is not None else None
         if event is None or chunk is None:
             return None
         self._content_arrived()
-        self.result.relayed_bytes += _content_bytes(event)
+        self._unsent_bytes += _content_bytes(event)
         return chunk
+
+    def _count_as_relayed(self) -> None:
+        self.result.relayed_bytes += self._unsent_bytes
+        self._unsent_bytes = 0
 
     async def _next(self, last_write: float) -> StreamEvent | _Ended | None:
         """The reader's next item; None when keepalive_s passed since the last write with nothing to send."""

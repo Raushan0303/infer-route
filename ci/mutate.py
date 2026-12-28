@@ -219,6 +219,9 @@ TARGETS: dict[str, list[str]] = {
                                         "retry_hints_and_attempts", "budget_routes", "held_back_calls", "routes",
                                         "tenant_routing_configs", "see_failures"),
                               "tests/chaos/test_error_table.py"],
+    # What a log line may say of a request or a provider's answer: a mistake here shows one tenant's text to all.
+    "app/observability/log_words.py": ["tests/observability/test_foreign_text_is_told.py",
+                                       *_gateway("no_request_text_in_logs", "normalized_errors")],
 }
 
 # Functions of a target that nothing in app/ calls: tests use them to set a scope up or read it back, and

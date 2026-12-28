@@ -17,6 +17,8 @@ import logging
 
 from redis.exceptions import ResponseError
 
+from app.observability.log_words import told
+
 logger = logging.getLogger("inferroute")
 
 CONFIG_CHECK_TIMEOUT_S = 5.0
@@ -33,7 +35,7 @@ async def ledger_redis_problems(client) -> list[str]:
         async with asyncio.timeout(CONFIG_CHECK_TIMEOUT_S):
             found = {name: (await client.config_get(name)).get(name) for name in REQUIRED}
     except ResponseError as e:  # a managed Redis that hides CONFIG
-        return [f"it refused CONFIG GET ({e}), so its persistence and eviction policy cannot be checked"]
+        return [f"it refused CONFIG GET ({told(e)}), so its persistence and eviction policy cannot be checked"]
     except Exception as e:  # the reason only: an error can carry the URL, and the URL a password
         return [f"it could not be asked ({type(e).__name__})"]
     return [f"{name} is {found[name]!r}, not {wanted!r}" for name, wanted in REQUIRED.items()
