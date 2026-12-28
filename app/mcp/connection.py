@@ -85,6 +85,7 @@ class Exchange:
     headers_refused: bool = False
     reply: str = ""  # the last HTTP reply to a request, in words of the gateway's own
     in_use: bool = False  # a request went out: False for good with a client that does not speak HTTP (tests)
+    unanswered: int = 0  # messages that went out, and have no HTTP reply yet
     # What the kept requests of the server's take of the limits, and what all it sent takes in memory: now, and at most.
     kept_bytes: int = 0
     kept_values: int = 0
@@ -110,6 +111,7 @@ class Exchange:
         asks = await _method_of(request)
         if asks is None:
             return
+        self.unanswered += 1
         self.reply = ""
         if asks == _CALL:
             self.calls += 1
@@ -127,16 +129,24 @@ class Exchange:
         asks = await _method_of(response.request)
         if asks is None:
             return
+        self.unanswered -= 1
         self.reply = _in_words(response)
         is_call = asks == _CALL
         if not is_call and not (self.after_the_result and asks == _LIST):
             return
-        error = await _json_rpc_error(response) if response.status_code >= 400 else None
+        error, unread = None, False
+        if response.status_code >= 400:
+            try:
+                error = await _json_rpc_error(response)
+            except httpx2.HTTPError:  # cut off, or no room for it: it may have been the tool server's own
+                unread = True
         self.headers_refused = is_call and error == HEADER_MISMATCH
-        refused = is_call and _says_no_tool_got_it(response, error)
+        refused = is_call and _says_no_tool_got_it(response, error, unread)
         self.refusals += refused
+        if unread and self.fault is not None:
+            return  # which says why it was not read
         if error is None and not _may_hold_an_answer(response):
-            only_call = is_call and not refused and self.calls - self.refusals == 1
+            only_call = is_call and not refused and not unread and self.calls - self.refusals == 1
             self.fault = HTTPFailure(response.status_code,
                                      of_the_arguments=only_call and 400 <= response.status_code < 500)
 
@@ -161,11 +171,11 @@ def _may_hold_an_answer(response: httpx2.Response) -> bool:
     return response.is_success and response.status_code != 202 and _kind(response) in ("JSON", "events")
 
 
-def _says_no_tool_got_it(response: httpx2.Response, json_rpc_error: int | None) -> bool:
+def _says_no_tool_got_it(response: httpx2.Response, json_rpc_error: int | None, unread: bool) -> bool:
     status = response.status_code
     if status == 404 and _SESSION_HEADER in response.request.headers:
         return True  # the server no longer has the session, and says so in JSON-RPC or not
-    if json_rpc_error is not None:
+    if json_rpc_error is not None or unread:
         return json_rpc_error == HEADER_MISMATCH
     return status in _TURNED_AWAY | _SEND_IT_THERE or status == 503 and "retry-after" in response.headers
 
@@ -183,12 +193,13 @@ def _in_words(response: httpx2.Response) -> str:
 
 
 async def _json_rpc_error(response: httpx2.Response) -> int | None:
-    """The error's code, if the body of an HTTP error is the tool server's own answer, by the SDK's rule."""
+    """The error's code, if the body of an HTTP error is the tool server's own answer, by the SDK's rule.
+    Raises httpx2.HTTPError when a JSON body cannot be read."""
     if not response.headers.get("content-type", "").lower().startswith("application/json"):
         return None
     try:
         message = jsonrpc_message_adapter.validate_json(await response.aread())
-    except (httpx2.HTTPError, ValidationError):
+    except ValidationError:
         return None
     return message.error.code if isinstance(message, JSONRPCError) else None
 

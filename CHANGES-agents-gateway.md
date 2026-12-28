@@ -3459,7 +3459,7 @@ A second check of lane tool endings, by trying to break it, found four faults an
 **Half an emoji did the same**
 
 - A lone surrogate (`"\ud83d"`, an emoji cut in two) cannot be written to the tool server. Nothing was sent, yet the caller read that the tool may have run, and six such calls of two tenants shut both replicas. It is a 400 `invalid_value` now, before a replica is asked. (`tool_arguments` in `app/gateway/bodies.py`)
-- Behind it a second guard: a call that never went out has not run, and counts on no breaker.
+- Behind it a second guard: a call that never went out has not run, and counts on no breaker. A replica that left an earlier message of the connection without a reply is another case: that is its failure, and counts.
 
 **What a tool server asks in a stream was counted one at a time**
 
@@ -3476,9 +3476,15 @@ A second check of lane tool endings, by trying to break it, found four faults an
 
 - `HEADER_MISMATCH` (protocol 2026-07-28: the call's headers do not fit the tool) is said before a tool runs. When the SDK's list of tools or its second call was then turned away, the caller read "may have run"; the next replica is asked now. A second mismatch is the tool server's answer, a 422 as before.
 - 64 KiB of empty comments (`:`), which some servers send to keep a stream open, held the event loop for 42 ms. They are passed over: 1 ms.
+- A JSON error to the call, sent with a 401, 404, 429 or a 503 with `Retry-After`, whose body was cut off or had no room in memory, was taken for "no tool got it", and the next replica ran the call. It may be the tool's own error, so the call may have run now.
 - A replica registered again while calls were out on it showed fewer calls in flight than it had.
 - `MCPRegistry.select`, the round robin that nothing called any more, is gone.
 - The mutation gate has the three files of `app/mcp` now. `tests/mcp/test_what_a_call_leaves.py` is for what it found untested: the breaker's test place, the counts and the texts after each end of a call.
+
+**Left**
+
+- A replica that hangs costs at most four callers an hour their answer once it is marked unhealthy. Only a call with the gateway's full deadline marks it: where every caller sends 60 s or less it is never marked, and in a simulated hour 429 of 14,449 calls ended there.
+- Where every caller's deadline is at or under the connect timeout (10 s), an unhealthy replica gets no trial, and never comes back while another answers. Registering it again brings it back.
 
 **What an existing caller will notice**
 
@@ -3487,7 +3493,7 @@ A second check of lane tool endings, by trying to break it, found four faults an
 
 **Defaults taken**
 
-- Default taken 2026-12-29, owner to confirm: 5 minutes until a call with a short deadline may be a trial (`_TRIAL_WAITS_FOR_FULL_DEADLINE_S` in `app/mcp/registry.py`, no setting). At most four callers an hour then lose an answer to a replica that hangs, as before.
+- Default taken 2026-12-29, owner to confirm: 5 minutes until a call with a short deadline may be a trial (`_TRIAL_WAITS_FOR_FULL_DEADLINE_S` in `app/mcp/registry.py`, no setting). At most four callers an hour then lose an answer to a replica that hangs and is marked unhealthy, as before (see Left).
 - Default taken 2026-12-29, owner to confirm: what a tool server asks in its streams shares one limit of the result's size (4 MiB, 100,000 values) for the whole call.
 
 ## Lane share (2026-12-28): what changed and why
