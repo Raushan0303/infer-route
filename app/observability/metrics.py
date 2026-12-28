@@ -154,7 +154,8 @@ tenant_concurrency_rejected_total = Counter(
 gateway_overloaded_total = Counter(
     "inferroute_gateway_overloaded_total",
     "Calls refused because the gateway itself was full (503 gateway_overloaded), by the limit that was reached",
-    ["cause"],  # "calls_in_flight", "attempts_in_flight", "connection_pool" or "body_bytes"
+    # "calls_in_flight", "attempts_in_flight", "provider_share", "connection_pool", "postgres_connections" or "body_bytes"
+    ["cause"],
 )
 
 gateway_calls_in_flight = Gauge(

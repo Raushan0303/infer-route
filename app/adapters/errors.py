@@ -243,6 +243,9 @@ class ProviderError(Exception):
     Every other message is the gateway's own words.
     """
 
+    # What was full, for a call held back with gateway_overloaded: the cause inferroute_gateway_overloaded_total counts.
+    full = "connection_pool"
+
     def __init__(
         self,
         provider_id: str,
@@ -361,6 +364,14 @@ class ProviderError(Exception):
         """
         return cls.held_back(provider_id, 503, "no connection to the provider came free in time; the gateway is "
                              "busy", code="gateway_overloaded", retry_after_s=1)
+
+    @classmethod
+    def share_full(cls, provider_id: str) -> "ProviderError":
+        """The provider's calls take all that one provider's may of the gateway, and others need the rest (ROUTE-B1)."""
+        error = cls.held_back(provider_id, 503, "the provider already has as many of the gateway's calls in flight as "
+                              "one may have", code="gateway_overloaded", retry_after_s=1)
+        error.full = "provider_share"
+        return error
 
     @classmethod
     def unusable_reply(cls, provider_id: str, message: str, *, code: str,

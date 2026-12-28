@@ -253,6 +253,8 @@ async def test_a_slow_connect_to_postgres_is_not_cut_off(harness, monkeypatch):
     steps, get_pool = [], db.get_pool
 
     async def slow_connect():
+        if "connected" in steps:  # as the app's: the pool is open, and handed out at once
+            return await get_pool()
         steps.append("begun")
         await asyncio.sleep(0.3)
         steps.append("connected")

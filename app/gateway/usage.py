@@ -18,14 +18,11 @@ a lower bound. budget shows the live ledger for this month and day.
 import asyncio
 import logging
 import time
-from collections.abc import AsyncIterator
-from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
 from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal
 from weakref import WeakValueDictionary
 
-from asyncpg import Pool  # type: ignore[import-untyped]  # no stubs
 from fastapi import APIRouter, Request
 
 from app.auth.authenticator import Principal, default_tenant_limits
@@ -33,6 +30,7 @@ from app.auth.keys import Limits
 from app.auth.store import KeyStoreError
 from app.budget.ledger import BudgetStoreUnavailable, budget_scopes
 from app.core.config import settings
+from app.core.connection_share import NoPlace, held, shared_connection
 from app.core.database import POOL_ACQUIRE_TIMEOUT_S, db
 from app.gateway.access import current_principal, readable_tenant_id
 from app.gateway.errors import GatewayError
@@ -183,10 +181,6 @@ class UsageStoreUnavailable(RuntimeError):
     """Postgres could not answer the usage query."""
 
 
-class _NoPlace(Exception):
-    """The place a read waited for did not come free in time."""
-
-
 @dataclass(eq=False)
 class _Turn:
     """One caller's reads run one at a time: `place` is held by the one whose turn it is."""
@@ -195,20 +189,8 @@ class _Turn:
     reading: bool = False  # that one has had a connection: it is slow itself, and does not only wait for others
 
 
-@asynccontextmanager
-async def _held(place: asyncio.Semaphore, within_s: float) -> AsyncIterator[None]:
-    try:
-        await asyncio.wait_for(place.acquire(), within_s)
-    except TimeoutError:
-        raise _NoPlace from None
-    try:
-        yield
-    finally:
-        place.release()
-
-
-async def _read(pool: Pool, query: UsageQuery, turn: _Turn) -> tuple[list, list]:
-    async with pool.acquire(timeout=POOL_ACQUIRE_TIMEOUT_S) as conn:
+async def _read(query: UsageQuery, turn: _Turn) -> tuple[list, list]:
+    async with shared_connection(db) as conn:
         turn.reading = True
         sql, args = query.sql()
         rows = await conn.fetch(sql, *args)
@@ -225,20 +207,20 @@ async def _read_among_the_others(query: UsageQuery, turn: _Turn) -> tuple[list, 
     other tenant's read was refused. A quick place now comes free within
     QUICK_S, and the slow reads never have all of them.
     """
-    pool = await db.get_pool()  # under no limit of ours: a connect cut off part way keeps everyone out for 30 s
+    await db.get_pool()  # under no limit of ours: a connect cut off part way keeps everyone out for 30 s
     size = settings.postgres_pool_max_size
     at_once = max(2, size // 5) if size >= 4 else 1  # two, so that a slow read leaves one
     places = _places.setdefault("every caller", asyncio.Semaphore(at_once))
     slow = _places.setdefault("slow reads", asyncio.Semaphore(max(1, at_once - 1)))
-    async with _held(places, POOL_ACQUIRE_TIMEOUT_S):
+    async with held(places, POOL_ACQUIRE_TIMEOUT_S):
         try:
             async with asyncio.timeout(QUICK_S) as quick:
-                return await _read(pool, query, turn)
+                return await _read(query, turn)
         except TimeoutError:
             if not quick.expired():
                 raise
-    async with _held(slow, READ_TIMEOUT_S), _held(places, POOL_ACQUIRE_TIMEOUT_S), asyncio.timeout(READ_TIMEOUT_S):
-        return await _read(pool, query, turn)
+    async with held(slow, READ_TIMEOUT_S), held(places, POOL_ACQUIRE_TIMEOUT_S), asyncio.timeout(READ_TIMEOUT_S):
+        return await _read(query, turn)
 
 
 async def fetch_usage(query: UsageQuery, caller: str) -> tuple[list, list]:
@@ -249,10 +231,10 @@ async def fetch_usage(query: UsageQuery, caller: str) -> tuple[list, list]:
     """
     turn = _turns.setdefault(caller, _Turn())
     try:
-        async with _held(turn.place, POOL_ACQUIRE_TIMEOUT_S):
+        async with held(turn.place, POOL_ACQUIRE_TIMEOUT_S):
             try:
                 return await _read_among_the_others(query, turn)
-            except _NoPlace:
+            except NoPlace:
                 logger.warning("Usage read refused: the reads of other callers take every place")
                 raise UsageStoreUnavailable("other callers' usage reads take every place") from None
             except Exception as e:
@@ -260,7 +242,7 @@ async def fetch_usage(query: UsageQuery, caller: str) -> tuple[list, list]:
                 raise UsageStoreUnavailable(str(e)) from None
             finally:
                 turn.reading = False
-    except _NoPlace:
+    except NoPlace:
         if not turn.reading:  # the caller's earlier read only waits, for the others' reads: that is not its doing
             raise UsageStoreUnavailable("other callers' usage reads take every place") from None
         raise GatewayError(429, "An earlier usage read of yours is still running; send the next when it ends",

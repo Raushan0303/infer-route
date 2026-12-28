@@ -3,7 +3,8 @@ from collections import deque
 from dataclasses import dataclass, field
 from app.observability.metrics import feedback_total
 from app.core.config import settings
-from app.core.database import POOL_ACQUIRE_TIMEOUT_S, db
+from app.core.connection_share import EVERY_TENANT, PoolBusy, tenant_connection
+from app.core.database import db
 
 logger = logging.getLogger("inferroute")
 
@@ -57,13 +58,14 @@ class FeedbackStore:
         # complete on the server. Memory is written after Postgres, so a
         # cancelled write leaves no entry here either.
         try:
-            pool = await self._db.get_pool()
-            async with pool.acquire(timeout=POOL_ACQUIRE_TIMEOUT_S) as conn, conn.transaction():
+            async with tenant_connection(self._db, tenant_id) as conn, conn.transaction():
                 await conn.execute(
                     """INSERT INTO feedback (trace_id, thumbs, comment, model, provider, variant, tenant_id)
                     VALUES ($1, $2, $3, $4, $5, $6, $7)""",
                     trace_id, thumbs, comment, model, provider, variant, tenant_id,
                 )
+        except PoolBusy:  # Postgres is well: an entry only this process has would be missing from every later count
+            raise
         except Exception as e:
             logger.warning("Failed to persist feedback to Postgres (in-memory only): %s", e)
         self._entries.append(entry)
@@ -74,8 +76,7 @@ class FeedbackStore:
         """Counts of the feedback on `model` (any model when None) given by `tenant_id` (every tenant when None)."""
         model = model or None
         try:
-            pool = await self._db.get_pool()
-            async with pool.acquire() as conn:
+            async with tenant_connection(self._db, tenant_id or EVERY_TENANT) as conn:
                 row = await conn.fetchrow(
                     """SELECT
                         COUNT(*) as total,

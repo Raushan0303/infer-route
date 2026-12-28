@@ -3137,6 +3137,91 @@ The rest of `app/mcp`, read with the same question:
 - Default taken 2026-12-28, owner to confirm: a finished stream waits 2 s for its `[DONE]` (`DONE_WAIT_S` in `app/adapters/openai.py`; no setting).
 - Default taken 2026-12-28, owner to confirm: an assistant turn of thinking alone is not sent to Claude.
 
+## Lane tenant 2 (2026-12-28): what changed and why
+
+One party crowding out the others, again: a review found the third shared resource that one tenant can take whole. So this lane closes the instances and then went through every shared resource of a process. Each fix has tests that fail without it.
+
+**One tenant's RAG upserts took every Postgres connection (SEC-S1)**
+
+- An upsert held one of ten connections for up to three statements a document, 2,048 documents a batch, and the default plan allows 30 such calls at once. Another tenant's upsert waited 5 s, gave up, and was answered 200 with `persisted: false`: its documents were gone at the next restart, on a healthy Postgres.
+- The rule is now in one place, `app/core/connection_share.py`. What a tenant's request asks of Postgres takes a connection with `tenant_connection()`: two short reads and one write of many rows at a time for a tenant, half the pool for all tenants, a fifth of it for such writes. Usage reads and the sums a counter is rebuilt from keep the share they had, and take it with `shared_connection()`. Neither touches the last two connections, which are for what every call needs: key lookups, usage rows, the readiness check.
+- `tests/core/test_connection_share.py` lists who takes a connection from the pool itself, and why. A new place in `app/` that does fails there until somebody has decided, so the next instance of this fault is found by a test.
+- A batch is written in statements of 100 documents: insert what is new, then lock and replace what was there. Two batches with the same ids in opposite orders still cannot deadlock.
+- A pool that is only busy is a 503 `gateway_overloaded` that stores nothing (RAG upserts, feedback, routing configs). `persisted: false` now means that Postgres was away or refused the batch.
+- The loop is let go while documents are made ready, counted and searched. A full batch held it for 0.3 s or more.
+- The key store's two bare acquires have a 5 s limit.
+
+**All tenants' documents together had no limit in memory (high, found by the challenger)**
+
+- Each tenant had a cap (2,000 documents, 64 MiB) and nothing added them up, and each vector was kept as Python floats, 49 KiB a document. A real gateway with 16 tenants of 1,300 short documents held 2,100 MiB; its container has 1 GiB. The same run is now at 262 MiB, from 173 at start.
+- All tenants' documents together have `INFERROUTE_RAG_MEMORY_MAX_BYTES`. Past it, a tenth of it is freed: the oldest documents of the tenants that used theirs longest ago, those Postgres has first. The count is close to the truth: 238 MiB counted took 236 MiB of the process.
+- A tenant whose documents left is answered as before. Keyword search reads memory, so its next search loads them back from Postgres, once for all its searches that wait. That also covers what the start had no room for, which keyword search did not find until it was upserted again. When they cannot be loaded, the result counts as degraded and is not cached.
+- A vector is dropped once Postgres has it, as after a restart. The rest are kept at 4 bytes a number. So while Postgres is away, a search finds the documents it has by their words only.
+- Without Postgres, `count` is the number of documents memory had room for, where it was the number sent.
+
+**The vectors of calls in flight had no limit in memory (found in the walk below)**
+
+- 2,048 one-letter inputs are 20 KB sent, and were 160 MiB or more of vectors and text held (350 with text-embedding-3-large). One tenant may have 30 such calls in flight. They now count with the call's body (`INFERROUTE_MAX_BODY_BYTES_IN_FLIGHT_PER_TENANT` and the total), before the call is made: 30 bytes a number for an upsert, 50 for `/v1/embeddings`. A vector is held at 8 bytes a number, not 32.
+
+**A provider that hangs filled the gateway (ROUTE-B1)**
+
+- No breaker opens before the first read timeout, 120 s. Until then calls to a provider that never answered took all 512 places, and tenants of a healthy one got 503.
+- A provider account's calls now take at most three quarters of the places while another account can serve (healthy, or a last resort). Past that a call is refused at once and goes to its next provider, or gets the 503. A lone provider has every place, also when vLLM is registered with no server behind it. A provider named in `INFERROUTE_UPSTREAM_MAX_CONNECTIONS` keeps the operator's number. (`_refuse_past_its_share()` in `app/routing/routing_service.py`)
+- The runbook said of one provider down only "failover, a little latency", and of a full gateway "add instances". Both now say what happens and how to see which provider holds the places.
+
+**After an outage everybody waited for one test call (ROUTE-B2)**
+
+- A plain call of 100 s as the one test call lengthened a finished outage by 100 s. Three may now be out at once, two of them at most one tenant's, and the first success closes the breaker. When all three are long, the others still wait for the shortest.
+
+**A hosted provider whose models list hangs is kept while its calls work (ROUTE-B3)**
+
+- Only calls to its default model counted. Now a call to any of its models does, when the list was not answered at all. A vLLM server is judged as before.
+
+**The account's output tokens are shared out too (WIRE-R7)**
+
+- `INFERROUTE_UPSTREAM_OUTPUT_TOKENS_PER_MINUTE`, by the rules of the input tokens. A call counts at the most its answer may have until it is done. Off until set.
+
+**Every other shared resource**
+
+| Resource | What stops one tenant from taking it all |
+|---|---|
+| Postgres: `/v1/usage` | one read at a time, a fifth of the pool for all (since 2026-12-27) |
+| Postgres: rebuilding a counter | one sum at a time for a counter, a share for all (`app/budget/shared_runs.py`), and never the last two connections |
+| Postgres: key lookups | from the pool itself; one lookup for all calls with the key, then cached; unknown keys 300 a minute an address |
+| Postgres: usage rows | one writer for all; its rows go in groups |
+| Redis (100 connections a client) | no limit of its own. A command ends within 1 s, and calls in flight bound how many run. The limits have a client of their own, so a slow cache does not hold them up |
+| Threads: semantic cache comparison | at most 200 entries a call. Off by default |
+| Threads: the usage outbox, the attempt journal | a thread for each file, short writes in groups |
+| Strict schema checks | one at a time a tenant, two for all; a tenant known to be slow waits behind the others (WIRE-N2, lane tools) |
+| Connections to the embeddings API | were 100, which one tenant with a large plan could hold. Now one for every call in flight, whose limits hold |
+| Attempts in flight (512) | as many as calls in flight, so those limits hold |
+| The event loop | nothing limits a tenant's share of it. Its largest requests hold it for 0.3 s at most, one after the other |
+
+`/v1/mcp/tools/*/invoke` counts in the calls in flight, with a deadline (lane tools, above).
+
+**What an existing caller will notice**
+
+- `/v1/rag/upsert`: a tenant's upserts are written one after the other, so many at once each take longer. A 503 `gateway_overloaded` can come where `persisted: false` did. `count` can be less than was sent when `persisted` is false.
+- Large embedding batches at once: a 429 `tenant_concurrency_limit` (`Retry-After: 1`) when their vectors pass the tenant's 128 MiB. One full batch of 2,048 at a time, or 27 of 100 documents.
+- With two or more providers, a call to one that already has 384 calls in flight can get a 503 `gateway_overloaded`, where it needed 480.
+- For the operator: `inferroute_gateway_overloaded_total` has two new causes, `provider_share` and `postgres_connections`.
+
+**Left**
+
+- More tenants searching at once than fit in the memory limit load their documents again and again, about 0.3 s of the loop's time, in short steps, for 2,000 documents. Not measured with real traffic.
+- The places, shares and memory are per process.
+- An upsert refused with a 503 has paid for its embeddings.
+- `app/gateway/usage_writer.py` still takes its connection with no time limit (lane watch has the file).
+
+**Defaults taken**
+
+- Default taken 2026-12-28, owner to confirm: 128 MiB for all tenants' RAG documents in a process, and as much at most loaded at start (it was 256).
+- Default taken 2026-12-28, owner to confirm: vectors leave memory once Postgres has them, so a search during an outage of Postgres is by words only.
+- Default taken 2026-12-28, owner to confirm: of the pool, two connections kept free, half for tenants' reads and writes, a fifth for upserts; two reads and one upsert at a time a tenant.
+- Default taken 2026-12-28, owner to confirm: a busy pool is a 503 for a write, not a 200 with `persisted: false`.
+- Default taken 2026-12-28, owner to confirm: one provider account has at most 0.75 of the places while another can serve (`INFERROUTE_PROVIDER_IN_FLIGHT_SHARE`).
+- Default taken 2026-12-28, owner to confirm: 3 test calls after a cooldown, where it was 1.
+
 ## What an existing caller will notice (changed on purpose)
 
 1. A call without an `ir_` key gets a 401. For local use, `INFERROUTE_AUTH_MODE=open`.

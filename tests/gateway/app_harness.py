@@ -70,6 +70,15 @@ def stream_events(response: InferRouteResponse) -> list:
     return events
 
 
+async def until(condition) -> None:
+    """Waits for what a test needs to have happened, however slow the machine is."""
+    for _ in range(2_000):
+        if condition():
+            return
+        await asyncio.sleep(0.01)
+    raise AssertionError("never happened")
+
+
 class FakeAdapter:
     """Answers complete() with the queued replies (the last one repeating), and stream() with their events.
 

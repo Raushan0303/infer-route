@@ -13,7 +13,7 @@ import pytest
 from prometheus_client import REGISTRY
 
 from app.core.config import settings
-from app.rag.store import Document, VectorStore
+from app.rag.store import Document, UpsertResult, VectorStore
 from tests.rag.test_store import _EarlierKeyTable, _UnreachableDatabase
 
 
@@ -100,8 +100,12 @@ _SHAPES = {
                                                       metadata={"rows": [{} for _ in range(1000)]}),
     "long-id": lambda i: Document(id=f"{i}-" + "i" * 2**17, content="refunds"),
     "many-short-distinct-words": lambda i: Document(id=f"d{i}", content=_SHORT_WORDS[:16 * 1024]),
-    "embedding": lambda i: Document(id=f"d{i}", content="refunds", embedding=[i + j / 2048 for j in range(2048)]),
+    "embedding": lambda i: Document(id=f"d{i}", content="refunds", embedding=[i + j / 2**14 for j in range(2**14)]),
 }
+
+
+async def _refused(*_) -> bool:
+    return False
 
 
 @pytest.mark.asyncio
@@ -110,6 +114,8 @@ async def test_the_byte_cap_bounds_the_memory_really_held(shape):
     # A reachable Postgres: a logged failure would keep the batch alive
     # through the exception's traceback, in pytest's log capture.
     store = VectorStore(_EarlierKeyTable(taken=set()), max_bytes=_CAP)
+    if shape == "embedding":  # memory keeps the vectors of what Postgres did not take, and only those
+        store._persist = _refused
     tracemalloc.start()
     try:
         before = tracemalloc.take_snapshot()
@@ -124,3 +130,63 @@ async def test_the_byte_cap_bounds_the_memory_really_held(shape):
     # What the store counts is what it holds: never far below it, so the cap
     # bounds memory, not an estimate of part of it.
     assert held <= 1.1 * counted
+
+
+# -- all tenants' documents together ----------------------------------------------
+
+
+async def _tenants_with_documents(store: VectorStore, tenants: list[str], per_tenant: int = 10) -> None:
+    for tenant in tenants:
+        await store.upsert(tenant, "faq", [doc(f"{tenant}-{i}") for i in range(per_tenant)])
+
+
+async def _room_for(documents: int) -> int:
+    return documents * await remembered_bytes(doc("tenant-0-0"))
+
+
+@pytest.mark.asyncio
+async def test_all_tenants_documents_together_have_one_limit_and_the_least_used_leave_first():
+    """16 tenants of 1,300 ordinary documents, each within its own caps, took 2 GiB of a 1 GiB container."""
+    limit = await _room_for(45)
+    store = VectorStore(_UnreachableDatabase(), max_total_bytes=limit)
+    tenants = [f"tenant-{i}" for i in range(4)]
+    await _tenants_with_documents(store, tenants)
+    assert await keyword_hits(store, tenants[0]) == {f"tenant-0-{i}" for i in range(10)}  # all fit; and it is in use
+    before = forgotten(tenants[1])
+    await _tenants_with_documents(store, ["tenant-9"])
+    assert store._total_bytes == sum(store._remembered_bytes.values()) <= limit
+    left = {tenant: await keyword_hits(store, tenant) for tenant in [*tenants, "tenant-9"]}
+    assert {tenant for tenant in left if len(left[tenant]) < 10} == {tenants[1]}  # it used its own longest ago
+    assert left[tenants[1]] == {f"tenant-1-{i}" for i in range(10 - len(left[tenants[1]]), 10)}
+    assert forgotten(tenants[1]) - before == 10 - len(left[tenants[1]]) > 0
+
+
+@pytest.mark.asyncio
+async def test_what_postgres_has_leaves_before_what_only_this_process_holds():
+    store = VectorStore(_EarlierKeyTable(taken=set()), max_total_bytes=await _room_for(25))
+    persist = store._persist
+    store._persist = _refused  # Postgres is away for these
+    await _tenants_with_documents(store, ["tenant-only-here"])
+    store._persist = persist
+    await _tenants_with_documents(store, ["tenant-stored", "tenant-stored-too"])
+    assert len(store._store["tenant-only-here:faq"]) == 10
+    assert len(store._store.get("tenant-stored:faq", {})) < 10
+
+
+@pytest.mark.asyncio
+async def test_memory_keeps_a_vector_only_while_postgres_does_not_have_it():
+    store = VectorStore(_EarlierKeyTable(taken=set()))
+    await store.upsert("t", "faq", [doc("stored", embedding=[0.5] * 1536)])
+    store._persist = _refused
+    await store.upsert("t", "faq", [doc("only-here", embedding=[0.5] * 1536)])
+    held = store._store["t:faq"]
+    assert (len(held["stored"].embedding), len(held["only-here"].embedding)) == (0, 1536)
+    assert store._remembered["t"]["t:faq", "only-here"] < 8 * 1024  # 49 KiB as Python floats
+    assert await store.query_dense("t", "faq", [0.5] * 1536) == [("only-here", pytest.approx(1.0))]
+
+
+@pytest.mark.asyncio
+async def test_without_postgres_an_upsert_says_how_many_documents_memory_had_room_for():
+    store = VectorStore(_UnreachableDatabase(), max_documents=3)
+    batch = [doc(f"d{i}") for i in range(5)]
+    assert await store.upsert("tenant-honest", "faq", batch) == UpsertResult(count=3, persisted=False)

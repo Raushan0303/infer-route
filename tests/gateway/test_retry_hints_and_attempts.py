@@ -156,7 +156,7 @@ def test_outside_a_request_nothing_collects():
 @pytest.mark.asyncio
 async def test_a_breaker_says_how_long_until_its_next_test():
     now = [100.0]
-    breaker = CircuitBreaker("p", failure_threshold=1, cooldown_seconds=30, clock=lambda: now[0])
+    breaker = CircuitBreaker("p", failure_threshold=1, cooldown_seconds=30, half_open_max_calls=1, clock=lambda: now[0])
     assert breaker.seconds_until_test == 0
     await breaker.record_failure()
     now[0] += 12

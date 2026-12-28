@@ -2,10 +2,12 @@
 
 Skipped unless INFERROUTE_TEST_POSTGRES_DSN names a throwaway server with pgvector (tests/postgres_server.py).
 """
+import asyncio
+
 import asyncpg
 import pytest
 
-from app.rag.store import Document, VectorStore, _keyword_entry, _memory_cost
+from app.rag.store import Document, VectorStore, _as_remembered, _keyword_entry, _memory_cost
 from tests.postgres_server import migrated
 from tests.rag.test_store_postgres import EARLIER_RAG_DOCUMENTS, _axis
 
@@ -21,7 +23,8 @@ async def test_keyword_search_finds_what_postgres_holds_after_a_restart(fresh_ds
         await VectorStore(db).upsert("t_a", "kb", [Document(id="a1", content="refunds take five days")])
         await VectorStore(db).upsert("t_b", "kb", [Document(id="b1", content="refunds are never given")])
         restarted = VectorStore(db)  # the next process: its memory, and so its keyword index, starts empty
-        assert await _hits(restarted, "t_a", "kb", "refunds") == set()
+        assert await _hits(restarted, "t_a", "kb", "refunds") == {"a1"}  # before the start has loaded anything
+        restarted = VectorStore(db)
         assert await restarted.warm() == 2
         assert await _hits(restarted, "t_a", "kb", "refunds") == {"a1"}  # each tenant its own, as before
         assert await _hits(restarted, "t_b", "kb", "refunds") == {"b1"}
@@ -50,7 +53,7 @@ async def test_the_start_never_replaces_a_document_upserted_since(fresh_dsn):
         await VectorStore(db).upsert("t_a", "kb", [Document(id="d1", content="the old text")])
         restarted = VectorStore(db)
         # An upsert that reached this process's memory while the start was loading.
-        restarted._remember("t_a", "kb", [Document(id="d1", content="the newer text")])
+        await restarted._remember("t_a", "kb", [Document(id="d1", content="the newer text")])
         assert await restarted.warm() == 0
         assert await _hits(restarted, "t_a", "kb", "newer") == {"d1"}
         assert await _hits(restarted, "t_a", "kb", "old") == set()
@@ -108,14 +111,15 @@ async def test_the_start_stops_at_its_budget_for_all_tenants_newest_first(fresh_
         for tenant in ("t_old", "t_mid", "t_new"):  # written in this order: t_new's are the newest
             for i in range(3):
                 await VectorStore(db).upsert(tenant, "kb", [Document(id=f"d{i}", content=f"policy text {i}")])
-        one = _memory_cost(Document(id="d0", content="policy text 0"),
-                           _keyword_entry(Document(id="d0", content="policy text 0")))
+        doc = Document(id="d0", content="policy text 0")
+        _as_remembered(doc)
+        one = _memory_cost(doc, _keyword_entry(doc))
         restarted = VectorStore(db)
         assert await restarted.warm(max_bytes=4 * one) == 4
         assert sum(restarted._remembered_bytes.values()) <= 4 * one
-        assert await _hits(restarted, "t_new", "kb", "policy") == {"d0", "d1", "d2"}
-        assert await _hits(restarted, "t_mid", "kb", "policy") == {"d2"}
-        assert await _hits(restarted, "t_old", "kb", "policy") == set()
+        assert set(restarted._store["t_new:kb"]) == {"d0", "d1", "d2"} and set(restarted._store["t_mid:kb"]) == {"d2"}
+        for tenant in ("t_new", "t_mid", "t_old"):  # what the budget left out is loaded when its tenant searches
+            assert await _hits(restarted, tenant, "kb", "policy") == {"d0", "d1", "d2"}
         assert await VectorStore(db).warm(max_bytes=0) == 0  # 0: the start loads none
     finally:
         await db.close()
@@ -128,10 +132,56 @@ async def test_what_the_start_loads_leaves_memory_before_what_was_upserted_since
         for i in range(3):
             await VectorStore(db).upsert("t_a", "kb", [Document(id=f"d{i}", content=f"policy text {i}")])
         restarted = VectorStore(db, max_documents=2)
-        restarted._remember("t_a", "kb", [Document(id="new", content="policy upserted since")])
+        await restarted._remember("t_a", "kb", [Document(id="new", content="policy upserted since")])
         assert await restarted.warm() == 1  # the cap's one place left, for the newest stored one
         assert await _hits(restarted, "t_a", "kb", "policy") == {"new", "d2"}
         await restarted.upsert("t_a", "kb", [Document(id="newer", content="policy upserted later")])
         assert await _hits(restarted, "t_a", "kb", "policy") == {"new", "newer"}  # d2 was the oldest
+    finally:
+        await db.close()
+
+
+@pytest.mark.asyncio
+async def test_a_tenant_whose_documents_were_pushed_out_is_answered_as_before(fresh_dsn, caplog):
+    """More tenants than memory has room for: each finds, by the words too, what it found with room for all."""
+    db = await migrated(fresh_dsn)
+    try:
+        ample, small = VectorStore(db), VectorStore(db, max_total_bytes=64 * 1024)
+        tenants = [f"t_{i}" for i in range(12)]
+        for tenant in tenants:
+            batch = [Document(id=f"d{i}", content=f"policy {tenant} " + "refund " * (i % 5 + 1)) for i in range(10)]
+            for store in (ample, small):
+                assert (await store.upsert(tenant, "kb", batch)).persisted
+        assert small._total_bytes <= 64 * 1024 < ample._total_bytes / 1.5
+        assert len(small._store.get("t_0:kb", {})) < 10
+        for tenant in tenants:
+            several = await asyncio.gather(*(small.query_bm25(tenant, "kb", "refund policy") for _ in range(3)))
+            assert several == [await ample.query_bm25(tenant, "kb", "refund policy")] * 3
+            assert (await small.get_document(tenant, "kb", "d1")).content == f"policy {tenant} refund refund "
+            assert small._total_bytes <= 64 * 1024
+        assert "0 of them held nowhere else" in caplog.text
+    finally:
+        await db.close()
+
+
+@pytest.mark.asyncio
+async def test_what_leaves_while_it_is_loaded_is_loaded_again(fresh_dsn, monkeypatch):
+    db = await migrated(fresh_dsn)
+    try:
+        await VectorStore(db).upsert("t_a", "kb", [Document(id=f"d{i}", content="policy") for i in range(5)])
+        store = VectorStore(db)
+        load = store._load
+
+        async def then_pushed_out(*args):
+            found = await load(*args)
+            store._max_total_bytes, limit = 1, store._max_total_bytes
+            store._push_out_past_the_total()
+            store._max_total_bytes = limit
+            return found
+
+        monkeypatch.setattr(store, "_load", then_pushed_out)
+        assert await _hits(store, "t_a", "kb", "policy") == set()
+        monkeypatch.setattr(store, "_load", load)
+        assert await _hits(store, "t_a", "kb", "policy") == {f"d{i}" for i in range(5)}
     finally:
         await db.close()

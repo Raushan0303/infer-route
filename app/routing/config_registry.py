@@ -12,7 +12,8 @@ from dataclasses import dataclass, field
 from typing import Any
 
 from app.auth.tenant_data import delete_keys_matching
-from app.core.database import POOL_ACQUIRE_TIMEOUT_S, db
+from app.core.connection_share import PoolBusy, tenant_connection
+from app.core.database import db
 
 logger = logging.getLogger("inferroute")
 
@@ -263,8 +264,7 @@ class ConfigRegistry:
 
     @staticmethod
     async def _load(tenant_id: str, config_id: str) -> RoutingConfig | None:
-        pool = await db.get_pool()
-        async with pool.acquire(timeout=POOL_ACQUIRE_TIMEOUT_S) as conn:
+        async with tenant_connection(db, tenant_id) as conn:
             row = await conn.fetchrow(
                 """SELECT config_id, tenant_id, name, targets, fallback_targets,
                           latency_budget_ms, cost_ceiling, retry_attempts
@@ -293,8 +293,7 @@ class ConfigRegistry:
         its COMMIT, where a cancelled autocommit statement could still complete.
         """
         try:
-            pool = await db.get_pool()
-            async with pool.acquire(timeout=POOL_ACQUIRE_TIMEOUT_S) as conn, conn.transaction():
+            async with tenant_connection(db, config.tenant_id) as conn, conn.transaction():
                 await conn.execute(
                     """INSERT INTO routing_configs (config_id, tenant_id, name, targets, fallback_targets, latency_budget_ms, cost_ceiling, retry_attempts)
                        VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
@@ -325,6 +324,8 @@ class ConfigRegistry:
 
             logger.info("Routing config saved: tenant=%s config=%s", config.tenant_id, config.config_id)
             return True
+        except PoolBusy:  # a 503 that says to try again, not a wrong answer
+            raise
         except Exception as e:
             logger.error("Failed to save routing config: %s", e)
             return False
@@ -332,14 +333,15 @@ class ConfigRegistry:
     async def list_configs(self, tenant_id: str) -> list[dict]:
         """List all configs for a tenant."""
         try:
-            pool = await db.get_pool()
-            async with pool.acquire() as conn:
+            async with tenant_connection(db, tenant_id) as conn:
                 rows = await conn.fetch(
                     """SELECT config_id, name, targets, latency_budget_ms, cost_ceiling, created_at, updated_at
                        FROM routing_configs WHERE tenant_id = $1 ORDER BY created_at DESC""",
                     tenant_id,
                 )
                 return [dict(row) for row in rows]
+        except PoolBusy:  # a 503 that says to try again, not a wrong answer
+            raise
         except Exception as e:
             logger.error("Failed to list routing configs: %s", e)
             return []
@@ -347,8 +349,7 @@ class ConfigRegistry:
     async def delete(self, tenant_id: str, config_id: str) -> bool:
         """Delete a routing config."""
         try:
-            pool = await db.get_pool()
-            async with pool.acquire() as conn:
+            async with tenant_connection(db, tenant_id) as conn:
                 result = await conn.execute(
                     "DELETE FROM routing_configs WHERE tenant_id = $1 AND config_id = $2",
                     tenant_id, config_id,
@@ -362,6 +363,8 @@ class ConfigRegistry:
                     pass
             self._local_cache.pop(cache_key, None)
             return result.endswith("1") or "DELETE 1" in result
+        except PoolBusy:  # a 503 that says to try again, not a wrong answer
+            raise
         except Exception as e:
             logger.error("Failed to delete routing config: %s", e)
             return False

@@ -355,7 +355,8 @@ class BodyHold:
 
 def _gateway_full() -> GatewayError:
     gateway_overloaded_total.labels(cause="body_bytes").inc()
-    return GatewayError(503, "The gateway holds as many bytes of request bodies as it can; try again shortly",
+    return GatewayError(503, "The gateway holds as many bytes of request bodies and embeddings as it can; try again "
+                             "shortly",
                         error_type="server_error", code="gateway_overloaded",
                         headers=_RETRY_AFTER)
 
@@ -365,7 +366,8 @@ def _tenant_full(principal: Principal | None) -> GatewayError:
     limit = settings.max_body_bytes_in_flight_per_tenant
     return GatewayError(429, f"This tenant's calls in flight already hold as much of its {limit} bytes of request "
                              "bodies as leaves no room for this one (plain text counts twice its size, an image three "
-                             "times, and text with an emoji about six times); send it when one ends",
+                             "times, text with an emoji about six times, and each number of an embedding asked for "
+                             "30 to 50 bytes); send it when one ends",
                         error_type="rate_limit_error", code="tenant_concurrency_limit",
                         headers=_RETRY_AFTER, extra={"limit": limit})
 
@@ -482,6 +484,14 @@ async def read_chat_body(request: Request) -> dict:
         hold.grow_by(scan.held_bytes - counted + _images_cut_out(body))
     _check_schemas(body)
     return body
+
+
+def hold_vectors(request: Request, numbers: int, bytes_per_number: int) -> None:
+    """Count the vectors a call asks for with its body: 2,048 of them are 90 MiB or more, asked for with 20 KB, and a
+    tenant's 30 calls in flight took the whole process's memory. Before the call is made, so a refused one costs nothing."""
+    hold: BodyHold | None = request.scope.get("state", {}).get(BODY_HOLD_STATE_KEY)
+    if hold is not None:
+        hold.grow_by(numbers * bytes_per_number)
 
 
 async def let_others_run(request: Request) -> None:

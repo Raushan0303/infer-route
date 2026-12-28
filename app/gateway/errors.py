@@ -42,11 +42,13 @@ from app.adapters.errors import CONTEXT_LENGTH_EXCEEDED, FailureKind, ProviderEr
 from app.budget.estimate import UnpricedModel
 from app.budget.ledger import BudgetExceeded, BudgetStoreUnavailable
 from app.core.config import settings
+from app.core.connection_share import PoolBusy
 from app.core.foreign_text import repeatable, shortened
 from app.gateway import models as gateway_models
 from app.gateway.billing_signal import BILLED_HEADER, Billed, most
 from app.gateway.models import UnsupportedValue
 from app.observability.access_log import TOLD_TO_WAIT, note
+from app.observability.metrics import gateway_overloaded_total
 from app.ratelimit.outage import LimitsUnavailable
 from app.resilience.failover import NoProviderAvailable, ProvidersExhausted
 from app.routing.config_registry import ConfigLookupFailed, RoutingConfigNotFound, RoutingConfigUnusable
@@ -146,6 +148,16 @@ def add_framework_error_handlers(app) -> None:
     """Answer FastAPI's and Starlette's own errors (HTTPException, 404, 405, parameter validation) in OpenAI's shape."""
     app.add_exception_handler(StarletteHTTPException, http_error_handler)
     app.add_exception_handler(RequestValidationError, request_validation_handler)
+    app.add_exception_handler(PoolBusy, pool_busy_handler)
+
+
+async def pool_busy_handler(request: Request, exc: PoolBusy) -> JSONResponse:
+    """No Postgres connection came free for a read or write of the caller's: nothing was stored, and a retry may do."""
+    logger.warning("Refused, for want of a Postgres connection: %s", exc)
+    gateway_overloaded_total.labels(cause="postgres_connections").inc()
+    return await gateway_error_handler(request, GatewayError(
+        503, "The gateway's Postgres connections are all in use, and nothing of this request was stored. Try again "
+             "shortly", error_type="server_error", code="gateway_overloaded", headers={"Retry-After": "1"}))
 
 
 async def request_validation_handler(request: Request, exc: RequestValidationError) -> JSONResponse:

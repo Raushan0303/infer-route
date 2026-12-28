@@ -61,17 +61,29 @@ class DocumentTable(_Connection):
     async def fetchval(self, sql, *args):
         return True  # it has the embedding_model column
 
-    async def execute(self, sql, doc_id, tenant, namespace, content, embedding, metadata, *model):
-        if sql.startswith("UPDATE") and (tenant, namespace, doc_id) not in self.rows:
-            return "UPDATE 0"
-        self.rows[tenant, namespace, doc_id] = (content, json.loads(metadata))
-        return "UPDATE 1" if sql.startswith("UPDATE") else "INSERT 0 1"
+    def _write(self, tenant, namespace, ids, contents, metadata):
+        for doc_id, content, of_it in zip(ids, contents, metadata, strict=True):
+            self.rows[tenant, namespace, doc_id] = (content, json.loads(of_it))
+
+    async def execute(self, sql, tenant, namespace, ids, contents, embeddings, metadata, *model):
+        assert sql.startswith("UPDATE")
+        self._write(tenant, namespace, ids, contents, metadata)
 
     async def fetchrow(self, sql, doc_id, tenant, namespace):
         row = self.rows.get((tenant, namespace, doc_id))
         return row and {"id": doc_id, "content": row[0], "namespace": namespace, "metadata": json.dumps(row[1])}
 
     async def fetch(self, sql, *args):
+        if sql.startswith("INSERT"):
+            tenant, namespace, ids, contents, _, metadata, *_ = args
+            new = [i for i in ids if (tenant, namespace, i) not in self.rows]
+            if new:
+                self._write(tenant, namespace, *zip(*(row for row in zip(ids, contents, metadata, strict=True)
+                                                      if row[0] in new), strict=True))
+            return [{"id": i} for i in new]
+        if sql.endswith("FOR UPDATE"):
+            tenant, namespace, ids = args
+            return [{"id": i} for i in ids if (tenant, namespace, i) in self.rows]
         if "digest" in sql:
             self.asked += 1
             tenant, namespace, ids, digests = args

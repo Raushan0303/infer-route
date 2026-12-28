@@ -23,7 +23,7 @@ def _wall_clock() -> float:
 
 @dataclass(frozen=True)
 class Admission:
-    """A call the breaker let through. `test_round` names the half-open round whose test slot it took, if any.
+    """A call of `source` the breaker let through. `test_round` names the half-open round whose test slot it took, if any.
 
     Only the call holding a test slot may hand it back (record_no_verdict):
     a call let in while the breaker was closed, still running when it
@@ -32,6 +32,7 @@ class Admission:
     """
 
     test_round: int | None = None
+    source: str | None = None
 
 
 # The values the inferroute_circuit_breaker_state gauge documents.
@@ -126,7 +127,7 @@ class FailureWindow:
 
 
 class CircuitBreaker:
-    """Stops calls to a provider that keeps failing, and lets one test call through after a cooldown.
+    """Stops calls to a provider that keeps failing, and lets a few test calls through after a cooldown.
 
     Every half-open breaker reaches a verdict (RR-1). Only a test call's
     success or failure used to end half-open, so a test call that ended with
@@ -136,10 +137,15 @@ class CircuitBreaker:
     (record_no_verdict), and a slot held past `half_open_timeout_s` reopens
     the breaker for a new test after the cooldown.
 
+    `half_open_max_calls` test calls may be out at once, the last of them
+    never of a tenant that has one out already, and the first to succeed
+    closes it. With one, everybody waited for that one: a plain call of 100 s
+    lengthened an outage that was over by 100 s (ROUTE-B2).
+
     A passing health probe does not close it: the probe is a models-list
     call, which passes while chat calls fail or hang (overload), and closing
     on it would send every call to such a provider where the breaker lets
-    one test call through.
+    a few test calls through.
 
     It opens on `failure_threshold` failures in a row, or on a failure rate:
     at least `failure_rate` of the calls in the last `window_s`, once there
@@ -208,6 +214,7 @@ class CircuitBreaker:
         self._first_live_round = 1
         self._test_started_at = 0.0  # when the oldest test call still out took its slot
         self._last_test: tuple[int, str | None] = (0, None)  # the round and source of the last test call let out
+        self._testers: Counter[str | None] = Counter()  # this round's test calls that are out, by whose they are
         self._state = CircuitBreakerState.CLOSED
         # False for a breaker whose name must not become a metric label (a tenant, a model name a caller typed).
         if report_state:
@@ -249,6 +256,7 @@ class CircuitBreaker:
         if self._state == CircuitBreakerState.OPEN and now == CircuitBreakerState.HALF_OPEN:
             self._state = now
             self._half_open_calls = 0
+            self._testers.clear()
             self._test_round += 1
             logger.info("Circuit breaker %s: OPEN → HALF_OPEN", self.provider_id)
         elif self._state == CircuitBreakerState.HALF_OPEN and now == CircuitBreakerState.OPEN:
@@ -262,8 +270,8 @@ class CircuitBreaker:
     def seconds_until_admitted(self, source: str | None = None) -> float:
         """How long until this breaker may let a call of `source` through: a client's Retry-After when it refuses.
 
-        Open: the rest of its cooldown. Half-open with its test call out: 1 s,
-        since that call can close it at any moment. Otherwise 0. A tenant that
+        Open: the rest of its cooldown. Half-open with its test calls out:
+        1 s, since one can close it at any moment. Otherwise 0. A tenant that
         leaves the next test to the others waits for its own turn besides.
         """
         state = self.state
@@ -271,7 +279,7 @@ class CircuitBreaker:
             cooldown_left = max(0.0, self._open_for - (self._clock() - self._last_failure_time))
             return cooldown_left + self._head_start_for_others(source)
         if state == CircuitBreakerState.HALF_OPEN:
-            if self._half_open_calls >= self._half_open_max:
+            if self._tests_out(source):
                 return 1.0
             return self._turn_in(source)
         return 0.0
@@ -293,6 +301,11 @@ class CircuitBreaker:
         since_opened = self._clock() - self._last_failure_time
         return max(0.0, self._open_for + self._head_start_for_others(source) - since_opened)
 
+    def _tests_out(self, source: str | None) -> bool:
+        """Whether every test call this tenant may make now is out already."""
+        kept_for_others = 1 if source is not None and self._testers[source] > 0 else 0
+        return self._half_open_calls >= self._half_open_max - kept_for_others
+
     def _test_overdue(self) -> bool:
         return self._half_open_calls > 0 and self._clock() - self._test_started_at >= self._half_open_timeout
 
@@ -313,14 +326,14 @@ class CircuitBreaker:
         state = self.state
         if state == CircuitBreakerState.CLOSED:
             return Admission()
-        if (state == CircuitBreakerState.OPEN or self._half_open_calls >= self._half_open_max
-                or self._turn_in(source) > 0):
+        if state == CircuitBreakerState.OPEN or self._tests_out(source) or self._turn_in(source) > 0:
             return None
         if self._half_open_calls == 0:
             self._test_started_at = self._clock()
         self._half_open_calls += 1
         self._last_test = (self._test_round, source)
-        return Admission(test_round=self._test_round)
+        self._testers[source] += 1
+        return Admission(self._test_round, source)
 
     async def record_no_verdict(self, admission: Admission) -> None:
         """An admitted call ended without showing whether the provider works: give back its test slot, if it holds one.
@@ -334,6 +347,7 @@ class CircuitBreaker:
         if (admission.test_round == self._test_round and self._state == CircuitBreakerState.HALF_OPEN
                 and self._half_open_calls > 0):
             self._half_open_calls -= 1
+            self._testers[admission.source] -= 1
             self._last_test = (0, None)  # it proved nothing, so its tenant may be the next test too
 
     async def record_success(self, admission: Admission | None = None, source: str | None = None) -> None:

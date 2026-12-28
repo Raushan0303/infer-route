@@ -53,7 +53,7 @@ def short_deadline(monkeypatch):
 class SlowPostgres:
     """Postgres as a write sees it, slow: each statement takes `statement_s`; with `pool_free` False every
     connection is taken, so acquire waits its whole timeout (for ever without one, asyncpg's default).
-    Statements count as stored only when their transaction commits."""
+    Statements count as stored only when their transaction commits. It holds every document upserted already."""
 
     def __init__(self, *, statement_s: float = 0.0, pool_free: bool = True):
         self.statement_s = statement_s
@@ -88,7 +88,11 @@ class SlowPostgres:
         await asyncio.sleep(self.statement_s)
         verb = sql.split()[0]
         self._pending.append(verb)
-        return "UPDATE 0" if verb == "UPDATE" else "INSERT 0 1"
+        return f"{verb} 1"
+
+    async def fetch(self, sql: str, *args) -> list[dict]:
+        verb = (await self.execute(sql, *args)).split()[0]
+        return [] if verb == "INSERT" else [{"id": doc_id} for doc_id in args[2]]
 
     async def fetchval(self, sql: str, *args):
         return False  # the RAG store's catalog lookup for embedding_model: a table without it
@@ -250,7 +254,7 @@ async def test_an_upsert_whose_embedding_call_trickles_past_the_deadline_is_a_50
     pytest.param(lambda: SlowPostgres(pool_free=False), id="waiting-for-a-pooled-connection"),
 ])
 async def test_an_upsert_whose_store_write_outlasts_the_deadline_is_a_504_and_rolled_back(harness, database):
-    # Two documents are up to four statements, each within its own 30 s command timeout; and acquire waited
+    # An upsert of what is there is three statements, each within its own 30 s command timeout; and acquire waited
     # for a connection for ever. Cancelled at the deadline, the transaction never commits.
     harness.keys_mode()
     key = await harness.issue("acme")
@@ -306,7 +310,7 @@ async def test_each_write_within_the_deadline_still_succeeds_and_waits_for_a_con
     assert (await harness.request("POST", "/v1/routing/configs", key=ADMIN_TOKEN, json={
         "tenant": "acme", "config_id": "cfg", "targets": []})).status_code == 200
     assert acme_documents(store) == 2 and len(feedback.get_entries()) == 1
-    assert database.committed == ["UPDATE", "INSERT", "UPDATE", "INSERT", "INSERT", "INSERT"]
+    assert database.committed == ["INSERT", "SELECT", "UPDATE", "INSERT", "INSERT"]
     assert database.acquire_timeouts == [POOL_ACQUIRE_TIMEOUT_S] * 3
 
 

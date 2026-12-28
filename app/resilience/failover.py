@@ -197,11 +197,11 @@ class FailoverChain:
             kind = _kind(failure)
             if kind in _NOT_SENT:
                 # Nothing was sent: the breaker has nothing to learn, and gets
-                # its test slot back. A full connection pool is the gateway's
-                # load, not the provider's failure (PERF-01).
+                # its test slot back. A full connection pool, or a provider's
+                # full share, is the gateway's load, not the provider's failure (PERF-01).
                 await gate.no_verdict()
                 if isinstance(failure, ProviderError) and failure.code == "gateway_overloaded":
-                    gateway_overloaded_total.labels(cause="connection_pool").inc()
+                    gateway_overloaded_total.labels(cause=failure.full).inc()
             elif kind != FailureKind.PROVIDER or getattr(failure, "provider_answered", False):
                 # The provider answered: a 4xx about the request, a 429 or a
                 # reply it must not hand over proves it is up, so its breaker

@@ -446,12 +446,12 @@ async def test_postgres_slow(harness, monkeypatch, usage_db, fresh_dsn):
 
 @pytest.mark.asyncio
 @proves("A provider erroring")
-async def test_a_provider_erroring_and_recovering(harness, monkeypatch):
-    monkeypatch.setattr(settings, "circuit_breaker_cooldown_seconds", 0.3)
+async def test_a_provider_erroring_and_recovering(harness):
+    now = 1000.0  # by hand: on a busy machine five calls outlast any cooldown short enough to wait for
     async with openai_upstream(provider_error(500, "down", error_type="server_error")) as (upstream, adapter):
         service = harness.providers(openai=(GPT, GPT_PATTERNS, adapter))
         service.register_circuit_breaker("openai", CircuitBreaker("openai", failure_threshold=5,
-                                                                  cooldown_seconds=0.3))
+                                                                  cooldown_seconds=15, clock=lambda: now))
         harness.keys_mode()
         key = await harness.issue("acme")
         for _ in range(5):
@@ -460,7 +460,7 @@ async def test_a_provider_erroring_and_recovering(harness, monkeypatch):
         assert len(upstream.requests) == 5
 
         upstream.then(completion("back"))
-        await asyncio.sleep(0.35)
+        now += 15
         r = await harness.chat(key, model=GPT)  # the trial call after the cooldown
         assert r.status_code == 200 and r.json()["choices"][0]["message"]["content"] == "back"
         assert (await harness.chat(key, model=GPT)).status_code == 200  # closed again

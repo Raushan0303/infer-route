@@ -4,13 +4,14 @@ The client chooses document ids, so two tenants will reuse one ("faq-1").
 Skipped without INFERROUTE_TEST_POSTGRES_DSN (tests/postgres_server.py).
 """
 import asyncio
+from collections import Counter
 
 import asyncpg
 import pytest
 
 from app.core.database import ONLINE_INDEXES, RAG_KEY_COLUMNS, Database
 from app.rag import store as store_module
-from app.rag.store import Document, DocumentIdTaken, VectorStore, _write_document
+from app.rag.store import Document, DocumentIdTaken, VectorStore, _write_documents
 from tests.postgres_server import migrated
 
 DIM = 1536
@@ -236,11 +237,11 @@ async def test_two_upserts_of_one_new_document_both_go_in_while_the_new_key_is_b
         earlier, later = first.transaction(), second.transaction()
         await earlier.start()
         await later.start()
-        assert await _write_document(first, "t_a", "kb", Document(id="d-new", content="earlier"))
-        racing = asyncio.create_task(_write_document(second, "t_a", "kb", Document(id="d-new", content="later")))
+        assert await _write_documents(first, "t_a", "kb", [Document(id="d-new", content="earlier")]) is None
+        racing = asyncio.create_task(_write_documents(second, "t_a", "kb", [Document(id="d-new", content="later")]))
         await asyncio.sleep(0.2)  # the later INSERT now waits on the earlier, uncommitted row
         await earlier.commit()
-        assert await racing  # it went in (as an update), not refused as an id held elsewhere
+        assert await racing is None  # it went in (as an update), not refused as an id held elsewhere
         await later.commit()
         rows = await admin.fetch("SELECT content FROM rag_documents WHERE id = 'd-new'")
     finally:
@@ -250,38 +251,41 @@ async def test_two_upserts_of_one_new_document_both_go_in_while_the_new_key_is_b
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("existing", [False, True], ids=["new documents", "updates"])
+@pytest.mark.parametrize("existing", [[], ["d-a", "d-b", "d-c"], ["d-a"], ["d-c"]],
+                         ids=["new documents", "updates", "the first there", "the last there"])
 async def test_two_batches_of_the_same_ids_in_opposite_orders_both_reach_postgres(fresh_dsn, monkeypatch, existing):
-    # Two ingestion workers, or a client retrying while its first request still
-    # runs. Each batch is one transaction. Written in the client's order, each
+    # Two ingestion workers on two instances, or a client retrying while its first request still runs.
+    # Each batch is one transaction. Written in the client's order, each
     # held a row the other then waited for, and Postgres refused one batch as a
-    # deadlock: it lived in one process's memory only. A pause after each
-    # batch's first write makes that interleaving certain.
-    db = await migrated(fresh_dsn)
+    # deadlock: it lived in one process's memory only. A statement for each
+    # document, and a pause after a batch's first, make that interleaving certain.
+    db, other_instance = await migrated(fresh_dsn), Database()
+    await other_instance.connect(fresh_dsn, 1, 4)
     ids = ["d-a", "d-b", "d-c"]
-    if existing:
-        await VectorStore(db).upsert("t_a", "kb", [Document(id=i, content="earlier") for i in ids])
-    write = store_module._write_document
-    paused: set[asyncio.Task] = set()
+    await VectorStore(db).upsert("t_a", "kb", [Document(id=i, content="earlier") for i in existing])
+    columns = store_module._columns
+    statements: Counter[asyncio.Task] = Counter()
 
-    async def write_then_pause(conn, tenant_id, namespace, doc, **kwargs):
-        written = await write(conn, tenant_id, namespace, doc, **kwargs)
-        if asyncio.current_task() not in paused:  # this batch's first document is written
-            paused.add(asyncio.current_task())
-            await asyncio.sleep(0.3)  # and the other batch writes its first meanwhile
-        return written
+    async def pause_before_the_second_statement(documents, pauses):
+        task = asyncio.current_task()
+        statements[task] += 1
+        if statements[task] == 2:
+            await asyncio.sleep(0.3)  # the other batch sends its first meanwhile
+        return await columns(documents, pauses)
 
-    monkeypatch.setattr(store_module, "_write_document", write_then_pause)
+    monkeypatch.setattr(store_module, "_columns", pause_before_the_second_statement)
+    monkeypatch.setattr(store_module, "_DOCUMENTS_PER_STATEMENT", 1)
     forward = [Document(id=i, content=f"forward {i}") for i in ids]
     backward = [Document(id=i, content=f"backward {i}") for i in reversed(ids)]
     try:
         results = await asyncio.gather(VectorStore(db).upsert("t_a", "kb", forward),
-                                       VectorStore(db).upsert("t_a", "kb", backward))
+                                       VectorStore(other_instance).upsert("t_a", "kb", backward))
         pool = await db.get_pool()
         async with pool.acquire() as conn:
             rows = await conn.fetch("SELECT id, content FROM rag_documents WHERE tenant_id = 't_a' ORDER BY id")
     finally:
         await db.close()
+        await other_instance.close()
     assert [result.persisted for result in results] == [True, True]
     assert [row["id"] for row in rows] == ids
     # One batch committed after the other, whole: every document has the later one's text.

@@ -28,7 +28,7 @@ class HungPostgres:
         return self
 
     @asynccontextmanager
-    async def acquire(self):
+    async def acquire(self, **_):
         yield self
 
     @asynccontextmanager
@@ -59,7 +59,7 @@ async def test_a_sum_that_never_got_a_connection_of_a_busy_pool_is_told_from_a_p
     # SK-MONEY-15: 30 sums of one tenant took every connection, and every other tenant's rebuild stopped for 30 s.
     class BusyPool(HungPostgres):
         @asynccontextmanager
-        async def acquire(self):
+        async def acquire(self, **_):
             await asyncio.Event().wait()
             yield
 

@@ -25,7 +25,7 @@ import base64
 import json
 import math
 import struct
-from collections.abc import Iterator
+from collections.abc import Iterator, Sequence
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass
@@ -194,15 +194,15 @@ def _user(value: object) -> str | None:
     return value
 
 
-def _encoded(vector: list[float], encoding_format: EncodingFormat) -> list[float] | str:
+def _encoded(vector: Sequence[float], encoding_format: EncodingFormat) -> list[float] | str:
     if encoding_format == "float":
-        return vector
+        return list(vector)
     # OpenAI's base64 is the vector's float32 values, little-endian: what the
     # SDKs decode (numpy.frombuffer(..., dtype="float32")).
     return base64.b64encode(struct.pack(f"<{len(vector)}f", *vector)).decode("ascii")
 
 
-async def embeddings_reply(vectors: list[list[float]], request: EmbeddingRequest, *, prompt_tokens: int,
+async def embeddings_reply(vectors: Sequence[Sequence[float]], request: EmbeddingRequest, *, prompt_tokens: int,
                            cost: CallCost) -> bytes:
     """OpenAI's embeddings list as JSON, with InferRoute's cost_usd and x_routing.
 
@@ -240,7 +240,7 @@ class EmbeddingsClient(Protocol):
     def model(self) -> str: ...
 
     async def embed_with_usage(self, texts: list[str], *, model: str | None = None, dimensions: int | None = None,
-                               user: str | None = None) -> tuple[list[list[float]], int | None]: ...
+                               user: str | None = None) -> tuple[Sequence[Sequence[float]], int | None]: ...
 
     async def close(self) -> None: ...
 
@@ -256,7 +256,7 @@ class _Provider:
 class _Embedded:
     """One answered call: what the observer puts on its span (model, usage), and the vectors."""
 
-    vectors: list[list[float]]
+    vectors: Sequence[Sequence[float]]
     tokens: int | None
     model: str
 
@@ -297,7 +297,7 @@ class ObservedEmbeddings:
         return self._client.model
 
     async def embed_with_usage(self, texts: list[str], *, model: str | None = None, dimensions: int | None = None,
-                               user: str | None = None) -> tuple[list[list[float]], int | None]:
+                               user: str | None = None) -> tuple[Sequence[Sequence[float]], int | None]:
         asked = model or self._client.model
 
         async def call(_provider: _Provider) -> _Embedded:

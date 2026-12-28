@@ -28,7 +28,7 @@ class Clock:
 
 
 def _breaker(clock: Clock, **settings) -> CircuitBreaker:
-    options = dict(failure_threshold=5, cooldown_seconds=COOLDOWN_S, clock=clock, failure_rate=0.5,
+    options = dict(failure_threshold=5, cooldown_seconds=COOLDOWN_S, clock=clock, half_open_max_calls=1, failure_rate=0.5,
                    minimum_calls=10, window_s=60, max_cooldown_s=60)
     options.update(settings)
     return CircuitBreaker("fair", **options)

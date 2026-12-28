@@ -42,7 +42,9 @@ PROOFS: dict[str, tuple[str, ...]] = {
         f"{OUTAGES}::test_redis_hung_with_the_caches_on_it_as_the_gateway_wires_them"),
     "The key store down": (f"{ERRORS}::test_503_nothing_could_be_tried",),
     "One provider down": ("tests/resilience/test_failover.py::test_failover_skips_open_breaker",
-                          "tests/gateway/test_streaming.py::test_failover_happens_before_the_first_byte"),
+                          "tests/gateway/test_streaming.py::test_failover_happens_before_the_first_byte",
+                          "tests/gateway/test_provider_share.py::"
+                          "test_the_tenants_of_a_healthy_provider_are_served_while_another_provider_hangs"),
     "Every provider for a model down": (
         f"{OUTAGES}::test_a_provider_erroring_and_recovering", f"{OUTAGES}::test_a_provider_timing_out",
         f"{OUTAGES}::test_a_provider_cutting_a_stream_off"),
@@ -74,7 +76,7 @@ SAYS: dict[str, tuple[str, ...]] = {
         "A tenant with a USD cap is refused whatever its plan says", "Rate limits go on, counted in each process"),
     "The cache Redis down": ("Nothing but latency", "every lookup misses"),
     "The key store down": ("503 `key_registry_unavailable`",),
-    "One provider down": ("Failover to the next provider",),
+    "One provider down": ("Failover to the next provider", "at most three quarters of the gateway"),
     "Every provider for a model down": ("502 or 503 with Retry-After",),
     "The outbox disk full": ("Calls still served", "usage rows are lost while Postgres is also away"),
     "Postgres refusing rows": ("UsageRowsDropped", "LOST"),

@@ -357,7 +357,7 @@ are floors, not a restore time objective: time the drill on a copy of production
 | The ledger Redis down, or hung (the same answers, up to about 3 s later until its breaker opens) | Every tenant's model calls: 503 `limits_unavailable` with Retry-After, because the token quota refuses when it cannot be checked (`INFERROUTE_QUOTA_ON_STORE_OUTAGE=closed`, the default; a plan may set `quota_on_outage` to `local`). A tenant with a USD cap is refused whatever its plan says. Rate limits go on, counted in each process | [LedgerRedisBreakerOpen](#ledgerredisbreakeropen), [CallerRequestsFailing](#callerrequestsfailing), [BudgetStoreErrors](#budgetstoreerrors) (capped tenants), InferRouteNotReady (redis) | Bring Redis back. Budgets and token quotas are rebuilt from `usage_log` when Redis lost them. A restart in keys mode while it is down fails (the startup check) |
 | The cache Redis down | Nothing but latency: every lookup misses | [CacheRedisBreakerOpen](#cacheredisbreakeropen) | Bring it back; caches refill |
 | The key store down (keys mode) | As the row on Postgres: known keys keep working for 10 minutes, every other keyed call is a 503 `key_registry_unavailable` | [KeyStoreUnavailable](#keystoreunavailable), InferRouteNotReady (key_store) | With the Postgres store, this is Postgres: as above |
-| One provider down | Failover to the next provider; a little latency | [ProviderErrorRatioHigh](#providererrorratiohigh), [ProviderRateLimiting](#providerratelimiting), [ProviderRefusesCallers](#providerrefusescallers), [CircuitBreakerOpen](#circuitbreakeropen), [ProviderOutOfRouting](#provideroutofrouting) | Check the provider's status page. Nothing to do on the gateway unless it is a key problem (401s): rotate the key |
+| One provider down | Failover to the next provider, and a little latency, when it refuses calls or answers with errors. When it takes calls and never answers, each waits for the read timeout (120 s) and is then a 504, not sent elsewhere, since it may be billed; no breaker opens before the first of them, unless the health check fails too (three in a row, about 30 s). Until then its calls fill at most three quarters of the gateway (`INFERROUTE_PROVIDER_IN_FLIGHT_SHARE`); more go to their next provider, or get a 503 `gateway_overloaded` when they have none. Tenants of the other providers are served. A model only that provider has (every `claude-*`) fails until it is back | [ProviderErrorRatioHigh](#providererrorratiohigh), [ProviderRateLimiting](#providerratelimiting), [ProviderRefusesCallers](#providerrefusescallers), [CircuitBreakerOpen](#circuitbreakeropen), [ProviderOutOfRouting](#provideroutofrouting) | Check the provider's status page. Nothing to do on the gateway unless it is a key problem (401s): rotate the key |
 | Every provider for a model down | 502 or 503 with Retry-After; meshloop retries twice | [CallerRequestsFailing](#callerrequestsfailing), ProviderErrorRatioHigh and CircuitBreakerOpen for each | As above; tell the tenants |
 | The outbox disk full, or not writable | Calls still served, but their usage rows are lost while Postgres is also away | [UsageRowsDropped](#usagerowsdropped) | Free the volume; find out why Postgres refuses rows |
 | Postgres refusing rows (not away: a bad row) | Nothing | UsageRowsDropped, the log line "Usage row for request ... LOST" or "refused" | The log names the request and the reason; fix the cause, then re-insert from the log if needed |
@@ -513,10 +513,33 @@ Calls got a 503 `gateway_overloaded` with `Retry-After`: this process was full. 
 `calls_in_flight` (`INFERROUTE_GATEWAY_MAX_IN_FLIGHT`, 512; tenants with more than one call in flight are
 refused from 480 on, so that a quiet one still gets in), `attempts_in_flight`
 (`INFERROUTE_RETRY_BUDGET_MAX_CONCURRENT`, 512), `connection_pool` (a provider's connections:
-`INFERROUTE_UPSTREAM_MAX_CONNECTIONS`) or `body_bytes` (request bodies held at once:
-`INFERROUTE_MAX_BODY_BYTES_IN_FLIGHT`, 320 MiB).
-Look at `inferroute_gateway_calls_in_flight`, and at whether a provider got slow (LatencyP95High):
-slow calls fill the places. Add instances; raise a limit only with memory to spare.
+`INFERROUTE_UPSTREAM_MAX_CONNECTIONS`), `provider_share` (one provider's calls have all it may take while
+others can serve: `INFERROUTE_PROVIDER_IN_FLIGHT_SHARE`, 0.75), `body_bytes` (request bodies, and the
+vectors asked for, held at once: `INFERROUTE_MAX_BODY_BYTES_IN_FLIGHT`, 320 MiB) or `postgres_connections`
+(a write got no pooled connection in time: `INFERROUTE_POSTGRES_POOL_MAX_SIZE`, below).
+
+First find out whether one provider holds the places: compare `inferroute_provider_in_flight{provider}` with
+`inferroute_gateway_calls_in_flight`. If one has most of them, it is slow or hangs (LatencyP95High, or
+`provider_share` above): more instances only give it more places to fill. Check its status page, and give it a
+lower number in `INFERROUTE_UPSTREAM_MAX_CONNECTIONS` until it is well (`anthropic=100`; its calls past that
+wait 5 s, then get the 503). If the calls are spread over the providers, the load is real: add instances. Raise a
+limit only with memory to spare. For `postgres_connections`, look for slow queries first (`pg_stat_activity`).
+
+**What one tenant can take of an instance.** Each shared resource has a limit for one tenant, so that the others
+are served however much it sends:
+
+| Shared by all tenants | One tenant's most | All tenants together |
+|---|---|---|
+| Calls in flight (512) | its plan's `max_in_flight`, by default at most half | 480, then 32 more for tenants with at most one |
+| One provider's calls | as above | three quarters of the places while another provider can serve |
+| Memory of bodies and vectors in flight | 128 MiB | 320 MiB |
+| Memory of RAG documents | 64 MiB, 2,000 documents | 128 MiB; the longest unused leave, and are loaded back when searched |
+| Postgres connections (10) | 2 reads and 1 RAG upsert at a time; 1 `/v1/usage` read | 5, of them 2 for upserts; 2 for `/v1/usage`; 2 are left alone for key lookups and usage rows |
+| Strict schema checks (2 processes) | 1 at a time | 2 |
+| A provider account's rate limit | its share by plan weight, once `INFERROUTE_UPSTREAM_*_PER_MINUTE` is set | the account's |
+| Redis connections (100 a client) | no limit of its own: each command ends within 1 s, and its calls in flight bound them | 100 |
+
+What a tenant has no limit on is the event loop: its largest requests hold it for up to about 0.3 s each (Sizing).
 
 ### LatencyP95High
 

@@ -180,10 +180,10 @@ async def test_a_failing_shutdown_step_does_not_skip_the_ones_after_it(caplog):
     assert "'Redis' failed" in caplog.text and "redis went away" in caplog.text
 
 
-def test_a_passing_health_probe_leaves_a_cooled_breaker_to_its_one_test_call(client, monkeypatch):
+def test_a_passing_health_probe_leaves_a_cooled_breaker_to_its_few_test_calls(client, monkeypatch):
     # A models-list probe passes while chat calls fail or hang (overload).
     # When it closed a breaker whose cooldown had just ended, every call went
-    # to such a provider, where the breaker lets one test call through.
+    # to such a provider, where the breaker lets a few test calls through.
     checker = app.state.health_checker
     breaker = app.state.routing_service._circuit_breakers["openai"]
     now = [1_000.0]
@@ -201,7 +201,7 @@ def test_a_passing_health_probe_leaves_a_cooled_breaker_to_its_one_test_call(cli
         await checker.check_once()
         return [await breaker.can_execute() for _ in range(5)]
 
-    assert client.portal.call(opened_cooled_and_probed) == [True, False, False, False, False]
+    assert client.portal.call(opened_cooled_and_probed) == [True, True, True, False, False]
 
 
 def test_every_provider_adapter_gets_the_upstream_timeouts_from_the_settings(production_keys, monkeypatch):

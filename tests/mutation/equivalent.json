@@ -620,8 +620,8 @@
   "why": "Differs only when the loop was on time for exactly half of the timeout, to the last digit of two clock readings."
  },
  {
-  "id": "app/resilience/upstream_share.py::AccountShare.take::boolean::'and'->'or'#1",
-  "why": "Both are there or neither: `request` is a place exactly when the account has a limit on requests. The two checks are for the type checker."
+  "id": "app/resilience/upstream_share.py::AccountShare.take::boolean::'or'->'and'#1",
+  "why": "Both are there or neither: `place` is one exactly when the account has that limit. The two checks are for the type checker."
  },
  {
   "id": "app/resilience/upstream_share.py::AccountShare.give_back::boolean::'and'->'or'#1",

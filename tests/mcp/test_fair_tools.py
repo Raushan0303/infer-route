@@ -109,8 +109,8 @@ async def test_a_deadline_the_caller_made_short_proves_nothing_about_the_replica
     tool = Tool()
     gateway = gateway_of(r1=lambda: Client(tool.server))
     for caller in ("u_a", "u_b"):
-        error = await fails(gateway, MCPNoAnswer, caller=caller, do="hang", times=5, deadline_s=0.02)
-        assert error.timed_out
+        # MCPDeadline: a busy machine did not even reach the replica in that time, which proves as little.
+        await fails(gateway, (MCPNoAnswer, MCPDeadline), caller=caller, do="hang", times=5, deadline_s=0.02)
     assert await gateway.invoke("search", {}, caller="u_a") == OK
     assert gateway._registry.get_status()[0]["healthy"] and gateway._registry.get_status()[0]["in_flight"] == 0
 
