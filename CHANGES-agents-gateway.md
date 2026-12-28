@@ -2611,7 +2611,7 @@ The advised stop grace period should be 75 s, not 45: the drain (5 s), the reque
 
 **The image is built and run before it ships (RUN-P2)**
 
-- `ops/smoke_image.sh` (`make smoke-image`, CI's `image` job) builds the image, starts it from `ops/deploy/compose.yml` with Redis, Postgres and a fake provider, waits for ready, makes a call, and stops it with SIGTERM while a call is in flight. That call takes 15 s, well past the 5 s drain, so an image that cuts calls off right after the drain fails. **Not proved for the release commit**: an image of 5473010 was built, no output of a passed run was kept, and application code has changed since. Run `make smoke-image` on the release commit and keep its output; CI's `image` job does the same after the push. Its steps are tested against real gateway processes behind a stand-in for `docker` (`tests/ops/test_smoke_image.py`).
+- `ops/smoke_image.sh` (`make smoke-image`, CI's `image` job) builds the image, starts it from `ops/deploy/compose.yml` with Redis, Postgres and a fake provider, waits for ready, makes a call, and stops it with SIGTERM while a call is in flight. That call takes 15 s, well past the 5 s drain, so an image that cuts calls off right after the drain fails. Run on a16c904 on 2026-12-28: it passed. Its steps are also tested against real gateway processes behind a stand-in for `docker` (`tests/ops/test_smoke_image.py`).
 - `ops/deploy/compose.yml` is one host's deployment: the gateway, its ledger and cache Redis, Postgres, the nightly backup, Prometheus and Alertmanager. Only loopback ports are published, and it does not start without its passwords.
 
 **Which build is it (RUN-O4)**
@@ -2849,7 +2849,7 @@ What the re-score found in provider health and in what the operator can see. Eac
 
 - One tenant or one model that fails alone still raises no alert (RUN-N5): the threshold needs real traffic.
 - No Kubernetes manifest (RUN-N8): where the outbox lives when a pod is replaced is a decision, and nothing here can prove a manifest.
-- The release commit's image has not been run (RUN-N7, under Lane ops).
+- Closed 2026-12-28 (RUN-N7): `make smoke-image` built the image at a16c904, ran it with Redis, Postgres and a fake provider, had a chat answered, and stopped it with SIGTERM while a call was in flight; it exited with 0 after 16 s. CI's `image` job repeats this for every push.
 
 **Defaults taken**
 
@@ -3063,7 +3063,7 @@ httpx reads a body before it hands over the response, and raises when it cannot.
 **Left**
 
 - `app/main.py`'s `lifespan` and `app/gateway/routes.py` are as long as they were.
-- The release commit's image has not been run (RUN-N7, under Lane ops).
+- Closed 2026-12-28 (RUN-N7): `make smoke-image` built the image at a16c904, ran it with Redis, Postgres and a fake provider, had a chat answered, and stopped it with SIGTERM while a call was in flight; it exited with 0 after 16 s. CI's `image` job repeats this for every push.
 
 **Defaults taken**
 
