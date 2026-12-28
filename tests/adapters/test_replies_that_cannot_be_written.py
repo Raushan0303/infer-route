@@ -234,3 +234,13 @@ def test_every_text_of_a_reply_is_whole_wherever_it_sits():
         reasoning_details=[{"type": "reasoning.text", "text": half}], stop_reason=half, refusal=half)
     assert FIRST not in repr(made) and "\\ud83d" not in repr(made)
     assert json.dumps(made.model_dump(mode="json"), ensure_ascii=False).encode().count("x\ufffd".encode()) == 9
+
+
+@pytest.mark.asyncio
+async def test_claudes_thinking_adds_nothing_to_an_estimated_bill(harness):  # noqa: F811
+    # Its text is not sent as part of the answer, so an estimate counts the answer alone: 4 bytes, 2 tokens.
+    harness.providers(anthropic=(CLAUDE, ("claude-*",), claude(thinking("a long thought"), text("done"), usage=ODD_USAGE[0])))
+    r = await harness.chat(stream=True)
+    assert "a long thought" in r.text and "done" in r.text
+    [row] = harness.usage_rows
+    assert (row["cost_status"], row["output_tokens"]) == ("estimated", 2)

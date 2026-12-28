@@ -121,6 +121,9 @@ async def nothing() -> None:
     pass
 
 
+ROW_FOLLOWS_S = quota_module._ROW_FOLLOWS_S  # as it is outside these tests
+
+
 @pytest.fixture(autouse=True)
 def _rows_follow_at_once(monkeypatch):
     monkeypatch.setattr(quota_module, "_ROW_FOLLOWS_S", 0)
@@ -504,7 +507,7 @@ async def test_a_hand_in_waits_for_the_row_of_a_call_that_has_just_settled(gatew
     _, hold = await gateway.b.hold(500)
     await hold.settle(500)
     gateway.b.find_redis()
-    monkeypatch.setattr(quota_module, "_ROW_FOLLOWS_S", 1.0)
+    monkeypatch.setattr(quota_module, "_ROW_FOLLOWS_S", ROW_FOLLOWS_S)
 
     async def the_row_arrives(seconds) -> None:
         assert seconds == 1.0

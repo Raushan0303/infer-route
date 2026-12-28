@@ -89,8 +89,6 @@ app/resilience/failover.py: error: Incompatible return value type (got "Exceptio
 app/routing/health_checker.py: error: "object" has no attribute "health_check"  [attr-defined]
 app/routing/pricing.py: error: Generator has incompatible item type "float | None"; expected "bool"  [misc]
 app/routing/provider_registry.py: error: Incompatible default for parameter "cost_per_1m_tokens" (default has type "None", parameter has type "float")  [assignment]
-app/routing/provider_registry.py: error: Incompatible default for parameter "strategy" (default has type "None", parameter has type "LoadBalancingStrategy")  [assignment]
-app/routing/provider_registry.py: error: Incompatible default for parameter "strategy_name" (default has type "None", parameter has type "str")  [assignment]
 app/routing/replicas.py: error: "object" has no attribute "close"  [attr-defined]
 app/routing/replicas.py: error: "object" has no attribute "complete"  [attr-defined]
 app/routing/replicas.py: error: "object" has no attribute "health_check"  [attr-defined]

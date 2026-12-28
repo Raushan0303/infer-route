@@ -46,7 +46,14 @@ from app.adapters.errors import (
     redact,
     status_for_error_type,
 )
-from app.adapters.exchange import Exchange, note_resent, note_unread, observe_answer_bytes
+from app.adapters.exchange import (
+    Exchange,
+    error_status_decides,
+    head_decides,
+    note_resent,
+    note_unread,
+    observe_answer_bytes,
+)
 from app.adapters.pool import DEFAULT_MAX_CONNECTIONS, PROBE_CONNECTIONS, PROBE_POOL_WAIT_S
 from app.adapters.schema_check import DEFAULT_LIMIT_S, SchemaChecker, SchemaCheckFailed, SchemaCheckUnavailable
 from app.adapters.token_counts import token_count, total_count
@@ -222,8 +229,10 @@ _IMAGE_TYPES = frozenset({"image/jpeg", "image/png", "image/gif", "image/webp"})
 # Two exceptions, told apart by the connection's history (Exchange): a kept
 # connection the server closed as the request arrived, without reading it
 # (Exchange.closed_unread), and an answer whose head is not HTTP (unreadable,
-# not still running).
-_UNANSWERED = (httpx2.ReadTimeout, httpx2.ReadError, httpx2.RemoteProtocolError)
+# not still running). A 200 whose compression is broken (DecodingError) breaks
+# off like a dropped one. An error status is none of these, whatever becomes of
+# its body (error_status_decides).
+_UNANSWERED = (httpx2.ReadTimeout, httpx2.ReadError, httpx2.RemoteProtocolError, httpx2.DecodingError)
 _CLOSED = (httpx2.ReadError, httpx2.RemoteProtocolError)  # the connection closed under the request
 _NOT_CONNECTED = (httpx2.ConnectError, httpx2.ConnectTimeout)  # no connection: the request never left
 
@@ -265,7 +274,7 @@ def _traced(client: httpx2.AsyncClient) -> httpx2.AsyncClient:
     hooks = client.event_hooks
     if _attach_exchange not in hooks["request"]:
         client.event_hooks = {**hooks, "request": [*hooks["request"], _attach_exchange]}
-    return observe_answer_bytes(client)
+    return error_status_decides(observe_answer_bytes(client))
 
 
 def _sdk_base_url(base_url: str) -> str:
@@ -427,7 +436,7 @@ class AnthropicAdapter:
         # only http_client, a fake with no pool, has its probes there too.
         self._probe_client = self._sdk_client(
             base_url, self._timeout("", pool_wait_s=PROBE_POOL_WAIT_S),
-            probe_http_client or http_client or pooled(PROBE_CONNECTIONS))
+            head_decides(probe_http_client or http_client or pooled(PROBE_CONNECTIONS)))
 
     def _sdk_client(self, base_url: str, timeout: anthropic.Timeout,
                     http_client: httpx2.AsyncClient) -> anthropic.AsyncAnthropic:
@@ -1116,7 +1125,7 @@ class AnthropicAdapter:
                 logger.warning("%s: a request could not be written as JSON: %s", self._provider_id, type(exc).__name__)
                 raise ProviderError.unwritable(self._provider_id) from None
             except asyncio.CancelledError:
-                if exchange.sent_at is not None:  # it went out: Claude may run it, and bill it
+                if exchange.may_have_run:
                     report_cancelled_attempt(self._provider_id, params["model"])
                 raise
             finally:
@@ -1173,8 +1182,9 @@ class AnthropicAdapter:
                 # The answer came and is not HTTP: Claude is not still on the
                 # request, and it is as unreadable as any other reply we cannot parse.
                 return ProviderError.unavailable(self._provider_id, "unreadable reply from Anthropic")
-            return ProviderError.no_answer(self._provider_id, "the connection to Anthropic dropped while waiting "
-                                           "for its reply", model=model, status=502)
+            what = ("Anthropic's answer could not be unpacked" if _caused_by(exc, (httpx2.DecodingError,))
+                    else "the connection to Anthropic dropped while waiting for its reply")
+            return ProviderError.no_answer(self._provider_id, what, model=model, status=502)
         if isinstance(exc, anthropic.APITimeoutError):
             return ProviderError.unavailable(self._provider_id, "timed out waiting for Anthropic", status=504)
         if isinstance(exc, anthropic.APIConnectionError):
@@ -1185,8 +1195,8 @@ class AnthropicAdapter:
         """Whether Claude's API is up: what its models list answered (shows_up), or None when the probe never went out."""
         # The Models API is free; a health check must never send a billed message.
         try:
-            await self._probe_client.models.list(limit=1)
-            return True
+            async with self._probe_client.models.with_streaming_response.list(limit=1):
+                return True  # the head is enough: no body is read, a 200's or an error's (head_decides)
         except anthropic.APIStatusError as exc:
             return shows_up(exc.status_code)
         except Exception as exc:

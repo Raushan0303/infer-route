@@ -25,7 +25,9 @@ import pytest
 from app.core.config import settings
 from app.core.database import USAGE_ROW_ID_INDEX, DatabaseUnavailable
 from app.gateway import usage_writer
+from app.gateway.models import MAX_MODEL_CHARS
 from app.gateway.usage_outbox import BatchCutShort, ReplayResult, UsageOutbox, _LineCounter
+from app.gateway.usage_row import OUTBOX_LINE_VERSION, TEXT_COLUMN_WIDTHS, UsageRow
 
 
 def _duplicate() -> asyncpg.UniqueViolationError:
@@ -190,6 +192,23 @@ def test_the_depth_count_counts_a_replaced_file_afresh(tmp_path):
     assert counter.count([path]) == 3
     path.unlink()
     assert counter.count([path]) == 0
+
+
+def test_the_depth_count_tells_two_files_of_one_inode_by_their_first_rows_request_id(tmp_path):
+    # Every text before the id is as long as it may be. At 256 bytes the head ended in the model's name.
+    before_it = {name: "x" * TEXT_COLUMN_WIDTHS[name] for name in ("tenant_id", "provider", "routing_decision", "trace_id")}
+
+    def rows(first_id: str, count: int) -> str:
+        row = UsageRow(**before_it, model="m" * MAX_MODEL_CHARS, input_tokens=10**6, output_tokens=10**6,
+                       cost_usd=0.123456789, request_id=first_id.rjust(TEXT_COLUMN_WIDTHS["request_id"], "0"))
+        return (json.dumps({"v": OUTBOX_LINE_VERSION, "row": row.to_outbox()}) + "\n") * count
+
+    path = tmp_path / "outbox.jsonl"
+    path.write_text(rows("1", 5))
+    counter = _LineCounter()
+    assert counter.count([path]) == 5
+    path.write_text(rows("2", 10).replace("\n", " ", 1))  # in place, as a filesystem that hands an inode out again
+    assert counter.count([path]) == 9  # read on from the fifth row it is 10
 
 
 @pytest.mark.asyncio

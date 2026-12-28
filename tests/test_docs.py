@@ -5,7 +5,7 @@ from pathlib import Path
 import pytest
 
 ROOT = Path(__file__).resolve().parent.parent
-DOCS = ("README.md", "OPERATIONS.md", "CHANGES-agents-gateway.md")
+DOCS = ("README.md", "CONTRIBUTING.md", "OPERATIONS.md", "CHANGES-agents-gateway.md")
 _LINK = re.compile(r"\]\((?!https?://|mailto:)([^)\s#]*)(?:#([^)\s]+))?\)")
 
 

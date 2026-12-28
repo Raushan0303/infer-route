@@ -166,7 +166,7 @@ async def test_a_call_that_fits_exactly_once_the_calls_in_flight_settle_is_told_
     result, hold = await quota.reserve("t1", 700, **limits)
     assert hold is None and not result.allowed
     assert result.held_by_calls_in_flight  # 300 used + 700 = 1,000: fits once the 400 in flight settle
-    assert result.retry_after_s == quota_module.HELD_RETRY_AFTER_S
+    assert result.retry_after_s == 15  # the caller's Retry-After: about one long call
     await in_flight.release()
 
 

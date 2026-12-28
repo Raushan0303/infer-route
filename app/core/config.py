@@ -327,7 +327,7 @@ class Settings(BaseSettings):
     # that finds the schema behind this build refuses to serve.
     migrate_on_start: bool = True
 
-    default_strategy: str = "intelligence_aware"
+    default_strategy: str = ""  # retired (RETIRED_SETTINGS)
     # The tier "auto" sends a prompt the classifier calls "medium" (most real
     # prompts). "cheap": the last eval (benchmarks/results/routing_quality.json,
     # n=500) found the cheap tier within 0.4 points of the premium one at 7.6%
@@ -663,6 +663,7 @@ RETIRED_SETTINGS = {
     "fair_queue_enabled": "the fair queue was replaced by per-tenant in-flight limits (package 5)",
     **dict.fromkeys(("langsmith_api_key", "langsmith_project", "langsmith_endpoint"),
                     "the LangSmith backend never sent anything to LangSmith, and is gone"),
+    "default_strategy": "\"auto\" is always routed by complexity (IntelligenceAware), or by a tenant's routing config",
     "eval_sample_rate": "nothing samples requests for evaluation",
     "mcp_health_check_interval": "MCP replicas are marked by their calls' failures, not by a probe",
 }

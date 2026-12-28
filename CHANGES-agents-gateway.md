@@ -1938,7 +1938,7 @@ Each fix has a test that fails with the fix taken out and passes once the file i
 - The keyword index is loaded at start only. A document another instance upserts later is found by dense search, and by this instance's keyword search only after a restart.
 - A tenant deletion that runs while the start is loading documents can bring that tenant's documents back into this process's memory until the next restart. Postgres no longer holds them.
 - `.env.example` and README's settings table are still kept by hand. They should be generated from `Settings`.
-- `default_strategy` is read by nothing.
+- `default_strategy` was read by nothing; it is a retired setting since lane tests (2026-12-27).
 - Package 11's note on line versions (its "Left for later") is done here.
 - A registration removed through one instance stays in the other instances' memory until they restart, as a new registration reaches them only at their next start.
 - A tenant's documents that did not fit `INFERROUTE_RAG_WARM_MAX_BYTES` at start are found by keyword search only once they are upserted again. Loading a tenant's index on its first keyword query would cover them.
@@ -2982,6 +2982,88 @@ At 150 calls a second, in the same runs, the quiet tenant's slowest call went fr
 - Default taken 2026-12-27, owner to confirm: half of the places at most from a rate limit alone, and a sixteenth kept for tenants with at most one call in flight.
 - Default taken 2026-12-27, owner to confirm: "keeps up" means every call answered and p95 of the added wait under 100 ms. The first rate that fails twice in a row ends the curve.
 
+## Lane tests (2026-12-27): what changed and why
+
+A review found that the mutation gate left out the code that writes the bill, streams, fails over and talks to the providers, and scored the tests 7.5 of 10. The new tests found one bug in the gateway, and the review of its fix found the same fault in Claude's adapter, the embeddings client and the health checks.
+
+**An answer whose body cannot be read: the status decides**
+
+httpx reads a body before it hands over the response, and raises when it cannot. It raises a `DecodingError` for broken compression, and does not count that among its transport errors. So an answer that had arrived was read as something else, and each client got it wrong in its own way:
+
+| The provider's answer | Before | Now |
+|---|---|---|
+| A 4xx or 5xx, its body corrupt | OpenAI-compatible and Claude: "an error inside the gateway", billed `maybe`, no usage row. Embeddings: a 500 `internal_error` | That status with an empty body: billed `no`, `Retry-After` is kept, and the breaker and the failover treat it as they treat that status (a 429 or a 500 goes to the next provider, a 400 back to the caller) |
+| A 4xx or 5xx, the connection dropped in its body | OpenAI-compatible and embeddings: taken for a call that may have run, so charged at its bound and sent to no other provider. Claude: right | The same as with a corrupt body |
+| A 4xx or 5xx, its body stalled | OpenAI-compatible and embeddings: a timeout after the read timeout (120 s by default, 30 s for embeddings), charged at the call's bound. Claude: right, but only after the read timeout | The same, after 2 s |
+| A redirect (3xx) | Billed `no`, except: from an OpenAI-compatible provider, one that answered a stream, and one whose body was corrupt or dropped; from Claude, some of those whose body was; for embeddings, one whose connection dropped. Those were charged at the bound | A failure of the provider's, billed `no`, and the next one is asked, whatever its body. Claude's client follows a redirect that names a place, and then the last answer decides |
+| A 200, its body corrupt from the start | OpenAI-compatible: charged at its bound with one row, as now, but called a failure of the gateway's, and the breaker did not count it. Claude: "could not reach Anthropic", billed `no`, and sent to the next provider, though Claude may bill it. Embeddings: a 500, billed `no`, no row | As when the connection drops there: a 502 `upstream_disconnected_maybe_billed`, charged at the call's bound, one `attempt:unanswered` row, no other provider asked, and the breaker counts it |
+| A 200 whose compression stops early, with nothing else wrong | "Unreadable reply" (Claude: "could not reach Anthropic"), billed `no`, and sent to the next provider. An OpenAI-compatible stream: right | The same as with a corrupt body |
+| A 200 stream, corrupt after it began | OpenAI-compatible: it ended with `internal_error`, and the breaker heard nothing. The bill was right. Claude: right | It ends with `stream_cut_off_maybe_billed`, and the breaker counts it |
+
+- One rule and one helper: `error_status_decides()` in `app/adapters/exchange.py` puts a hook on the client that reads the body of an answer of 300 or more as soon as its head is in, and takes the body as empty when it cannot be read. The OpenAI-compatible adapter, Claude's and the embeddings client use it. For a 200, `DecodingError` stands beside the dropped connection in each of them. (`tests/adapters/test_status_decides.py`, `test_openai_wire.py`)
+- The hook waits 2 s for such a body and reads 64 KiB of it at most. It decides nothing but the words of the error, and a call held for it does not go to the next provider: a body that came a byte at a time held one until its deadline (300 s by default), and one without an end took over 500 MB of memory in 2 s. An error in a longer body loses its own words, so the log and the caller read what its status means. Part of a body is not used: it is not JSON, and a key cut in half would get past the filter that takes keys out.
+- A call cut off (its deadline, or a client that left) while an error answer's body was still on its way was booked as one that may have run, and charged. The status was in, so it is no longer booked, for a chat and for an embedding. (`Exchange.may_have_run`, `Refusal`)
+- A compression that stops early raises nothing in httpx, for a gzip or a deflate: `compression_cut_short()` asks the unpacker whether it saw the end. A reply that is whole JSON and lacks only its last bytes is served. Without compression nothing says that a body is short, so a 200 that is no JSON is an "unreadable reply" as before, billed `no`.
+- A health check judges the status and does not read the body. A provider whose models list came back corrupt was "down", with a 200 as with a 401. A vLLM server's list is still read, to see that it has the model: a 200 whose list cannot be read now says "up, but not sure of what it serves", so the server is asked when no healthier one can take the call. One whose list has not come when the check's time is up is down, as before: it did not answer in time.
+- vLLM replicas go through the same adapter, so a replica's 429 with a corrupt body now makes the pool wait for that replica alone. The semantic cache's embeddings needed no change: any failure is a miss, and leaves no row, as before.
+
+**Ten more modules in the mutation gate (QUAL-N1)**
+
+`ci/mutate.py` plants one small bug at a time and expects a test to fail; 90% must be caught, and each one that is not needs a reason in `tests/mutation/equivalent.json`. "Before" is each module's score with the tests as they were.
+
+| Module | Mutants | Before | After | Listed as equivalent |
+|---|---|---|---|---|
+| `app/adapters/anthropic.py` | 532 | 89.9% | 98.5% | 8 |
+| `app/adapters/openai.py` | 217 | 82.6% | 99.5% | 1 |
+| `app/gateway/billing_context.py` | 61 | 78.7% | 100% | 0 |
+| `app/gateway/streaming.py` | 157 | 79.6% | 94.3% | 9 |
+| `app/gateway/usage_outbox.py` | 153 | 77.8% | 88.9% | 17 |
+| `app/gateway/usage_row.py` | 65 | 69.2% | 96.9% | 2 |
+| `app/gateway/usage_writer.py` | 134 | 74.6% | 97.0% | 4 |
+| `app/resilience/breakers.py` | 86 | 88.4% | 96.5% | 3 |
+| `app/resilience/circuit_breaker.py` | 213 | 86.9% | 91.5% | 18 |
+| `app/resilience/failover.py` | 90 | 80.0% | 98.9% | 1 |
+| All ten | 1,708 | 83.6% | 96.3% | 63 |
+
+- Every mutant left is one of the 63 listed. `usage_outbox.py` stays under 90% by itself: its 17 are read sizes, locks let go just before the file closes, and starting values that are never read. The bar is on a whole run, so the nightly part passes, but `ci/mutate.py --only app/gateway/usage_outbox.py` ends with exit 1.
+- Bugs that no test would have noticed, and that fail one now: a failure of unknown kind written to the attempt journal as billable; a usage column's width off by one, which would lose the row it was meant to save; a row Postgres refuses twice, dropped without a word; the rows of a call cancelled during a shutdown; a budget rebuilt from a log that the waiting rows never reached; a stream whose client left after more than 64 events, never read to its end and never billed; a stream's failure after its client left, never told to the breaker; a test call of a breaker answered with a 4xx, which left the breaker shut; a system message to Claude dropped where it cannot stand.
+- The new tests: `tests/gateway/test_billing_context.py`, `test_usage_row_columns.py`, `test_outbox_depth.py`, `test_usage_writer_failures.py` and `test_stream_wire.py`; `tests/resilience/test_failover_answers.py` and `test_breaker_slots_and_waits.py`; `tests/adapters/test_openai_wire.py` and `test_anthropic_wire.py`.
+- 25 that were listed were not equivalent, and a test pins each now. Six in these ten modules: Claude's thinking counted into an estimated bill; an append torn after its first byte, which spoiled the next row; how long a hung Postgres, a hung close or books that hang hold a call (5 s, 5 s and 15 s); and the tenths the breaker's window moves by. The other 19, most of them in the older modules:
+  - How long something may take, called "tuning" though a caller waits it out: 10 s for a ledger's rebuild, 5 s for a quota's, 5 s for a sum of `usage_log` and 5 minutes for the nightly one, a quarter of a second before a sum counts as slow, 30 s for a write to a provider, the `Retry-After` of 15 s for calls in flight, and two short waits for rows on their way.
+  - With a Postgres pool of 6 to 8 connections, slow rebuilds could take both places, and a small tenant's waited behind them.
+  - A ledger that a settle brought up while the nightly reconcile looked was reported as raised, by nothing or by less.
+  - The order of a caller's `logit_bias` made another partition of the semantic cache: the same question paid for twice.
+  - What `/v1/usage` and `ledger reset` show above about $300,000 got a tenth decimal of noise; and a latency was off by a thousandth (three places).
+- Seven more are equivalent for another reason than the one given, which is corrected. One had hidden a small fault: the count of waiting usage rows tells two outbox files apart by their first 256 bytes, and the first row's request id often came after them. It reads 1,024 now. The count is kept in memory only, so an upgrade changes nothing: a new process counts each file from its start once, as always. (`_LineCounter`)
+- A run with no mutants in it fails: a shard with no module, or an empty report given to `--again`, ended with "Killed: 100.0%" and exit 0. `--again` with no survivor left still passes, and says so. It fails when its report cannot tell: one with no result for a module asked for, or with a survivor whose line has changed since. A mutant that no test ran for counts as a survivor there.
+- The closest test files run in a pytest call of their own, before the folders. Named in one call with their folder they ran in the folder's order, so a mutant of `failover.py` that its closest file kills could wait out the 60 s timeout first.
+- The gate now holds 3,631 mutants, too many for one job of 120 minutes (about 160 by estimate; no run on GitHub's machines yet). The nightly has a `mutation` job of its own, in four parallel parts of about 900 (`ci/mutate.py --shard 2/4`, `make mutate SHARD=2/4`). A new target lands in one of the parts by itself, and a test fails if the workflow leaves a part out. Each part is held to the 90% by itself.
+
+**An outage test that timed itself (QUAL-N3)**
+
+- `test_postgres_down` said "replies do not wait for Postgres" by asserting that they took under 2 s. Postgres now refuses only when the test says so, and the test checks that all three calls were served before it did, that one connection was tried for all of them, and that each row went in once when it was back. (`tests/chaos/test_outage_table.py`)
+
+**`INFERROUTE_DEFAULT_STRATEGY` is retired (RUN-P7b)**
+
+- Nothing that serves a call read it: `auto` is always routed by complexity, or by a tenant's routing config. Someone who still sets it gets a warning at start that says so, as for the other retired settings (`RETIRED_SETTINGS` in `app/core/config.py`). `.env.example` still sets it.
+
+**The docs (part of QUAL-BIG-FILES)**
+
+- The README's opening paragraph is a third as long and no longer points at `docs/PLAN.md`, which is not in the repo. [CONTRIBUTING.md](CONTRIBUTING.md) is one page: set up, tests, lint, the mutation gate, and where things live.
+
+**Left**
+
+- `app/adapters/pool.py`, `app/core/redis_store.py` and `app/resilience/in_flight.py` are not in the gate: they were being changed in another lane. They go into `TARGETS` after the merge.
+- `app/main.py`'s `lifespan` and `app/gateway/routes.py` are as long as they were.
+- The release commit's image has not been run (RUN-N7, under Lane ops).
+
+**Defaults taken**
+
+- Default taken 2026-12-27, owner to confirm: four parallel mutation jobs a night.
+- Default taken 2026-12-28, owner to confirm: a 200 whose compression is broken or stops early is charged like a dropped connection, since the provider took the call.
+- Default taken 2026-12-28, owner to confirm: the body of an error is waited for 2 s and read up to 64 KiB, whichever comes first. (`ERROR_BODY_LIMIT_S` and `ERROR_BODY_LIMIT_BYTES` in `app/adapters/exchange.py`; no setting)
+- Default taken 2026-12-28, owner to confirm: a vLLM server whose models list cannot be read is used as a last resort, not left out.
+
 ## What an existing caller will notice (changed on purpose)
 
 1. A call without an `ir_` key gets a 401. For local use, `INFERROUTE_AUTH_MODE=open`.
@@ -3077,6 +3159,10 @@ At 150 calls a second, in the same runs, the quiet tenant's slowest call went fr
 91. A plan of more than 5,120 requests a minute with no `max_in_flight` of its own has at most 256 calls in flight in a process, half of `GATEWAY_MAX_IN_FLIGHT`. Past them it gets a 429 `tenant_concurrency_limit`.
 92. A tenant with two or more calls in flight can get a 503 `gateway_overloaded` from 480 calls in the process on, where it was 512.
 93. For the operator: `/v1/admin/tenants` replies can carry a `warnings` list.
+94. A 200 that cannot be unpacked (its compression is broken, or stops early) is paid for by the caller, as for a dropped connection: a 502 `upstream_disconnected_maybe_billed`, a capped tenant charged the call's bound, an unpriced request in `/v1/usage`, and no other provider asked. For a broken one from an OpenAI-compatible provider the bill is as it was, and only the message is new. One from Claude was billed `no` and the next provider was asked; for embeddings and RAG it was a 500 billed `no`. One that stops early was billed `no` everywhere but on an OpenAI-compatible stream.
+95. An error status whose body is corrupt, cut off or stalled is that status, billed `no`, and goes to the next provider when that status does. Before, an OpenAI-compatible provider's was a 502 billed `maybe`, and when the connection dropped in the body the call was charged at its bound. An embeddings 429 like that is a 429, where it was a 500 or a 502. A chat, or a `/v1/rag/upsert`, whose deadline passes while such a body is still on its way is billed `no`, where it was charged at its bound.
+96. A redirect from a provider is billed `no` always. One that answered an OpenAI-compatible stream, and most whose body could not be read, were charged at the call's bound.
+97. The body of a provider's error is waited for 2 s and read up to 64 KiB. Past either, the error keeps its status and `Retry-After` and loses the provider's own message.
 
 ## Found and left for later
 
@@ -3087,5 +3173,4 @@ At 150 calls a second, in the same runs, the quiet tenant's slowest call went fr
 - `.env.example` was left alone (env files were out of bounds for this work): it does not list the two secrets or the metrics token.
 - The 402 message prints the cap with two decimals, so a cap under a cent reads "$0.00". `cap_usd` in the body is exact.
 - `app/ratelimit/fair_queue.py` and `INFERROUTE_FAIR_QUEUE_ENABLED` exist, but nothing in the request path uses them.
-- `INFERROUTE_DEFAULT_STRATEGY` has no effect in the running gateway: `app/main.py` always builds the IntelligenceAware strategy.
 - **Image holds from the image itself**: a request with an image holds the model's largest per-image figure in the budget and the token quota (item 22). Sizing the hold from the image's own dimensions, when a data URL carries them, would make it exact. It is not done.
