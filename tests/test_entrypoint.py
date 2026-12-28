@@ -254,6 +254,7 @@ def shutting_down_port() -> Iterator[int]:
 
 def _resource_warnings_from(call: Callable[[], object]) -> tuple[object, list[str]]:
     """What `call` returns, and the ResourceWarnings for what it left open (collected at once, not later)."""
+    gc.collect()  # what earlier tests left open is not `call`'s
     with warnings.catch_warnings(record=True) as caught:
         warnings.simplefilter("always", ResourceWarning)
         result = call()

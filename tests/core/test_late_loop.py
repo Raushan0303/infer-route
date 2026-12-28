@@ -9,6 +9,7 @@ import socket
 import socketserver
 import threading
 import time
+from types import SimpleNamespace
 
 import pytest
 import uvloop
@@ -20,6 +21,7 @@ from app.core.loop_lateness import LoopLateness
 from app.core.redis_store import RedisBreaker, RedisUnavailable, redis_client
 from app.observability.metrics import redis_late_loop_timeouts_total
 from tests.core.test_redis_store import Clock, _simple_answers
+from tests.virtual_time import run_in_virtual_time, stall
 
 LOOPS = pytest.mark.parametrize("new_loop", [asyncio.new_event_loop, uvloop.new_event_loop],
                                 ids=["asyncio", "uvloop"])
@@ -156,14 +158,39 @@ def test_a_redis_that_answers_nothing_for_two_cooldowns_opens_the_breaker_on_a_l
         breaker.admit()
     clock.now += 5.0
     breaker.admit()
-    late(clock.now)
-    breaker.admit()  # the count began again: the next test need not wait another cooldown
+    for _ in range(3):
+        late(clock.now)
+        breaker.admit()  # the count began again: the next test need not wait another cooldown
 
     quiet = RedisBreaker("late-quiet", failures=3, cooldown_s=5.0, clock=clock)
     for at in (100.0, 200.0):  # two in a minute and a half with nothing between them say little
         clock.now = start + at
         quiet.record_late_loop(TimeoutError(), clock.now, 1.0)
     assert not quiet.is_open
+
+
+def test_as_many_late_timeouts_as_failures_open_it_and_the_log_says_how_many(caplog):
+    clock = Clock()
+    breaker = RedisBreaker("late-count", failures=3, cooldown_s=5.0, clock=clock)
+    for _ in range(3):
+        assert not breaker.is_open
+        breaker.record_late_loop(TimeoutError("no answer"), clock.now, 1.0)
+        clock.now += 5.0
+    assert breaker.is_open
+    assert "Redis (late-count) failed 3 times in a row (TimeoutError: no answer)" in caplog.records[-1].getMessage()
+
+
+def test_a_late_loop_is_logged_once_a_cooldown(caplog):
+    """Overload ends hundreds of commands a second this way; a line for each would be load of its own."""
+    clock = Clock()
+    breaker = RedisBreaker("late-log", failures=1000, cooldown_s=5.0, clock=clock)
+    lines = []
+    for at in (0.0, 0.0, 4.9, 5.0, 5.1, 9.9, 10.0):
+        clock.now = 1000.0 + at
+        breaker.record_late_loop(TimeoutError(), clock.now, 0.75)
+        lines.append(len(caplog.records))
+    assert lines == [1, 1, 1, 2, 2, 2, 3]
+    assert "Redis (late-log) timed out while this process's event loop was 0.8s late" in caplog.text
 
 
 @LOOPS
@@ -204,3 +231,84 @@ def test_the_watch_ends_by_itself_and_starts_again_on_another_loop(monkeypatch):
     asyncio.run(main())
     asyncio.run(abandoned())
     asyncio.run(main())
+
+
+# The rules of the watch, in virtual time: every stall below is exactly as long as it says.
+
+
+def _watched(monkeypatch, scenario) -> None:
+    async def main():
+        loop = asyncio.get_running_loop()
+        monkeypatch.setattr("app.core.loop_lateness.time", SimpleNamespace(monotonic=loop.time))
+        await scenario(LoopLateness(), loop.time)
+
+    run_in_virtual_time(main())
+
+
+def test_a_short_stall_counts_and_a_timer_a_little_late_does_not(monkeypatch):
+    async def scenario(lateness, now):
+        lateness.watch()
+        began = now()
+        await asyncio.sleep(0.049)
+        stall(0.005)  # the tick was due 1 ms into it: 4 ms late, as on an idle loop
+        await asyncio.sleep(0.02)
+        assert lateness.late_since(began) == 0
+        await asyncio.sleep(0.02)
+        stall(0.017)
+        await asyncio.sleep(0.02)
+        assert 0.006 < lateness.late_since(began) < 0.009
+
+    _watched(monkeypatch, scenario)
+
+
+def test_a_stall_is_known_for_a_minute_and_then_forgotten(monkeypatch):
+    """Kept for good, a gateway that runs for weeks would hold, and add up, every stall it ever had."""
+    async def scenario(lateness, now):
+        lateness.watch()
+        began = now()
+        stall(1.0)
+        for second in range(63):
+            lateness.watch()  # commands go on
+            await asyncio.sleep(1)
+            if second == 57:
+                assert lateness.late_since(began) == pytest.approx(0.95)
+        assert lateness.late_since(began) == 0
+
+    _watched(monkeypatch, scenario)
+
+
+def test_the_watch_stops_five_seconds_after_the_last_command_and_starts_with_the_next_on_the_same_loop(monkeypatch):
+    async def scenario(lateness, now):
+        lateness.watch()
+        await asyncio.sleep(3)
+        lateness.watch()
+        await asyncio.sleep(4.9)
+        assert lateness._due is not None
+        await asyncio.sleep(0.3)
+        assert lateness._due is None  # an idle process is not woken twenty times a second
+        await asyncio.sleep(100)
+        lateness.watch()
+        began = now()
+        stall(0.5)
+        await asyncio.sleep(0.01)
+        assert lateness.late_since(began) == pytest.approx(0.45)
+
+    _watched(monkeypatch, scenario)
+
+
+def test_a_timer_left_from_an_earlier_watch_of_the_same_loop_notes_no_stall(monkeypatch):
+    """The loop was not running meanwhile: nobody waited on it, and nothing on it was late."""
+    clock = Clock()
+    monkeypatch.setattr("app.core.loop_lateness.time", SimpleNamespace(monotonic=clock))
+    lateness = LoopLateness()
+
+    async def watch(then_wait_s: float = 0.0):
+        lateness.watch()
+        await asyncio.sleep(then_wait_s)
+
+    with asyncio.Runner() as one, asyncio.Runner() as other:
+        one.run(watch())
+        other.run(watch())
+        clock.now += 100
+        one.run(watch(then_wait_s=0.2))  # both of its timers fire
+        assert lateness.late_since(clock.now - 50) == 0

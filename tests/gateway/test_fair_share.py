@@ -19,7 +19,13 @@ from app.core.config import settings
 from app.gateway.streaming import finishing_streams_done, stop_finishing_streams
 from app.gateway.tenancy import tenant_id_for_name
 from app.main import app
-from app.resilience.in_flight import GATEWAY, InFlight, large_plan_warning, tenant_in_flight_limit
+from app.resilience.in_flight import (
+    GATEWAY,
+    InFlight,
+    default_requests_per_minute,
+    large_plan_warning,
+    tenant_in_flight_limit,
+)
 from tests.gateway.app_harness import ADMIN_TOKEN, SONNET, FakeAdapter, reply
 from tests.gateway.test_streaming import leave_after
 
@@ -69,6 +75,27 @@ def test_a_plan_without_an_in_flight_limit_gets_one_scaled_from_its_rate_limit()
     assert tenant_in_flight_limit(Limits(requests_per_minute=60), 600) == 3
     assert tenant_in_flight_limit(Limits(requests_per_minute=1), 600) == 2
     assert tenant_in_flight_limit(Limits(requests_per_minute=60, max_in_flight=7), 600) == 7
+
+
+def test_a_plan_without_a_rate_counts_at_the_default_buckets_refill(monkeypatch):
+    monkeypatch.setattr(settings, "rate_limit_refill_rate", 4.0)  # a second
+    assert default_requests_per_minute() == 240
+    assert tenant_in_flight_limit(Limits(), default_requests_per_minute()) == 12
+
+
+def test_a_call_that_ends_frees_one_place_and_a_tenant_without_calls_is_forgotten():
+    in_flight, scopes = InFlight(), [("a", 3)]
+    for _ in range(3):
+        assert in_flight.enter(scopes, 100) is None
+    assert in_flight.enter(scopes, 100) == "a"
+    in_flight.leave(scopes)
+    assert (in_flight.count("a"), in_flight.total) == (2, 2)
+    assert [in_flight.enter(scopes, 100) for _ in range(2)] == [None, "a"]
+    in_flight.leave(scopes)
+    in_flight.leave(scopes)
+    assert (in_flight.count("a"), in_flight.total) == (1, 1)
+    in_flight.leave(scopes)
+    assert in_flight.total == 0 and not in_flight._counts  # else it holds every tenant there ever was
 
 
 def test_a_high_rate_limit_is_worth_half_the_gateway_at_most_and_a_plan_may_ask_for_more(monkeypatch):
@@ -545,7 +572,7 @@ async def test_tenant_a_uses_its_share_of_the_provider_account_and_tenant_b_is_s
     refused_before = _counter("inferroute_upstream_share_refused_total", {"provider": "anthropic"})
 
     statuses = [(await harness.chat(a)).status_code for _ in range(5)]
-    assert statuses == [200, 200, 200, 200, 429]  # it borrowed the pool, four fifths of the account
+    assert statuses == [200, 200, 200, 200, 429]  # alone, it has the whole pool: four fifths of the account
     over = await harness.chat(a)
     assert over.json()["error"]["code"] == "upstream_share_exhausted"
     assert int(over.headers["retry-after"]) >= 1

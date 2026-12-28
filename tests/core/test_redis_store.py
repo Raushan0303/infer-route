@@ -43,10 +43,15 @@ def test_the_breaker_opens_after_its_failures_and_refuses_until_its_cooldown_end
     with pytest.raises(RedisUnavailable) as refused:
         breaker.admit()
     assert refused.value.retry_after_s == 5.0 and retry_after_s(refused.value) == 5
+    assert str(refused.value) == "Redis (test) is not answering; next try in 5.0s"
     clock.now += 4.2
     with pytest.raises(RedisUnavailable) as refused:
         breaker.admit()
     assert retry_after_s(refused.value) == 1  # 0.8 s left, rounded up
+
+
+def test_a_redis_error_that_names_no_wait_is_worth_a_second():
+    assert retry_after_s(ConnectionError("refused")) == 1
 
 
 def test_after_the_cooldown_one_test_command_goes_through_and_its_answer_decides():
@@ -279,6 +284,11 @@ async def test_failures_on_one_client_open_the_breaker_for_every_client_of_that_
         await cache.aclose()
 
 
+def test_a_client_with_a_breaker_of_its_own_shows_it_shut_from_the_start(quick_breaker):
+    redis_client("redis://127.0.0.1:6399/0", name="gauge-alone")
+    assert breaker_gauge("gauge-alone") == 0  # an alert on a gauge that is not there never fires
+
+
 def test_an_answer_on_any_client_closes_the_shared_breaker_for_all(quick_breaker):
     breakers = RedisBreakers()
     breaker = breakers.for_url("redis://127.0.0.1:6399/0", name="close-ledger")
@@ -331,6 +341,110 @@ async def test_a_reply_still_arriving_at_its_timeout_does_not_open_the_limits_br
     finally:
         await cache.aclose()
         await ledger.aclose()
+        server.close()
+
+
+@pytest.mark.asyncio
+async def test_a_reply_still_arriving_at_its_timeout_counts_as_an_answer(quick_breaker):
+    server = await asyncio.start_server(_trickle_big, "127.0.0.1", 0)
+    client = redis_client(f"redis://127.0.0.1:{server.sockets[0].getsockname()[1]}/0", name="big-answer")
+    breaker = client.connection_pool.breaker
+    try:
+        for _ in range(3):
+            for _ in range(settings.redis_breaker_failures - 1):
+                breaker.record_failure(TimeoutError("no answer"))
+            with pytest.raises(RedisTimeoutError):
+                await client.get("big")
+            assert not breaker.is_open  # the failures before it were not in a row with those after
+    finally:
+        await client.aclose()
+        server.close()
+
+
+@pytest.mark.asyncio
+async def test_an_ordinary_answer_closes_the_breaker_and_ends_a_row_of_failures(quick_breaker):
+    server = await asyncio.start_server(_trickle_big, "127.0.0.1", 0)
+    client = redis_client(f"redis://127.0.0.1:{server.sockets[0].getsockname()[1]}/0", name="ordinary")
+    breaker = client.connection_pool.breaker
+    try:
+        for _ in range(3):
+            for _ in range(settings.redis_breaker_failures - 1):
+                breaker.record_failure(TimeoutError("no answer"))
+            assert await client.get("small") == "OK"  # text, as every caller expects it, not bytes
+        assert not breaker.is_open
+        for _ in range(settings.redis_breaker_failures):
+            breaker.record_failure(TimeoutError("no answer"))
+        breaker._open_until = breaker._clock()  # the cooldown is over
+        await client.get("small")
+        assert not breaker.is_open
+    finally:
+        await client.aclose()
+        server.close()
+
+
+@pytest.mark.asyncio
+async def test_a_connection_that_has_served_thousands_of_commands_still_serves(quick_breaker):
+    # What arrives is counted by a wrapper on the socket's reader: one, not another around it for each command.
+    server = await asyncio.start_server(_trickle_big, "127.0.0.1", 0)
+    client = redis_client(f"redis://127.0.0.1:{server.sockets[0].getsockname()[1]}/0", name="long-lived")
+    try:
+        for _ in range(1500):
+            await client.get("small")
+        assert len(client.connection_pool._available_connections) == 1
+    finally:
+        await client.aclose()
+        server.close()
+
+
+async def _begins_to_greet(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+    try:
+        while await reader.read(65536):
+            writer.write(b"%1\r\n$5\r\npro")  # the start of a reply to HELLO
+    except (ConnectionError, asyncio.CancelledError):
+        pass
+    finally:
+        writer.close()
+
+
+@pytest.mark.asyncio
+async def test_a_greeting_still_arriving_at_its_timeout_does_not_open_the_breaker(quick_breaker):
+    server = await asyncio.start_server(_begins_to_greet, "127.0.0.1", 0)
+    client = redis_client(f"redis://127.0.0.1:{server.sockets[0].getsockname()[1]}/0", name="slow-greeting")
+    try:
+        for _ in range(settings.redis_breaker_failures + 1):
+            with pytest.raises(RedisTimeoutError):
+                await client.get("k")
+        assert not client.connection_pool.breaker.is_open
+    finally:
+        await client.aclose()
+        server.close()
+
+
+async def _stops_reading(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+    """Answers the handshake, then hangs without reading: a large command cannot even be sent."""
+    try:
+        while data := await reader.read(65536):
+            if b"SET\r\n" in data:
+                await asyncio.sleep(3600)
+            writer.write(_simple_answers(data))
+    except (ConnectionError, asyncio.CancelledError):
+        pass
+    finally:
+        writer.close()
+
+
+@pytest.mark.asyncio
+async def test_a_redis_that_takes_no_more_of_a_large_command_opens_the_breaker(quick_breaker):
+    # A cached answer of some megabytes: the wait is in the send, and no reply is ever read.
+    server = await asyncio.start_server(_stops_reading, "127.0.0.1", 0)
+    client = redis_client(f"redis://127.0.0.1:{server.sockets[0].getsockname()[1]}/0", name="stops-reading")
+    try:
+        for _ in range(settings.redis_breaker_failures):
+            with pytest.raises(RedisTimeoutError, match="writing"):
+                await client.set("k", "x" * 20_000_000)
+        assert client.connection_pool.breaker.is_open
+    finally:
+        await client.aclose()
         server.close()
 
 

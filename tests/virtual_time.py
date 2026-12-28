@@ -37,6 +37,13 @@ class _VirtualTimeLoop(asyncio.SelectorEventLoop):
         return self._skipping.now
 
 
+def stall(seconds: float) -> None:
+    """The code that runs now holds the loop for `seconds`: what falls due meanwhile runs late."""
+    loop = asyncio.get_running_loop()
+    assert isinstance(loop, _VirtualTimeLoop)
+    loop._skipping.now += seconds
+
+
 def run_in_virtual_time(scenario: Coroutine[Any, Any, Any]) -> Any:
     with asyncio.Runner(loop_factory=_VirtualTimeLoop) as runner:
         return runner.run(scenario)

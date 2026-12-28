@@ -166,6 +166,16 @@ TARGETS: dict[str, list[str]] = {
                                   "tests/adapters/test_anthropic_cache_breakpoints.py",
                                   "tests/adapters/test_anthropic_cache_scope.py", "tests/adapters",
                                   *_gateway("thinking_round_trip", "cancelled_attempts", "cost_reporting", "true_charges")],
+    # Who is served when a process is full, and what a failure of Redis means then.
+    "app/adapters/pool.py": ["tests/adapters/test_probe_and_pool.py", "tests/adapters/test_split_pool.py"],
+    "app/adapters/split_pool.py": ["tests/adapters/test_split_pool.py", "tests/adapters/test_probe_and_pool.py"],
+    "app/resilience/in_flight.py": ["tests/gateway/test_fair_share.py", "tests/gateway/test_tenant_limits.py",
+                                    "tests/gateway/test_operator_surfaces.py", "tests/gateway/test_held_back_calls.py"],
+    "app/resilience/upstream_share.py": ["tests/resilience/test_upstream_share.py", "tests/gateway/test_fair_share.py",
+                                         "tests/chaos/test_error_table.py"],
+    "app/core/redis_store.py": ["tests/core/test_redis_store.py", "tests/core/test_late_loop.py",
+                                "tests/gateway/test_redis_outage.py", "tests/chaos/test_outage_table.py"],
+    "app/core/loop_lateness.py": ["tests/core/test_late_loop.py"],
 }
 
 # Functions of a target that nothing in app/ calls: tests use them to set a scope up or read it back, and

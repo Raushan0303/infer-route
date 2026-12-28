@@ -14,7 +14,7 @@ from fastapi.testclient import TestClient
 from app.adapters.base import UNSURE
 from app.adapters.anthropic import AnthropicAdapter
 from app.adapters.openai import OpenAIAdapter
-from app.adapters.pool import max_connections_for, parse_max_connections
+from app.adapters.pool import DEFAULT_MAX_CONNECTIONS, max_connections_for, parse_max_connections
 from app.adapters.vllm import VLLMAdapter
 from app.core.config import Settings, settings
 from app.gateway.models import InferRouteRequest
@@ -46,6 +46,32 @@ async def test_a_probe_gets_its_answer_while_calls_hold_every_connection(kind):
         await asyncio.gather(*calls, return_exceptions=True)
         await adapter.close()
     assert up is True
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("kind", ADAPTERS)
+async def test_a_probe_behind_two_slow_ones_gives_up_after_a_second_and_blames_nobody(kind):
+    """A server that is slow to list its models is not asked by more and more probes at once."""
+    asked = asyncio.Semaphore(0)
+
+    def never_lists(served: int, body: dict | None):
+        asked.release()
+        return Held(3600)
+
+    async with loopback(never_lists) as server:
+        adapter = ADAPTERS[kind](server.url, "k")
+        slow = [asyncio.create_task(adapter.health_check()) for _ in range(2)]
+        for _ in slow:
+            await asked.acquire()
+        third = asyncio.create_task(adapter.health_check())
+        # Longer than its wait for a connection, and shorter than the checker gives a probe (5 s).
+        await asyncio.wait([third], timeout=1.8)
+        assert third.done() and third.result() is None
+        assert len(server.received) == 2
+        for probe in slow:
+            probe.cancel()
+        await asyncio.gather(*slow, return_exceptions=True)
+        await adapter.close()
 
 
 @pytest.mark.asyncio
@@ -95,6 +121,17 @@ def test_a_providers_pool_has_room_for_every_call_the_gateway_lets_in():
     assert max_connections_for("openai", "", 512) == 512
     assert max_connections_for("openai", "anthropic=800, openai = 64", 512) == 64
     assert max_connections_for("anthropic", "anthropic=800,openai=64", 512) == 800
+    assert max_connections_for("openai", "openai=1", 512) == 1  # the smallest there is
+    # An adapter made without a size has the room a gateway with shipped settings needs.
+    assert DEFAULT_MAX_CONNECTIONS == Settings.model_fields["gateway_max_in_flight"].default
+
+
+@pytest.mark.parametrize("connections, warned", [(511, True), (512, False), (513, False)])
+def test_only_a_pool_smaller_than_what_the_gateway_lets_in_is_warned_about(caplog, connections, warned):
+    max_connections_for("openai", f"openai={connections}", 512)
+    assert [record.getMessage() for record in caplog.records] == [
+        f"openai has {connections} connections, fewer than the 512 calls the gateway lets in at once: calls past "
+        "them get a 503 gateway_overloaded"] * warned
 
 
 @pytest.mark.parametrize("setting", ["openai", "openai=", "=5", "openai=0", "openai=-1", "openai=1.5", "openai=\u0663"])

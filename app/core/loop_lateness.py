@@ -36,7 +36,7 @@ class LoopLateness:
     def late_since(self, began: float) -> float:
         """Of the seconds since `began` (time.monotonic()), how many the loop was late."""
         now = time.monotonic()
-        late = sum(end - max(start, began) for start, end in self._late if end > began)
+        late = sum(max(0.0, end - max(start, began)) for start, end in self._late)
         if self._due is not None:  # the tick may be due now, and run after whoever asks
             late += max(0.0, now - max(self._due, began))
         return late

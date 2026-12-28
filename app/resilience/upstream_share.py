@@ -13,10 +13,10 @@ one that arrives while another uses all it may is still served at once.
 
 - A tenant under its share of the pool is let through while the account
   has room (each tenant may make at least one call a window).
-- A tenant over it may borrow what the pool has free: room no tenant uses
-  and no active tenant's unused share holds back. A lone tenant can so use
-  the whole pool, and a second one still gets its share as room frees up,
-  because the first may not borrow the second's.
+- A tenant over it waits until enough of its own calls have left the window.
+  Shares are worked out among the active tenants only, so a lone tenant's is
+  the whole pool, and when a second one calls the first's shrinks to make
+  room. What an active tenant leaves unused of its share is not lent out.
 
 The account is never asked for more than its limit. The window slides: a call counts for 60 s after it was let through,
 unless it is given back because it never reached the provider (give_back).
@@ -92,7 +92,7 @@ class UpstreamShare:
         me.weight = weight  # the plan may have changed
         over_account = self._used() + amount - self.capacity
         over_share = me.used + amount - self._share(me) if me.calls else 0.0
-        if over_account <= 0 and (over_share <= 0 or self._fits_the_pool(me, amount)):
+        if over_account <= 0 and over_share <= 0:
             call = _Call(now, amount)
             me.calls.append(call)
             me.used += amount
@@ -130,11 +130,6 @@ class UpstreamShare:
 
     def _share(self, tenant: _Tenant) -> float:
         return self._pool * tenant.weight / sum(t.weight for t in self._tenants.values())
-
-    def _fits_the_pool(self, me: _Tenant, amount: float) -> bool:
-        """Whether the pool has room besides what each other active tenant uses, or its share when it uses less."""
-        others = sum(max(t.used, self._share(t)) for t in self._tenants.values() if t is not me)
-        return others + me.used + amount <= self._pool
 
     @staticmethod
     def _until_freed(calls: Iterable[_Call], needed: float, now: float) -> float:
@@ -230,7 +225,7 @@ def parse_upstream_limits(setting: str,
         if not entry:
             continue
         provider, sep, value = entry.partition("=")
-        if not sep or not provider.strip() or not value.strip().isdigit() or int(value) < 1:
+        if not sep or not provider.strip() or not value.isascii() or not value.strip().isdigit() or int(value) < 1:
             raise ValueError(f"{variable}: {entry!r} is not provider=number_a_minute")
         limits[provider.strip()] = int(value)
     return limits

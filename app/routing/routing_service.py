@@ -476,7 +476,7 @@ class RoutingService:
             upstream_share_refused_total.labels(provider=provider_id).inc()
             raise ProviderError.held_back(
                 provider_id, 429, f"this tenant has used its share of the {provider_id} account's rate limit "
-                f"({place.limit}), and no other tenant's share is free to borrow", code="upstream_share_exhausted",
+                f"({place.limit}); the rest is for the other active tenants", code="upstream_share_exhausted",
                 retry_after_s=place.retry_after_s)
         return place
 

@@ -570,5 +570,65 @@
  {
   "id": "app/adapters/anthropic.py::StreamTranslator._open_block::drop-call::'self._tool_at.pop(index, None)'->'pass'#1",
   "why": "Pieces added to a call left incomplete go nowhere: that call is not in the reply, so its pieces are never read."
+ },
+ {
+  "id": "app/adapters/split_pool.py::<module>::constant::'32'->'33'#1",
+  "why": "How the calls are spread, not how many there may be: each still finds a place and its answer. A shard one larger changes the pool work of a call by 3%, and the tests bound that work against this constant."
+ },
+ {
+  "id": "app/adapters/split_pool.py::_Shard.__init__::constant::'0.0'->'1.0'#1",
+  "why": "Never read: a shard is made for a call that is counted on it at once, and when its last call leaves the time is set."
+ },
+ {
+  "id": "app/adapters/split_pool.py::SplitTransport._drop_unused_shards::compare::'>'->'>='#1",
+  "why": "Differs only when the clock reads exactly 5 s after the last call left: the shard goes with this call instead of the next."
+ },
+ {
+  "id": "app/core/loop_lateness.py::LoopLateness.__init__::constant::'0.0'->'1.0'#1",
+  "why": "Never read: watch() sets it before it starts the timer, and only the timer reads it."
+ },
+ {
+  "id": "app/core/loop_lateness.py::LoopLateness._tick::compare::'>'->'>='#1",
+  "why": "Differs only for a tick exactly 5 ms late: of a timeout, it is judged whether half was lost."
+ },
+ {
+  "id": "app/core/loop_lateness.py::LoopLateness._tick::compare::'<'->'<='#1",
+  "why": "Differs only for a stretch that ended exactly 60 s ago: it goes now instead of one tick later, and no wait on Redis is as long."
+ },
+ {
+  "id": "app/core/loop_lateness.py::LoopLateness._tick::compare::'>'->'>='#2",
+  "why": "Differs only when the clock reads exactly 5 s after the last command: the watch ends one tick (50 ms) earlier."
+ },
+ {
+  "id": "app/core/redis_store.py::RedisBreaker.__init__::constant::'0.0'->'1.0'#1",
+  "why": "Never read: the first late timeout sets it, before the line that compares it."
+ },
+ {
+  "id": "app/core/redis_store.py::_BreakerConnection::constant::'0'->'1'#1",
+  "why": "Only compared with _bytes_in_at_send, which is copied from it after each send, before any reply is read."
+ },
+ {
+  "id": "app/core/redis_store.py::_BreakerConnection::constant::'0'->'1'#2",
+  "why": "Never read: the first command, the handshake's, sets it before a reply is read."
+ },
+ {
+  "id": "app/core/redis_store.py::_BreakerConnection::constant::'False'->'True'#1",
+  "why": "Never read: a connection connects before anything else, and connect_check_health sets it and clears it."
+ },
+ {
+  "id": "app/core/redis_store.py::_BreakerConnection._record_failure::compare::'<'->'<='#1",
+  "why": "Differs only when the loop was on time for exactly half of the timeout, to the last digit of two clock readings."
+ },
+ {
+  "id": "app/resilience/upstream_share.py::AccountShare.take::boolean::'and'->'or'#1",
+  "why": "Both are there or neither: `request` is a place exactly when the account has a limit on requests. The two checks are for the type checker."
+ },
+ {
+  "id": "app/resilience/upstream_share.py::AccountShare.give_back::boolean::'and'->'or'#1",
+  "why": "Both are there or neither: a place is held in each limit its own account has."
+ },
+ {
+  "id": "app/resilience/upstream_share.py::AccountShare.settle::boolean::'and'->'or'#1",
+  "why": "Both are there or neither: a place among the tokens is held exactly when its account limits them."
  }
 ]

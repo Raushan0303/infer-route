@@ -3007,14 +3007,14 @@ httpx reads a body before it hands over the response, and raises when it cannot.
 - A health check judges the status and does not read the body. A provider whose models list came back corrupt was "down", with a 200 as with a 401. A vLLM server's list is still read, to see that it has the model: a 200 whose list cannot be read now says "up, but not sure of what it serves", so the server is asked when no healthier one can take the call. One whose list has not come when the check's time is up is down, as before: it did not answer in time.
 - vLLM replicas go through the same adapter, so a replica's 429 with a corrupt body now makes the pool wait for that replica alone. The semantic cache's embeddings needed no change: any failure is a miss, and leaves no row, as before.
 
-**Ten more modules in the mutation gate (QUAL-N1)**
+**Sixteen more modules in the mutation gate (QUAL-N1)**
 
-`ci/mutate.py` plants one small bug at a time and expects a test to fail; 90% must be caught, and each one that is not needs a reason in `tests/mutation/equivalent.json`. "Before" is each module's score with the tests as they were.
+`ci/mutate.py` plants one small bug at a time and expects a test to fail; 90% must be caught, and each one that is not needs a reason in `tests/mutation/equivalent.json`. "Before" is each module's score with the tests as they were. The last six rows came in with the merge of 2026-12-28: until then another lane was changing three of those modules.
 
 | Module | Mutants | Before | After | Listed as equivalent |
 |---|---|---|---|---|
 | `app/adapters/anthropic.py` | 532 | 89.9% | 98.5% | 8 |
-| `app/adapters/openai.py` | 217 | 82.6% | 99.5% | 1 |
+| `app/adapters/openai.py` | 218 | 82.6% | 99.5% | 1 |
 | `app/gateway/billing_context.py` | 61 | 78.7% | 100% | 0 |
 | `app/gateway/streaming.py` | 157 | 79.6% | 94.3% | 9 |
 | `app/gateway/usage_outbox.py` | 153 | 77.8% | 88.9% | 17 |
@@ -3023,21 +3023,30 @@ httpx reads a body before it hands over the response, and raises when it cannot.
 | `app/resilience/breakers.py` | 86 | 88.4% | 96.5% | 3 |
 | `app/resilience/circuit_breaker.py` | 213 | 86.9% | 91.5% | 18 |
 | `app/resilience/failover.py` | 90 | 80.0% | 98.9% | 1 |
-| All ten | 1,708 | 83.6% | 96.3% | 63 |
+| `app/adapters/pool.py` | 14 | 50.0% | 100% | 0 |
+| `app/adapters/split_pool.py` | 39 | 92.3% | 92.3% | 3 |
+| `app/core/loop_lateness.py` | 42 | 70.7% | 90.5% | 4 |
+| `app/core/redis_store.py` | 117 | 82.9% | 95.7% | 5 |
+| `app/resilience/in_flight.py` | 58 | 89.7% | 100% | 0 |
+| `app/resilience/upstream_share.py` | 91 | 87.9% | 96.7% | 3 |
+| All sixteen | 2,070 | 83.6% | 96.2% | 78 |
 
-- Every mutant left is one of the 63 listed. `usage_outbox.py` stays under 90% by itself: its 17 are read sizes, locks let go just before the file closes, and starting values that are never read. The bar is on a whole run, so the nightly part passes, but `ci/mutate.py --only app/gateway/usage_outbox.py` ends with exit 1.
-- Bugs that no test would have noticed, and that fail one now: a failure of unknown kind written to the attempt journal as billable; a usage column's width off by one, which would lose the row it was meant to save; a row Postgres refuses twice, dropped without a word; the rows of a call cancelled during a shutdown; a budget rebuilt from a log that the waiting rows never reached; a stream whose client left after more than 64 events, never read to its end and never billed; a stream's failure after its client left, never told to the breaker; a test call of a breaker answered with a 4xx, which left the breaker shut; a system message to Claude dropped where it cannot stand.
-- The new tests: `tests/gateway/test_billing_context.py`, `test_usage_row_columns.py`, `test_outbox_depth.py`, `test_usage_writer_failures.py` and `test_stream_wire.py`; `tests/resilience/test_failover_answers.py` and `test_breaker_slots_and_waits.py`; `tests/adapters/test_openai_wire.py` and `test_anthropic_wire.py`.
-- 25 that were listed were not equivalent, and a test pins each now. Six in these ten modules: Claude's thinking counted into an estimated bill; an append torn after its first byte, which spoiled the next row; how long a hung Postgres, a hung close or books that hang hold a call (5 s, 5 s and 15 s); and the tenths the breaker's window moves by. The other 19, most of them in the older modules:
+- Every mutant left is one of the 78 listed. `usage_outbox.py` stays under 90% by itself: its 17 are read sizes, locks let go just before the file closes, and starting values that are never read. The bar is on a whole run, so the nightly part passes, but `ci/mutate.py --only app/gateway/usage_outbox.py` ends with exit 1.
+- Bugs that no test would have noticed, and that fail one now, in the first ten modules: a failure of unknown kind written to the attempt journal as billable; a usage column's width off by one, which would lose the row it was meant to save; a row Postgres refuses twice, dropped without a word; the rows of a call cancelled during a shutdown; a budget rebuilt from a log that the waiting rows never reached; a stream whose client left after more than 64 events, never read to its end and never billed; a stream's failure after its client left, never told to the breaker; a test call of a breaker answered with a 4xx, which left the breaker shut; a system message to Claude dropped where it cannot stand.
+- And in the last six: an answer from Redis that did not end a row of failures, or did not close the breaker; a Redis that takes no more of a large command, never told to the breaker; a wrapper put around a Redis connection once more for each command, until the connection fails; a slow greeting counted as a Redis that is down; a warning logged for each command an overloaded process loses, instead of once a cooldown; a watch on the event loop that never starts again after five quiet seconds, or that keeps every stall for good; a tenant's calls that left the window still counted against its share of a provider account; a limit of 1 a minute that lets no large call through; a tenant that ends one of two calls and is counted as having none; the default rate a plan is scaled from; and the warning that a provider's pool is smaller than the calls let in.
+- The new tests: `tests/gateway/test_billing_context.py`, `test_usage_row_columns.py`, `test_outbox_depth.py`, `test_usage_writer_failures.py` and `test_stream_wire.py`; `tests/resilience/test_failover_answers.py` and `test_breaker_slots_and_waits.py`; `tests/adapters/test_openai_wire.py` and `test_anthropic_wire.py`. For the last six they are in the files those modules had: `tests/core/test_redis_store.py`, `test_late_loop.py`, `tests/resilience/test_upstream_share.py`, `tests/gateway/test_fair_share.py` and `tests/adapters/test_probe_and_pool.py`.
+- 25 that were listed were not equivalent, and a test pins each now. Six in the first ten modules: Claude's thinking counted into an estimated bill; an append torn after its first byte, which spoiled the next row; how long a hung Postgres, a hung close or books that hang hold a call (5 s, 5 s and 15 s); and the tenths the breaker's window moves by. The other 19, most of them in the older modules:
   - How long something may take, called "tuning" though a caller waits it out: 10 s for a ledger's rebuild, 5 s for a quota's, 5 s for a sum of `usage_log` and 5 minutes for the nightly one, a quarter of a second before a sum counts as slow, 30 s for a write to a provider, the `Retry-After` of 15 s for calls in flight, and two short waits for rows on their way.
   - With a Postgres pool of 6 to 8 connections, slow rebuilds could take both places, and a small tenant's waited behind them.
   - A ledger that a settle brought up while the nightly reconcile looked was reported as raised, by nothing or by less.
   - The order of a caller's `logit_bias` made another partition of the semantic cache: the same question paid for twice.
   - What `/v1/usage` and `ledger reset` show above about $300,000 got a tenth decimal of noise; and a latency was off by a thousandth (three places).
 - Seven more are equivalent for another reason than the one given, which is corrected. One had hidden a small fault: the count of waiting usage rows tells two outbox files apart by their first 256 bytes, and the first row's request id often came after them. It reads 1,024 now. The count is kept in memory only, so an upgrade changes nothing: a new process counts each file from its start once, as always. (`_LineCounter`)
+- The gate also found a rule that did nothing: a tenant over its share of a provider account was asked whether the others' unused share had room for it, and the answer was always no. The shares of the active tenants are the whole pool, so over one's own there is nothing left. The rule is gone and nothing behaves differently; what the docs called borrowing is that a lone tenant's share is the whole pool. (`app/resilience/upstream_share.py`)
+- `INFERROUTE_UPSTREAM_REQUESTS_PER_MINUTE=anthropic=²` failed at startup with a message that did not name the setting. It does now.
 - A run with no mutants in it fails: a shard with no module, or an empty report given to `--again`, ended with "Killed: 100.0%" and exit 0. `--again` with no survivor left still passes, and says so. It fails when its report cannot tell: one with no result for a module asked for, or with a survivor whose line has changed since. A mutant that no test ran for counts as a survivor there.
 - The closest test files run in a pytest call of their own, before the folders. Named in one call with their folder they ran in the folder's order, so a mutant of `failover.py` that its closest file kills could wait out the 60 s timeout first.
-- The gate now holds 3,631 mutants, too many for one job of 120 minutes (about 160 by estimate; no run on GitHub's machines yet). The nightly has a `mutation` job of its own, in four parallel parts of about 900 (`ci/mutate.py --shard 2/4`, `make mutate SHARD=2/4`). A new target lands in one of the parts by itself, and a test fails if the workflow leaves a part out. Each part is held to the 90% by itself.
+- The gate now holds 3,993 mutants, too many for one job of 120 minutes (about 175 by estimate; no run on GitHub's machines yet). The nightly has a `mutation` job of its own, in four parallel parts of about 1,000, so about 45 minutes each (`ci/mutate.py --shard 2/4`, `make mutate SHARD=2/4`). A new target lands in one of the parts by itself, and a test fails if the workflow leaves a part out. Each part is held to the 90% by itself.
 
 **An outage test that timed itself (QUAL-N3)**
 
@@ -3053,7 +3062,6 @@ httpx reads a body before it hands over the response, and raises when it cannot.
 
 **Left**
 
-- `app/adapters/pool.py`, `app/core/redis_store.py` and `app/resilience/in_flight.py` are not in the gate: they were being changed in another lane. They go into `TARGETS` after the merge.
 - `app/main.py`'s `lifespan` and `app/gateway/routes.py` are as long as they were.
 - The release commit's image has not been run (RUN-N7, under Lane ops).
 

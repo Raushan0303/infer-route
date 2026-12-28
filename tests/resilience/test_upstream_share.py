@@ -1,4 +1,4 @@
-"""Each tenant's share of a provider account's rate limit, with borrowing (X-UPSTREAM-RATELIMIT)."""
+"""Each tenant's share of a provider account's rate limit (X-UPSTREAM-RATELIMIT)."""
 import pytest
 
 from app.adapters.errors import ProviderError
@@ -34,13 +34,13 @@ def _let_through(share: UpstreamShare, tenant: str, calls: int, weight: float = 
     return sum(isinstance(share.take(tenant, weight), Place) for _ in range(calls))
 
 
-def test_a_lone_tenant_borrows_the_pool_and_a_newcomer_is_still_served():
+def test_a_lone_tenant_has_the_whole_pool_and_a_newcomer_is_still_served():
     share = UpstreamShare(10, clock=Clock())
     assert _let_through(share, "a", 20) == 8  # the pool: four fifths of the account
     assert isinstance(share.take("b", 1.0), Place)  # the fifth kept for a tenant that has not called
 
 
-def test_a_borrower_may_not_take_an_active_tenants_unused_share():
+def test_a_tenant_over_its_share_may_not_take_an_active_tenants_unused_one():
     share = UpstreamShare(10, clock=Clock())
     assert isinstance(share.take("b", 1.0), Place)
     assert _let_through(share, "a", 20) == 4  # its half of the pool of 8
@@ -73,6 +73,24 @@ def test_a_refusal_says_when_room_frees_and_the_window_slides():
     assert isinstance(share.take("a", 1.0), Place)
 
 
+def test_a_refusal_just_before_room_frees_waits_one_second():
+    clock = Clock()
+    share = UpstreamShare(5, clock=clock)
+    assert _let_through(share, "a", 4) == 4
+    clock.now += 59.5
+    assert share.take("a", 1.0) == 1
+
+
+def test_a_call_that_leaves_the_window_frees_its_place_while_later_ones_keep_theirs():
+    clock = Clock()
+    share = UpstreamShare(5, clock=clock)
+    assert _let_through(share, "a", 2) == 2
+    clock.now += 30
+    assert _let_through(share, "a", 5) == 2
+    clock.now += 30
+    assert _let_through(share, "a", 5) == 2  # the first two are a minute old
+
+
 def test_a_call_given_back_frees_its_place_at_once():
     """A call that never reached the provider (a full pool, no connection) used none of the account."""
     clock = Clock()
@@ -99,8 +117,9 @@ def test_plan_weight_and_the_setting():
     assert plan_weight(Limits(requests_per_minute=60), 600) == 60
     assert plan_weight(Limits(), 600) == 600
     assert parse_upstream_limits(" anthropic=4000, openai=50 ,") == {"anthropic": 4000, "openai": 50}
-    for bad in ("anthropic", "anthropic=0", "=5", "anthropic=lots"):
-        with pytest.raises(ValueError):
+    assert parse_upstream_limits("openai=1") == {"openai": 1}
+    for bad in ("anthropic", "anthropic=0", "=5", "anthropic=lots", "anthropic=\u00b2"):
+        with pytest.raises(ValueError, match="number_a_minute"):
             parse_upstream_limits(bad)
 
 
@@ -133,6 +152,17 @@ def test_a_call_larger_than_the_pool_waits_for_a_nearly_idle_account_and_not_for
     assert isinstance(place, Place) and place.call.amount == 800
 
 
+def test_the_smallest_limit_lets_one_call_a_minute_through_whatever_its_size():
+    clock = Clock()
+    share = UpstreamShare(1, clock=clock)
+    assert isinstance(share.take("a", 1.0, 5_000), Place)
+    assert _waits(share, "a", 5_000) == 60
+    clock.now += 60
+    assert isinstance(share.take("a", 1.0, 5_000), Place)
+    with pytest.raises(ValueError, match="at least 1"):
+        UpstreamShare(0)
+
+
 def test_what_the_provider_counted_replaces_the_bound_the_call_was_let_through_at():
     clock = Clock()
     share = UpstreamShare(1_000, clock=clock)
@@ -152,6 +182,7 @@ def test_a_refusal_waits_until_enough_has_left_the_window():
         assert isinstance(share.take("a", 1.0, 200), Place)
         clock.now += 10
     assert _waits(share, "a", 100) == 20  # the oldest frees enough
+    assert _waits(share, "a", 400) == 30  # two free exactly what it needs
     assert _waits(share, "a", 500) == 40  # three must go
 
 
