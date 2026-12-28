@@ -826,5 +826,37 @@
  {
   "id": "app/observability/log_words.py::<module>::constant::'4000'->'4001'#1",
   "why": "Tuning: how much of a long text is read. The words said of it stop at 300 characters."
+ },
+ {
+  "id": "app/mcp/connection.py::_CountedStream._messages::constant::'1'->'2'#2",
+  "why": "With two bytes kept, a blank line that ended the last chunk is found once more: an event without a byte ends, which counts nothing."
+ },
+ {
+  "id": "app/mcp/connection.py::_CountedStream._messages::compare::'<'->'<='#1",
+  "why": "At the chunk's end the rest of it is empty, and a part without a byte counts nothing."
+ },
+ {
+  "id": "app/mcp/gateway.py::MCPUnavailable.__init__::drop-call::'super().__init__(message)'->'pass'#1",
+  "why": "BaseException.__new__ stores the message in args whether or not __init__ passes it on, so str(error) is the message either way (tests/mcp/test_what_a_call_leaves.py reads it)."
+ },
+ {
+  "id": "app/mcp/gateway.py::MCPNoAnswer.__init__::drop-call::'super().__init__(message)'->'pass'#1",
+  "why": "BaseException.__new__ stores the message in args whether or not __init__ passes it on, so str(error) is the message either way (tests/mcp/test_what_a_call_leaves.py reads it)."
+ },
+ {
+  "id": "app/mcp/gateway.py::MCPNoRoom.__init__::drop-call::'super().__init__(message)'->'pass'#1",
+  "why": "BaseException.__new__ stores the message in args whether or not __init__ passes it on, so str(error) is the message either way (tests/mcp/test_what_a_call_leaves.py reads it)."
+ },
+ {
+  "id": "app/mcp/gateway.py::_Attempt::constant::'False'->'True'#2",
+  "why": "The default is never read: _attempt(), the only maker of an attempt that is asked for it, sets it at its end."
+ },
+ {
+  "id": "app/mcp/registry.py::MCPReplica::constant::'0.0'->'1.0'#1",
+  "why": "The default is never read: only an unhealthy replica's trial counts, and mark_unhealthy() sets both fields when it makes it one."
+ },
+ {
+  "id": "app/mcp/registry.py::MCPReplica::constant::'0.0'->'1.0'#2",
+  "why": "The default is never read: only an unhealthy replica's trial counts, and mark_unhealthy() sets both fields when it makes it one."
  }
 ]

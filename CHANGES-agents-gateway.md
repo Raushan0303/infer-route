@@ -3268,7 +3268,7 @@ An independent scoring found states that hurt callers or lose money while no ale
 - RUN-R3: InferRouteRestarting pages when an instance started more than three times in 30 minutes. A crash loop that answered a scrape between two crashes fired nothing. Four deploys of one instance within half an hour page too, and that stays: Prometheus cannot tell them from crashes, and they cut off as many calls. The runbook says to silence it first.
 - InferRouteOftenAway is a ticket for what is slower: over 5% of the last hour's scrapes missed, or more than 5 starts in 3 hours. A process away one minute in ten, or killed for its memory every 20 minutes, fired nothing.
 - InferRouteNotReady also pages for a dependency that is down for the third time in 15 minutes. One that came back within the 2 minutes each time paged nobody.
-- An MCP replica that refused one call got no other while a second one worked, so its ticket never ended and its share of the calls never came back. One call asks it first after the breaker's cooldown (10 s), then after twice that, up to every 5 minutes; when it is still down the next replica is asked, and the caller waits for the refused connection (at most `INFERROUTE_UPSTREAM_CONNECT_TIMEOUT_S`). A replica that takes the call and drops it or hangs still costs that caller its answer, and then has its next trial an hour later (lane tool endings). A caller that set a short deadline is not used for it. (`app/mcp/registry.py`)
+- An MCP replica that refused one call got no other while a second one worked, so its ticket never ended and its share of the calls never came back. One call asks it first after the breaker's cooldown (10 s), then after twice that, up to every 5 minutes; when it is still down the next replica is asked, and the caller waits for the refused connection (at most `INFERROUTE_UPSTREAM_CONNECT_TIMEOUT_S`). A replica that takes the call and drops it or hangs still costs that caller its answer, and then has its next trial 15 minutes later (lane tool endings). A caller that set a short deadline is used for it only when no other comes for 5 minutes (lane tool check). (`app/mcp/registry.py`)
 - RUN-R4: MCPReplicaDown is a ticket after 10 minutes, for a tool that was called within the hour: a replica's health is how its last call went. The two drift detector metrics have no alert, and OPERATIONS.md says why: nothing in the gateway feeds the detector scores yet, so they cannot rise.
 - RUN-R6: the one-host deployment runs Grafana with the dashboard, on 127.0.0.1:3000. It needs `GRAFANA_ADMIN_PASSWORD`.
 
@@ -3440,12 +3440,55 @@ A check of the lanes above by somebody who had not written them found six faults
 - Trials are each gateway process's own. With four processes, a replica that hangs costs up to four times as many callers their answer.
 - A replica repaired after a trial that hung is asked again up to 15 minutes later. Registering it again brings it back at once, in the process that takes the registration.
 - A server that restarts between the handshake and the call refuses the connection. That is `tool_may_have_run` too, though nothing was sent.
-- An event stream may now be of any length, up to the call's deadline.
+- An event stream may now be of any length, up to the call's deadline. What the server asks in it has one limit (lane tool check).
 
 **Defaults taken**
 
 - Default taken 2026-12-28, owner to confirm: 15 minutes until the next trial of a replica that took one and never answered (`_TRIAL_AFTER_NO_ANSWER_S` in `app/mcp/registry.py`, no setting).
 - Default taken 2026-12-28, owner to confirm: a 307 or 308 that is not followed is proof that the call did not run, as a 401 is.
+
+## Lane tool check (2026-12-29): what changed and why
+
+A second check of lane tool endings, by trying to break it, found four faults and five small ones. Each has a test that fails without its fix.
+
+**A caller's own words switched a tool off for everyone**
+
+- The gateway looked for `"tools/call"` and `"tools/list"` in the first 200 bytes of a message, and in protocol 2025-06-18 the call's arguments stand there. An argument `"tools/list"` made the tool's refusal of the call (a 422) "the tool may have run" (a 502) and the replica's failure: calls of two tenants shut both replicas.
+- The method is read from its place at the start of the message now. A message whose start cannot be read is taken for a call, so the tool may have run. The id a server gives to a request of its own is no method either. (`_method_of` in `app/mcp/connection.py`)
+
+**Half an emoji did the same**
+
+- A lone surrogate (`"\ud83d"`, an emoji cut in two) cannot be written to the tool server. Nothing was sent, yet the caller read that the tool may have run, and six such calls of two tenants shut both replicas. It is a 400 `invalid_value` now, before a replica is asked. (`tool_arguments` in `app/gateway/bodies.py`)
+- Behind it a second guard: a call that never went out has not run, and counts on no breaker.
+
+**What a tool server asks in a stream was counted one at a time**
+
+- A server may ask something of the client in the stream of its answer, such as a ping. The SDK keeps each request until its reply is sent, one reply after the other. 400 pings of 1 MB were 391 MiB of memory, counted as 4.
+- Such requests now add up for the whole call, for the size and value limits and in the bytes in flight; the same 400 pings end after 4 MB, at a peak of 14 MiB. Progress and log lines are each gone before the next, as before. A ping every 3 s of a 300 s call is under a hundredth of the limits.
+- The reports of a stream that was dropped and resumed are gone too. The largest of each part was added up: 300 polls of 200 KB counted as 128 MiB, and the result was dropped. They count as 0.8 MiB.
+
+**Where every caller asked for a short deadline, a repaired replica never came back**
+
+- Only a call with the gateway's full deadline (300 s) was a trial. With callers that all send `X-Request-Timeout: 60`, a replica that was down for 30 s had no call in two simulated hours.
+- Once a trial has been due for 5 minutes, a call with less time may be it, if it has more than the connect timeout (10 s). In the same simulation the replica was back after 5 minutes. A trial of that kind that gets no answer puts the next one off for 15 minutes, as any other, and counts on no breaker.
+
+**Small ones**
+
+- `HEADER_MISMATCH` (protocol 2026-07-28: the call's headers do not fit the tool) is said before a tool runs. When the SDK's list of tools or its second call was then turned away, the caller read "may have run"; the next replica is asked now. A second mismatch is the tool server's answer, a 422 as before.
+- 64 KiB of empty comments (`:`), which some servers send to keep a stream open, held the event loop for 42 ms. They are passed over: 1 ms.
+- A replica registered again while calls were out on it showed fewer calls in flight than it had.
+- `MCPRegistry.select`, the round robin that nothing called any more, is gone.
+- The mutation gate has the three files of `app/mcp` now. `tests/mcp/test_what_a_call_leaves.py` is for what it found untested: the breaker's test place, the counts and the texts after each end of a call.
+
+**What an existing caller will notice**
+
+- Arguments with a lone surrogate are a 400 `invalid_value` where they were a 502.
+- A tool server that sends more than 4 MB of requests of its own in one call has that call end in a 422. The tool has run.
+
+**Defaults taken**
+
+- Default taken 2026-12-29, owner to confirm: 5 minutes until a call with a short deadline may be a trial (`_TRIAL_WAITS_FOR_FULL_DEADLINE_S` in `app/mcp/registry.py`, no setting). At most four callers an hour then lose an answer to a replica that hangs, as before.
+- Default taken 2026-12-29, owner to confirm: what a tool server asks in its streams shares one limit of the result's size (4 MiB, 100,000 values) for the whole call.
 
 ## Lane share (2026-12-28): what changed and why
 

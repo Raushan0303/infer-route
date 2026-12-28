@@ -14,6 +14,10 @@ _TRIAL_AT_LEAST_EVERY_S = 300.0
 # whole deadline, where a refused connection costs a moment and nobody's answer.
 # Default taken 2026-12-28, owner to confirm.
 _TRIAL_AFTER_NO_ANSWER_S = 900.0
+# How long a trial that is due waits for a call with the gateway's full deadline. After that one with less may be it:
+# where every caller asks for less, a replica that was repaired got no call for as long as the others answered.
+# Default taken 2026-12-29, owner to confirm.
+_TRIAL_WAITS_FOR_FULL_DEADLINE_S = 300.0
 
 
 @dataclass
@@ -44,7 +48,6 @@ class MCPRegistry:
 
     def __init__(self, database: Database | None = None):
         self._replicas: dict[str, dict[str, MCPReplica]] = {}
-        self._rr_index: dict[str, int] = {}
         self._db = database  # None: memory only (tests)
         # (tool, replica) pairs removed by this process: a start-time load that
         # read them before the removal must not bring them back.
@@ -53,11 +56,9 @@ class MCPRegistry:
     def register(self, tool_name: str, replica_id: str, endpoint: str):
         if tool_name not in self._replicas:
             self._replicas[tool_name] = {}
-            self._rr_index[tool_name] = 0
 
         replica = MCPReplica(replica_id=replica_id, tool_name=tool_name, endpoint=endpoint)
         self._replicas[tool_name][replica_id] = replica
-        self._removed.discard((tool_name, replica_id))
         mcp_replica_health.labels(tool_name=tool_name, replica_id=replica_id).set(1)
         logger.info("MCP replica registered: tool=%s replica=%s", tool_name, replica_id)
 
@@ -142,7 +143,6 @@ class MCPRegistry:
             self._removed.add((tool_name, replica_id))
             if not self._replicas[tool_name]:  # a tool no replica serves is no longer listed
                 del self._replicas[tool_name]
-                self._rr_index.pop(tool_name, None)
             try:
                 mcp_replica_health.remove(tool_name, replica_id)
             except KeyError:
@@ -158,7 +158,7 @@ class MCPRegistry:
             return []
         return [r for r in self._replicas[tool_name].values() if r.healthy]
 
-    def in_call_order(self, tool_name: str, *, may_try: bool = True) -> list[MCPReplica]:
+    def in_call_order(self, tool_name: str, *, deadline_s: float) -> list[MCPReplica]:
         """Every replica of the tool: those whose last call worked first, and of those the least busy first.
 
         The first replica used to take every call, so one tenant's slow calls
@@ -171,37 +171,35 @@ class MCPRegistry:
         that is still down costs that call the wait for a connection, and the
         next replica is asked. One that takes the call and hangs costs the
         caller its answer, so there is no other trial while a call is out on
-        it, and the next waits _TRIAL_AFTER_NO_ANSWER_S. `may_try` is False
-        for a call that has less time than the gateway gives: it is no trial.
+        it, and the next waits _TRIAL_AFTER_NO_ANSWER_S. A call with less
+        time than the gateway gives (`deadline_s`) is a trial only once that
+        is overdue by _TRIAL_WAITS_FOR_FULL_DEADLINE_S, and never one with no
+        time left for the next replica after the wait for a connection.
         """
         replicas = list(self._replicas.get(tool_name, {}).values())
         now = time.monotonic()
+        full = deadline_s >= settings.request_deadline_s
+        due = now if full else now - _TRIAL_WAITS_FOR_FULL_DEADLINE_S
         trial = None
-        if may_try and any(r.healthy for r in replicas):  # else calls reach them all, and none is spared
-            trial = next((r for r in replicas if not r.healthy and now >= r.trial_at and not r.in_flight), None)
+        # Were all unhealthy, calls would reach them all, and none is spared.
+        if any(r.healthy for r in replicas) and (full or deadline_s > settings.upstream_connect_timeout_s):
+            trial = next((r for r in replicas if not r.healthy and r.trial_at <= due and not r.in_flight), None)
         if trial is not None:
             trial.trial_wait_s = min(2 * trial.trial_wait_s, _TRIAL_AT_LEAST_EVERY_S)
             trial.trial_at = now + trial.trial_wait_s
         return sorted(replicas, key=lambda r: (r is not trial, not r.healthy, r.in_flight))
 
-    def select(self, tool_name: str) -> MCPReplica | None:
-        healthy = self.get_healthy(tool_name)
-        if not healthy:
-            return None
+    @staticmethod
+    def put_off_trial(replica: MCPReplica):
+        """The replica got its trial call and never answered."""
+        replica.trial_wait_s = _TRIAL_AFTER_NO_ANSWER_S
+        replica.trial_at = time.monotonic() + replica.trial_wait_s
 
-        idx = self._rr_index.get(tool_name, 0) % len(healthy)
-        self._rr_index[tool_name] = idx + 1
-        return healthy[idx]
-
-    def mark_unhealthy(self, tool_name: str, replica_id: str, *, trial_unanswered: bool = False):
-        """`trial_unanswered`: the call was its trial, and it got the call and never answered."""
+    def mark_unhealthy(self, tool_name: str, replica_id: str):
         if tool_name in self._replicas and replica_id in self._replicas[tool_name]:
             replica = self._replicas[tool_name][replica_id]
             if replica.healthy:  # else its trials go on as they were
                 replica.trial_wait_s = float(settings.mcp_circuit_breaker_cooldown)
-                replica.trial_at = time.monotonic() + replica.trial_wait_s
-            elif trial_unanswered:
-                replica.trial_wait_s = _TRIAL_AFTER_NO_ANSWER_S
                 replica.trial_at = time.monotonic() + replica.trial_wait_s
             replica.healthy = False
             mcp_replica_health.labels(tool_name=tool_name, replica_id=replica_id).set(0)
@@ -214,14 +212,6 @@ class MCPRegistry:
                 logger.info("MCP replica marked healthy: tool=%s replica=%s", tool_name, replica_id)
             replica.healthy = True
             mcp_replica_health.labels(tool_name=tool_name, replica_id=replica_id).set(1)
-
-    def increment_in_flight(self, tool_name: str, replica_id: str):
-        if tool_name in self._replicas and replica_id in self._replicas[tool_name]:
-            self._replicas[tool_name][replica_id].in_flight += 1
-
-    def decrement_in_flight(self, tool_name: str, replica_id: str):
-        if tool_name in self._replicas and replica_id in self._replicas[tool_name]:
-            self._replicas[tool_name][replica_id].in_flight = max(0, self._replicas[tool_name][replica_id].in_flight - 1)
 
     def get_status(self) -> list[dict]:
         status = []

@@ -105,7 +105,7 @@ async def test_a_result_with_no_room_for_it_says_that_the_tool_ran(gateway, tool
 
     with pytest.raises(MCPNoRoom) as raised:
         await gateway.invoke("search", {"size": 100_000}, caller="u_a", hold=no_room)
-    assert raised.value.status == 429
+    assert raised.value.status == 429 and "no room for the tool's result" in str(raised.value)
     assert (tool.runs, healthy(gateway)) == (1, {"r1": True})
 
 
@@ -241,3 +241,14 @@ async def test_an_answer_compressed_all_the_same_is_refused(two):
                                    {"content-encoding": "gzip"})
     with pytest.raises(MCPToolError, match="compressed its answer"):
         await gateway.invoke("search", {}, caller="u_a")
+
+
+@pytest.mark.asyncio
+async def test_a_call_that_cannot_be_written_never_left_and_is_no_replicas_fault(two):
+    """Half an emoji: six such calls of two tenants switched both replicas off, and each "may have run"."""
+    gateway, first, second = two
+    for n in range(2 * settings.mcp_circuit_breaker_threshold):
+        with pytest.raises(MCPUnavailable):
+            await gateway.invoke("search", {"q": "cut \ud83d"}, caller=f"u_{n % 2}")
+    assert (first.runs, second.runs, healthy(gateway)) == (0, 0, {"r1": True, "r2": True})
+    assert await gateway.invoke("search", {}, caller="u_new") == ONE

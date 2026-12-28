@@ -11,6 +11,8 @@ What a call's end means, by the rules the chat route has:
   * every tools/call that went out was turned away before the tool, by its
     HTTP reply: a 401, 404 or 429, a 503 with a Retry-After, a redirect that
     was not followed (Exchange.tool_never_got_it) -> the same
+  * none went out, as it could not be written -> the next one is asked, and
+    that counts nowhere: it was the gateway's own doing, not the replica's
   * the tool server answered, with a result or with a JSON-RPC error of any
     kind -> the replica works; the answer is the caller's (MCPToolError). So
     is any other HTTP 4xx to the only call sent: the handshake went through,
@@ -30,7 +32,8 @@ A failure counts on the breakers as the failure of the tenant that called
 for the others. They did: three calls with an argument the tool fails on, by
 one tenant, and every tenant's next call was refused. A deadline the caller
 made shorter than the gateway's own proves nothing about the replica, and
-counts nowhere.
+counts nowhere, but for a trial (below): a replica that leaves one unanswered
+is not tried again soon.
 
 A replica that failed is not dropped: the next call tries it after the
 replicas whose last call worked, and its circuit breaker alone stops calls
@@ -161,7 +164,14 @@ class _Attempt:
                             or self.exchange.after_the_result)
         else:
             answered = isinstance(error, _ANSWERED)
-        return error if self.may_have_run and not self.cut_off and answered else None
+        got_there = self.may_have_run or self.exchange.headers_refused
+        return error if got_there and not self.cut_off and answered else None
+
+    @property
+    def never_left(self) -> bool:
+        """Whether the call failed on this side of the connection, which says nothing of the replica."""
+        exchange = self.exchange
+        return self.sent and exchange.in_use and not exchange.calls and exchange.fault is None and not self.cut_off
 
     @property
     def failure(self) -> str:
@@ -238,7 +248,7 @@ class MCPGateway:
         meta = cast(RequestParamsMeta, {CALLER_META_KEY: caller}) if caller else None
         deadline_s = settings.request_deadline_s if deadline_s is None else deadline_s
         ends_at = anyio.current_time() + deadline_s
-        replicas = self._registry.in_call_order(tool_name, may_try=deadline_s >= settings.request_deadline_s)
+        replicas = self._registry.in_call_order(tool_name, deadline_s=deadline_s)
         # An unhealthy one stands before a healthy one only for its trial.
         trial = replicas[0] if replicas and any(r.healthy for r in replicas) and not replicas[0].healthy else None
         tried: list[str] = []
@@ -261,20 +271,20 @@ class MCPGateway:
 
             tried.append(replica.replica_id)
             leave_backend = enter_backend(backend)
-            self._registry.increment_in_flight(tool_name, replica.replica_id)
+            replica.in_flight += 1  # of this object: one registered again meanwhile has its own calls
             try:
                 attempt = await self._attempt(replica, arguments, meta, ends_at, hold)
             except BaseException:
                 await gate.no_verdict()  # cancelled (a shutdown): it says nothing about the replica
                 raise
             finally:
-                self._registry.decrement_in_flight(tool_name, replica.replica_id)
+                replica.in_flight -= 1
                 leave_backend()
             if attempt.result is not None or attempt.refusal is not None or isinstance(attempt.error, HTTPFailure):
                 backend_answered(backend)
 
-            if isinstance(attempt.error, NoRoomForResult) and not attempt.sent:
-                await gate.no_verdict()  # not even for the handshake's answer: the tool did not run
+            if isinstance(attempt.error, NoRoomForResult) and not attempt.may_have_run:
+                await gate.no_verdict()  # not even for what comes before the call: the tool did not run
                 raise attempt.error.refusal
             if attempt.result is not None or attempt.refusal is not None:
                 await gate.succeeded()
@@ -282,12 +292,13 @@ class MCPGateway:
                 return self._answer(tool_name, attempt)
 
             out_of_time = attempt.cut_off and anyio.current_time() >= ends_at
-            if out_of_time and deadline_s < settings.request_deadline_s:
-                await gate.no_verdict()  # the caller gave it less time than the gateway does
+            if replica is trial and attempt.may_have_run:
+                self._registry.put_off_trial(replica)
+            if attempt.never_left or out_of_time and deadline_s < settings.request_deadline_s:
+                await gate.no_verdict()  # not the replica's doing, or the caller gave it less time than the gateway does
             else:
                 await gate.failed()
-                self._registry.mark_unhealthy(tool_name, replica.replica_id,
-                                              trial_unanswered=replica is trial and attempt.may_have_run)
+                self._registry.mark_unhealthy(tool_name, replica.replica_id)
             last_failure = attempt.failure
             mcp_tool_invoke_total.labels(tool_name=tool_name, status="no_answer" if attempt.may_have_run else "error").inc()
             logger.warning("MCP replica %s failed (the tool may have run: %s): %s", replica.replica_id,

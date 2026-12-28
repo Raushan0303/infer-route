@@ -70,6 +70,11 @@ def _gateway(*names: str) -> list[str]:
     return [f"tests/gateway/test_{name}.py" for name in names]
 
 
+_MCP = ["tests/mcp/test_endings.py", "tests/mcp/test_connection.py", "tests/mcp/test_gateway.py",
+        "tests/mcp/test_fair_tools.py", "tests/mcp/test_what_a_call_leaves.py", "tests/mcp/test_tenant_edges.py",
+        *_gateway("mcp_fair_share", "mcp_grants", "mcp_registrations_kept")]
+
+
 # The usage rows: what each attempt is written as, the file that keeps a row Postgres did not take, and the
 # writer between the two. A row lost, doubled or priced wrong is a bill that is wrong.
 _USAGE_ROWS = _gateway("usage_outbox", "outbox_durability", "outbox_line_versions", "outbox_passes", "outbox_rollout",
@@ -230,6 +235,11 @@ TARGETS: dict[str, list[str]] = {
     # What a log line may say of a request or a provider's answer: a mistake here shows one tenant's text to all.
     "app/observability/log_words.py": ["tests/observability/test_foreign_text_is_told.py",
                                        *_gateway("no_request_text_in_logs", "normalized_errors")],
+    # Whether a tool may have run. A mistake here runs it twice, or refuses a call another replica could take.
+    "app/mcp/connection.py": _MCP,
+    "app/mcp/gateway.py": _MCP,
+    "app/mcp/registry.py": ["tests/mcp/test_fair_tools.py", "tests/mcp/test_registry.py",
+                            "tests/mcp/test_registry_load.py", "tests/mcp/test_registry_postgres.py", *_MCP],
 }
 
 # Functions of a target that nothing in app/ calls: tests use them to set a scope up or read it back, and

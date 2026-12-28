@@ -11,8 +11,12 @@ it arrives, by the rules of a request's body (app/gateway/body.py):
   limits are each event's: the progress a long tool reports is no part of
   its result;
 - what it takes in memory counts with the call's body, in the tenant's bytes
-  in flight and the gateway's. Of a stream that is its largest event: the
-  SDK lets go of each before it reads the next.
+  in flight and the gateway's. A notification (progress, a log line) is gone
+  before the next event is read, and so is its part of the count.
+
+A server may ask something of the client in a stream (a ping). The SDK keeps
+such a request until its reply is sent, one reply after the other, so all of
+them together count for both: 400 pings of 1 MB were 391 MiB, counted as 4.
 
 And the SDK does not say which of its requests an error is of, nor the HTTP
 status of it (a 502 of the proxy in front of a crashed server is an error the
@@ -23,11 +27,12 @@ import re
 from collections.abc import AsyncIterator, Callable, Iterator
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
+from enum import Enum
 
 import httpx2
 from mcp import Client
 from mcp.client.streamable_http import streamable_http_client
-from mcp_types import JSONRPCError, jsonrpc_message_adapter
+from mcp_types import HEADER_MISMATCH, JSONRPCError, JSONRPCNotification, JSONRPCRequest, jsonrpc_message_adapter
 from pydantic import ValidationError
 
 from app.core.config import settings
@@ -75,24 +80,43 @@ class Exchange:
     calls: int = 0  # tools/call requests that went out
     refusals: int = 0  # of those, the ones whose HTTP reply says that no tool got them
     after_the_result: bool = False  # the SDK asks for the tools, as it does once a tool has answered
+    # The last call's headers did not fit the tool, which the server sees before it runs one. The SDK then asks for
+    # the tools and calls once more; if it does not, this is the server's answer to the call.
+    headers_refused: bool = False
     reply: str = ""  # the last HTTP reply to a request, in words of the gateway's own
+    in_use: bool = False  # a request went out: False for good with a client that does not speak HTTP (tests)
+    # What the kept requests of the server's take of the limits, and what all it sent takes in memory: now, and at most.
+    kept_bytes: int = 0
+    kept_values: int = 0
+    _in_memory: int = 0
+    _held: int = 0
 
     @property
     def tool_never_got_it(self) -> bool:
-        """Whether every call that went out was refused: the one proof that the tool did not run."""
-        return 0 < self.calls == self.refusals
+        """Whether no call went out, or each was refused: the one proof that the tool did not run."""
+        return self.in_use and self.calls == self.refusals
+
+    def takes(self, more: int) -> None:
+        """Count `more` bytes of memory (or fewer, below 0). Room once held is held to the call's end."""
+        self._in_memory += more
+        if self._in_memory > self._held:
+            if self.hold is not None:
+                self.hold(self._in_memory - self._held)
+            self._held = self._in_memory
 
     async def look_ahead(self, request: httpx2.Request) -> None:
         """Note what `request` asks for, before it goes out."""
+        self.in_use = True
         asks = await _method_of(request)
         if asks is None:
             return
         self.reply = ""
-        if b'"tools/call"' in asks:
+        if asks == _CALL:
             self.calls += 1
-        elif b'"tools/list"' not in asks or not self.calls:
+        elif asks != _LIST or not self.calls:
             return
-        self.after_the_result = b'"tools/list"' in asks
+        self.after_the_result = asks == _LIST and self.calls > self.refusals
+        self.headers_refused = False
         if isinstance(self.fault, HTTPFailure):  # a redirect, and here is what came of it
             self.fault = None
 
@@ -104,23 +128,32 @@ class Exchange:
         if asks is None:
             return
         self.reply = _in_words(response)
-        is_call = b'"tools/call"' in asks
-        if not is_call and not (self.after_the_result and b'"tools/list"' in asks):
+        is_call = asks == _CALL
+        if not is_call and not (self.after_the_result and asks == _LIST):
             return
-        error = response.status_code >= 400 and await _is_json_rpc_error(response)
+        error = await _json_rpc_error(response) if response.status_code >= 400 else None
+        self.headers_refused = is_call and error == HEADER_MISMATCH
         refused = is_call and _says_no_tool_got_it(response, error)
         self.refusals += refused
-        if not error and not _may_hold_an_answer(response):
+        if error is None and not _may_hold_an_answer(response):
             only_call = is_call and not refused and self.calls - self.refusals == 1
             self.fault = HTTPFailure(response.status_code,
                                      of_the_arguments=only_call and 400 <= response.status_code < 500)
 
 
-async def _method_of(request: httpx2.Request) -> bytes | None:
-    """The start of a message to the tool server, which says its method: the SDK writes that before the arguments,
-    which may be megabytes. None for a request that brings none."""
-    # Read, not taken as read: a request that follows a redirect was not yet.
-    return (await request.aread())[:200] if request.method == "POST" else None
+_CALL, _LIST = "tools/call", "tools/list"
+# How the SDK begins a message. Its method stands before all that a caller or the server chose, but for the id: the
+# reply to a request of the server's has the server's own, and "result" or "error" in place of a method.
+_MESSAGE = re.compile(rb'\{"jsonrpc":"2\.0",(?:"id":(?:-?\d+|null|"(?:[^"\\]|\\.)*+"),)?"(?:method":"([^"\\]*)"|result"|error")')
+
+
+async def _method_of(request: httpx2.Request) -> str | None:
+    """The method of a message to the tool server, "" for a reply, or None for a request that brings no message.
+    One that cannot be read is taken for a call: the tool may have run."""
+    if request.method != "POST":
+        return None
+    begins = _MESSAGE.match(await request.aread())  # aread: a request that follows a redirect was not read yet
+    return (begins[1] or b"").decode(errors="replace") if begins else _CALL
 
 
 def _may_hold_an_answer(response: httpx2.Response) -> bool:
@@ -128,12 +161,12 @@ def _may_hold_an_answer(response: httpx2.Response) -> bool:
     return response.is_success and response.status_code != 202 and _kind(response) in ("JSON", "events")
 
 
-def _says_no_tool_got_it(response: httpx2.Response, json_rpc_error: bool) -> bool:
+def _says_no_tool_got_it(response: httpx2.Response, json_rpc_error: int | None) -> bool:
     status = response.status_code
     if status == 404 and _SESSION_HEADER in response.request.headers:
         return True  # the server no longer has the session, and says so in JSON-RPC or not
-    if json_rpc_error:
-        return False
+    if json_rpc_error is not None:
+        return json_rpc_error == HEADER_MISMATCH
     return status in _TURNED_AWAY | _SEND_IT_THERE or status == 503 and "retry-after" in response.headers
 
 
@@ -149,23 +182,47 @@ def _in_words(response: httpx2.Response) -> str:
     return f"HTTP {response.status_code}" + (f", {kind}" if kind else "")
 
 
-async def _is_json_rpc_error(response: httpx2.Response) -> bool:
-    """Whether the body of an HTTP error is the tool server's own answer, by the SDK's rule."""
+async def _json_rpc_error(response: httpx2.Response) -> int | None:
+    """The error's code, if the body of an HTTP error is the tool server's own answer, by the SDK's rule."""
     if not response.headers.get("content-type", "").lower().startswith("application/json"):
-        return False
+        return None
     try:
-        return isinstance(jsonrpc_message_adapter.validate_json(await response.aread(), by_name=False), JSONRPCError)
+        message = jsonrpc_message_adapter.validate_json(await response.aread())
     except (httpx2.HTTPError, ValidationError):
-        return False
+        return None
+    return message.error.code if isinstance(message, JSONRPCError) else None
 
 
-_BLANK_LINE = re.compile(rb"(?:\n\n|\r\r|\n\r)[\r\n]*")  # ends an event; a line ends with \n, \r or \r\n
+# What ends an event, and the lines of comment after it, which the SDK passes over (some servers send them to keep
+# the connection open). A line ends with \n, \r or \r\n.
+_BLANK_LINE = re.compile(rb"((?:\n\n|\r\r|\n\r)[\r\n]*)(?::[^\r\n]*+[\r\n]+)*")
+
+# The names of a message's own fields, also with a letter written as an escape. Most notifications have no "id" at all,
+# and most results no "method", so few events are parsed for it.
+_MAY_HAVE_AN_ID = re.compile(rb'"id"|\\u006[49]')
+_MAY_HAVE_A_METHOD = re.compile(rb'"method"|\\u00[67]')
 
 
-def _new_scan() -> JsonScan:
-    scan = JsonScan(max_values=settings.max_json_values, max_depth=settings.max_json_depth)
-    scan.begin_embedded()  # nobody echoes its keys, so they may be long
-    return scan
+class _Event(Enum):
+    NOTIFICATION = "gone before the next one is read"
+    ANSWER = "kept: it is what the call waits for"
+    REQUEST = "kept until its reply is sent, and there may be many"
+
+
+def _kind_of_event(event: bytes) -> _Event:
+    """What the SDK makes of an event of a stream. One that cannot be read here counts as what takes the most."""
+    if not _MAY_HAVE_AN_ID.search(event):
+        return _Event.NOTIFICATION
+    if not _MAY_HAVE_A_METHOD.search(event):
+        return _Event.ANSWER
+    data = b"\n".join(line[5:] for line in event.splitlines() if line.startswith(b"data:"))
+    try:
+        message = jsonrpc_message_adapter.validate_json(data)
+    except ValidationError:
+        return _Event.REQUEST
+    if isinstance(message, JSONRPCNotification):
+        return _Event.NOTIFICATION
+    return _Event.REQUEST if isinstance(message, JSONRPCRequest) else _Event.ANSWER
 
 
 class _CountedStream(httpx2.AsyncByteStream):
@@ -180,30 +237,48 @@ class _CountedStream(httpx2.AsyncByteStream):
         self._is_events = _kind(response) == "events"
         self._last_byte = b""
 
+    def _new_scan(self) -> JsonScan:
+        scan = JsonScan(max_values=settings.max_json_values - self._exchange.kept_values,
+                        max_depth=settings.max_json_depth)
+        scan.begin_embedded()  # nobody echoes its keys, so they may be long
+        return scan
+
     async def __aiter__(self) -> AsyncIterator[bytes]:
-        held = 0
-        scan, read = _new_scan(), 0
-        async for chunk in self._stream:
-            try:
-                if self._packed:
-                    raise ResultRefused("the tool server compressed its answer, though this gateway asks it not to")
-                for part, ends_one in self._messages(chunk):
-                    read += len(part)
-                    if not self._fits(scan, part, read):
-                        raise ResultRefused(f"the tool's result is larger than this gateway takes "
-                                            f"({settings.mcp_max_result_bytes} bytes, {settings.max_json_values} JSON "
-                                            f"keys and values, {settings.max_json_depth} levels of them)")
-                    # As it came, as the SDK reads it, and its texts twice more while the reply is written from it.
-                    taken = read + scan.held_bytes + 2 * scan.held_by_texts
-                    if self._exchange.hold is not None and taken > held:
-                        self._exchange.hold(taken - held)
-                    held = max(held, taken)
-                    if ends_one:
-                        scan, read = _new_scan(), 0
-            except (ResultRefused, GatewayError) as error:
-                self._exchange.fault = error if isinstance(error, ResultRefused) else NoRoomForResult(error)
-                raise httpx2.ReadError("the answer was not read to its end") from None
-            yield chunk
+        exchange = self._exchange
+        event: list[bytes] = []  # in its parts
+        scan, read, held = self._new_scan(), 0, 0
+        try:
+            async for chunk in self._stream:
+                try:
+                    if self._packed:
+                        raise ResultRefused("the tool server compressed its answer, though this gateway asks it not to")
+                    for part, ends_one in self._messages(chunk):
+                        read += len(part)
+                        if not self._fits(scan, part, exchange.kept_bytes + read):
+                            raise ResultRefused(f"the tool's result is larger than this gateway takes "
+                                                f"({settings.mcp_max_result_bytes} bytes, {settings.max_json_values} "
+                                                f"JSON keys and values, {settings.max_json_depth} levels of them)")
+                        # As it came, as the SDK reads it, and its texts twice more while the reply is written from it.
+                        taken = read + scan.held_bytes + 2 * scan.held_by_texts
+                        exchange.takes(taken - held)
+                        held = taken
+                        if self._is_events:
+                            event.append(part)
+                        if ends_one:
+                            kind = _kind_of_event(b"".join(event))
+                            if kind is _Event.NOTIFICATION:
+                                exchange.takes(-held)
+                            elif kind is _Event.REQUEST:
+                                exchange.kept_bytes += read
+                                exchange.kept_values += scan.values
+                            scan, event, read, held = self._new_scan(), [], 0, 0
+                except (ResultRefused, GatewayError) as error:
+                    exchange.fault = error if isinstance(error, ResultRefused) else NoRoomForResult(error)
+                    raise httpx2.ReadError("the answer was not read to its end") from None
+                yield chunk
+        finally:
+            if self._is_events:
+                exchange.takes(-held)  # of an event that the stream ended in, and the SDK drops
 
     def _messages(self, chunk: bytes) -> Iterator[tuple[bytes, bool]]:
         """`chunk` in the parts that belong to one message each, and whether the message ends with the part."""
@@ -211,9 +286,8 @@ class _CountedStream(httpx2.AsyncByteStream):
         if self._is_events:
             before = len(self._last_byte)  # the two ends of line of a blank line may come in two chunks
             for blank_line in _BLANK_LINE.finditer(self._last_byte + chunk):
-                end = blank_line.end() - before
-                yield chunk[begun:end], True
-                begun = end
+                yield chunk[begun:blank_line.end(1) - before], True
+                begun = blank_line.end() - before
             self._last_byte = chunk[-1:]
         if begun < len(chunk):
             yield chunk[begun:], False
