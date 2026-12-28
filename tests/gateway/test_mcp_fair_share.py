@@ -7,10 +7,11 @@ from mcp import Client
 from app.auth.keys import Limits
 from app.core.config import settings
 from app.gateway.in_flight import counts_in_flight
-from app.mcp.gateway import MCPGateway
+from app.mcp.gateway import MCPDeadline, MCPGateway, MCPNoAnswer, MCPNoRoom, MCPUnavailable
 from app.mcp.registry import MCPRegistry
 from tests.chaos.test_error_table import until
 from tests.gateway.app_harness import ADMIN_TOKEN
+from tests.mcp.http_server import HTTPTool
 from tests.mcp.test_fair_tools import Tool
 
 
@@ -20,7 +21,7 @@ def tool(harness):
     registry = MCPRegistry()
     registry.register("search", "r1", "mcp://a")
     harness.keys_mode()
-    harness.set_state(mcp_registry=registry, mcp_gateway=MCPGateway(registry, lambda _: Client(tool.server)))
+    harness.set_state(mcp_registry=registry, mcp_gateway=MCPGateway(registry, lambda *_: Client(tool.server)))
     return tool
 
 
@@ -88,3 +89,61 @@ async def test_a_tenant_is_not_told_how_many_calls_the_others_have_on_a_tool(har
     assert listed == [{"tool_name": "search", "replica_id": "r1", "healthy": True}]
     listed = (await harness.request("GET", "/v1/mcp/tools", key=ADMIN_TOKEN)).json()["replicas"]
     assert listed[0]["in_flight"] == 0 and listed[0]["endpoint"] == "mcp://a"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("limit, others, status", [("max_body_bytes_in_flight_per_tenant", "acme", 429),
+                                                   ("max_body_bytes_in_flight", "quiet", 503)])
+async def test_results_count_in_the_bytes_in_flight_and_one_without_room_says_that_the_tool_ran(
+        harness, monkeypatch, limit, others, status):
+    """Thirty results of 4 MiB at once took the process to 3.6 GiB: nothing added them up."""
+    tool = HTTPTool()
+    async with tool.serving() as endpoint:
+        registry = MCPRegistry()
+        registry.register("search", "r1", endpoint)
+        harness.keys_mode()
+        harness.set_state(mcp_registry=registry, mcp_gateway=MCPGateway(registry))
+        acme, other = await issue(harness, "acme"), await issue(harness, others)
+        monkeypatch.setattr(settings, limit, 500_000)
+
+        async def call(key, **arguments):
+            async with asyncio.timeout(20):
+                return await harness.request("POST", "/v1/mcp/tools/search/invoke", key=key, json=arguments)
+
+        held = asyncio.create_task(call(other, hang=True))
+        await until(lambda: tool.runs == 1)
+        r = await call(acme, size=200_000)
+        assert (r.status_code, r.json()["error"]["code"]) == (status, "tool_may_have_run")
+        assert "ran, and its result was dropped" in r.json()["error"]["message"]
+        assert r.headers["x-should-retry"] == "false" and "retry-after" not in r.headers
+        assert (await call(acme, size=1000)).status_code == 200
+        tool.release.set()
+        assert (await held).status_code == 200
+        assert (await call(acme, size=200_000)).status_code == 200  # a result alone always fits, and all is given back
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("error, status, error_type, code, retry_after", [
+    (MCPNoAnswer("", timed_out=True), 504, "server_error", "tool_may_have_run", None),
+    (MCPNoAnswer("", timed_out=False), 502, "server_error", "tool_may_have_run", None),
+    (MCPNoRoom("", status=429), 429, "rate_limit_error", "tool_may_have_run", None),
+    (MCPNoRoom("", status=503), 503, "server_error", "tool_may_have_run", None),
+    (MCPDeadline(), 504, "server_error", "request_deadline_exceeded", None),
+    (MCPUnavailable("", retry_after_s=1.2), 503, "server_error", "tool_unavailable", "2"),
+    (MCPUnavailable("", retry_after_s=0.0), 503, "server_error", "tool_unavailable", "1"),
+    (MCPUnavailable(""), 502, "server_error", "upstream_error", None),
+])
+async def test_each_way_a_tool_call_fails_has_its_own_reply(harness, error, status, error_type, code, retry_after):
+    class Fails:
+        async def invoke(self, *args, **kwargs):
+            raise error
+
+    harness.keys_mode()
+    harness.set_state(mcp_registry=MCPRegistry(), mcp_gateway=Fails())
+    r = await invoke(harness, await issue(harness, "acme"))
+    assert (r.status_code, r.json()["error"]["type"], r.json()["error"]["code"]) == (status, error_type, code)
+    assert r.headers.get("retry-after") == retry_after
+    if code == "tool_may_have_run":
+        assert r.headers["x-should-retry"] == "false"
+        whose = "this tenant's calls in flight hold"
+        assert (whose in r.json()["error"]["message"]) == (status == 429)

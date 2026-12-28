@@ -29,7 +29,7 @@ def search_server(tag: str) -> Server:
 
 
 def factory(servers: dict, calls: list):
-    def make(endpoint):
+    def make(endpoint, _):
         calls.append(endpoint)
         target = servers[endpoint]
         if isinstance(target, Exception):

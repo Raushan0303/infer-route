@@ -26,7 +26,7 @@ def recording_server(tag: str, seen: list) -> Server:
 
 def flaky_factory(servers: dict, failures: dict, calls: list):
     """Each endpoint fails (a refused connection) as many times as `failures` says, then serves."""
-    def make(endpoint):
+    def make(endpoint, _):
         calls.append(endpoint)
         if failures.get(endpoint, 0) > 0:
             failures[endpoint] -= 1

@@ -138,7 +138,7 @@ One tenant cannot take all of the 512. Its limit is one call per 20 requests a m
 a ceiling of 16) is kept for tenants with at most one call in flight. A plan with a higher `max_in_flight` of
 its own gets it: the admin API's reply and the log warn, with the places left for everyone else. Give such a tenant instances of its own, or raise the ceiling.
 
-Of the 1.5 GiB, the process takes about 200 MiB and the bodies and embedding vectors in flight up to
+Of the 1.5 GiB, the process takes about 200 MiB and the bodies, embedding vectors and MCP tool results in flight up to
 `INFERROUTE_MAX_BODY_BYTES_IN_FLIGHT` (320 MiB in memory, which is about five prompts or three images of 28 MiB at
 once); past it, large bodies get the same 503, counted under `cause="body_bytes"`. Small bodies take at most 128 MiB,
 all tenants' RAG documents at most 128 MiB (`INFERROUTE_RAG_MEMORY_MAX_BYTES`), and the call being written to its
@@ -146,8 +146,12 @@ provider about 250 MiB for a moment. All of it at once is about 1 GiB: a sum, no
 1,300 documents each were measured at 262 MiB for the whole process, 173 at start). The rest is room, so
 [InferRouteMemoryHigh](#inferroutememoryhigh), at 80% of the limit (1.2 GiB), fires for what this sum does not hold,
 and before the limit is reached.
-With MCP tools on, a tool's result adds to it: up to `INFERROUTE_MCP_MAX_RESULT_BYTES` (4 MiB) for each tool call in
-flight, and many times that once parsed when the result is made of tiny parts. Lower it when your tools answer with less.
+The sum holds with MCP tools on: a tool's result counts in the bodies in flight at what it takes in memory (4 MiB of
+plain text for 16 MiB, with an emoji in it for 64), and past the limit it is dropped (429 or 503 `tool_may_have_run`).
+Measured with nothing else running, twelve tenants with ten calls each at once and results of 4 MiB: the process went
+from 200 MiB to 0.7 GiB, and to 1.0 GiB with an emoji in each text, and stayed there. At most 280 MiB of that was in
+use; the rest was freed memory that the allocator (macOS's; Linux's was not measured) had not given back. One result
+holds the event loop for up to 0.1 s of CPU. Lower `INFERROUTE_MCP_MAX_RESULT_BYTES` (4 MiB) when your tools answer with less.
 With more memory, raise the settings by as much. One event loop serves every tenant of an
 instance: the largest legal request holds it for up to about 0.3 s of CPU (a 28 MiB text with an
 emoji, or a RAG upsert full of metadata; CHANGES-agents-gateway.md, SEC-R1), so a tenant that sends such
@@ -548,7 +552,7 @@ Calls got a 503 `gateway_overloaded` with `Retry-After`: this process was full. 
 refused from 480 on, so that a quiet one still gets in), `attempts_in_flight`
 (`INFERROUTE_RETRY_BUDGET_MAX_CONCURRENT`, 512), `connection_pool` (a provider's connections:
 `INFERROUTE_UPSTREAM_MAX_CONNECTIONS`), `provider_share` (one provider's calls have all it may take while
-others can serve: `INFERROUTE_PROVIDER_IN_FLIGHT_SHARE`, 0.75), `body_bytes` (request bodies, and the
+others can serve: `INFERROUTE_PROVIDER_IN_FLIGHT_SHARE`, 0.75), `body_bytes` (request bodies, MCP results, and the
 vectors asked for, held at once: `INFERROUTE_MAX_BODY_BYTES_IN_FLIGHT`, 320 MiB) or `postgres_connections`
 (a write got no pooled connection in time: `INFERROUTE_POSTGRES_POOL_MAX_SIZE`, below).
 

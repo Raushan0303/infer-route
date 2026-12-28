@@ -219,6 +219,32 @@ def _keyword_entry(doc: Document) -> dict:
     return {"id": doc.id, "counts": Counter(tokens), "length": len(tokens), "content": doc.content}
 
 
+class _KeywordSearch:
+    """One keyword search's notes: what BM25 needs of each document of its namespace, and not the document.
+
+    A search that has to load its tenant's documents takes its notes as they
+    come by, since others' searches may push them out of memory before the
+    last has come. Eight tenants of 64 MiB that searched at once each found
+    what the others had left of theirs, and none was told that it was a part.
+    """
+
+    def __init__(self, ns_key: str, query: str):
+        if len(query) > SEARCHED_CHARS:
+            query = f"{query[:SEARCHED_CHARS // 2]} {query[-SEARCHED_CHARS // 2:]}"
+        self._ns_key = ns_key
+        self._words = set(query.lower().split())
+        self._noted: set[str] = set()
+        self.found: list[tuple[str, int, dict[str, int]]] = []  # each one's id, its length, and its count of each word asked for
+
+    def note(self, ns_key: str, entry: dict) -> None:
+        """Take down a document's _keyword_entry, once, if it is of the namespace searched."""
+        if ns_key == self._ns_key and entry["id"] not in self._noted:
+            self._noted.add(entry["id"])
+            counts = entry["counts"]
+            words = counts.keys() & self._words  # walks the smaller side, in C
+            self.found.append((entry["id"], entry["length"], {word: counts[word] for word in words}))
+
+
 def _memory_cost(doc: Document, keyword_entry: dict) -> int:
     """The bytes of this process's memory `doc` and its keyword-index entry hold, sized object by object.
 
@@ -305,7 +331,7 @@ class VectorStore:
         # The tenants whose documents are all here, up to their own caps. The others' are loaded when they search.
         self._whole: set[str] = set()
         self._filling: WeakValueDictionary[str, asyncio.Lock] = WeakValueDictionary()  # tenants being loaded now
-        self._pushed_out = 0  # documents that left for want of room for all tenants', ever
+        self._loads: list[set[str]] = []  # of each load under way, the tenants whose rows it must not keep (_ask_again)
         # Dense search compares a query only with vectors of this model: another
         # model's, even of the same size, cannot be compared with it.
         self._embedding_model = embedding_model or settings.rag_embedding_model
@@ -337,12 +363,21 @@ class VectorStore:
         for doc in documents:
             doc.namespace = namespace
             doc.embedding_model = self._embedding_model if doc.embedding else None
-        persisted = await self._persist(tenant_id, namespace, documents)
-        for doc in documents:
-            doc.persisted = persisted
-            _as_remembered(doc)
-        await self._remember(tenant_id, namespace, documents)
         ns_key = self._ns_key(tenant_id, namespace)
+        persisted = False
+        try:
+            persisted = await self._persist(tenant_id, namespace, documents)
+            for doc in documents:
+                doc.persisted = persisted
+                _as_remembered(doc)
+            await self._remember(tenant_id, namespace, documents)
+        except asyncio.CancelledError:  # the request's deadline: it may fall between the COMMIT and memory's last document
+            for doc_id in {doc.id for doc in documents}:
+                remembered = self._store.get(ns_key, {}).get(doc_id)
+                if remembered is not None and (persisted or remembered.persisted):  # else only this process has it
+                    self._forget(tenant_id, ns_key, doc_id)
+            self._ask_again(tenant_id)
+            raise
         held = self._store.get(ns_key, {})
         count = len(documents) if persisted else sum(doc.id in held for doc in documents)
         logger.info("Upserted %d documents into namespace '%s'", count, ns_key)
@@ -366,20 +401,21 @@ class VectorStore:
                      self._cut_back_to - self._total_bytes)
         if budget <= 0:
             return 0
-        pushed_out = self._pushed_out
         pool = await self._db.get_pool()
         async with pool.acquire(timeout=POOL_ACQUIRE_TIMEOUT_S) as conn:
             loaded, tenants, all_read = await self._load(conn, budget, _NEWEST_DOCUMENTS, self._max_documents)
-        if all_read and self._pushed_out == pushed_out:
+        if all_read:
             self._whole |= tenants
         return loaded
 
-    async def _fill(self, tenant_id: str) -> None:
+    async def _fill(self, tenant_id: str, search: _KeywordSearch) -> None:
         """Load the tenant's documents that are not in memory, up to its caps. Raises when Postgres cannot be asked.
 
-        Once for all the tenant's searches that wait for it. A search used to
-        find only what this process happened to hold: all tenants' documents
-        together have a limit, and the start loads only so many.
+        Once for all the tenant's searches that wait for it, if they are
+        still here when it is done. `search` notes them all as they are read,
+        so it has them also when they are not. A search used to find only
+        what this process happened to hold: all tenants' documents together
+        have a limit, and the start loads only so many.
         """
         filling = self._filling.setdefault(tenant_id, asyncio.Lock())
         async with filling:
@@ -388,47 +424,70 @@ class VectorStore:
             self._whole.add(tenant_id)  # now, so that whatever is pushed out while this loads takes it back
             try:
                 async with tenant_connection(self._db, tenant_id) as conn:
-                    await self._load(conn, self._max_bytes, _NEWEST_OF_TENANT, self._max_documents, tenant_id)
+                    await self._load(conn, self._max_bytes, _NEWEST_OF_TENANT, self._max_documents, tenant_id,
+                                     search=search)
             except BaseException:
                 self._whole.discard(tenant_id)
                 raise
 
-    async def _load(self, conn, budget: int, newest_first: str, *args) -> tuple[int, set[str], bool]:
+    def _ask_again(self, tenant_id: str) -> None:
+        """Memory no longer has all that Postgres has of the tenant's: its next search loads it, and what a load
+        under way has read by now stays out."""
+        self._whole.discard(tenant_id)
+        for out_of_date in self._loads:
+            out_of_date.add(tenant_id)
+
+    async def _load(self, conn, budget: int, newest_first: str, *args,
+                    search: _KeywordSearch | None = None) -> tuple[int, set[str], bool]:
         """Remember what `newest_first` reads, up to `budget` bytes: how many documents, whose, and whether all were read.
 
         Each goes in as older than every one its tenant has in memory, so the
         tenant's caps push it out before them, and an upsert's, which is
         newer, is never replaced. What a tenant's caps have no room for is
-        left out.
+        left out. `search`, the tenant's own, notes each, kept or not.
         """
         loaded, tenants, pauses = 0, set(), _Pauses()
+        out_of_date: set[str] = set()
+        self._loads.append(out_of_date)
         try:
             async with conn.transaction(readonly=True):
                 async for row in conn.cursor(newest_first, *args, prefetch=_WARM_BATCH_ROWS):
                     await pauses.point()
                     tenant_id, ns_key = row["tenant_id"], self._ns_key(row["tenant_id"], row["namespace"])
                     tenants.add(tenant_id)
-                    if row["id"] in self._store.get(ns_key, {}):
+                    entry = self._bm25_index.get(ns_key, {}).get(row["id"])
+                    keep = entry is None and tenant_id not in out_of_date
+                    if search is None and not keep:
                         continue
-                    doc = Document(id=row["id"], content=row["content"], namespace=row["namespace"],
-                                   metadata=json.loads(row["metadata"]) if row["metadata"] else {})
-                    _as_remembered(doc)
-                    entry = _keyword_entry(doc)
-                    cost = _memory_cost(doc, entry)
+                    if entry is not None:
+                        cost = self._remembered[tenant_id][ns_key, row["id"]]
+                    else:
+                        doc = Document(id=row["id"], content=row["content"], namespace=row["namespace"],
+                                       metadata=json.loads(row["metadata"]) if row["metadata"] else {})
+                        _as_remembered(doc)
+                        entry = _keyword_entry(doc)
+                        cost = _memory_cost(doc, entry)
                     if cost > budget:
-                        return loaded, tenants, False
-                    if (len(self._remembered.get(tenant_id, ())) >= self._max_documents
-                            or self._remembered_bytes[tenant_id] + cost > self._max_bytes):
+                        return loaded, tenants - out_of_date, False
+                    keep = (keep and len(self._remembered.get(tenant_id, ())) < self._max_documents
+                            and self._remembered_bytes[tenant_id] + cost <= self._max_bytes)
+                    if search is not None:
+                        search.note(ns_key, entry)
+                    if search is not None or keep:
+                        budget -= cost
+                    if not keep:
                         continue
                     self._store.setdefault(ns_key, {})[doc.id] = doc
                     self._bm25_index.setdefault(ns_key, {})[doc.id] = entry
                     self._count_in(tenant_id, ns_key, doc.id, cost)
                     self._remembered[tenant_id].move_to_end((ns_key, doc.id), last=False)
                     self._push_out_past_the_total()
-                    loaded, budget = loaded + 1, budget - cost
+                    loaded += 1
         except UndefinedTableError:
             pass
-        return loaded, tenants, True
+        finally:
+            self._loads = [load for load in self._loads if load is not out_of_date]
+        return loaded, tenants - out_of_date, True
 
     async def other_embedding_models(self) -> dict[str, int]:
         """The models other than this store's that rag_documents holds vectors of, with how many each.
@@ -544,9 +603,8 @@ class VectorStore:
                 self._forget(tenant_id, ns_key, doc_id)
                 forgotten[tenant_id] += 1
             lost += 0 if stored_ones else len(leaving)
-        self._whole -= forgotten.keys()
-        self._pushed_out += forgotten.total()
         for tenant_id, documents in forgotten.items():
+            self._ask_again(tenant_id)  # so a load that has lost a part stops pushing out what others load
             rag_documents_forgotten_total.labels(tenant_id=tenant_id).inc(documents)
         logger.warning("RAG memory is full (INFERROUTE_RAG_MEMORY_MAX_BYTES): %d documents of %d tenants left it, "
                        "%d of them held nowhere else; the others are loaded back when their tenant searches",
@@ -562,7 +620,7 @@ class VectorStore:
             self._bm25_index.pop(ns_key, None)
         self._remembered.pop(tenant_id, None)
         self._total_bytes -= self._remembered_bytes.pop(tenant_id, 0)
-        self._whole.discard(tenant_id)
+        self._ask_again(tenant_id)
         self._rechecked_at = {k: at for k, at in self._rechecked_at.items() if not k.startswith(prefix)}
         return forgotten
 
@@ -674,53 +732,44 @@ class VectorStore:
         query: str,
         top_k: int = None,
     ) -> list[tuple[str, float]]:
+        ns_key = self._ns_key(tenant_id, namespace)
+        search = _KeywordSearch(ns_key, query)
         if tenant_id not in self._whole or tenant_id in self._filling:
             try:
-                await self._fill(tenant_id)
+                await self._fill(tenant_id, search)
             except Exception as e:
                 note_degraded_search()
                 logger.debug("Could not load the tenant's documents, so keyword search has those in memory: %s", e)
         if tenant_id in self._remembered:
             self._remembered.move_to_end(tenant_id)
-        ns_key = self._ns_key(tenant_id, namespace)
-        if ns_key not in self._bm25_index:
+        pauses = _Pauses()
+        for entry in list(self._bm25_index.get(ns_key, {}).values()):  # a copy: an upsert may come in during a pause
+            search.note(ns_key, entry)
+            await pauses.point()
+        found = search.found
+        if not found:
             return []
 
-        top_k = top_k or settings.rag_top_k
-        if len(query) > SEARCHED_CHARS:
-            query = f"{query[:SEARCHED_CHARS // 2]} {query[-SEARCHED_CHARS // 2:]}"
-        query_tokens = set(query.lower().split())
-
-        entries = list(self._bm25_index[ns_key].values())
-        if not entries:
-            return []
-
-        avg_doc_len = sum(d["length"] for d in entries) / len(entries)
+        avg_doc_len = sum(length for _, length, _ in found) / len(found)
         k1 = 1.5
         b = 0.75
-
-        # The query's words each document holds. A set operation walks the smaller side, in C.
-        matches, pauses = [], _Pauses()
-        for d in entries:
-            matches.append(d["counts"].keys() & query_tokens)
-            await pauses.point()
-        doc_freq = Counter(chain.from_iterable(matches))
-        N = len(entries)
+        doc_freq = Counter(chain.from_iterable(counts for _, _, counts in found))
+        N = len(found)
         idf = {token: max(0, ((N - df + 0.5) / (df + 0.5) + 1)) for token, df in doc_freq.items()}
         scores = []
 
-        for d, matched in zip(entries, matches):
+        for doc_id, length, counts in found:
             await pauses.point()
             score = 0.0
-            length_norm = k1 * (1 - b + b * d["length"] / avg_doc_len) if matched else 0.0
-            for token in matched:
-                tf = d["counts"][token]
+            length_norm = k1 * (1 - b + b * length / avg_doc_len) if counts else 0.0
+            for token, tf in counts.items():
                 score += idf[token] * (tf * (k1 + 1)) / (tf + length_norm)
             if score > 0:
-                scores.append((d["id"], score))
+                scores.append((doc_id, score))
 
-        scores.sort(key=lambda x: x[1], reverse=True)
-        return scores[:top_k]
+        # By id where scores are equal: the order the documents came in is another after each load.
+        scores.sort(key=lambda x: (-x[1], x[0]))
+        return scores[:top_k or settings.rag_top_k]
 
     async def get_document(self, tenant_id: str, namespace: str, doc_id: str) -> Document | None:
         # Try Postgres first

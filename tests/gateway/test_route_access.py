@@ -194,7 +194,7 @@ def test_every_route_has_an_access_rule():
 
 
 class FakeMCPGateway:
-    async def invoke(self, tool_name, payload, *, caller=None, deadline_s=None):
+    async def invoke(self, tool_name, payload, *, caller=None, deadline_s=None, hold=None):
         return {"answered": True}
 
     async def discover(self, endpoint, replica_id):
