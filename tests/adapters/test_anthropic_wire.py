@@ -396,6 +396,7 @@ async def test_a_cancel_that_lands_while_the_stream_closes_does_not_lose_the_rep
 
 
 @pytest.mark.asyncio
+@pytest.mark.usefixtures("every_close_is_soon")
 async def test_a_claude_request_closed_unread_twice_ran_nowhere_and_is_sent_no_third_time():
     def resent() -> float:
         return REGISTRY.get_sample_value("inferroute_requests_resent_total", {"provider": "anthropic"}) or 0

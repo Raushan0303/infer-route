@@ -66,6 +66,7 @@ def _resent(provider: str) -> float:
 
 
 @pytest.mark.asyncio
+@pytest.mark.usefixtures("every_close_is_soon")
 @pytest.mark.parametrize("closing", [None, "reset"], ids=["closed", "reset"])
 async def test_a_request_the_server_closed_a_kept_connection_on_goes_out_once_more(closing):
     async with loopback(lambda served, body: answer(REPLY) if served == 0 else closing) as server:
@@ -82,6 +83,7 @@ async def test_a_request_the_server_closed_a_kept_connection_on_goes_out_once_mo
 
 
 @pytest.mark.asyncio
+@pytest.mark.usefixtures("every_close_is_soon")
 async def test_a_stream_the_server_closed_a_kept_connection_on_goes_out_once_more():
     def reply(served, body):
         if served:
@@ -100,6 +102,7 @@ async def test_a_stream_the_server_closed_a_kept_connection_on_goes_out_once_mor
 
 
 @pytest.mark.asyncio
+@pytest.mark.usefixtures("every_close_is_soon")
 async def test_a_request_sent_again_is_counted():
     before = _resent("openai")
     async with loopback(kept_once(answer(REPLY))) as server:
@@ -158,6 +161,7 @@ async def test_a_new_connection_closed_without_an_answer_may_have_run():
 
 
 @pytest.mark.asyncio
+@pytest.mark.usefixtures("every_close_is_soon")
 async def test_a_request_is_sent_again_once_at_most():
     # Three kept connections, and the server closes each on its next request:
     # the request goes out twice, then fails over for free.
@@ -213,6 +217,7 @@ async def test_an_answer_cut_off_after_its_head_may_have_run():
 
 
 @pytest.mark.asyncio
+@pytest.mark.usefixtures("every_close_is_soon")
 @pytest.mark.parametrize("streamed", [False, True], ids=["complete", "stream"])
 async def test_a_claude_request_the_server_closed_a_kept_connection_on_goes_out_once_more(streamed):
     async with loopback(kept_once(CLAUDE)) as server:

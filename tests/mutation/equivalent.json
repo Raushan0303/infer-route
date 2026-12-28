@@ -468,6 +468,10 @@
   "why": "Tuning: how many tenants one slice tells apart. The bound itself is tested; one more tenant past a thousand changes no verdict."
  },
  {
+  "id": "app/resilience/circuit_breaker.py::Admission::constant::'0.0'->'1.0'#1",
+  "why": "Read only of a test call, and admit(), which makes those, always gives the time."
+ },
+ {
   "id": "app/resilience/circuit_breaker.py::FailureWindow.add::arithmetic::'//'->'/'#1",
   "why": "For a float clock int(a / b) can be one more than a // b, only in the instant before a slice begins and only when a tenth of the window is not exact in binary (a window of 1 s; not the default 60, nor any whole number of seconds that ten divides evenly). A failure then counts one slice, a tenth of the window, sooner or later."
  },
@@ -481,59 +485,23 @@
  },
  {
   "id": "app/resilience/circuit_breaker.py::CircuitBreaker.__init__::constant::'0'->'1'#2",
-  "why": "Read only while the breaker is half-open, and it is set to 0 on the way there (_trip, _reopen, state)."
- },
- {
-  "id": "app/resilience/circuit_breaker.py::CircuitBreaker.__init__::constant::'0'->'1'#3",
-  "why": "Rounds are only compared with one another: starting the count one later moves them all."
+  "why": "Rounds are only compared with one another, and _first_live_round is set from this one at every opening, before any test call: starting the count one later moves them all."
  },
  {
   "id": "app/resilience/circuit_breaker.py::CircuitBreaker.__init__::constant::'1'->'2'#1",
   "why": "Read only for the result of a test call, and there is none before the first opening, which sets it (_trip)."
  },
  {
-  "id": "app/resilience/circuit_breaker.py::CircuitBreaker.__init__::constant::'0.0'->'1.0'#2",
-  "why": "Read only while a test call is out, and the first of a round sets it (admit)."
- },
- {
-  "id": "app/resilience/circuit_breaker.py::CircuitBreaker.__init__::constant::'0'->'1'#4",
-  "why": "The tester is None, so no tenant is held back whatever the round; a match with round 1 answers 0, as the sum below it does once the cooldown is over."
- },
- {
   "id": "app/resilience/circuit_breaker.py::CircuitBreaker.state::constant::'1'->'2'#1",
   "why": "Rounds are only compared with one another, and still grow: which round is newer than which stays the same."
  },
  {
-  "id": "app/resilience/circuit_breaker.py::CircuitBreaker._head_start_for_others::compare::'>'->'>='#1",
-  "why": "Round 0 is the mark for no last test, and its tester is None, which no tenant's name equals."
- },
- {
-  "id": "app/resilience/circuit_breaker.py::CircuitBreaker._reopen::constant::'0'->'1'#1",
-  "why": "Read only while the breaker is half-open, and `state` sets it to 0 on the way there."
- },
- {
-  "id": "app/resilience/circuit_breaker.py::CircuitBreaker.record_no_verdict::constant::'0'->'1'#2",
-  "why": "The tester is None, so no tenant is held back whatever the round; a match with round 1 answers 0, as the sum below it does once the cooldown is over."
- },
- {
-  "id": "app/resilience/circuit_breaker.py::CircuitBreaker.record_success::constant::'0'->'1'#1",
-  "why": "The breaker is closed here, where it is not read, and it is set to 0 on the way to half-open."
+  "id": "app/resilience/circuit_breaker.py::CircuitBreaker._turn_in::constant::'0.0'->'1.0'#1",
+  "why": "The other term is larger either way: a half-open breaker opened on a clock that does not go below 0, and its cooldown is at least 1 s."
  },
  {
   "id": "app/resilience/circuit_breaker.py::CircuitBreaker._streak_opens::arithmetic::'//'->'/'#1",
   "why": "Two tenants at the cap open it either way, and one at the cap beside whole failures of others reaches the threshold at a half more exactly when it does without."
- },
- {
-  "id": "app/resilience/circuit_breaker.py::CircuitBreaker._trip::constant::'0'->'1'#2",
-  "why": "Read only while the breaker is half-open, and `state` sets it to 0 on the way there."
- },
- {
-  "id": "app/resilience/circuit_breaker.py::CircuitBreaker._close::constant::'0'->'1'#1",
-  "why": "The tester is None, so no tenant is held back whatever the round, and a breaker that closed is past round 1 before it is asked again."
- },
- {
-  "id": "app/resilience/circuit_breaker.py::CircuitBreaker.reset::constant::'0'->'1'#1",
-  "why": "The breaker is closed here, where it is not read, and it is set to 0 on the way to half-open."
  },
  {
   "id": "app/adapters/openai.py::build_payload::constant::'True'->'False'#4",
@@ -788,8 +756,24 @@
   "why": "ada-002's size is never read: it does not take dimensions, and any it is sent are refused before the size is looked at."
  },
  {
+  "id": "app/gateway/embeddings.py::embeddings_reply::negate-if::'index % VECTORS_PER_STEP == 0'->'not (index % VECTORS_PER_STEP == 0)'#1",
+  "why": "The loop is let go after 15 of every 16 vectors, not after one of them: more often, so nobody waits longer."
+ },
+ {
+  "id": "app/gateway/embeddings.py::embeddings_reply::compare::'=='->'!='#1",
+  "why": "The loop is let go after 15 of every 16 vectors, not after one of them: more often, so nobody waits longer."
+ },
+ {
+  "id": "app/gateway/embeddings.py::embeddings_reply::constant::'0'->'1'#1",
+  "why": "The loop is let go after the second of every 16 vectors, not the first: as often."
+ },
+ {
   "id": "app/gateway/embeddings.py::_json::constant::'False'->'True'#1",
   "why": "The same JSON value: a character past ASCII, only possible in the name of a model the operator configured, goes out as its \\u escape."
+ },
+ {
+  "id": "app/gateway/embeddings.py::_json::constant::'False'->'True'#2",
+  "why": "Nothing it writes can be NaN: names, a count of tokens, and that count times a price. The vectors are written by _encoded(), which refuses one."
  },
  {
   "id": "app/gateway/errors.py::from_http_exception::compare::'>='->'>'#1",

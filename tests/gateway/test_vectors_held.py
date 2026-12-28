@@ -1,7 +1,9 @@
 """The memory of the vectors a call asks for counts with its body, before the call is made.
 
-2,048 one-letter inputs are 20 KB sent and 90 to 160 MiB of vectors held: one
-tenant's 30 calls in flight took more than the process may have.
+2,048 one-letter inputs are 20 KB sent and 15 to 30 MiB of vectors held: a tenant
+may have 30 such calls in flight. (They were held as text and Python floats,
+and counted for 300 MiB: one call of 10 KB took nearly all that the gateway
+may hold for everybody, SHARE-N2.)
 """
 import asyncio
 import json
@@ -15,14 +17,15 @@ from app.rag.embeddings import RAGEmbeddingService
 from app.rag.rag_service import RAGService
 from app.rag.retriever import HybridRetriever
 from app.rag.store import VectorStore
-from tests.gateway.app_harness import until
+from tests.gateway.app_harness import reply, until
 from tests.rag.test_store import _UnreachableDatabase
 
 INPUTS = 2048
 
 
 class SlowEmbeddings:
-    def __init__(self):
+    def __init__(self, size: int = 1536):
+        self.size = size
         self.calls = 0
         self.answer = asyncio.Event()
 
@@ -30,7 +33,7 @@ class SlowEmbeddings:
         self.calls += 1
         await self.answer.wait()
         inputs = json.loads(request.content)["input"]
-        return httpx.Response(200, json={"data": [{"index": i, "embedding": [0.5] * 1536} for i in range(len(inputs))],
+        return httpx.Response(200, json={"data": [{"index": i, "embedding": [0.5] * self.size} for i in range(len(inputs))],
                                          "usage": {"prompt_tokens": len(inputs), "total_tokens": len(inputs)}})
 
 
@@ -42,8 +45,9 @@ CALLS = {
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("path", CALLS)
-async def test_a_tenant_s_large_embeddings_are_held_to_its_share_of_the_memory(harness, path):
+async def test_a_tenant_s_large_embeddings_are_held_to_its_share_of_the_memory(harness, monkeypatch, path):
     harness.keys_mode()
+    monkeypatch.setattr(settings, "max_body_bytes_in_flight_per_tenant", 24 * 1024 * 1024)  # one of them, not two
     provider = SlowEmbeddings()
     embedder = RAGEmbeddingService(api_key="test", transport=httpx.MockTransport(provider))
     store = VectorStore(_UnreachableDatabase())
@@ -62,6 +66,33 @@ async def test_a_tenant_s_large_embeddings_are_held_to_its_share_of_the_memory(h
     assert refused.json()["error"]["code"] == "tenant_concurrency_limit" and refused.headers["Retry-After"] == "1"
     assert (await other).status_code == 200
     assert (await harness.request("POST", path, key=noisy, json=CALLS[path](INPUTS))).status_code == 200  # given back
+
+
+@pytest.mark.asyncio
+async def test_a_few_tenants_largest_calls_leave_room_for_another_tenants(harness):
+    """At the limits as shipped. One tenant's largest call, then a second's, had everybody's upsert refused."""
+    harness.keys_mode()
+    provider = SlowEmbeddings(size=4)  # what counts is what was asked for
+    embedder = RAGEmbeddingService(api_key="test", transport=httpx.MockTransport(provider))
+    store = VectorStore(_UnreachableDatabase())
+    harness.set_state(rag_embedding=embedder, rag_service=RAGService(store, HybridRetriever(store, embedder), None))
+    harness.sonnet(reply())
+    largest = {"model": "text-embedding-3-large", "input": ["a"] * INPUTS}
+    noisy = [await harness.issue(f"noisy-{n}") for n in range(3)]
+    large = [asyncio.create_task(harness.request("POST", "/v1/embeddings", key=key, json=largest))
+             for key in noisy for _ in range(4)]
+    await until(lambda: provider.calls + sum(task.done() for task in large) == 12)
+    assert provider.calls >= 6
+    quiet = await harness.issue("quiet")
+    upsert = asyncio.create_task(harness.request("POST", "/v1/rag/upsert", key=quiet,
+                                                 json=CALLS["/v1/rag/upsert"](500)))
+    chat = asyncio.create_task(harness.chat(quiet, messages=[{"role": "user", "content": "x" * 4_000_000}]))
+    before = provider.calls
+    await until(lambda: chat.done() and (upsert.done() or provider.calls == before + 1))
+    provider.answer.set()
+    assert ((await chat).status_code, (await upsert).status_code) == (200, 200)
+    assert {(r.status_code, r.json().get("error", {}).get("code")) for r in await asyncio.gather(*large)} <= {
+        (200, None), (503, "gateway_overloaded"), (429, "tenant_concurrency_limit")}
 
 
 @pytest.mark.asyncio

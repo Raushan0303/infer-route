@@ -298,14 +298,21 @@ async def test_an_unhealthy_provider_gets_a_few_calls_until_one_succeeds(model, 
     go_on, all_there = asyncio.Event(), asyncio.Barrier(UNPROVEN_CALLS + 1)
 
     class Slow(Probed):
-        async def complete(self, request, extra_headers=None):
+        asked = 0
+
+        async def _hang(self) -> None:
+            self.asked += 1
+            if self.asked > UNPROVEN_CALLS and not go_on.is_set():
+                raise AssertionError("one call more than it gets")  # and not a wait that nothing ends
             await all_there.wait()
             await go_on.wait()
+
+        async def complete(self, request, extra_headers=None):
+            await self._hang()
             return reply(provider="slow")
 
         async def stream(self, request, extra_headers=None):
-            await all_there.wait()
-            await go_on.wait()
+            await self._hang()
             for event in stream_events(reply(provider="slow")):
                 yield event
 

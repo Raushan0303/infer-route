@@ -14,11 +14,31 @@ it, and the last places (NEWCOMER_PLACES) are for tenants with at most one
 call in flight: several large plans together, or one that asks for
 everything, leave a quiet tenant its place.
 
+And one rule keeps what the calls wait for from being the whole of it
+(ROUTE-B1, SHARE-N3, SHARE-N6): a chat provider's account, a tool server or
+the embeddings API that hangs keeps each call it gets for as long as a call
+may wait, and those took every place. Such a backend may hold at most a
+multiple of the places that are free NOW: 3 times as many at the default
+INFERROUTE_PROVIDER_IN_FLIGHT_SHARE of 0.75, so that one alone gets three
+quarters. Each that hangs shrinks what the others may take, and some are
+always left, however many hang and without anyone having to say which do:
+
+    backends that hang          1     2     3     4
+    places each of them holds   360   206   144   111
+    places a healthy one gets   90    51    36    27
+
+(of 512, whose last 32 are for quiet tenants, on top of these). That is where
+it settles. When a second one hangs later, the first still has its 360 until
+those calls have ended, and a healthy one gets 23 until then.
+
 The counts are this process's. Several gateway processes each hold a tenant
 to its limit, so a tenant can have that many calls in flight on each.
 """
 import math
+from collections import Counter
 from collections.abc import Callable, Iterable
+from contextvars import ContextVar
+from dataclasses import dataclass
 
 from app.auth.keys import Limits
 from app.core.config import settings
@@ -112,6 +132,7 @@ class InFlight:
     def __init__(self) -> None:
         self._counts: dict[str, int] = {}
         self._total = 0
+        self._at_backend: Counter[str] = Counter()  # of them, those that wait for a backend, by which
 
     @property
     def total(self) -> int:
@@ -133,13 +154,42 @@ class InFlight:
         for scope, limit in scopes:
             if self.count(scope) >= limit:
                 return scope
-        busy = bool(scopes) and self.count(scopes[0][0]) >= QUIET_BELOW
-        if self._total >= max_total - (newcomer_places(max_total) if busy else 0):
+        if self._total >= self.ceiling_for(scopes, max_total):
             return GATEWAY
         for scope, _ in scopes:
             self._counts[scope] = self.count(scope) + 1
         self._total += 1
         return None
+
+    def ceiling_for(self, scopes: list[tuple[str, int]], max_total: int) -> int:
+        """How many calls may be in flight once this caller's next one is: fewer for a tenant that has some."""
+        busy = bool(scopes) and self.count(scopes[0][0]) >= QUIET_BELOW
+        return max_total - (newcomer_places(max_total) if busy else 0)
+
+    def enter_backend(self, backend: str) -> Callable[[], None]:
+        """Count a call that goes to `backend`; what comes back says it has left."""
+        self._at_backend[backend] += 1
+
+        def leave() -> None:
+            self._at_backend[backend] -= 1
+            if not self._at_backend[backend]:
+                del self._at_backend[backend]
+
+        return leave
+
+    def backend_full(self, backend: str, ceiling: int, *, alone: bool) -> bool:
+        """Whether `backend` has all the calls it may have while so few of `ceiling` places are free.
+
+        Free is what no backend's call holds: a call on its way to one is not
+        what makes a gateway full, and a wave of calls that arrive together
+        would refuse each other. `alone`: no other backend could take a call,
+        as far as the caller of this knows; one that has a call could.
+        """
+        share = settings.provider_in_flight_share
+        held, by_all = self._at_backend[backend], self._at_backend.total()
+        if share == 1 or (alone and held == by_all):
+            return False
+        return held >= share / (1 - share) * (ceiling - by_all)
 
     def leave(self, scopes: Iterable[tuple[str, int]]) -> None:
         """The call that entered with these scopes has ended."""
@@ -150,3 +200,31 @@ class InFlight:
             else:
                 self._counts.pop(scope, None)
         self._total = max(0, self._total - 1)
+
+
+@dataclass(frozen=True)
+class CallInFlight:
+    """The call this task serves: where it is counted, and how many calls there may be with it."""
+
+    in_flight: InFlight
+    ceiling: int
+
+
+_this_call: ContextVar[CallInFlight | None] = ContextVar("inferroute_call_in_flight", default=None)
+
+
+def serve_as(call: CallInFlight) -> None:
+    """From here on, this task and those it starts work for `call` (app/gateway/in_flight.py)."""
+    _this_call.set(call)
+
+
+def backend_full(backend: str, *, alone: bool = False) -> bool:
+    """InFlight.backend_full() for the call this task serves. Never outside one: a script holds no place."""
+    call = _this_call.get()
+    return call is not None and call.in_flight.backend_full(backend, call.ceiling, alone=alone)
+
+
+def enter_backend(backend: str) -> Callable[[], None]:
+    """InFlight.enter_backend() for the call this task serves. Ask backend_full() first, with no await between."""
+    call = _this_call.get()
+    return call.in_flight.enter_backend(backend) if call is not None else lambda: None

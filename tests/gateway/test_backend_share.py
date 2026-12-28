@@ -1,0 +1,188 @@
+"""What calls wait for never holds all the gateway's places, however much of it hangs (SHARE-N3, SHARE-N6).
+
+A hung chat provider had a share of the places. Two of them had the whole
+gateway between them, and so did one hung tool server, or a hung embeddings
+API: tenants of a healthy provider got 503 gateway_overloaded. One rule now
+holds for them all: at most three times as many places as are free.
+"""
+import asyncio
+import random
+
+import httpx
+import pytest
+from mcp import Client
+
+from app.auth.keys import Limits
+from app.core.config import settings
+from app.mcp.gateway import MCPGateway
+from app.mcp.registry import MCPRegistry
+from app.rag.embeddings import RAGEmbeddingService
+from app.gateway.embeddings import ObservedEmbeddings
+from app.resilience.in_flight import InFlight, newcomer_places
+from tests.gateway.app_harness import SONNET, FakeAdapter, reply, until
+from tests.gateway.test_fair_share import app_in_flight
+from tests.gateway.test_provider_share import GPT, Hangs, _refusals_counted, _refused
+from tests.gateway.test_vectors_held import SlowEmbeddings
+from tests.mcp.test_fair_tools import Tool
+
+OTHER = ("other-model", ("other-*",))
+PLACES = 160  # the last 10 for quiet tenants
+
+
+def _fill(counts: InFlight, backends: list[str], ceiling: int) -> list[int]:
+    """Calls to each of `backends` in turn, none of which ends, until all are refused: how many each holds."""
+    waiting = set(backends)
+    while waiting:
+        for backend in sorted(waiting):
+            if counts.backend_full(backend, ceiling, alone=False):
+                waiting.discard(backend)
+            else:
+                counts.enter_backend(backend)
+                assert 0 < counts._at_backend.total() <= ceiling
+    return [counts._at_backend[backend] for backend in backends]
+
+
+@pytest.mark.parametrize("hung, each, healthy", [(1, 360, 90), (2, 206, 51), (3, 144, 36), (4, 111, 27)])
+def test_however_many_backends_hang_a_healthy_one_gets_places(hung, each, healthy):
+    """The table in app/resilience/in_flight.py, for a tenant that has calls in flight."""
+    counts = InFlight()
+    ceiling = 512 - newcomer_places(512)
+    assert all(abs(held - each) <= 1 for held in _fill(counts, [f"hung-{n}" for n in range(hung)], ceiling))
+    [got] = _fill(counts, ["healthy"], ceiling)
+    assert abs(got - healthy) <= 1
+    quiet, = _fill(counts, ["healthy"], 512)
+    assert quiet >= got + 12  # the places kept for quiet tenants are some of them
+
+
+def test_a_share_of_one_is_no_limit_and_half_is_as_many_as_are_free(monkeypatch):
+    monkeypatch.setattr(settings, "provider_in_flight_share", 0.5)
+    assert _fill(InFlight(), ["a"], 100) == [50]
+    monkeypatch.setattr(settings, "provider_in_flight_share", 1)
+    counts = InFlight()
+    for _ in range(1000):
+        assert not counts.backend_full("a", 100, alone=False)
+        counts.enter_backend("a")
+
+
+def test_the_only_backend_has_every_place_until_another_has_a_call():
+    counts = InFlight()
+    leaves = [counts.enter_backend("a") for _ in range(99)]
+    assert not counts.backend_full("a", 100, alone=True)
+    leave = counts.enter_backend("b")
+    assert counts.backend_full("a", 100, alone=True)
+    leave()
+    assert not counts.backend_full("a", 100, alone=True)
+    for leave in leaves:
+        leave()
+    assert not counts._at_backend  # nothing is kept of a backend without calls
+
+
+@pytest.fixture
+def gateway(harness, monkeypatch):
+    """Two providers, a tool and the embeddings API that hang, beside a healthy provider."""
+    monkeypatch.setattr(settings, "gateway_max_in_flight", PLACES)
+    harness.keys_mode()
+    harness.sonnet_hangs, harness.other_hangs = Hangs(), Hangs()
+    harness.providers(anthropic=(*SONNET, harness.sonnet_hangs), other=(*OTHER, harness.other_hangs),
+                      openai=(*GPT, FakeAdapter(reply())))
+    tools = MCPRegistry()
+    tools.register("search", "r1", "mcp://a")
+    harness.tool, harness.embeddings = Tool(), SlowEmbeddings()
+    harness.set_state(mcp_registry=tools, mcp_gateway=MCPGateway(tools, lambda _: Client(harness.tool.server)),
+                      rag_embedding=ObservedEmbeddings(RAGEmbeddingService(
+                          api_key="k", transport=httpx.MockTransport(harness.embeddings))))
+    return harness
+
+
+async def _key(gateway, tenant: str) -> str:
+    await gateway.keys.set_tenant_limits(tenant, Limits(mcp_tools=("search",), max_in_flight=20))
+    return await gateway.issue(tenant)
+
+
+CALLS = {
+    "sonnet": (lambda g, key: g.chat(key, model=SONNET[0]), lambda g: g.sonnet_hangs.calls),
+    "other": (lambda g, key: g.chat(key, model=OTHER[0]), lambda g: g.other_hangs.calls),
+    "tool": (lambda g, key: g.request("POST", "/v1/mcp/tools/search/invoke", key=key, json={"do": "hang"}),
+             lambda g: g.tool.runs),
+    "embeddings": (lambda g, key: g.request("POST", "/v1/embeddings", key=key, json={"input": "a"}),
+                   lambda g: g.embeddings.calls),
+}
+
+
+async def _fill_with(gateway, kinds: list[str]) -> dict[str, list[asyncio.Task]]:
+    """160 calls to each of `kinds`, twenty a tenant, once each is with its backend or refused."""
+    tasks: dict[str, list[asyncio.Task]] = {kind: [] for kind in kinds}
+    keys = {kind: [await _key(gateway, f"{kind}-{n}") for n in range(8)] for kind in kinds}
+    for n in range(PLACES):
+        for kind in kinds:
+            call, arrived = CALLS[kind]
+            tasks[kind].append(asyncio.create_task(call(gateway, keys[kind][n % 8])))
+        await until(lambda sent=n + 1: all(CALLS[kind][1](gateway) + sum(t.done() for t in tasks[kind]) == sent
+                                           for kind in kinds))
+    return tasks
+
+
+def _let_go(gateway) -> None:
+    for hung in (gateway.sonnet_hangs.answer, gateway.other_hangs.answer, gateway.tool.release,
+                 gateway.embeddings.answer):
+        hung.set()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("kinds", [["tool"], ["embeddings"], ["sonnet", "other"], ["sonnet", "tool", "embeddings"]],
+                         ids="+".join)
+async def test_a_healthy_providers_tenants_are_served_whatever_else_hangs(gateway, kinds):
+    before = _refusals_counted()
+    tasks = await _fill_with(gateway, kinds)
+    ceiling = PLACES - newcomer_places(PLACES)
+    may_hold = 3 * ceiling / (1 + 3 * len(kinds))
+    arrived = {kind: CALLS[kind][1](gateway) for kind in kinds}
+    assert all(may_hold - 1 <= held <= may_hold + 8 for held in arrived.values()), arrived
+    refused = sum(sum(t.done() for t in tasks[kind]) for kind in kinds)
+    assert _refusals_counted() - before == refused == PLACES * len(kinds) - sum(arrived.values())
+    for kind in kinds:
+        assert set(_refused(tasks[kind])) == {(503, "gateway_overloaded", "1")}
+        assert {t.result().headers["x-inferroute-billed"] for t in tasks[kind] if t.done()} == {"no"}
+
+    quiet = [await gateway.issue(f"quiet-{n}") for n in range(3)]
+    wave = await asyncio.gather(*(gateway.chat(key, model=GPT[0]) for key in quiet for _ in range(4)))
+    assert [r.status_code for r in wave] == [200] * 12
+    _let_go(gateway)
+    for kind in kinds:
+        assert [r.status_code for r in await asyncio.gather(*tasks[kind])].count(200) == arrived[kind]
+    assert app_in_flight().total == 0 and not app_in_flight()._at_backend
+
+
+@pytest.mark.asyncio
+async def test_a_refused_tool_call_did_not_run_and_a_refused_embedding_cost_nothing(gateway):
+    tasks = await _fill_with(gateway, ["tool", "embeddings"])
+    [first, *_] = [t.result() for t in tasks["tool"] if t.done()]
+    assert "did not run" in first.json()["error"]["message"]
+    assert "x-should-retry" not in first.headers  # unlike one that may have run, a client may repeat it by itself
+    assert gateway.usage_rows == []
+    _let_go(gateway)
+    await asyncio.gather(*tasks["tool"], *tasks["embeddings"])
+    assert len(gateway.usage_rows) == gateway.embeddings.calls
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("seed", range(4))
+async def test_every_place_at_a_backend_comes_back_however_its_call_ends(gateway, seed):
+    """Calls of every kind, plain and streamed, cancelled at any moment or not."""
+    rng = random.Random(seed)
+    keys = [await _key(gateway, f"t{n}") for n in range(4)]
+    tasks = []
+    for _ in range(80):
+        kind = rng.choice([*CALLS, "healthy", "stream"])
+        key = rng.choice(keys)
+        call = (gateway.chat(key, model=rng.choice([GPT[0], SONNET[0]]), stream=True) if kind == "stream"
+                else gateway.chat(key, model=GPT[0]) if kind == "healthy" else CALLS[kind][0](gateway, key))
+        tasks.append(asyncio.create_task(call))
+        for _ in range(rng.randrange(30)):
+            await asyncio.sleep(0)
+        if rng.random() < 0.4:
+            rng.choice(tasks).cancel()
+    _let_go(gateway)
+    await asyncio.gather(*tasks, return_exceptions=True)
+    await until(lambda: app_in_flight().total == 0)
+    assert not app_in_flight()._at_backend

@@ -24,7 +24,15 @@ from app.observability.metrics import (
     gateway_overloaded_total,
     tenant_concurrency_rejected_total,
 )
-from app.resilience.in_flight import GATEWAY, CallPlace, InFlight, default_requests_per_minute, tenant_in_flight_limit
+from app.resilience.in_flight import (
+    GATEWAY,
+    CallInFlight,
+    CallPlace,
+    InFlight,
+    default_requests_per_minute,
+    serve_as,
+    tenant_in_flight_limit,
+)
 
 # The routes that call a model, and so hold the provider's and the gateway's capacity.
 MODEL_ROUTES = frozenset({"/v1/chat/completions", "/v1/embeddings", "/v1/rag/query", "/v1/rag/upsert"})
@@ -81,11 +89,13 @@ class InFlightLimitMiddleware:
             await self.app(scope, receive, send)
             return
         scopes = _scopes(principal)
+        call = CallInFlight(self.in_flight, self.in_flight.ceiling_for(scopes, settings.gateway_max_in_flight))
         full = self.in_flight.enter(scopes, settings.gateway_max_in_flight)
         if full is not None:
             await _refusal(principal, full, scopes)(scope, receive, send)
             return
         gateway_calls_in_flight.inc()
+        serve_as(call)
         place = CallPlace(lambda: self._leave(scopes, scope["state"].get(BODY_HOLD_STATE_KEY)))
         scope["state"][PLACE_STATE_KEY] = place
         try:

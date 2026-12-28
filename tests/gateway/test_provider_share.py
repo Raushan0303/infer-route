@@ -85,10 +85,11 @@ async def test_a_call_that_another_provider_can_take_goes_there_when_the_first_h
     shared = ("shared-model", ("shared-*",))
     service = harness.providers(anthropic=(*SONNET, hangs), openai=(*shared, healthy))
     service._registry.get_all()[0].model_patterns = ("claude-*", "shared-*")
-    busy = await _busy(harness, hangs, PLACES * 3 // 4)
+    busy = await _busy(harness, hangs, 36)
     key = await harness.issue("quiet")
+    held = hangs.calls
     answers = [await harness.chat(key, model="shared-model") for _ in range(4)]  # round robin asks each first
-    assert [r.status_code for r in answers] == [200] * 4 and hangs.calls == PLACES * 3 // 4
+    assert [r.status_code for r in answers] == [200] * 4 and hangs.calls == held
     hangs.answer.set()
     await asyncio.gather(*busy)
 

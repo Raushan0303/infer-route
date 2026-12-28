@@ -3161,17 +3161,17 @@ One party crowding out the others, again: a review found the third shared resour
 
 **The vectors of calls in flight had no limit in memory (found in the walk below)**
 
-- 2,048 one-letter inputs are 20 KB sent, and were 160 MiB or more of vectors and text held (350 with text-embedding-3-large). One tenant may have 30 such calls in flight. They now count with the call's body (`INFERROUTE_MAX_BODY_BYTES_IN_FLIGHT_PER_TENANT` and the total), before the call is made: 30 bytes a number for an upsert, 50 for `/v1/embeddings`. A vector is held at 8 bytes a number, not 32.
+- 2,048 one-letter inputs are 20 KB sent, and were 160 MiB or more of vectors and text held (350 with text-embedding-3-large). One tenant may have 30 such calls in flight. They now count with the call's body (`INFERROUTE_MAX_BODY_BYTES_IN_FLIGHT_PER_TENANT` and the total), before the call is made. (30 to 50 bytes a number at first; 5 since lane share, below, which made the vectors that small.)
 
 **A provider that hangs filled the gateway (ROUTE-B1)**
 
 - No breaker opens before the first read timeout, 120 s. Until then calls to a provider that never answered took all 512 places, and tenants of a healthy one got 503.
-- A provider account's calls now take at most three quarters of the places while another account can serve (healthy, or a last resort). Past that a call is refused at once and goes to its next provider, or gets the 503. A lone provider has every place, also when vLLM is registered with no server behind it. A provider named in `INFERROUTE_UPSTREAM_MAX_CONNECTIONS` keeps the operator's number. (`_refuse_past_its_share()` in `app/routing/routing_service.py`)
+- A provider account's calls no longer take every place while another account can serve (healthy, or a last resort): first three quarters of them at most, and since lane share, below, three times the places that are free. Past that a call is refused at once and goes to its next provider, or gets the 503. A lone provider has every place, also when vLLM is registered with no server behind it. A provider named in `INFERROUTE_UPSTREAM_MAX_CONNECTIONS` keeps the operator's number. (`_refuse_past_its_share()` in `app/routing/routing_service.py`)
 - The runbook said of one provider down only "failover, a little latency", and of a full gateway "add instances". Both now say what happens and how to see which provider holds the places.
 
 **After an outage everybody waited for one test call (ROUTE-B2)**
 
-- A plain call of 100 s as the one test call lengthened a finished outage by 100 s. Three may now be out at once, two of them at most one tenant's, and the first success closes the breaker. When all three are long, the others still wait for the shortest.
+- A plain call of 100 s as the one test call lengthened a finished outage by 100 s. Three may now be out at once, two of them at most one tenant's, and the first success closes the breaker. When all three are long, the others still wait for the shortest. (As first written, one tenant's failing test calls opened it again each time: SHARE-N1, below.)
 
 **A hosted provider whose models list hangs is kept while its calls work (ROUTE-B3)**
 
@@ -3202,8 +3202,8 @@ One party crowding out the others, again: a review found the third shared resour
 **What an existing caller will notice**
 
 - `/v1/rag/upsert`: a tenant's upserts are written one after the other, so many at once each take longer. A 503 `gateway_overloaded` can come where `persisted: false` did. `count` can be less than was sent when `persisted` is false.
-- Large embedding batches at once: a 429 `tenant_concurrency_limit` (`Retry-After: 1`) when their vectors pass the tenant's 128 MiB. One full batch of 2,048 at a time, or 27 of 100 documents.
-- With two or more providers, a call to one that already has 384 calls in flight can get a 503 `gateway_overloaded`, where it needed 480.
+- Large embedding batches at once: a 429 `tenant_concurrency_limit` (`Retry-After: 1`) when their vectors pass the tenant's 128 MiB: more than 8 full batches of 2,048 documents at a time, or 4 of 2,048 inputs of `text-embedding-3-large`.
+- With two or more providers, a call to one that already has 360 calls in flight can get a 503 `gateway_overloaded`, where it needed 480. (Less when others are busy too: lane share, below.)
 - For the operator: `inferroute_gateway_overloaded_total` has two new causes, `provider_share` and `postgres_connections`.
 
 **Left**
@@ -3218,7 +3218,7 @@ One party crowding out the others, again: a review found the third shared resour
 - Default taken 2026-12-28, owner to confirm: vectors leave memory once Postgres has them, so a search during an outage of Postgres is by words only.
 - Default taken 2026-12-28, owner to confirm: of the pool, two connections kept free, half for tenants' reads and writes, a fifth for upserts; two reads and one upsert at a time a tenant.
 - Default taken 2026-12-28, owner to confirm: a busy pool is a 503 for a write, not a 200 with `persisted: false`.
-- Default taken 2026-12-28, owner to confirm: one provider account has at most 0.75 of the places while another can serve (`INFERROUTE_PROVIDER_IN_FLIGHT_SHARE`).
+- Default taken 2026-12-28, owner to confirm: one provider account has at most 0.75 of the places while another can serve (`INFERROUTE_PROVIDER_IN_FLIGHT_SHARE`). Since lane share, below, that is of the places free for it.
 - Default taken 2026-12-28, owner to confirm: 3 test calls after a cooldown, where it was 1.
 
 ## Lane watch (2026-12-28): what changed and why
@@ -3307,6 +3307,76 @@ The gate of `ci/mutate.py` held the code that prices, streams, fails over and ta
 
 - Default taken 2026-12-28, owner to confirm: six parallel mutation jobs a night.
 
+## Lane share (2026-12-28): what changed and why
+
+A second pair of eyes tried to break the lanes tools and tenant 2, and found four places where one party could still crowd out the others: two of them made by those lanes. The ids are that review's.
+
+**One tenant kept a provider that works shut for everyone (SHARE-N1)**
+
+- After an outage three test calls may be out, and the first that failed opened the breaker again, for twice as long. A tenant whose own calls fail quickly (a prompt that gets a 500) won that race again and again: with 10 of its calls a second beside 3 tenants whose calls work, the breaker was still not closed after an hour in 200 of 200 simulated outages that were over.
+- Now a test that fails gives its place to the next call, and its tenant waits one cooldown (15 s) before it may test again, in this round and the later ones, until the breaker closes. The breaker opens again, for twice as long, only when tests of two tenants have failed in the same round. A success always closes it, also that of a test still out when others opened it again.
+- So one tenant alone never doubles the cooldown, however many rounds. The price: a provider that still fails for everybody gets more test calls while it does, 7 to 18 in simulated outages of random length, where it was 4 to 5 with a single test call. It was open to all again as soon after them as before, or sooner.
+- Half of a hundred simulated outages were over for everyone after (3 good tenants whose calls take 20 s; the bad ones send 10 calls a second each):
+
+| Bad tenants | One test call (until 2026-12-28) | Now |
+|---|---|---|
+| 0 | 37 s | 36 s |
+| 1 | 67 s | 36 s |
+| 2 | 1,687 s; 35 of 100 not within the hour | 66 s |
+| 5 | 81 of 100 not within the hour | 126 s |
+
+- With 20 bad tenants beside 3 good ones it still takes about 40 minutes: by then nearly every call the provider gets does fail.
+- `/v1/health` and the gauge show a provider open while the breaker of the only tenant that calls it is, also while the shared one waits for a test.
+- Breakers are a process's own; nothing of them is in Redis. The seeded test runs two instances side by side.
+
+**Hung backends filled the gateway: several providers, a tool server, the embeddings API (SHARE-N3, SHARE-N6)**
+
+- One hung provider was held to 384 of the 512 places, a second one took the rest. A hung MCP tool server and a hung embeddings API had no limit at all, and refused other tenants' chats to a healthy provider for minutes.
+- One rule for all of them now (`InFlight.backend_full()` in `app/resilience/in_flight.py`): a backend may hold at most three times the places that no backend's call holds at that moment. It needs no list of who is well. However many hang, some places are left:
+
+| Backends that hang | Each holds | A healthy one gets beside them |
+|---|---|---|
+| 1 | 360 | 90 |
+| 2 | 206 | 51 |
+| 3 | 144 | 36 |
+| 4 | 111 | 27 |
+
+- The last 32 places come on top, for tenants with at most one call in flight. 51 places serve 17 calls a second that take 3 s each. That is less than a healthy gateway serves; the rest get a 503 with `Retry-After: 1`, billed `no`.
+- This is where it settles. When a second backend hangs later than the first, the first keeps its 360 until those calls have ended (120 s at most for a provider), and a healthy one gets 23 places and the last 32 until then.
+- A lone chat provider still has every place, as long as no tool or embeddings call is in flight. A provider in `INFERROUTE_UPSTREAM_MAX_CONNECTIONS` has the operator's number.
+- A tool call refused for this is a 503 `gateway_overloaded` that did not run; with a second replica of the tool on another address, it goes there.
+
+**One embeddings call of 10 KB took nearly all of the memory count (SHARE-N2)**
+
+- A legal call (2,048 inputs, `text-embedding-3-large`) counted for 300 of the 320 MiB while it ran. Another tenant's upserts were refused, 25 of 25, for as long as one tenant sent such calls one after the other.
+- The memory was real, so it is smaller now. The reply is read as it arrives, each vector going to 4 bytes a number at once, and written to the caller one vector at a time. Measured for that call: 25.5 MiB at most, where it is counted as 30 (5 bytes a number).
+- A tenant's bodies and vectors may take at most three times what they leave free of the total, the rule the places have. So a few tenants with all that one may hold (128 MiB) leave some for the next. The only body in the gateway, and one of up to 256 KiB, is still never refused.
+
+**What an existing caller will notice**
+
+- `/v1/embeddings` with more than one input answers in chunks, without a `Content-Length`. A list of numbers has at most 9 digits a number, which is all that a float32 holds. `encoding_format: base64` is as it was.
+- `/v1/rag/upsert` and `/v1/mcp/tools/*/invoke` can answer 503 `gateway_overloaded` with `Retry-After: 1` when the backend they need hangs. Nothing was run or billed.
+- For the operator: `inferroute_mcp_tool_invoke_total` has a new status, `busy`, and `provider_share` in `inferroute_gateway_overloaded_total` also counts tools and embeddings.
+
+**Tests**
+
+- `tests/resilience/test_one_tenants_tests.py` (seeded outages with a clock moved by hand), `tests/gateway/test_backend_share.py`, and new cases in `test_body_cost.py`, `test_loop_held.py` and `test_vectors_held.py`. Each fails without its fix, tried in a copy.
+- `app/core/connection_share.py` is a target of `ci/mutate.py`: all 42 planted bugs are found, nine of them only since the tests added here.
+- Two tests failed on an overloaded machine and judged by its clock. A connection the test server closed at once was seen later than the 0.25 s in which a close counts as idle: those tests now run with that window wide open (`every_close_is_soon` in `tests/conftest.py`; the window itself is tested with times given by hand). And the check of `tests/mutation/equivalent.json` parsed a module for each of thousands of mutants, near its 120 s limit: it now looks only for the listed ones, in a second.
+- Seven planted bugs made a test wait for ever instead of failing it (`tests/gateway/test_backend_share.py`, `tests/routing/test_probe_against_calls.py`). They fail by a count now.
+
+**Left**
+
+- Several tenants that load large batches at the same time still refuse each other with a 503 when they pass the total. Smaller calls beside them are served.
+- A call whose task is cancelled from outside in the moment its stream starts does not give its provider's place back. Deadlines and clients that hang up do not do that (0 of 4,000 aimed calls each); from reading, uvicorn cancels a task that way only when it stops.
+- Writing a RAG batch builds the statement's text, about 56 bytes a number for the 100 documents of a statement. That is not counted for the call: at most two such writes run at a time.
+
+**Defaults taken**
+
+- Default taken 2026-12-28, owner to confirm: `INFERROUTE_PROVIDER_IN_FLIGHT_SHARE` keeps its 0.75, and is now what one busy backend of any kind gets when no other is: three times the free places.
+- Default taken 2026-12-28, owner to confirm: the same three times for the memory of bodies and vectors (`TIMES_WHAT_IS_FREE` in `app/gateway/body.py`, no setting).
+- Default taken 2026-12-28, owner to confirm: a tenant whose test call failed waits one cooldown, not a growing one, before its next.
+
 ## What an existing caller will notice (changed on purpose)
 
 1. A call without an `ir_` key gets a 401. For local use, `INFERROUTE_AUTH_MODE=open`.
@@ -3369,7 +3439,7 @@ The gate of `ci/mutate.py` held the code that prices, streams, fails over and ta
 58. The breaker gauge's `provider` label for a pinned model is its family, not the name the caller sent. A dashboard that matched full model names needs changing.
 59. Startup logs a warning for each hosted provider account with no limit set, and for each read timeout that is not below the request deadline.
 60. A body with more than 100,000 JSON keys and values (350,000 for embeddings and RAG) is a 400 `too_much_json`, and one nested more than 100 levels a 400 `json_too_deep`, before it is parsed. A chat with, say, 50,000 short messages gets this instead of `too_many_messages`. The JSON inside tool calls' `arguments` counts towards both. A chat's `tools` and `response_format` over 1 MiB together are a 400 `schemas_too_large`. A body in UTF-16 or UTF-32 is a 400 `invalid_json`.
-61. A tenant whose calls in flight hold 128 MiB of memory in request bodies gets a 429 `tenant_concurrency_limit` with `Retry-After: 1` for the next one that does not fit; a process that holds 320 MiB answers 503 `gateway_overloaded`, except to small bodies. Plain text counts twice its size, an image three times, text with an emoji up to six times: a tenant can have two 28 MiB texts in flight at once, or one such image or text with an emoji. A body still arriving after 120 s is a 408 `request_timeout`: at 32 MiB, an upload slower than about 2.3 Mbit/s.
+61. A tenant whose calls in flight hold 128 MiB of memory in request bodies gets a 429 `tenant_concurrency_limit` with `Retry-After: 1` for the next one that does not fit; a process with less free of its 320 MiB than a third of what the tenant would hold answers 503 `gateway_overloaded`, except to small bodies. Plain text counts twice its size, an image three times, text with an emoji up to six times: a tenant can have two 28 MiB texts in flight at once, or one such image or text with an emoji. A body still arriving after 120 s is a 408 `request_timeout`: at 32 MiB, an upload slower than about 2.3 Mbit/s.
 62. While Postgres is away, a key used in the last 10 minutes goes on working for chat, embeddings and the model list, and `/v1/health/ready` stays 200 for about as long. A key revoked, or a tenant deleted, meanwhile can work for up to 10 minutes on an instance that cannot reach Postgres.
 63. In keys mode, tenants no longer share Claude's prompt cache: a prefix common to several is written once for each, so the first call of each costs more.
 64. A 429 `too_many_unknown_keys` says to try again in at most 5 s.
@@ -3414,6 +3484,8 @@ The gate of `ci/mutate.py` held the code that prices, streams, fails over and ta
 103. The fixed text for a provider's refusal ends in "The gateway's log says more under this response's X-Request-Id". Its status, `code`, `type` and `param` are as they were.
 104. On a busy instance several events of a stream can come in one network read. The events are the same.
 105. For the operator: `/v1/health/ready` answers 503 while usage rows have no place to go, with the check `usage_rows`. The one-host deployment needs `GRAFANA_ADMIN_PASSWORD`. The log no longer holds a provider's message whole.
+106. A chat, an embeddings call or a tool call can get a 503 `gateway_overloaded` while the gateway still has free places, when its backend holds three times as many calls as there are free places. Before, only a provider that had 384 answered so.
+107. `/v1/embeddings` with several inputs answers in chunks, without a `Content-Length`, and writes at most 9 digits a number.
 
 ## Found and left for later
 

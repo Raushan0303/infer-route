@@ -1,5 +1,6 @@
 """A body is refused for what it would cost before it is parsed, a large one is parsed in steps, and the memory they hold is bounded (SEC-N1)."""
 import asyncio
+import contextlib
 import json
 import random
 import sys
@@ -294,14 +295,14 @@ def test_a_hold_is_the_tenants_and_the_gateways_and_is_given_back_once(monkeypat
     assert (bodies.held_by("acme"), bodies.total) == (60, 60)  # the refused one holds nothing
     second.grow_to(announced=40, arrived=1)
     second.grow_to(announced=40, arrived=40)
-    assert refused_growth(other, announced=51, arrived=51) == (503, "gateway_overloaded")
-    other.grow_to(announced=51, arrived=50)
-    assert bodies.total == 150
+    assert refused_growth(other, announced=38, arrived=1) == (503, "gateway_overloaded")  # at its first chunk
+    other.grow_to(announced=37, arrived=37)  # not more than three times the 13 it leaves
+    assert bodies.total == 137
     first.hold()  # a stream that goes on after its response
     first.release()
     assert bodies.held_by("acme") == 100
     second.give_back()  # refused: it holds nothing from then on, and gives nothing back twice
-    assert (bodies.held_by("acme"), bodies.total) == (60, 110)
+    assert (bodies.held_by("acme"), bodies.total) == (60, 97)
     for hold in (first, second, other):
         hold.release()
     assert (bodies.total, bodies.held_by("acme"), bodies._held) == (0, 0, {})
@@ -317,7 +318,7 @@ def test_a_body_alone_fits_whatever_the_limits(monkeypatch, every_body_is_large)
 def test_bodies_that_grow_too_large_together_do_not_all_refuse_each_other(monkeypatch, every_body_is_large):
     """What an image or a tool call takes beyond its bytes is known once the body is parsed. Of five that then
     grow from 50 to 80, one was served where four fit: each refused one still counted."""
-    limits(monkeypatch, 100, 320)
+    limits(monkeypatch, 100, 350)
     bodies = BodiesInFlight()
     together = [holder(bodies, f"t{n}") for n in range(5)]
     for hold in together:
@@ -339,6 +340,24 @@ def test_bytes_only_announced_take_no_room_from_other_tenants(monkeypatch, every
     for n in range(4):
         holder(bodies, f"slow-{n}").grow_to(announced=100, arrived=1)
     holder(bodies, "honest").grow_to(announced=90, arrived=90)
+
+
+@pytest.mark.parametrize("tenants, each", [(2, 137), (3, 96), (8, 38)])
+def test_however_many_tenants_hold_all_they_may_some_is_left_for_the_next(monkeypatch, every_body_is_large, tenants,
+                                                                          each):
+    """Two large calls of two tenants held 320 of 320, and everybody else's upsert was a 503 while they ran."""
+    limits(monkeypatch, 10**9, 320)
+    bodies = BodiesInFlight()
+    growing = [holder(bodies, f"t{n}") for n in range(tenants)]
+    for _ in range(320):  # each a little at a time, as bodies come in
+        for hold in growing:
+            size = hold._arrived + 1
+            with contextlib.suppress(GatewayError):
+                hold.grow_to(announced=size, arrived=size)
+    assert all(abs(hold._arrived - each) <= 2 for hold in growing)
+    left = 320 - bodies.total
+    assert left >= 320 // (1 + 3 * tenants)
+    holder(bodies, "next").grow_to(announced=left * 3 // 4, arrived=left * 3 // 4)
 
 
 def test_a_small_body_is_not_refused_for_what_large_ones_hold(monkeypatch):

@@ -42,7 +42,10 @@ async def test_a_tenant_whose_test_failed_waits_its_whole_turn():
     clock = FakeClock()
     breaker = await _opened(clock)
     clock.advance(15)
-    await breaker.record_failure(await breaker.admit("a"), "a")  # open for 30 s now, and "a" goes 15 s after the others
+    await breaker.record_failure(await breaker.admit("a"), "a")
+    assert breaker.seconds_until_admitted("a") == 15 and breaker.seconds_until_admitted("b") == 0
+    await breaker.record_failure(await breaker.admit("b"), "b")  # open for 30 s now, and both go 15 s after the others
+    assert breaker.seconds_until_admitted("a") == 45 and breaker.seconds_until_admitted("c") == 30
     clock.advance(44.5)
     assert await breaker.admit("a") is None and breaker.seconds_until_admitted("a") == 0.5
     clock.advance(0.5)

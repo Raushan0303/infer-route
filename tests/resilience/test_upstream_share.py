@@ -324,9 +324,12 @@ async def test_a_stream_that_counts_its_input_as_it_starts_frees_the_rest_at_onc
             yield StreamStart("s", "m", usage=self.reply.usage)
             yield StreamEnd(self.reply.model_copy(update={"usage": InferRouteUsage(input_tokens=0, output_tokens=0)}))
 
+    monkeypatch.setattr(settings, "upstream_output_tokens_per_minute", "p=10000")
     service = _service(monkeypatch, CountsFirst(InferRouteUsage(input_tokens=900, output_tokens=0)))
-    opened = await service.open_stream(_asking("m", 6_000), {TENANT_HEADER: "a"})
+    asking = _asking("m", 6_000).model_copy(update={"max_completion_tokens": 100})
+    opened = await service.open_stream(asking, {TENANT_HEADER: "a"})
     assert _tokens_used(service) == 900  # and not one event read yet
+    assert service._upstream_shares["p"]._output._used() == 100  # its output is still to come: the most it may be
     async for _ in opened:
         pass
     await opened.aclose()
