@@ -15,7 +15,7 @@ import pytest
 from app.auth.store import KeyStoreError
 from app.budget.ledger import BudgetStoreUnavailable
 from app.mcp.gateway import MCPToolError
-from app.observability.log_words import told
+from app.observability.log_words import told, told_apart
 
 SECRET = "PROMPTSECRET my HIV result"
 APP = Path(__file__).parents[2] / "app"
@@ -138,3 +138,12 @@ def test_an_error_two_steps_back_is_found_too():
 
 def test_an_exception_whose_words_are_somebody_elses_says_so():
     assert told(MCPToolError(f"no record found for {SECRET}")) == "no … found for … result"
+
+
+def test_a_failure_of_several_tasks_names_each_innermost_error_once_and_nobodys_words():
+    lost = ConnectionError(f"no record found for {SECRET}")
+    lost.__cause__ = ConnectionRefusedError(61, "Connect call failed")
+    group = ExceptionGroup(SECRET, [ExceptionGroup("in", [lost]), ValueError(f"connection closed, {SECRET}"), lost])
+    said = told_apart(group)
+    assert said == ("ConnectionError: no … found for … result (ConnectionRefusedError: [Errno 61] Connect call failed); "
+                    "ValueError: connection closed, … result")

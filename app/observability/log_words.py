@@ -159,6 +159,26 @@ def told(error: BaseException, principal=None) -> str:
     return text
 
 
+def told_apart(error: BaseException) -> str:
+    """One line for a failure of a library that runs tasks: each innermost error's type and told(), and the system's
+    error it came from. The group around them says only how many there are."""
+    return "; ".join(dict.fromkeys(_named(inner) for inner in _innermost(error)))
+
+
+def _innermost(error: BaseException) -> list[BaseException]:
+    if isinstance(error, BaseExceptionGroup):
+        return [inner for one in error.exceptions for inner in _innermost(one)]
+    return [error]
+
+
+def _named(error: BaseException) -> str:
+    said = f"{type(error).__name__}: {told(error)}".removesuffix(": ")
+    if isinstance(error, OSError) and error.errno is not None:  # it is the system's own
+        return said
+    systems = [earlier for earlier in _raised_for(error) if isinstance(earlier, OSError) and earlier.errno is not None]
+    return f"{said} ({type(systems[-1]).__name__}: {told(systems[-1])})" if systems else said
+
+
 def _known_words_of(error: BaseException) -> str:
     sqlstate = getattr(error, "sqlstate", None)
     return known_words(str(error)) + (f" (SQLSTATE {sqlstate})" if sqlstate else "")

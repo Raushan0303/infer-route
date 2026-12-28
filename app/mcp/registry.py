@@ -10,6 +10,10 @@ logger = logging.getLogger("inferroute")
 
 # The longest an unhealthy replica waits for its next trial call, while the tool's others answer.
 _TRIAL_AT_LEAST_EVERY_S = 300.0
+# The same after a trial that got the call and never answered: it cost its caller an error, and up to the call's
+# whole deadline, where a refused connection costs a moment and nobody's answer.
+# Default taken 2026-12-28, owner to confirm.
+_TRIAL_AFTER_NO_ANSWER_S = 900.0
 
 
 @dataclass
@@ -165,12 +169,16 @@ class MCPRegistry:
         One call puts it first once the breakers' cooldown has passed, then
         after twice that, and so on up to _TRIAL_AT_LEAST_EVERY_S. A replica
         that is still down costs that call the wait for a connection, and the
-        next replica is asked. `may_try` is False for a call that has less
-        time than the gateway gives: it is no trial.
+        next replica is asked. One that takes the call and hangs costs the
+        caller its answer, so there is no other trial while a call is out on
+        it, and the next waits _TRIAL_AFTER_NO_ANSWER_S. `may_try` is False
+        for a call that has less time than the gateway gives: it is no trial.
         """
         replicas = list(self._replicas.get(tool_name, {}).values())
         now = time.monotonic()
-        trial = next((r for r in replicas if may_try and not r.healthy and now >= r.trial_at), None)
+        trial = None
+        if may_try and any(r.healthy for r in replicas):  # else calls reach them all, and none is spared
+            trial = next((r for r in replicas if not r.healthy and now >= r.trial_at and not r.in_flight), None)
         if trial is not None:
             trial.trial_wait_s = min(2 * trial.trial_wait_s, _TRIAL_AT_LEAST_EVERY_S)
             trial.trial_at = now + trial.trial_wait_s
@@ -185,11 +193,15 @@ class MCPRegistry:
         self._rr_index[tool_name] = idx + 1
         return healthy[idx]
 
-    def mark_unhealthy(self, tool_name: str, replica_id: str):
+    def mark_unhealthy(self, tool_name: str, replica_id: str, *, trial_unanswered: bool = False):
+        """`trial_unanswered`: the call was its trial, and it got the call and never answered."""
         if tool_name in self._replicas and replica_id in self._replicas[tool_name]:
             replica = self._replicas[tool_name][replica_id]
             if replica.healthy:  # else its trials go on as they were
                 replica.trial_wait_s = float(settings.mcp_circuit_breaker_cooldown)
+                replica.trial_at = time.monotonic() + replica.trial_wait_s
+            elif trial_unanswered:
+                replica.trial_wait_s = _TRIAL_AFTER_NO_ANSWER_S
                 replica.trial_at = time.monotonic() + replica.trial_wait_s
             replica.healthy = False
             mcp_replica_health.labels(tool_name=tool_name, replica_id=replica_id).set(0)

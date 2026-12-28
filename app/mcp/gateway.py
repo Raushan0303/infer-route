@@ -8,19 +8,22 @@ failover are InferRoute's addition on top of the protocol.
 What a call's end means, by the rules the chat route has:
   * no connection, or no MCP handshake within upstream_connect_timeout_s
     -> the replica failed, and nothing was sent: the next one is asked
-  * tools/call was turned away before the tool: an HTTP 401, 404 or 429, or a
-    503 with a Retry-After, with no JSON-RPC error in it -> the same
+  * every tools/call that went out was turned away before the tool, by its
+    HTTP reply: a 401, 404 or 429, a 503 with a Retry-After, a redirect that
+    was not followed (Exchange.tool_never_got_it) -> the same
   * the tool server answered, with a result or with a JSON-RPC error of any
     kind -> the replica works; the answer is the caller's (MCPToolError). So
-    is any other HTTP 4xx: the handshake went through, so it is this call's
-    arguments that a proxy refuses (a 413)
-  * tools/call was sent and no answer came (the connection dropped, the
-    call's deadline passed, or a proxy answered with another HTTP 5xx; Envoy
-    says 503 also when the server dropped a call it had taken)
-    -> MCPNoAnswer. The tool may have run, and it may have sent a mail or
-    booked a flight, so no other replica is asked.
+    is any other HTTP 4xx to the only call sent: the handshake went through,
+    so it is this call's arguments that a proxy refuses (a 413)
   * the tool answered, and the calls in flight leave no room for what it
     said (app/mcp/connection.py) -> MCPNoRoom. The replica works.
+  * tools/call was sent, and it ended in any other way: the connection
+    dropped, the call's deadline passed, a proxy answered with another HTTP
+    5xx (Envoy says 503 also when the server dropped a call it had taken) or
+    a page of its own, or the SDK's question after the result failed
+    -> MCPNoAnswer. The tool may have run, and it may have sent a mail or
+    booked a flight, so no other replica is asked. An end nobody thought of
+    is one of these.
 
 A failure counts on the breakers as the failure of the tenant that called
 (app/resilience/breakers.py): its own calls alone never switch a replica off
@@ -43,19 +46,19 @@ _meta (CALLER_META_KEY): the same ID providers see (tenancy.upstream_id_for).
 import logging
 from collections.abc import Callable
 from contextlib import AbstractAsyncContextManager
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import cast
 
 import anyio
 from mcp import Client, MCPError
 from mcp.shared.exceptions import ConnectionClosedError, RequestTimeoutError, SessionNotFoundError
-from mcp_types import CallToolResult, RequestParamsMeta
+from mcp_types import PARSE_ERROR, CallToolResult, RequestParamsMeta
 from pydantic import ValidationError
 
 from app.core.config import settings
 from app.mcp.connection import Exchange, HTTPFailure, NoRoomForResult, ResultRefused, tool_server
 from app.mcp.registry import MCPRegistry, MCPReplica
-from app.observability.log_words import told
+from app.observability.log_words import told_apart
 from app.observability.metrics import mcp_tool_invoke_total
 from app.resilience.breakers import BreakerBoard, Gate
 from app.resilience.circuit_breaker import CircuitBreaker
@@ -87,7 +90,8 @@ class MCPBusy(MCPUnavailable):
 
 
 class MCPNoAnswer(RuntimeError):
-    """A replica got the call and never answered: the tool may have run. `timed_out`: the call's deadline passed."""
+    """A replica got the call, and no answer came that says how it went: the tool may have run. `timed_out`: the
+    call's deadline passed."""
 
     def __init__(self, message: str, *, timed_out: bool):
         super().__init__(message)
@@ -125,45 +129,50 @@ def _payload(result) -> dict:
 # How long a connection may take to close once the result is in hand: the caller is waiting for it.
 _CLOSE_WITHIN_S = 2.0
 
-# The SDK's errors for a request nothing answered. Any other MCPError is an answer.
+# The SDK's errors for a request nothing answered.
 _NOT_ANSWERED = (ConnectionClosedError, RequestTimeoutError, SessionNotFoundError)
 # What an answer raises: an error, a result the SDK or the gateway does not read, or one that breaks the tool's own schema.
 _ANSWERED = (MCPError, ResultRefused, NoRoomForResult, RuntimeError, ValidationError)
-# How a proxy says that it did not pass the call on. A 503 says so only with a Retry-After, which a server that is
-# full sends and a dropped connection does not.
-_TURNED_AWAY = {401, 404, 429}
 
 
 @dataclass
 class _Attempt:
     """One replica's part in a call, as far as it got."""
 
+    exchange: Exchange = field(default_factory=Exchange)
     sent: bool = False  # the replica finished the handshake, and tools/call began to go out
     result: CallToolResult | None = None
     error: Exception | None = None
     cut_off: bool = False  # by the handshake's limit or the call's deadline
 
     @property
-    def turned_away(self) -> bool:
-        """Whether the replica's side said that the call went no further than its door."""
-        error = self.error
-        if isinstance(error, HTTPFailure):
-            turned_away = error.status in _TURNED_AWAY or error.status == 503 and error.retry_after
-            return turned_away and not error.after_the_call
-        return isinstance(error, SessionNotFoundError)
-
-    @property
     def may_have_run(self) -> bool:
-        return self.sent and not self.turned_away
+        return self.sent and not self.exchange.tool_never_got_it
 
     @property
     def refusal(self) -> Exception | None:
         """The error the tool server answered the call with, if that is how it ended."""
-        if isinstance(self.error, HTTPFailure):
-            answered = self.error.status < 500 and not self.turned_away and not self.error.after_the_call
+        error = self.error
+        if isinstance(error, HTTPFailure):
+            answered = error.of_the_arguments
+        elif isinstance(error, MCPError):
+            # PARSE_ERROR is what the SDK says of an answer that is no JSON. Past the result, the error is of its question.
+            answered = not (isinstance(error, _NOT_ANSWERED) or error.code == PARSE_ERROR
+                            or self.exchange.after_the_result)
         else:
-            answered = isinstance(self.error, _ANSWERED) and not isinstance(self.error, _NOT_ANSWERED)
-        return self.error if self.sent and not self.cut_off and answered else None
+            answered = isinstance(error, _ANSWERED)
+        return error if self.may_have_run and not self.cut_off and answered else None
+
+    @property
+    def failure(self) -> str:
+        """How it ended, for the operator: which fault it is, in the known words of whoever said so."""
+        if self.error is None:
+            said = "no answer in time"
+        else:
+            said = told_apart(self.error)
+        if self.exchange.reply and not isinstance(self.error, HTTPFailure):
+            said += f" (the last reply: {self.exchange.reply})"
+        return said + (" when asked for its tools after the result" if self.exchange.after_the_result else "")
 
 
 class MCPGateway:
@@ -196,10 +205,15 @@ class MCPGateway:
         return self._board.gate(self._breaker_key(tool_name, replica_id), tenant=caller)
 
     async def discover(self, endpoint: str, replica_id: str) -> list[str]:
-        """tools/list on an MCP server; register it as a replica of each tool."""
+        """tools/list on an MCP server; register it as a replica of each tool. Raises MCPUnavailable when it fails."""
+        attempt = _Attempt()
         with anyio.fail_after(settings.request_deadline_s):
-            async with self._client_factory(endpoint, Exchange()) as client:
-                result = await client.list_tools()
+            try:
+                async with self._client_factory(endpoint, attempt.exchange) as client:
+                    result = await client.list_tools()
+            except Exception as e:
+                attempt.error = e
+                raise MCPUnavailable(attempt.failure) from e
         names = [t.name for t in result.tools]
         for name in names:
             self._registry.register(name, replica_id, endpoint)
@@ -225,8 +239,10 @@ class MCPGateway:
         deadline_s = settings.request_deadline_s if deadline_s is None else deadline_s
         ends_at = anyio.current_time() + deadline_s
         replicas = self._registry.in_call_order(tool_name, may_try=deadline_s >= settings.request_deadline_s)
+        # An unhealthy one stands before a healthy one only for its trial.
+        trial = replicas[0] if replicas and any(r.healthy for r in replicas) and not replicas[0].healthy else None
         tried: list[str] = []
-        last_error: Exception | None = None
+        last_failure: str | None = None
         breaker_waits: list[float] = []
         busy = False
 
@@ -266,14 +282,15 @@ class MCPGateway:
                 await gate.no_verdict()  # the caller gave it less time than the gateway does
             else:
                 await gate.failed()
-                self._registry.mark_unhealthy(tool_name, replica.replica_id)
-            last_error = attempt.error or TimeoutError("no answer in time")
+                self._registry.mark_unhealthy(tool_name, replica.replica_id,
+                                              trial_unanswered=replica is trial and attempt.may_have_run)
+            last_failure = attempt.failure
             mcp_tool_invoke_total.labels(tool_name=tool_name, status="no_answer" if attempt.may_have_run else "error").inc()
             logger.warning("MCP replica %s failed (the tool may have run: %s): %s", replica.replica_id,
-                           attempt.may_have_run, last_error)
+                           attempt.may_have_run, last_failure)
             if attempt.may_have_run:
                 raise MCPNoAnswer(f"Replica {replica.replica_id!r} of tool '{tool_name}' got the call and did not "
-                                  f"answer: {told(last_error)}", timed_out=attempt.cut_off)
+                                  f"answer: {last_failure}", timed_out=attempt.cut_off)
             if out_of_time:
                 raise MCPDeadline(f"No replica of tool '{tool_name}' was reached in {deadline_s:g} s. Tried: {tried}")
 
@@ -281,19 +298,19 @@ class MCPGateway:
             mcp_tool_invoke_total.labels(tool_name=tool_name, status="busy" if busy else "no_replicas").inc()
             if busy:
                 raise MCPBusy(f"The servers of tool '{tool_name}' have all the calls they may have now", retry_after_s=1)
-        raise MCPUnavailable(f"All replicas for tool '{tool_name}' failed. Tried: {tried}. Last error: {told(last_error) if last_error else None}",
+        raise MCPUnavailable(f"All replicas for tool '{tool_name}' failed. Tried: {tried}. Last error: {last_failure}",
                              retry_after_s=min(breaker_waits, default=None) if not tried else None)
 
     async def _attempt(self, replica: MCPReplica, arguments: dict, meta: RequestParamsMeta | None,
                        ends_at: float, hold: Callable[[int], None] | None) -> _Attempt:
         """The call at one replica. Only a cancel from outside is raised."""
-        attempt, exchange = _Attempt(), Exchange(hold)
+        attempt = _Attempt(Exchange(hold))
         connect_by = anyio.current_time() + settings.upstream_connect_timeout_s
         # anyio's scope, not asyncio.timeout: the SDK closes its session with a request of its own, which a
         # server that hangs would hold for ever, and only a scope goes on cancelling it.
         with anyio.CancelScope(deadline=min(ends_at, connect_by)) as scope:
             try:
-                async with self._client_factory(replica.endpoint, exchange) as client:
+                async with self._client_factory(replica.endpoint, attempt.exchange) as client:
                     scope.deadline = ends_at
                     attempt.sent = True
                     try:
@@ -304,7 +321,7 @@ class MCPGateway:
             except Exception as e:
                 if attempt.error is None:  # else it only failed to close
                     attempt.error = e
-        attempt.error = exchange.fault or attempt.error
+        attempt.error = attempt.exchange.fault or attempt.error
         attempt.cut_off = scope.cancel_called and attempt.result is None and attempt.error is None
         return attempt
 

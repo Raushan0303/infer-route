@@ -130,6 +130,17 @@ async def test_a_refused_connection_never_reached_the_tool():
         await MCPGateway(registry).invoke("search", {}, caller="u_a")
 
 
+@pytest.mark.asyncio
+async def test_an_endpoint_that_redirects_to_its_slash_works_as_before(tool):
+    """Starlette's own way with /mcp when the server is mounted at /mcp/. Such a replica was down after an upgrade."""
+    async with tool.serving() as endpoint:
+        registry = MCPRegistry()
+        gateway = MCPGateway(registry)
+        assert await gateway.discover(endpoint.rstrip("/"), "r1") == ["search"]
+        assert await gateway.invoke("search", {"size": 3}, caller="u_a") == {"content": ["xxx"]}
+    assert (tool.runs, healthy(gateway)) == (1, {"r1": True})
+
+
 # -- an HTTP error in place of an answer -----------------------------------------------
 
 

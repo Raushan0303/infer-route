@@ -11,7 +11,7 @@ import mcp_types as types
 import pytest
 from mcp import Client, MCPError
 from mcp.server.lowlevel import Server
-from mcp.shared.exceptions import ConnectionClosedError, SessionNotFoundError
+from mcp.shared.exceptions import ConnectionClosedError
 from prometheus_client import REGISTRY
 
 from app.core.config import settings
@@ -125,22 +125,6 @@ async def test_a_call_that_was_sent_and_not_answered_is_not_sent_to_another_repl
     assert (tool.runs, other.runs) == (1, 0)
     assert await gateway.invoke("search", {}, caller="u_quiet") == OK  # r1 goes last from now on
     assert (tool.runs, other.runs) == (1, 1)
-
-
-class SessionLost(Client):
-    """The client of a replica that no longer knows the session of the handshake: another process of it answered."""
-
-    async def call_tool(self, *args, **kwargs):
-        raise SessionNotFoundError(code=types.INVALID_REQUEST, message="Session not found")
-
-
-@pytest.mark.asyncio
-async def test_a_call_to_a_lost_session_did_not_run_and_goes_to_the_next_replica():
-    tool, other = Tool(), Tool()
-    gateway = gateway_of(r1=lambda: SessionLost(tool.server), r2=lambda: Client(other.server))
-    assert await gateway.invoke("search", {}, caller="u_a") == OK
-    assert (tool.runs, other.runs) == (0, 1)
-    assert {r["replica_id"]: r["healthy"] for r in gateway._registry.get_status()} == {"r1": False, "r2": True}
 
 
 class Silent:
@@ -279,6 +263,52 @@ async def test_a_replica_that_stays_down_costs_few_calls_a_try_and_none_its_answ
     waits = [b - a for a, b in zip(tries, tries[1:], strict=False)]
     assert tries[0] == begun and waits == [10, 20, 40, 80, 160, 300, 300, 300]
     assert other.runs == 3000 and health("r1") == 0
+
+
+@pytest.mark.asyncio
+async def test_a_replica_that_hangs_gets_one_trial_at_a_time_and_then_waits_fifteen_minutes(clock, monkeypatch):
+    """Each trial cost a caller its whole deadline and its answer: ten callers an hour, up to five of them at once."""
+    monkeypatch.setattr(settings, "request_deadline_s", 0.5)
+    hung, other = Tool(), Tool()
+    gateway = gateway_of(r1=lambda: Client(hung.server), r2=lambda: Client(other.server))
+    gateway._registry.mark_unhealthy("search", "r1")
+    clock.now += 10
+    trial = asyncio.create_task(fails(gateway, MCPNoAnswer, do="hang"))
+    await until(lambda: hung.runs)
+    clock.now += 10_000
+    assert await gateway.invoke("search", {}) == OK and hung.runs == 1  # none beside it
+    assert (await trial).timed_out
+    clock.now += 899
+    assert await gateway.invoke("search", {}) == OK and hung.runs == 1
+    clock.now += 1
+    assert await gateway.invoke("search", {}) == OK and hung.runs == 2 and health("r1") == 1
+
+
+@pytest.mark.asyncio
+async def test_a_trial_that_finds_nobody_there_goes_back_to_every_five_minutes(clock):
+    """The replica that dropped its trial was being restarted, and is now down: that costs no caller its answer."""
+    ends = [Dropping(Tool().server), ConnectionError("refused"), ConnectionError("refused")]
+    gateway = gateway_of(r1=lambda: ends.pop(0) if ends else Client(Tool().server), r2=lambda: Client(Tool().server))
+    gateway._registry.mark_unhealthy("search", "r1")
+    clock.now += 10
+    await fails(gateway, MCPNoAnswer)
+    for wait, left in ((899, 2), (1, 1), (299, 1), (1, 0)):
+        clock.now += wait
+        assert await gateway.invoke("search", {}) == OK and len(ends) == left
+
+
+@pytest.mark.asyncio
+async def test_when_every_replica_failed_a_call_that_is_lost_puts_none_away_for_long(clock):
+    """No trial: with nobody else to ask, the call would have gone there all the same."""
+    lost = [1]
+    gateway = gateway_of(r1=lambda: Dropping(Tool().server) if lost and lost.pop() else Client(Tool().server),
+                         r2=lambda: Client(Tool().server))
+    for replica in ("r1", "r2"):
+        gateway._registry.mark_unhealthy("search", replica)
+    clock.now += 10
+    await fails(gateway, MCPNoAnswer)
+    gateway._registry.mark_healthy("search", "r2")
+    assert await gateway.invoke("search", {}) == OK and health("r1") == 1
 
 
 @pytest.mark.asyncio
