@@ -130,12 +130,14 @@ class RAGService:
         enriched = []
         for result in results:
             doc = await self._store.get_document(tenant_id, namespace, result.doc_id)
+            if doc is None:  # deleted since this process's memory, or the search, had it
+                continue
             enriched.append({
                 "doc_id": result.doc_id,
-                "content": doc.content if doc else "",
+                "content": doc.content,
                 "score": result.score,
                 "source": result.source,
-                "metadata": doc.metadata if doc else {},
+                "metadata": doc.metadata,
             })
         return enriched
 
@@ -145,26 +147,41 @@ class RAGService:
         namespace: str,
         documents: list[dict],
         embeddings: list[list[float]] = None,
+        *,
+        max_stored_bytes: int | None = None,
     ) -> UpsertResult:
-        """Store the documents (VectorStore.upsert: raises DocumentIdTaken, storing none of them).
+        """Store the documents (VectorStore.upsert: raises DocumentIdTaken, StorageFull or WrittenTooMuch, storing none).
 
         The caches are told after the write, however it ended (one cut off
         at its deadline may have reached Postgres), so none answers from the
         old documents.
         """
-        docs = []
-        for i, d in enumerate(documents):
-            doc = Document(
-                id=d["id"],
-                content=d["content"],
-                embedding=embeddings[i] if embeddings else [],
-                namespace=namespace,
-                metadata=d.get("metadata", {}),
-            )
-            docs.append(doc)
-
         try:
-            return await self._store.upsert(tenant_id, namespace, docs)
+            return await self._store.upsert(tenant_id, namespace, _as_documents(namespace, documents, embeddings),
+                                            max_stored_bytes=max_stored_bytes)
         finally:
             if self._versions:
                 await self._versions.outdate(tenant_id, namespace)
+
+    async def refuse_past_limit(self, tenant_id: str, namespace: str, documents: list[dict], *,
+                                with_vectors: bool, max_stored_bytes: int | None = None) -> None:
+        """Raise what upsert() would, now, for a tenant at its storage limit (VectorStore.refuse_past_limit)."""
+        await self._store.refuse_past_limit(tenant_id, namespace, _as_documents(namespace, documents),
+                                            with_vectors=with_vectors, max_stored_bytes=max_stored_bytes)
+
+    async def delete(self, tenant_id: str, namespace: str, ids: list[str] | None = None, *,
+                     max_stored_bytes: int | None = None) -> int:
+        """Delete these documents of the namespace, or all of them (None): how many there were (VectorStore.delete).
+
+        The caches are told as for an upsert, however it ended.
+        """
+        try:
+            return await self._store.delete(tenant_id, namespace, ids, max_stored_bytes=max_stored_bytes)
+        finally:
+            if self._versions:
+                await self._versions.outdate(tenant_id, namespace)
+
+
+def _as_documents(namespace: str, documents: list[dict], embeddings: list[list[float]] | None = None) -> list[Document]:
+    return [Document(id=d["id"], content=d["content"], embedding=embeddings[i] if embeddings else [],
+                     namespace=namespace, metadata=d.get("metadata", {})) for i, d in enumerate(documents)]

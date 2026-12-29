@@ -95,7 +95,11 @@ class SlowPostgres:
         return [] if verb == "INSERT" else [{"id": doc_id} for doc_id in args[2]]
 
     async def fetchval(self, sql: str, *args):
-        return False  # the RAG store's catalog lookup for embedding_model: a table without it
+        return False  # the RAG store's catalog lookups for its later columns: a table without them
+
+    async def fetchrow(self, sql: str, *args) -> dict:
+        await self.execute(sql, *args)
+        return {"bytes": 0, "counted_lately": True, "written": 0, "written_s_ago": None}  # the tenant's count of feedback
 
 
 def rag_state(harness, database, embedder) -> VectorStore:
@@ -310,8 +314,9 @@ async def test_each_write_within_the_deadline_still_succeeds_and_waits_for_a_con
     assert (await harness.request("POST", "/v1/routing/configs", key=ADMIN_TOKEN, json={
         "tenant": "acme", "config_id": "cfg", "targets": []})).status_code == 200
     assert acme_documents(store) == 2 and len(feedback.get_entries()) == 1
-    assert database.committed == ["INSERT", "SELECT", "UPDATE", "INSERT", "INSERT"]
-    assert database.acquire_timeouts == [POOL_ACQUIRE_TIMEOUT_S] * 3
+    documents, feedback, config = ["INSERT", "SELECT", "UPDATE"], ["SET", "INSERT", "SELECT", "UPDATE", "INSERT"], ["INSERT"]
+    assert database.committed == documents + feedback + config
+    assert database.acquire_timeouts == [POOL_ACQUIRE_TIMEOUT_S] * 4  # the upsert asks before its embeddings too
 
 
 @pytest.mark.asyncio

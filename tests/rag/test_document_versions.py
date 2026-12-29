@@ -264,7 +264,7 @@ async def test_an_upsert_cut_off_at_its_deadline_outdates_the_cache(redis):
     before = await service._versions.current("t", "faq")
     started = asyncio.Event()
 
-    async def hangs(*args):
+    async def hangs(*args, **limit):
         started.set()
         await asyncio.Event().wait()
 

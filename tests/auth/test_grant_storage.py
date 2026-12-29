@@ -55,6 +55,20 @@ async def test_the_key_file_keeps_grants_beside_limits_that_720cead_can_read(tmp
 
 
 @pytest.mark.asyncio
+async def test_the_key_file_keeps_what_a_plan_may_store_beside_its_limits_and_only_when_set(tmp_path):
+    path = tmp_path / "keys.json"
+    registry = KeyRegistry(JsonFileKeyStore(path))
+    await registry.set_tenant_limits("acme", Limits(monthly_usd=100.0, rag_storage_bytes=5000))
+    await registry.set_tenant_limits("globex", Limits(monthly_usd=50.0))
+    stored = {entry["tenant"]: entry for entry in json.loads(path.read_text())["tenants"]}
+    assert stored["acme"]["rag_storage_bytes"] == 5000 and "rag_storage_bytes" not in stored["globex"]
+    assert all(set(entry["limits"]) <= LIMITS_720CEAD for entry in stored.values())
+    reread = KeyRegistry(JsonFileKeyStore(path))
+    assert (await reread.tenant_policy("acme")).limits == Limits(monthly_usd=100.0, rag_storage_bytes=5000)
+    assert (await reread.tenant_policy("globex")).limits == Limits(monthly_usd=50.0)
+
+
+@pytest.mark.asyncio
 async def test_a_rotated_key_keeps_its_narrowed_grant(tmp_path):
     registry = KeyRegistry(JsonFileKeyStore(tmp_path / "keys.json"))
     _, record = await registry.issue("acme", "agent", limits=Limits(mcp_tools=("crm_lookup",)))

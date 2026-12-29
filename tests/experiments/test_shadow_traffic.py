@@ -1,7 +1,7 @@
 import pytest
 import asyncio
 from unittest.mock import AsyncMock, MagicMock
-from app.experiments.shadow_traffic import ShadowTrafficManager
+from app.experiments.shadow_traffic import RESULTS_KEPT, ShadowTrafficManager
 
 
 @pytest.mark.asyncio
@@ -67,3 +67,26 @@ async def test_shadow_traffic_sampled():
     await asyncio.sleep(0.1)
 
     assert len(shadow_mgr.get_results()) == 0
+
+
+@pytest.mark.asyncio
+async def test_only_the_newest_replies_are_kept():
+    """Each result holds a whole reply, and calls that ask for it make one in ten of them: a list grew until the end."""
+    shadow_mgr = ShadowTrafficManager()
+    shadow_mgr._percentage = 1.0
+    answered = 0
+
+    async def complete(request):
+        nonlocal answered
+        answered += 1
+        return MagicMock(content=str(answered), usage=MagicMock(input_tokens=1, output_tokens=1))
+
+    adapter = MagicMock(complete=complete)
+    for _ in range(RESULTS_KEPT + 5):
+        await shadow_mgr.maybe_shadow(MagicMock(), adapter)
+    for _ in range(100):
+        if len(shadow_mgr.get_results()) == RESULTS_KEPT and answered == RESULTS_KEPT + 5:
+            break
+        await asyncio.sleep(0)
+    kept = [result["content"] for result in shadow_mgr.get_results()]
+    assert kept == [str(n) for n in range(6, RESULTS_KEPT + 6)]

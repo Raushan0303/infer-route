@@ -47,7 +47,10 @@ class FakeRag:
         self.upserted = []
         self.queries = []
 
-    async def upsert(self, tenant_id, namespace, documents, embeddings):
+    async def refuse_past_limit(self, *args, **limit):
+        pass
+
+    async def upsert(self, tenant_id, namespace, documents, embeddings, max_stored_bytes):
         self.upserted.append((documents, embeddings))
         return UpsertResult(count=len(documents), persisted=True)
 

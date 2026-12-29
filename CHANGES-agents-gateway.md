@@ -3756,6 +3756,68 @@ Three gaps from the reviewers: the circuit breaker did not work for streams (ROU
 - Default taken 2026-12-29, owner to confirm: signs of life alone are waited for twice the read timeout (240 s), and 15 minutes inside a thinking or tool block, or a reply checked against a schema. Why: 240 s is below the deadline, so the breakers hear of it, and nothing the reference describes takes that long outside those blocks.
 - Default taken 2026-12-29, owner to confirm: FirstTokenSlow's numbers (three times the last day's median, 5 s, 20 streams in 15 minutes, 100 over the day, for 15 minutes), and that it is a ticket.
 
+## Lane store (2026-12-29): what changed and why
+
+Four reviews in a row found one more place that one tenant could fill for all the others. This time it was the Postgres disk (SEC-T1, SEC-T2, RUN-R4-4), and going through the code for the rest found two more ways to fill the same disk, both for nothing.
+
+**One tenant could fill the Postgres disk**
+
+- 43 upserts of small texts with 28 KB of metadata each grew `rag_documents` by 387 MiB in 10.8 s, for $0.0003, and deleting the tenant left the table at 387 MiB. Nothing counted what a tenant had stored.
+- A tenant's documents may now take 1 GiB (`INFERROUTE_RAG_STORAGE_MAX_BYTES_PER_TENANT`, or `rag_storage_bytes` on its plan, by the admin API or `tenants set --rag-storage-bytes`). The same tenant, sending for 45 s: 107 upserts, then 403 `storage_full` at 1,021 MiB counted, with the table at 963 MiB.
+- What counts is what Postgres takes: text, metadata, vector, index entries and the row, estimated when the row is written and kept with it (`rag_documents.stored_bytes`). The estimate was never below the table's real growth in what we measured: 1.03 times for vectors and metadata, up to 5 for text that Postgres packs well, 8 for lists of digits.
+- The count is a row for each tenant (`tenant_storage`), locked inside the write's own transaction. So upserts at once in several processes stop at the limit together, and a write that fails changes no count. A replaced document counts for the difference. The look before the embeddings are paid for says the same, without the lock.
+- Replacing the same 600 documents for 80 s held 17 MiB and took 1.4 GiB, since Postgres keeps a replaced row's room until autovacuum has been there. So a tenant may also write no more than its limit within an hour: then a 429 `storage_write_limit` with `Retry-After`. The same load now stops at 950 to 980 MiB.
+- Deleting a tenant deletes its rows and its count at once. The room is Postgres's to give back: autovacuum did so after 121 s with the default settings, and the file went from 963 to 12 MiB, because that tenant's rows were at its end. Room in the middle of the file stays the table's, and is used for the next documents.
+- `/v1/usage` shows what a tenant's documents take and may take. `inferroute_storage_refused_total{store,tenant_id}` counts what was refused. No alert: the limit did its work, and the tenant was told.
+
+**The same disk, two more ways**
+
+- Feedback: free, 10 a second and up to 8 KB each, so some 6 GB a day, kept for ever. A tenant's may take 256 MiB (`INFERROUTE_FEEDBACK_MAX_BYTES_PER_TENANT`).
+- Metadata of calls: it is kept with each usage row for 400 days, and a cache hit has a row too. At the default rate, cache hits with the most metadata that OpenAI's limits allow added 9.1 GiB a day (31.6 in characters of four bytes) for nothing, where rows without it add 0.7. The first 1,024 bytes of a call's metadata are now free; past them, a tenant's calls may carry as much again for each call its rate admits, a day's worth at once, then a 429 `metadata_limit`. Any one call may still carry all that OpenAI allows.
+
+**A tenant could not delete its documents**
+
+- `POST /v1/rag/delete` with `ids`, or `"all": true`, in one namespace of its own. They leave Postgres, this instance's memory and index, and every cached answer (the namespace's version changes, as with an upsert). Another instance that still has one in memory asks Postgres before it answers with it.
+- A search whose document was gone by the time its text was read (another instance, or the tenant's deletion) gave an empty text in its place. It is left out.
+
+**Every other place**
+
+- OPERATIONS.md, "What one tenant can take", lists every table, both Redis servers, the outbox, logs, traces, series, memory, connections and places: one tenant's most, everybody's, and the file with the limit. It was made from the code. Those with no limit are in bold, with what they cost. A test fails when a new Postgres table is not in it.
+- Each counter had a second line in `/metrics` with the time it began, which nothing read. 5,000 tenants with 3 models each were 180,291 lines, 18 MB and 0.65 s of the event loop a scrape; now 90,223, 8 MB and 0.33 s.
+- The shadow provider's replies were kept in memory until the process ended (with `INFERROUTE_SHADOW_TRAFFIC_ENABLED`, off by default). The newest 100 are.
+- A pool that a reconnect opens and then does not use (an extension missing, a refused migration) was closed by the code, but no test saw it: with the line taken out, 5 refused reconnects left 10 connections open. A test counts them now.
+
+**The migrations**
+
+- 9, `tenant storage`: the `tenant_storage` table, and `tenant_limits.rag_storage_bytes`. 10, `RAG document sizes`: `rag_documents.stored_bytes`, with no default. Both are instant on a table of any size: nothing is rewritten and no row is read. An index on `feedback(tenant_id)` is built after the start, without locking the table.
+- Documents from before have no size of their own: they are estimated from the row, when the tenant next writes. Each tenant is counted then, and once a day after, which also catches what the previous release writes during a deploy and what an operator deletes by hand. Counting a full one took 0.1 s (110,000 documents, 922 MiB).
+- The previous release, and the commit before this lane, run on the new schema (`tests/core/check_previous_release.py`). A table that has not got the column yet stores as before, with no limit.
+
+**Left**
+
+- There is no limit on all tenants together: the disk must hold them. OPERATIONS.md has the sum and the queries.
+- Usage rows have no limit but the plan's rate: 0.7 GB a day at the default 10 calls a second, for nothing when they are cache hits, plus their metadata. They are the bill.
+- The cache Redis has no share for each tenant. One that fills it costs the others misses, and their calls the provider's price.
+- Autovacuum may leave up to a fifth of a large table's rows dead before it runs.
+- Metadata, like calls in flight, is counted in each process: N instances let through N times as much.
+- A tenant whose limit is lowered just after it wrote a lot waits for its hour to pass, longer by as much as the old limit was larger.
+- A tenant cannot delete its feedback: when that is full, the operator deletes old rows or raises the setting.
+- The `/v1/rag/delete` of a whole namespace is one transaction, and ends at the write deadline (90 s).
+
+**Tests**
+
+- New files: `tests/rag/test_storage_limit_postgres.py` and `tests/gateway/test_storage_limit_postgres.py`, on a real Postgres; `tests/rag/test_stored_bytes.py`, `tests/core/test_tenant_storage.py` and `tests/ops/test_what_a_tenant_can_take.py`.
+- New cases in `test_attribution.py`, `test_schema_versions_postgres.py`, `test_database_backoff.py`, `test_store.py`, `test_store_memory_cap.py`, `test_store_state_postgres.py`, `test_degraded_search.py`, `test_error_table.py`, `test_grant_storage.py`, `test_cli.py`, `test_metric_cardinality.py` and `test_shadow_traffic.py`.
+- `app/core/database.py`, `app/rag/store.py`, `app/core/tenant_storage.py` and `app/gateway/attribution.py` are now under the planted-bug gate. Killed: 160 of 170, 353 of 366, 43 of 43 and 33 of 33; the other 23 are in `equivalent.json`, each with its reason. The first run of the first two, with the tests there were, killed 75% and 72%. The 42 bugs on the lines this lane changed in `keys.py`, `errors.py` and `routes.py` are all killed. The gate now holds about 6,900 bugs, some 1,150 for each of the six nightly parts.
+
+**Defaults taken**
+
+- Default taken 2026-12-29, owner to confirm: 1 GiB of documents for a tenant (some 110,000 short ones with vectors of 1,536 numbers), and as much written in an hour.
+- Default taken 2026-12-29, owner to confirm: 256 MiB of feedback for a tenant.
+- Default taken 2026-12-29, owner to confirm: 1,024 bytes of metadata free with each call, and as many again on average (`METADATA_BYTES_A_CALL`), no setting.
+- Default taken 2026-12-29, owner to confirm: a full store is a 403 `storage_full`, which clients do not retry, and not a 429 or 507; a deletion is `POST /v1/rag/delete`, since clients and proxies may drop the body of a `DELETE`.
+- Default taken 2026-12-29, owner to confirm: a tenant is counted again once a day (`RECOUNT_AFTER`).
+
 ## What an existing caller will notice (changed on purpose)
 
 1. A call without an `ir_` key gets a 401. For local use, `INFERROUTE_AUTH_MODE=open`.
@@ -3865,6 +3927,12 @@ Three gaps from the reviewers: the circuit breaker did not work for streams (ROU
 105. For the operator: `/v1/health/ready` answers 503 while usage rows have no place to go, with the check `usage_rows`. The one-host deployment needs `GRAFANA_ADMIN_PASSWORD`. The log no longer holds a provider's message whole.
 106. A chat, an embeddings call or a tool call can get a 503 `gateway_overloaded` while the gateway still has free places, when its backend holds three times as many calls as there are free places. Before, only a provider that had 384 answered so.
 107. `/v1/embeddings` with several inputs answers in chunks, without a `Content-Length`, and writes at most 9 digits a number.
+108. A tenant whose RAG documents take 1 GiB of Postgres (or its plan's `rag_storage_bytes`) gets a 403 `storage_full` for the next upsert, before its embeddings are paid for, and one that has written that much within an hour a 429 `storage_write_limit`. A tenant that is past the limit when this release is installed keeps what it has, and can replace and delete.
+109. Feedback past 256 MiB for a tenant is a 403 `storage_full`.
+110. A tenant whose calls carry much more than 1,024 bytes of `metadata` each, at its full rate for hours, gets a 429 `metadata_limit`. A call with less goes through at once.
+111. `/v1/usage` has `storage`, a new field. `POST /v1/rag/delete` is a new route.
+112. A RAG answer can hold fewer than `top_k` documents when one was deleted meanwhile. It held an empty text in its place.
+113. For the operator: `/metrics` has no `_created` series any more. Nothing of ours read them; a query of your own that does needs changing.
 
 ## Found and left for later
 

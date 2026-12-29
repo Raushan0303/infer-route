@@ -29,7 +29,7 @@ from typing import Callable, TextIO
 
 from app.auth.audit import Actor, AuditEntry
 from app.auth.authenticator import admin_token_matches, token_digest
-from app.auth.keys import Limits
+from app.auth.keys import PLAN_ONLY, Limits
 from app.auth.registry import KeyNotActive, KeyRegistry
 from app.auth.store import JsonFileKeyStore, KeyFileContents, KeyStoreError, PostgresKeyStore
 from app.gateway.tenancy import tenant_id_for_name
@@ -93,6 +93,9 @@ def build_parser() -> argparse.ArgumentParser:
     _add_limit_flags(plan)
     plan.add_argument("--semantic-cache", action="store_true", default=None,
                       help="also answer a question with the stored answer to a similar one (default: off)")
+    plan.add_argument("--rag-storage-bytes", type=int, metavar="N",
+                      help="what its RAG documents may take of Postgres, and what it may write of them in an hour "
+                           "(default: INFERROUTE_RAG_STORAGE_MAX_BYTES_PER_TENANT)")
     tenant_commands.add_parser("list", help="list tenant plans")
 
     ledgers = groups.add_parser("ledger", help="the spend and token counters the limits are checked against")
@@ -109,7 +112,7 @@ def build_parser() -> argparse.ArgumentParser:
 
 def _limits(args: argparse.Namespace) -> Limits:
     limits = {name: getattr(args, name) for _, name, _ in _LIMIT_FLAGS}
-    return Limits.from_dict(limits | {"semantic_cache": getattr(args, "semantic_cache", None)})  # a plan's only
+    return Limits.from_dict(limits | {name: getattr(args, name, None) for name in PLAN_ONLY})
 
 
 def _models(value: str | None) -> list[str]:

@@ -9,12 +9,13 @@ tenant could grow the gateway's memory and the scrape without limit. Here
 import secrets
 
 import pytest
-from prometheus_client import REGISTRY
+from prometheus_client import REGISTRY, generate_latest
 
 from app.gateway.routes import _build_rag_transform
 from app.gateway.models import InferRouteRequest
 from app.mcp.gateway import MCPGateway, MCPToolNotFound
 from app.mcp.registry import MCPRegistry
+from app.observability.metrics import request_total
 from app.rag.rag_service import RAGService
 from app.rag.retriever import HybridRetriever
 from app.rag.store import VectorStore
@@ -33,6 +34,13 @@ def random_name() -> str:
 class OneDocument:
     async def query(self, tenant_id, namespace, text, top_k=3):
         return [{"content": "Refunds take 5 days.", "doc_id": "d1", "score": 0.9, "source": "policy.md"}]
+
+
+def test_a_tenant_s_counter_is_one_line_of_a_scrape():
+    """It was two: its count, and a `_created` time that nothing reads (RUN-R4-4)."""
+    tenant = random_name()
+    request_total.labels(provider="openai", status="success", tenant_id=tenant).inc()
+    assert generate_latest(REGISTRY).decode().count(tenant) == 1
 
 
 def chat_request(namespace: str) -> InferRouteRequest:

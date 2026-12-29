@@ -44,13 +44,14 @@ from app.budget.ledger import BudgetExceeded, BudgetStoreUnavailable
 from app.core.config import settings
 from app.core.connection_share import PoolBusy
 from app.core.foreign_text import repeatable, shortened
+from app.core.tenant_storage import StorageFull, WrittenTooMuch
 from app.gateway import models as gateway_models
 from app.gateway.billing_signal import BILLED_HEADER, SHOULD_RETRY_HEADER, Billed, most
 from app.gateway.models import UnsupportedValue
 from app.observability.access_log import TOLD_TO_WAIT, note
 from app.observability.log_words import place, provider_said, reason, told
-from app.observability.logs import current_request_state
-from app.observability.metrics import gateway_overloaded_total
+from app.observability.logs import current_request_state, request_fields
+from app.observability.metrics import gateway_overloaded_total, storage_refused_total
 from app.ratelimit.outage import LimitsUnavailable
 from app.resilience.failover import NoProviderAvailable, ProvidersExhausted
 from app.routing.config_registry import ConfigLookupFailed, RoutingConfigNotFound, RoutingConfigUnusable
@@ -151,6 +152,8 @@ def add_framework_error_handlers(app) -> None:
     app.add_exception_handler(StarletteHTTPException, http_error_handler)
     app.add_exception_handler(RequestValidationError, request_validation_handler)
     app.add_exception_handler(PoolBusy, pool_busy_handler)
+    app.add_exception_handler(StorageFull, storage_refused_handler)
+    app.add_exception_handler(WrittenTooMuch, storage_refused_handler)
 
 
 async def pool_busy_handler(request: Request, exc: PoolBusy) -> JSONResponse:
@@ -160,6 +163,25 @@ async def pool_busy_handler(request: Request, exc: PoolBusy) -> JSONResponse:
     return await gateway_error_handler(request, GatewayError(
         503, "The gateway's Postgres connections are all in use, and nothing of this request was stored. Try again "
              "shortly", error_type="server_error", code="gateway_overloaded", headers={"Retry-After": "1"}))
+
+
+async def storage_refused_handler(request: Request, exc: StorageFull | WrittenTooMuch) -> JSONResponse:
+    """The tenant is at a limit of its own (app/core/tenant_storage.py), and nothing of the request was stored.
+
+    Full is a 403, which clients do not retry: only a deletion, or a larger
+    plan, changes it. Too much written lately is a 429, and passes.
+    """
+    storage_refused_total.labels(store=exc.store.name, tenant_id=request_fields().get("tenant_id", "none")).inc()
+    if isinstance(exc, WrittenTooMuch):
+        error = GatewayError(429, f"{exc}. Nothing was stored; try again in {exc.retry_after_s} s",
+                             error_type="rate_limit_error", code="storage_write_limit",
+                             headers={"Retry-After": str(exc.retry_after_s)},
+                             extra={"limit_bytes": exc.limit, "retry_after": exc.retry_after_s})
+    else:
+        error = GatewayError(403, f"{exc}. Nothing was stored. {exc.store.how_to_make_room}",
+                             error_type="permission_error", code="storage_full",
+                             extra={"limit_bytes": exc.limit, "used_bytes": exc.used, "needed_bytes": exc.needed})
+    return await gateway_error_handler(request, error)
 
 
 async def request_validation_handler(request: Request, exc: RequestValidationError) -> JSONResponse:

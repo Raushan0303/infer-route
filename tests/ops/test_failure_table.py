@@ -64,6 +64,13 @@ PROOFS: dict[str, tuple[str, ...]] = {
         "alert:InferRouteCpuHigh", "alert:InferRouteLateLoop"),
     "The gateway out of memory": ("alert:InferRouteMemoryHigh", "alert:InferRouteMemoryAlmostOut",
                                   "alert:InferRouteRestarting"),
+    "One tenant's store full": (
+        "tests/gateway/test_storage_limit_postgres.py::"
+        "test_a_full_tenant_is_refused_before_its_embeddings_are_paid_for_and_makes_room_itself",
+        "tests/gateway/test_storage_limit_postgres.py::"
+        "test_a_tenant_that_replaces_its_documents_without_end_is_told_when_to_go_on",
+        "tests/gateway/test_storage_limit_postgres.py::"
+        "test_feedback_stops_at_its_limit_and_is_not_kept_in_memory_past_it"),
     "Postgres refusing rows": (
         "tests/gateway/test_usage_log.py::test_a_row_postgres_rejects_is_dropped_loudly_not_kept_to_fail_again",),
     "An instance killed with SIGKILL": (
@@ -96,6 +103,7 @@ SAYS: dict[str, tuple[str, ...]] = {
     "The host's disk filling": ("Nothing until it is full", "calls go on and are not billed"),
     "The gateway out of CPU": ("Every call on the instance waits", "InferRouteLateLoop"),
     "The gateway out of memory": ("The kernel kills it", "calls in flight are cut off"),
+    "One tenant's store full": ("403 `storage_full`", "nobody else notices", "`inferroute_storage_refused_total"),
     "Postgres refusing rows": ("UsageRowsDropped", "LOST"),
     "An instance killed with SIGKILL": (
         "Requests in flight on it are cut off", "`inferroute_usage_attempts_interrupted_total`",

@@ -180,12 +180,15 @@ _OUTAGE_CHOICES = ("rate_limit_on_outage", "quota_on_outage")
 _PATTERN_LIMITS = ("mcp_tools",)
 # On or off. A plan's only: a key is refused one (KeyRegistry.issue).
 _SWITCHES = ("semantic_cache",)
+# Bytes a tenant may store. A plan's only, like the switches.
+_STORAGE_LIMITS = ("rag_storage_bytes",)
+PLAN_ONLY = _SWITCHES + _STORAGE_LIMITS
 # Stored next to "limits", never in it: the key file's "mcp_tools" entry, and
 # a column of its own in Postgres. 720cead and earlier refuse a stored limit
 # they do not know, so one plan's grant inside "limits" made every key in a
 # key file unreadable to them (and that tenant's keys 500s on Postgres), in a
 # fleet part-way through an upgrade or after a rollback (SK18-1).
-STORED_APART = _PATTERN_LIMITS + _SWITCHES
+STORED_APART = _PATTERN_LIMITS + PLAN_ONLY
 
 
 @dataclass(frozen=True)
@@ -209,6 +212,9 @@ class Limits:
     # A plan may turn on the semantic cache (app/cache/semantic_cache.py): an answer to
     # a similar question is then served to another. None is off.
     semantic_cache: bool | None = None
+    # What the tenant's RAG documents may take of Postgres, and what it may write of them in an hour
+    # (app/core/tenant_storage.py). None: INFERROUTE_RAG_STORAGE_MAX_BYTES_PER_TENANT.
+    rag_storage_bytes: int | None = None
 
     @classmethod
     def from_dict(cls, data: dict | None) -> "Limits":
@@ -228,7 +234,7 @@ class Limits:
             elif name in _OUTAGE_CHOICES:
                 values[name] = _outage_choice(name, value)
             else:
-                values[name] = _int_limit(name, value) if name in _INT_LIMITS else _usd_limit(name, value)
+                values[name] = _int_limit(name, value) if name in _INT_LIMITS + _STORAGE_LIMITS else _usd_limit(name, value)
         return cls(**values)  # type: ignore[arg-type]  # each value was checked for its field above
 
     def to_dict(self) -> dict:
@@ -246,13 +252,15 @@ class Limits:
         return None if self.mcp_tools is None else list(self.mcp_tools)
 
     @classmethod
-    def from_stored(cls, data: dict | None, mcp_tools, semantic_cache=None) -> "Limits":
+    def from_stored(cls, data: dict | None, mcp_tools, semantic_cache=None, rag_storage_bytes=None) -> "Limits":
         """The limits a store holds: its "limits" and, next to them, those STORED_APART (None: not set)."""
         merged = dict(data or {})
         if mcp_tools is not None:
             merged["mcp_tools"] = mcp_tools
         if semantic_cache is not None:
             merged["semantic_cache"] = semantic_cache
+        if rag_storage_bytes is not None:
+            merged["rag_storage_bytes"] = rag_storage_bytes
         return cls.from_dict(merged)
 
     def over(self, defaults: "Limits") -> "Limits":
@@ -430,11 +438,14 @@ class TenantPolicy:
             data["mcp_tools"] = self.limits.stored_mcp_tools
         if self.limits.semantic_cache is not None:
             data["semantic_cache"] = self.limits.semantic_cache
+        if self.limits.rag_storage_bytes is not None:
+            data["rag_storage_bytes"] = self.limits.rag_storage_bytes
         return data
 
     @classmethod
     def from_dict(cls, data: dict) -> "TenantPolicy":
-        limits = Limits.from_stored(data.get("limits"), data.get("mcp_tools"), data.get("semantic_cache"))
+        limits = Limits.from_stored(data.get("limits"), data.get("mcp_tools"), data.get("semantic_cache"),
+                                    data.get("rag_storage_bytes"))
         return cls(tenant=data["tenant"], limits=limits,
                    updated_at=_parse_time(data["updated_at"]))
 

@@ -168,7 +168,7 @@ async def test_deleting_a_tenant_takes_its_rows_and_keys_in_one_transaction_and_
 
         deletion = await registry.delete_tenant("acme", acme)
         assert (len(deletion.key_hashes), deletion.had_plan) == (1, True)
-        assert deletion.rows == {"rag_documents": 1, "routing_configs": 1, "feedback": 1}
+        assert deletion.rows == {"tenant_storage": 0, "rag_documents": 1, "routing_configs": 1, "feedback": 1}
         async with pool.acquire() as conn:
             assert await _counts(conn, acme) == {"rag_documents": 0, "routing_configs": 0, "feedback": 0,
                                                  "usage_log": 1}  # the billing record stays
@@ -190,7 +190,8 @@ async def test_without_pgvector_a_tenants_other_rows_still_go(plain_dsn):
         async with pool.acquire() as conn:
             await conn.execute("INSERT INTO feedback (trace_id, thumbs, tenant_id) VALUES ('t', 'up', 't_x')")
             async with conn.transaction():
-                assert await delete_tenant_rows(conn, "t_x") == {"routing_configs": 0, "feedback": 1}
+                assert await delete_tenant_rows(conn, "t_x") == {
+                    "tenant_storage": 0, "routing_configs": 0, "feedback": 1}
     finally:
         await db.close()
 

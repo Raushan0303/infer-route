@@ -27,6 +27,7 @@ from app.rag.retriever import HybridRetriever
 from app.rag.store import VectorStore
 from app.routing.config_registry import RoutingConfig
 from tests.gateway.app_harness import ADMIN_TOKEN, READONLY_ADMIN_TOKEN
+from tests.rag.fake_postgres import NoRagTable
 
 try:  # FastAPI 0.120+ keeps an included router as one entry of app.routes
     from fastapi.routing import iter_route_contexts
@@ -118,6 +119,7 @@ RULES: dict[tuple[str, str], Rule] = {
                                     reads=True),
     ("POST", "/v1/rag/upsert"): Rule(TENANTS, Call("/v1/rag/upsert", {
         "namespace": "faq", "documents": [{"id": "faq-1", "content": f"refund policy: {A_SECRET}"}]})),
+    ("POST", "/v1/rag/delete"): Rule(TENANTS, Call("/v1/rag/delete", {"namespace": "faq", "ids": ["faq-2"]})),
     ("POST", "/v1/mcp/tools/{tool_name}/invoke"): Rule(TENANTS, Call("/v1/mcp/tools/search/invoke",
                                                                      {"payload": {"q": A_SECRET}})),
     ("POST", "/v1/mcp/servers/register"): Rule(ADMIN, Call("/v1/mcp/servers/register",
@@ -275,7 +277,7 @@ async def walk(harness, request):
     """
     harness.sonnet()
     harness.monkeypatch.setattr(usage_export, "db", TenantRowsDatabase())  # the closed periods: none
-    store = VectorStore()
+    store = VectorStore(NoRagTable())  # it answers, so that a deletion is one
     embedder = FakeEmbedder()
     harness.set_state(
         feedback_store=FeedbackStore(), ab_router=ABRouter(), config_registry=InMemoryConfigs(),

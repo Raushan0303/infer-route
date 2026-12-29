@@ -1,0 +1,128 @@
+"""What each tenant has stored in the shared Postgres, and the limits on it (SEC-T1).
+
+One disk holds every tenant's documents and feedback, the keys and the bill.
+Nothing kept a tenant from filling it: 43 upserts of small texts with 28 KB of
+metadata each grew rag_documents by 387 MiB in 11 s, for $0.0003. So each
+store a tenant writes to has a row for the tenant in tenant_storage with what
+it holds, and two limits, both from the one number a plan sets:
+
+- What it holds, in bytes: `limit`.
+- What it writes, `limit` an hour, all of it at once if it likes. A row that
+  is replaced or deleted keeps its room on the disk until autovacuum has been
+  there, a minute or two later. 600 documents replaced again and again held 17 MiB
+  and took 1.4 GiB in 80 s.
+
+The row is locked for the write's own transaction, so a tenant's writes wait
+for each other in every gateway process, and each sees what the one before
+it left. A write that does not commit changes no count.
+
+A tenant's row is made, and its bytes counted from the table itself, at its
+first write; no migration has to count a large table. They are counted again
+at the first write after RECOUNT_AFTER: rows come and go that no count hears
+of (the release before this one during a deploy, an operator's DELETE).
+"""
+import math
+from dataclasses import dataclass
+from typing import Any
+
+from app.core.connection_share import PoolBusy
+from app.core.database import LockNotAvailableError
+
+RECOUNT_AFTER = "1 day"
+# How long a write waits for the tenant's others, in this process and the rest. Less than a statement may take (30 s):
+# that would read as Postgres failing, and leave the documents in this process's memory only.
+LOCK_WAIT = "20s"
+WRITTEN_PER_S = 1 / 3600  # of the limit
+
+_OPEN = "INSERT INTO tenant_storage (tenant_id, store) VALUES ($1, $2) ON CONFLICT DO NOTHING"
+_READ = f"""SELECT bytes, counted_at > clock_timestamp() - interval '{RECOUNT_AFTER}' AS counted_lately, written,
+    EXTRACT(EPOCH FROM clock_timestamp() - written_at)::float8 AS written_s_ago
+    FROM tenant_storage WHERE tenant_id = $1 AND store = $2"""
+_COUNTED = "UPDATE tenant_storage SET bytes = $3, counted_at = clock_timestamp() WHERE tenant_id = $1 AND store = $2"
+_ADD = """UPDATE tenant_storage SET bytes = GREATEST(bytes + $3, 0), written = $4, written_at = clock_timestamp()
+    WHERE tenant_id = $1 AND store = $2"""
+
+
+@dataclass(frozen=True)
+class Store:
+    name: str
+    what: str  # what it holds, in the error a caller reads
+    how_to_make_room: str  # and what the caller can do about it, there too
+    count_sql: str  # the bytes of tenant $1's rows
+
+
+class StorageFull(Exception):
+    """The write would take the tenant past what it may store. Nothing was written."""
+
+    def __init__(self, store: Store, limit: int, used: int, needed: int):
+        super().__init__(f"This tenant's {store.what} would pass its storage limit: it may hold {limit} bytes, holds "
+                         f"{used}, and this request adds {needed}")
+        self.store, self.limit, self.used, self.needed = store, limit, used, needed
+
+
+class WrittenTooMuch(Exception):
+    """The tenant has written as much as it may for now. Nothing was written, and a retry after `retry_after_s` can be."""
+
+    def __init__(self, store: Store, limit: int, retry_after_s: int):
+        super().__init__(f"This tenant has written too much to its {store.what} lately: it may write {limit} bytes an "
+                         "hour, documents it replaces included")
+        self.store, self.limit, self.retry_after_s = store, limit, retry_after_s
+
+
+@dataclass(frozen=True)
+class Held:
+    """What a tenant holds in a store, and what it has written lately, less what an hour's allowance has made good."""
+
+    store: Store
+    limit: int
+    bytes: int
+    written: float
+
+    def refuse(self, change: int, written: int) -> None:
+        """Raise when a write of `written` bytes, which changes what is held by `change`, may not be made.
+
+        One that adds nothing is never StorageFull: a tenant past a limit
+        that came later, or was lowered, can still correct what it has.
+        """
+        if change > 0 and self.bytes + change > self.limit:
+            raise StorageFull(self.store, self.limit, self.bytes, change)
+        too_much = self.written + written - self.limit
+        if self.written > 0 and too_much > 0:
+            raise WrittenTooMuch(self.store, self.limit, math.ceil(min(too_much, self.written)
+                                                                   / (self.limit * WRITTEN_PER_S)))
+
+
+def _held(row: Any, store: Store, limit: int, counted: int) -> Held:
+    if row is None:
+        return Held(store, limit, counted, 0.0)
+    made_good = max(row["written_s_ago"] or 0.0, 0.0) * limit * WRITTEN_PER_S
+    return Held(store, limit, counted, max(row["written"] - made_good, 0.0))
+
+
+async def read(conn: Any, tenant_id: str, store: Store, limit: int) -> Held:
+    """What the tenant holds now: for a look before the write, which hold() decides."""
+    row = await conn.fetchrow(_READ, tenant_id, store.name)
+    counted = row["bytes"] if row is not None else None
+    if counted is None:
+        counted = int(await conn.fetchval(store.count_sql, tenant_id))
+    return _held(row, store, limit, counted)
+
+
+async def hold(conn: Any, tenant_id: str, store: Store, limit: int) -> Held:
+    """The tenant's row, locked until the transaction ends, and what it says. PoolBusy after LOCK_WAIT."""
+    try:
+        await conn.execute(f"SET LOCAL lock_timeout = '{LOCK_WAIT}'")
+        await conn.execute(_OPEN, tenant_id, store.name)
+        row = await conn.fetchrow(_READ + " FOR UPDATE", tenant_id, store.name)
+    except LockNotAvailableError:
+        raise PoolBusy("the tenant's other writes hold its count") from None
+    counted = row["bytes"]
+    if counted is None or not row["counted_lately"]:
+        counted = int(await conn.fetchval(store.count_sql, tenant_id))
+        await conn.execute(_COUNTED, tenant_id, store.name, counted)
+    return _held(row, store, limit, counted)
+
+
+async def add(conn: Any, tenant_id: str, held: Held, change: int, written: int = 0) -> None:
+    """Count a write made in this transaction, under hold()'s lock."""
+    await conn.execute(_ADD, tenant_id, held.store.name, change, math.ceil(held.written) + written)

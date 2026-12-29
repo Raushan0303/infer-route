@@ -1,8 +1,12 @@
+import asyncio
 import contextlib
+from types import SimpleNamespace
 
 import pytest
 
 from app.core.database import DatabaseUnavailable
+from app.rag import store as store_module
+from app.rag.degraded import watching_searches
 from app.rag.store import Document, DocumentIdTaken, UpsertResult, VectorStore
 
 
@@ -205,7 +209,7 @@ async def test_a_batch_is_written_in_id_order_with_the_last_version_of_a_repeate
     assert await store.upsert("tenant_a", "faq", batch) == UpsertResult(count=4, persisted=True)
 
     assert table.inserted == [("a", "a"), ("b", "b"), ("c", "c last")]
-    assert (await store.get_document("tenant_a", "faq", "c")).content == "c last"  # memory agrees
+    assert store._store["tenant_a:faq"]["c"].content == "c last"  # memory agrees
 
 
 @pytest.mark.asyncio
@@ -219,3 +223,137 @@ async def test_with_postgres_away_dense_search_skips_vectors_of_another_model():
     upserted = Document(id="mine", content="z", embedding=[0.0, 1.0])
     await store.upsert("tenant_a", "faq", [upserted])
     assert upserted.embedding_model == "text-embedding-3-small"  # stamped with the store's model
+
+
+@pytest.mark.asyncio
+async def test_with_postgres_away_vectors_are_compared_by_their_angle_and_the_nearest_come_first():
+    store = VectorStore(_UnreachableDatabase())
+    await store.upsert("tenant_a", "faq", [
+        Document(id="none", content="no direction", embedding=[0.0, 0.0]),
+        Document(id="half", content="60 degrees off, and longer", embedding=[1.0, 3.0 ** 0.5]),
+        Document(id="same", content="the same way", embedding=[2.0, 0.0]),
+        Document(id="words", content="no vector")])
+    found = await store.query_dense("tenant_a", "faq", [3.0, 0.0])
+    assert found == [("same", pytest.approx(1.0)), ("half", pytest.approx(0.5)), ("none", 0.0)]
+    assert [doc_id for doc_id, _ in await store.query_dense("tenant_a", "faq", [3.0, 0.0], top_k=1)] == ["same"]
+    assert await store.query_dense("tenant_a", "faq", [0.0, 0.0], top_k=1) == [("none", 0.0)]
+
+
+@pytest.mark.asyncio
+async def test_a_document_read_from_memory_with_postgres_away_marks_the_search():
+    store = VectorStore(_UnreachableDatabase())
+    await store.upsert("tenant_a", "faq", [Document(id="d1", content="kept")])
+    with watching_searches() as search:
+        assert (await store.get_document("tenant_a", "faq", "d1")).content == "kept"
+    assert search.degraded
+
+
+@pytest.mark.asyncio
+async def test_keyword_scores_are_okapi_bm25():
+    """k1 = 1.5, b = 0.75 and ln left out of the idf, worked out by hand: three documents, 7/3 words on average."""
+    store = VectorStore(_UnreachableDatabase())
+    await store.upsert("tenant_a", "faq", [Document(id="d1", content="A a b"), Document(id="d2", content="a c"),
+                                           Document(id="d3", content="c d")])
+    await store.upsert("tenant_a", "other", [Document(id="d9", content="a a a a")])  # counts for nothing in "faq"
+    found = await store.query_bm25("tenant_a", "faq", "a B")
+    assert found == [("d1", pytest.approx(4.4563271)), ("d2", pytest.approx(1.7099237))]
+    assert await store.query_bm25("tenant_a", "faq", "a B", top_k=1) == found[:1]
+    # Of two that have the word, the long one scores under 1, and is found.
+    await store.upsert("tenant_a", "long", [Document(id="long", content="a " + "z " * 19), Document(id="short", content="a")])
+    assert await store.query_bm25("tenant_a", "long", "a") == [("short", pytest.approx(2.0240964)),
+                                                               ("long", pytest.approx(0.8527919))]
+    assert await store.query_bm25("tenant_a", "faq", "z") == await store.query_bm25("tenant_a", "none", "a") == []
+
+
+@pytest.mark.asyncio
+async def test_long_work_lets_the_event_loop_go_every_five_milliseconds(monkeypatch):
+    now, turns = [0.0], []
+
+    async def somebody_else():
+        while True:
+            turns.append(now[0])
+            await asyncio.sleep(0)
+
+    monkeypatch.setattr(store_module, "time", SimpleNamespace(monotonic=lambda: now[0]))
+    other = asyncio.create_task(somebody_else())
+    pauses = store_module._Pauses()
+    for now[0] in (0.001, 0.004, 0.005, 0.009, 0.0099, 0.0101):
+        await pauses.point()
+    other.cancel()
+    assert turns == [0.005, 0.0101]
+
+
+@pytest.mark.asyncio
+async def test_work_on_many_documents_may_pause_at_each(monkeypatch):
+    """A full batch is 0.3 s of the event loop for each step, in which no other tenant's call moves."""
+    points = 0
+
+    async def point(self):
+        nonlocal points
+        points += 1
+
+    def counted() -> int:
+        nonlocal points
+        so_far, points = points, 0
+        return so_far
+
+    monkeypatch.setattr(store_module._Pauses, "point", point)
+    store = VectorStore(_UnreachableDatabase())
+    documents = [Document(id=str(n), content="refund", embedding=[1.0]) for n in range(7)]
+    await store._sizes("tenant_a", "faq", documents)
+    assert counted() == 7
+    await store_module._columns(documents, {}, store_module._Pauses())
+    assert counted() == 7
+    await store._remember("tenant_a", "faq", documents)
+    assert counted() == 7
+    await store.query_bm25("tenant_a", "faq", "refund")
+    assert counted() == 14  # to note each, and to score it
+    await store.query_dense("tenant_a", "faq", [1.0])
+    assert counted() == 7
+    for document in documents:
+        document.persisted = False
+    await store.recheck_unpersisted("tenant_a", "faq")
+    assert counted() == 7
+
+
+def test_of_a_long_query_the_beginning_and_the_end_are_searched():
+    half = store_module.SEARCHED_CHARS // 2
+    whole = "first " + "x" * (half - 10) + " middle " + "y" * (half - 9) + " last"  # "middle" is across the middle
+    assert len(whole) == store_module.SEARCHED_CHARS
+    assert {"first", "middle", "last"} <= store_module._KeywordSearch("t:faq", whole)._words
+    longer = "first " + "x" * half + " middle " + "y" * half + " last"
+    words = store_module._KeywordSearch("t:faq", longer)._words
+    assert {"first", "last"} <= words and "middle" not in words
+    assert sum(map(len, words)) + len(words) - 1 <= store_module.SEARCHED_CHARS + 1
+
+
+def test_the_size_of_metadata_counts_keys_and_each_object_once():
+    long = "v" * 5000
+    size = store_module._parsed_json_size
+    assert size([long, long]) == size([long]) + 8  # one more pointer, not one more text
+    assert size({long: None}) - size({"k": None}) == 5000 - 1
+    assert size({"k": [long]}) > 5000
+
+
+def test_a_full_memory_is_cut_back_by_a_tenth():
+    assert VectorStore(max_total_bytes=1005)._cut_back_to == 904
+
+
+@pytest.mark.asyncio
+async def test_an_upsert_and_a_deletion_take_one_of_the_few_places_for_many_rows(monkeypatch):
+    asked = []
+
+    @contextlib.asynccontextmanager
+    async def tenant_connection(database, tenant_id, *, many_rows=False):
+        asked.append((tenant_id, many_rows))
+        raise DatabaseUnavailable
+        yield
+
+    monkeypatch.setattr(store_module, "tenant_connection", tenant_connection)
+    store = VectorStore()
+    assert not (await store.upsert("tenant_a", "faq", [Document(id="a", content="x")])).persisted
+    with pytest.raises(DatabaseUnavailable):
+        await store.delete("tenant_a", "faq", ["a"])
+    assert asked == [("tenant_a", True)] * 2
+    await store.get_document("tenant_a", "faq", "a")
+    assert asked[2:] == [("tenant_a", False)]

@@ -433,8 +433,9 @@ def _deletion_audit(audit: AuditEntry, deletion: TenantDeletion) -> AuditEntry:
 _KEY_COLUMNS = ("key_id, key_hash, tenant, name, created_at, revoked_at, limits, allowed_models, expires_at, scopes, "
                 "mcp_tools")
 _INSERT_KEY = f"INSERT INTO api_keys ({_KEY_COLUMNS}) VALUES ($1, $2, $3, $4, $5, $6, $7::jsonb, $8, $9, $10, $11)"
-# The plan's MCP grant and its semantic cache are columns of their own, beside "limits" (keys.py STORED_APART).
-_TENANT_COLUMNS = "tenant, limits, updated_at, mcp_tools, semantic_cache"
+# The plan's MCP grant, semantic cache and storage limit are columns of their own, beside "limits" (keys.py STORED_APART).
+_TENANT_COLUMNS = "tenant, limits, updated_at, mcp_tools, semantic_cache, rag_storage_bytes"
+_INSERT_TENANT = f"INSERT INTO tenant_limits ({_TENANT_COLUMNS}) VALUES ($1, $2::jsonb, $3, $4, $5, $6)"
 _TOKEN_COLUMNS = "token_id, token_hash, name, tenant_prefix, scopes, created_at, expires_at, revoked_at"
 _AUDIT_COLUMNS = "at, actor, action, tenant, subject, request_id, detail"
 _INSERT_AUDIT = f"INSERT INTO audit_log ({_AUDIT_COLUMNS}) VALUES ($1, $2, $3, $4, $5, $6, $7::jsonb)"
@@ -468,6 +469,12 @@ def _key_args(record: KeyRecord) -> tuple:
     return (record.key_id, record.key_hash, record.tenant, record.name, record.created_at, record.revoked_at,
             json.dumps(record.limits.stored_dict()), list(record.allowed_models), record.expires_at,
             list(record.scopes) if record.scopes is not None else None, record.limits.stored_mcp_tools)
+
+
+def _tenant_args(policy: TenantPolicy) -> tuple:
+    limits = policy.limits
+    return (policy.tenant, json.dumps(limits.stored_dict()), policy.updated_at, limits.stored_mcp_tools,
+            limits.semantic_cache, limits.rag_storage_bytes)
 
 
 def _audit_args(audit: AuditEntry) -> tuple:
@@ -550,12 +557,10 @@ class PostgresKeyStore:
         async def set_policy(conn) -> None:
             await _lock_live_tenant(conn, policy.tenant)
             await conn.execute(
-                f"""INSERT INTO tenant_limits ({_TENANT_COLUMNS}) VALUES ($1, $2::jsonb, $3, $4, $5)
+                f"""{_INSERT_TENANT}
                    ON CONFLICT (tenant) DO UPDATE SET limits = EXCLUDED.limits, updated_at = EXCLUDED.updated_at,
-                   mcp_tools = EXCLUDED.mcp_tools, semantic_cache = EXCLUDED.semantic_cache""",
-                policy.tenant, json.dumps(policy.limits.stored_dict()), policy.updated_at,
-                policy.limits.stored_mcp_tools, policy.limits.semantic_cache,
-            )
+                   mcp_tools = EXCLUDED.mcp_tools, semantic_cache = EXCLUDED.semantic_cache,
+                   rag_storage_bytes = EXCLUDED.rag_storage_bytes""", *_tenant_args(policy))
             await conn.execute(_INSERT_AUDIT, *_audit_args(audit))
 
         await self._transaction(set_policy)
@@ -564,10 +569,7 @@ class PostgresKeyStore:
         async def create(conn) -> bool:
             await _lock_live_tenant(conn, policy.tenant)
             created = await conn.fetchrow(
-                f"""INSERT INTO tenant_limits ({_TENANT_COLUMNS}) VALUES ($1, $2::jsonb, $3, $4, $5)
-                   ON CONFLICT (tenant) DO NOTHING RETURNING tenant""",
-                policy.tenant, json.dumps(policy.limits.stored_dict()), policy.updated_at,
-                policy.limits.stored_mcp_tools, policy.limits.semantic_cache)
+                f"{_INSERT_TENANT} ON CONFLICT (tenant) DO NOTHING RETURNING tenant", *_tenant_args(policy))
             if created is None:
                 return False
             await conn.execute(_INSERT_AUDIT, *_audit_args(audit))
@@ -647,11 +649,8 @@ class PostgresKeyStore:
                 "keys": await _insert_new(conn, _INSERT_KEY + " ON CONFLICT DO NOTHING",
                                           [_key_args(r) for r in contents.keys]),
                 "tenants": await _insert_new(
-                    conn, f"INSERT INTO tenant_limits ({_TENANT_COLUMNS}) VALUES ($1, $2::jsonb, $3, $4, $5) "
-                          "ON CONFLICT (tenant) DO NOTHING",
-                    [(p.tenant, json.dumps(p.limits.stored_dict()), p.updated_at, p.limits.stored_mcp_tools,
-                      p.limits.semantic_cache)
-                     for p in contents.tenants]),
+                    conn, f"{_INSERT_TENANT} ON CONFLICT (tenant) DO NOTHING",
+                    [_tenant_args(policy) for policy in contents.tenants]),
                 "provisioning_tokens": await _insert_new(
                     conn, f"INSERT INTO provisioning_tokens ({_TOKEN_COLUMNS}) VALUES ($1, $2, $3, $4, $5, $6, $7, "
                           f"$8) ON CONFLICT DO NOTHING",
@@ -742,7 +741,8 @@ def _audit_from_row(row) -> AuditEntry:
 
 
 def _tenant_from_row(row) -> TenantPolicy:
-    limits = Limits.from_stored(_json_column(row["limits"]), row["mcp_tools"], row["semantic_cache"])
+    limits = Limits.from_stored(_json_column(row["limits"]), row["mcp_tools"], row["semantic_cache"],
+                                row["rag_storage_bytes"])
     return TenantPolicy(tenant=row["tenant"], limits=limits, updated_at=row["updated_at"])
 
 
