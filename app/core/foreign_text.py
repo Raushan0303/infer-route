@@ -7,12 +7,30 @@ own 400, 84 MB, free to send (EDGE-U1).
 writable_text(): JSON can hold half of a letter ("\\ud83d"), and Python reads
 it without a word. No UTF-8 text can, so a reply that holds one fails as it is
 written: a 500 for an answer that was paid for (SK3-2).
+
+is_storable(): JSON can also hold a NUL ("\\u0000"), and Postgres stores none:
+the write it is part of fails, whole. So every text on its way there is asked
+about first (SEC-R5-1).
 """
 
 # Enough to recognize a field, a tool or a model by.
 MAX_NAME_CHARS = 200
 _CUT = "[...]"
 REPLACEMENT_CHARACTER = "\ufffd"  # U+FFFD, what stands for a letter that could not be read
+
+
+def is_unicode(text: str) -> bool:
+    """False for a str that holds a lone surrogate."""
+    try:
+        text.encode("utf-8")
+    except UnicodeEncodeError:
+        return False
+    return True
+
+
+def is_storable(text: str) -> bool:
+    """Whether Postgres can keep `text`, in a text column or in JSONB: it takes neither a NUL nor a lone surrogate."""
+    return "\0" not in text and is_unicode(text)
 
 
 def shortened(text: str, most: int = MAX_NAME_CHARS) -> str:

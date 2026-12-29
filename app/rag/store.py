@@ -7,16 +7,17 @@ import sys
 import time
 from array import array
 from collections import Counter, OrderedDict
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
 from itertools import chain
+from typing import TypeGuard
 from weakref import WeakValueDictionary
 
 from app.core.config import settings
 from app.core import tenant_storage
 from app.core.connection_share import PoolBusy, tenant_connection
-from app.core.database import POOL_ACQUIRE_TIMEOUT_S, Database, UndefinedColumnError, UndefinedTableError, db
-from app.core.tenant_storage import Held, StorageFull, Store, WrittenTooMuch
+from app.core.database import POOL_ACQUIRE_TIMEOUT_S, Database, DataError, UndefinedColumnError, UndefinedTableError, db
+from app.core.tenant_storage import DataRefused, StorageFull, Store, Write, WrittenTooMuch
 from app.observability.metrics import rag_documents_forgotten_total
 from app.rag.degraded import note_degraded_search
 
@@ -39,8 +40,8 @@ class Document:
 @dataclass(frozen=True)
 class UpsertResult:
     count: int  # how many of the documents are held: with persisted False, those memory had room for
-    # False: Postgres could not be reached, or refused the batch (a write
-    # failed, and the whole batch was rolled back), so the documents live in
+    # False: Postgres could not be reached, or a write failed in it and the
+    # whole batch was rolled back, so the documents live in
     # this process's memory only: gone at the next restart, or when memory is
     # full, and never seen by the gateway's other instances.
     persisted: bool
@@ -142,6 +143,12 @@ _STORED_AS_GIVEN = """SELECT id FROM rag_documents JOIN unnest($3::text[], $4::t
 _RECHECK_EVERY_S = 30.0
 
 
+def _is_the_callers(error: Exception) -> TypeGuard[DataError]:
+    """Whether Postgres refused what the documents hold. A plain 22000 is pgvector's, of a vector that has another
+    size than the column: the embeddings model's fault, and no caller can mend it."""
+    return isinstance(error, DataError) and error.sqlstate != "22000"
+
+
 def _md5(text: str) -> str:
     """As Postgres's md5() gives it. Text it could never hold (half a surrogate pair) matches nothing there."""
     return hashlib.md5(text.encode("utf-8", "surrogatepass"), usedforsecurity=False).hexdigest()
@@ -194,13 +201,15 @@ class _Pauses:
 
 
 async def _write_documents(conn, tenant_id: str, namespace: str, documents: list[Document], *,
-                           model: str | None = None) -> str | None:
+                           model: str | None = None,
+                           sending: Callable[[list[Document]], None] = lambda part: None) -> str | None:
     """Insert `documents` (_in_id_order), or replace those the tenant's namespace holds with their ids.
 
     Returns the first id that is held by another tenant or namespace under
     the old id-only key, or None when all are written. `model`: the one the
-    vectors were made with, when the table has a column for it. Runs inside
-    the batch's transaction, in two passes over the whole batch:
+    vectors were made with, when the table has a column for it. `sending` hears
+    of each part before it goes out: from then on its rows may be on the disk.
+    Runs inside the batch's transaction, in two passes over the whole batch:
 
     1. What is new goes in. ON CONFLICT DO NOTHING with no target checks every
        unique index the table has, the new key's too while its build runs, so
@@ -223,6 +232,7 @@ async def _write_documents(conn, tenant_id: str, namespace: str, documents: list
     there = []
     for start in range(0, len(documents), _DOCUMENTS_PER_STATEMENT):
         part = documents[start:start + _DOCUMENTS_PER_STATEMENT]
+        sending(part)
         inserted = {row["id"] for row in await conn.fetch(
             insert, tenant_id, namespace, *await _columns(part, pauses), *models)}
         there += [doc for doc in part if doc.id not in inserted]
@@ -425,7 +435,8 @@ class VectorStore:
         memory, which BM25 search reads. Raises, storing nothing:
         DocumentIdTaken when the table's earlier key gives a document's id to
         another tenant or namespace, PoolBusy when Postgres had no
-        connection to spare in time, and StorageFull or WrittenTooMuch when
+        connection to spare in time, DataRefused when Postgres cannot keep
+        what a document holds, and StorageFull or WrittenTooMuch when
         the tenant is at its limit: `max_stored_bytes`, or the gateway's.
         """
         now = time.monotonic()
@@ -643,7 +654,9 @@ class VectorStore:
         restart (SEC-S1). The caller hears that nothing was stored.
 
         One transaction, so a write cancelled part way (its request's deadline,
-        app/gateway/write_deadline.py) never sends its COMMIT and leaves nothing.
+        app/gateway/write_deadline.py) never sends its COMMIT and leaves no
+        document. Its rows take their room on the disk all the same, so what it
+        writes is counted before (tenant_storage.counted).
         A cancellation is not caught here: it is no Postgres failure, and the
         batch must not then be kept in memory either.
         """
@@ -651,22 +664,32 @@ class VectorStore:
         sizes = await self._sizes(tenant_id, namespace, documents)
         written = sum(sizes.values())
         try:
-            async with tenant_connection(self._db, tenant_id, many_rows=True) as conn, conn.transaction():
+            async with tenant_connection(self._db, tenant_id, many_rows=True) as conn:
                 model = self._embedding_model if await self._has_column(conn, "embedding_model") else None
-                held: Held | None = None
-                if await self._counts(conn):
-                    held = await tenant_storage.hold(conn, tenant_id, RAG_STORE, limit)
-                    before = int(await conn.fetchval(_BYTES_OF_THESE, tenant_id, namespace, list(sizes)))
-                    held.refuse(written - before, written)
-                taken = await _write_documents(conn, tenant_id, namespace, documents, model=model)
-                if taken is not None:
-                    raise DocumentIdTaken(taken)  # rolls the whole batch back
-                if held is not None:  # both by the rows, as the next count and a deletion have it
-                    after = int(await conn.fetchval(_BYTES_OF_THESE, tenant_id, namespace, list(sizes)))
-                    await tenant_storage.add(conn, tenant_id, held, after - before, after)
+
+                async def bytes_there() -> int:
+                    return int(await conn.fetchval(_BYTES_OF_THESE, tenant_id, namespace, list(sizes)))
+
+                write: Write | None
+                async with (tenant_storage.counted(self._db, conn, tenant_id, RAG_STORE, limit, written, bytes_there)
+                            if await self._counts(conn) else conn.transaction()) as write:
+                    before = await bytes_there() if write is not None else 0
+
+                    def sending(part: list[Document]) -> None:
+                        if write is not None:
+                            write.sending(sum(sizes[doc.id] for doc in part))
+
+                    taken = await _write_documents(conn, tenant_id, namespace, documents, model=model, sending=sending)
+                    if taken is not None:
+                        raise DocumentIdTaken(taken)  # rolls the whole batch back
+                    if write is not None:  # both by the rows, as the next count and a deletion have it
+                        after = await bytes_there()
+                        await tenant_storage.finish(conn, tenant_id, write, after - before, after)
         except (DocumentIdTaken, PoolBusy, StorageFull, WrittenTooMuch):
             raise
         except Exception as e:
+            if _is_the_callers(e):
+                raise DataRefused(e.sqlstate) from None
             logger.warning("Failed to persist RAG documents to Postgres (kept in this process's memory only): %s", e)
             return False
         return True
@@ -782,6 +805,8 @@ class VectorStore:
                     await tenant_storage.add(conn, tenant_id, held, -int(sum(row["bytes"] for row in rows)))
                     await tenant_storage.note_deletion(conn, tenant_id, RAG_STORE, namespace)
             deleted = {row["id"] for row in rows}
+        except DataError as e:
+            raise DataRefused(e.sqlstate) from None
         except UndefinedTableError:
             deleted = set()  # Postgres answered: it has no RAG table, so memory is all there is
         for doc_id, doc in here.items():

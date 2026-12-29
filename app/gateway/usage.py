@@ -36,6 +36,7 @@ from app.core.connection_share import NoPlace, held, shared_connection, tenant_c
 from app.core.database import POOL_ACQUIRE_TIMEOUT_S, db
 from app.gateway.access import current_principal, readable_tenant_id
 from app.gateway.errors import GatewayError
+from app.gateway.text_check import refuse_unstorable
 from app.rag.store import RAG_STORE
 
 logger = logging.getLogger("inferroute")
@@ -156,8 +157,7 @@ def parse_usage_query(params, tenant_id: str, today: date) -> UsageQuery:
                            param="start")
     group_by, after = _group_by(params.get("group_by")), params.get("after")
     for param, value in (("group_by", group_by), ("after", after)):
-        if value and "\0" in value:  # Postgres has no such text: it failed the query, and looked like an outage
-            raise GatewayError(400, f"{param} must not hold a NUL character", code="invalid_value", param=param)
+        refuse_unstorable(value or "", param)  # it failed the query, and looked like an outage
     return UsageQuery(tenant_id=tenant_id, start=start, end=end, group_by=group_by, after=after)
 
 

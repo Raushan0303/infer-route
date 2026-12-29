@@ -10,11 +10,20 @@ it holds, and two limits, both from the one number a plan sets:
 - What it writes, `limit` an hour, all of it at once if it likes. A row that
   is replaced or deleted keeps its room on the disk until autovacuum has been
   there, a minute or two later. 600 documents replaced again and again held 17 MiB
-  and took 1.4 GiB in 80 s.
+  and took 1.4 GiB in 80 s. So does a row whose write was rolled back, and
+  nothing else tells of it: upserts that Postgres refused at their last document
+  took 1.7 GiB in 60 s, under a limit of 20 MiB, and no count moved (SEC-R5-1).
 
-The row is locked for the write's own transaction, so a tenant's writes wait
-for each other in every gateway process, and each sees what the one before
-it left. A write that does not commit changes no count.
+So a write is counted twice (counted()). What it is about to write is taken off
+the hour's allowance in a transaction of its own, before the first row goes
+out: whatever ends the write then (Postgres's refusal, the request's deadline,
+a lost connection, this process's death), it has been counted. What it holds is
+counted in the write's own transaction, and comes and goes with the rows. What
+never went out is given back.
+
+A tenant's writes to a store wait for each other in every gateway process, and
+each sees what the one before it left. The row is locked for the write's own
+transaction too: the deletion of the tenant waits for that one.
 
 The row also keeps when the tenant last deleted something, by namespace
 (note_deletion): an instance may have a document that Postgres never took, and
@@ -25,19 +34,30 @@ first write; no migration has to count a large table. They are counted again
 at the first write after RECOUNT_AFTER: rows come and go that no count hears
 of (the release before this one during a deploy, an operator's DELETE).
 """
+import asyncio
 import json
+import logging
 import math
+import time
+from collections.abc import AsyncIterator, Awaitable, Callable, Coroutine, Iterator
+from contextlib import asynccontextmanager, contextmanager
 from dataclasses import dataclass
 from typing import Any
 
-from app.core.connection_share import PoolBusy
+from app.core.connection_share import PoolBusy, tenant_connection
 from app.core.database import LockNotAvailableError
+from app.observability.logs import start_outside_request
+
+logger = logging.getLogger("inferroute")
 
 RECOUNT_AFTER = "1 day"
 # How long a write waits for the tenant's others, in this process and the rest. Less than a statement may take (30 s):
 # that would read as Postgres failing, and leave the documents in this process's memory only.
 LOCK_WAIT = "20s"
 WRITTEN_PER_S = 1 / 3600  # of the limit
+# When what a failed write did not send is given back, in seconds from one try to the next: Postgres may be away.
+# After the last try the hour makes it good.
+GIVE_BACK_AFTER_S = (0, 1, 5, 30, 120, 600)
 
 _OPEN = "INSERT INTO tenant_storage (tenant_id, store) VALUES ($1, $2) ON CONFLICT DO NOTHING"
 _READ = f"""SELECT bytes, counted_at > clock_timestamp() - interval '{RECOUNT_AFTER}' AS counted_lately, written,
@@ -48,6 +68,11 @@ _ADD = """UPDATE tenant_storage SET bytes = GREATEST(bytes + $3, 0), written = $
     WHERE tenant_id = $1 AND store = $2"""
 _DELETIONS = """SELECT deletions, EXTRACT(EPOCH FROM clock_timestamp())::float8 AS now FROM tenant_storage
     WHERE tenant_id = $1 AND store = $2"""
+# Held to the end of the session, over both transactions of a write: the pool lets go of it with the connection (asyncpg's
+# reset). Beside the other advisory locks' 7349001 to 7349004.
+_TURN = "SELECT pg_advisory_lock(7349005, hashtext($1 || ' ' || $2))"
+# As of written_at, as `written` is. No row is made: the tenant may be deleted by now.
+_GIVE_BACK = "UPDATE tenant_storage SET written = GREATEST(written - $3, 0) WHERE tenant_id = $1 AND store = $2"
 _NOTE_DELETION = "UPDATE tenant_storage SET deletions = $3::jsonb WHERE tenant_id = $1 AND store = $2"
 # A tenant makes up as many namespaces as it likes: past this many, the oldest deletion counts for all of them.
 _DELETIONS_KEPT = 20
@@ -76,8 +101,16 @@ class WrittenTooMuch(Exception):
 
     def __init__(self, store: Store, limit: int, retry_after_s: int):
         super().__init__(f"This tenant has written too much to its {store.what} lately: it may write {limit} bytes an "
-                         "hour, documents it replaces included")
+                         "hour, with what it replaces and what writes that failed had sent")
         self.store, self.limit, self.retry_after_s = store, limit, retry_after_s
+
+
+class DataRefused(Exception):
+    """Postgres refused the values themselves (SQLSTATE class 22): it would again. Nothing was stored."""
+
+    def __init__(self, sqlstate: str):
+        super().__init__(f"Postgres cannot store the text of this request (SQLSTATE {sqlstate})")
+        self.sqlstate = sqlstate
 
 
 @dataclass(frozen=True)
@@ -119,14 +152,26 @@ async def read(conn: Any, tenant_id: str, store: Store, limit: int) -> Held:
     return _held(row, store, limit, counted)
 
 
-async def hold(conn: Any, tenant_id: str, store: Store, limit: int) -> Held:
-    """The tenant's row, locked until the transaction ends, and what it says. PoolBusy after LOCK_WAIT."""
+@contextmanager
+def _busy_past_the_wait() -> Iterator[None]:
     try:
-        await conn.execute(f"SET LOCAL lock_timeout = '{LOCK_WAIT}'")
-        await conn.execute(_OPEN, tenant_id, store.name)
-        row = await conn.fetchrow(_READ + " FOR UPDATE", tenant_id, store.name)
+        yield
     except LockNotAvailableError:
         raise PoolBusy("the tenant's other writes hold its count") from None
+
+
+async def hold(conn: Any, tenant_id: str, store: Store, limit: int) -> Held:
+    """The tenant's row, locked until the transaction ends, and what it says. PoolBusy after LOCK_WAIT."""
+    await conn.execute(f"SET LOCAL lock_timeout = '{LOCK_WAIT}'")
+    return await _locked(conn, tenant_id, store, limit)
+
+
+async def _locked(conn: Any, tenant_id: str, store: Store, limit: int) -> Held:
+    with _busy_past_the_wait():
+        row = await conn.fetchrow(_READ + " FOR UPDATE", tenant_id, store.name)
+        if row is None:
+            await conn.execute(_OPEN, tenant_id, store.name)
+            row = await conn.fetchrow(_READ + " FOR UPDATE", tenant_id, store.name)
     counted = row["bytes"]
     if counted is None or not row["counted_lately"]:
         counted = int(await conn.fetchval(store.count_sql, tenant_id))
@@ -136,7 +181,85 @@ async def hold(conn: Any, tenant_id: str, store: Store, limit: int) -> Held:
 
 async def add(conn: Any, tenant_id: str, held: Held, change: int, written: int = 0) -> None:
     """Count a write made in this transaction, under hold()'s lock."""
-    await conn.execute(_ADD, tenant_id, held.store.name, change, math.ceil(held.written) + written)
+    await conn.execute(_ADD, tenant_id, held.store.name, change, max(math.ceil(held.written) + written, 0))
+
+
+@dataclass
+class Write:
+    """A write under way (counted()): what it was counted for, and how much of that may be on the disk by now."""
+
+    held: Held
+    counted: int
+    sent: int = 0
+
+    def sending(self, size: int) -> None:
+        """`size` bytes go to Postgres now. Before the statement: how far one that fails has come, nobody hears."""
+        self.sent += size
+
+
+async def _nothing() -> int:
+    return 0
+
+
+@asynccontextmanager
+async def counted(database: Any, conn: Any, tenant_id: str, store: Store, limit: int, size: int,
+                  replaced: Callable[[], Awaitable[int]] = _nothing) -> AsyncIterator[Write]:
+    """The transaction of a write of `size` bytes, in place of rows that count for replaced(): counted before it begins.
+
+    The block says what it sends (Write.sending), and calls finish() when all
+    is written. Raises StorageFull, WrittenTooMuch or PoolBusy before the block.
+    """
+    async with conn.transaction():
+        # The count need not outlive a crash of Postgres itself, which no tenant can bring about; of this process it
+        # does. So this commit waits for no disk, and costs a few round trips.
+        await conn.execute(f"SET LOCAL synchronous_commit = off; SET LOCAL lock_timeout = '{LOCK_WAIT}'")
+        with _busy_past_the_wait():
+            await conn.execute(_TURN, tenant_id, store.name)
+        held = await _locked(conn, tenant_id, store, limit)
+        held.refuse(size - await replaced(), size)
+        await add(conn, tenant_id, held, 0, size)
+    write = None
+    try:
+        async with conn.transaction():
+            write = Write(await hold(conn, tenant_id, store, limit), size)
+            yield write
+    except BaseException:
+        unsent = size - (write.sent if write is not None else 0)
+        if unsent > 0:
+            _give_back_soon(_give_back(database, tenant_id, store, limit, unsent))
+        raise
+
+
+async def finish(conn: Any, tenant_id: str, write: Write, change: int, written: int) -> None:
+    """Count the write as Postgres has it: `written` bytes, which changed what the tenant holds by `change`."""
+    await add(conn, tenant_id, write.held, change, written - write.counted)
+
+
+_giving_back: set[asyncio.Task] = set()  # the loop keeps no task alive by itself
+
+
+def _give_back_soon(giving: Coroutine[Any, Any, None]) -> None:
+    """In a task of its own: the request may be past its deadline, or its connection lost."""
+    task = start_outside_request(giving)
+    _giving_back.add(task)
+    task.add_done_callback(_giving_back.discard)
+
+
+async def _give_back(database: Any, tenant_id: str, store: Store, limit: int, size: int) -> None:
+    """Take `size` bytes that were counted and never sent off what the tenant has written, once Postgres answers."""
+    since = time.monotonic()
+    for wait_s in GIVE_BACK_AFTER_S:
+        await asyncio.sleep(wait_s)
+        # The hour has made good some of it already: given back whole, it would take from what was written since.
+        rest = math.floor(size - (time.monotonic() - since) * limit * WRITTEN_PER_S)
+        if rest <= 0:
+            return
+        try:
+            async with tenant_connection(database, tenant_id, many_rows=True) as conn:
+                await conn.execute(_GIVE_BACK, tenant_id, store.name, rest)
+            return
+        except Exception as e:
+            logger.debug("Could not give back what a failed write did not send: %s", e)
 
 
 async def note_deletion(conn: Any, tenant_id: str, store: Store, namespace: str) -> None:

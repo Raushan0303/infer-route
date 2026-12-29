@@ -27,7 +27,6 @@ Every change is stored with an audit entry naming who made it and the request id
 """
 import logging
 import math
-import re
 
 from fastapi import APIRouter, Depends, Request
 from fastapi.responses import JSONResponse
@@ -38,6 +37,7 @@ from app.auth.keys import PROVISIONING_SCOPES, KeyRecord, Limits, TenantPolicy, 
 from app.auth.registry import KeyNotActive, KeyRegistry
 from app.auth.store import KeyStoreError, TenantDeleted
 from app.core.config import settings
+from app.core.foreign_text import is_storable
 from app.gateway.access import current_principal, require_admin
 from app.gateway.errors import GatewayError
 from app.gateway.middleware import get_authenticator
@@ -126,15 +126,12 @@ async def _json_object(request: Request, *, optional: bool = False) -> dict:
 # the change was stored and wherever it is listed later (keys, the audit log).
 # Refused here once, in every field and every field name, so no admin route
 # stores what it cannot send back.
-_UNSTORABLE_TEXT = re.compile(r"[\x00\ud800-\udfff]")
-
-
 def _holds_unstorable_text(value) -> bool:
     pending = [value]  # a loop, not recursion: the body may nest as deep as the parser allowed
     while pending:
         item = pending.pop()
         if isinstance(item, str):
-            if _UNSTORABLE_TEXT.search(item):
+            if not is_storable(item):
                 return True
         elif isinstance(item, dict):
             pending.extend(item)

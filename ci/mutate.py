@@ -213,12 +213,13 @@ TARGETS: dict[str, list[str]] = {
     "app/core/connection_share.py": ["tests/core/test_connection_share.py", *_gateway("rag_share_postgres")],
     # What a tenant may store of the disk that every tenant's bill is on, and its documents themselves.
     "app/core/tenant_storage.py": ["tests/core/test_tenant_storage.py", "tests/rag/test_storage_limit_postgres.py",
-                                   *_gateway("storage_limit_postgres")],
+                                   *_gateway("failed_writes_postgres", "storage_limit_postgres")],
     "app/rag/store.py": ["tests/rag/test_stored_bytes.py", "tests/rag/test_store.py", "tests/rag/test_store_memory_cap.py",
                          "tests/rag/test_document_versions.py",
                          "tests/rag/test_degraded_search.py", "tests/rag/test_rag_service.py", "tests/rag/test_retriever.py",
                          *_gateway("rag_inputs", "tenant_deletion"), "tests/rag/test_store_state_postgres.py",
-                         "tests/rag/test_storage_limit_postgres.py", "tests/rag/test_store_postgres.py"],
+                         "tests/rag/test_storage_limit_postgres.py", "tests/rag/test_store_postgres.py",
+                         *_gateway("failed_writes_postgres", "storage_limit_postgres")],
     "app/gateway/attribution.py": _gateway("attribution", "usage_log"),
     # The schema, how it changes under a gateway that runs, and the pool.
     "app/core/database.py": ["tests/core/test_schema.py", "tests/core/test_database_backoff.py",

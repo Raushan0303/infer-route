@@ -12,6 +12,7 @@ import asyncio
 from collections.abc import Iterator
 from typing import Any
 
+from app.core.foreign_text import is_storable, is_unicode
 from app.gateway.errors import GatewayError
 
 # How many letters are looked at before the loop is let go: well under a millisecond's work.
@@ -20,16 +21,21 @@ LETTERS_PER_STEP = 256 * 1024
 _LETTERS_PER_VALUE = 128
 
 _NOT_TEXT = "holds a lone surrogate (such as \\ud800), which is not text"
+_NOT_STORABLE = "holds a NUL character (\\u0000), which Postgres cannot store"
 _END: Any = object()
 
 
-def is_unicode(text: str) -> bool:
-    """False for a str that holds a lone surrogate."""
-    try:
-        text.encode("utf-8")
-    except UnicodeEncodeError:
-        return False
-    return True
+def refuse_unstorable(text: str, where: str) -> None:
+    """A 400 that names `where` when Postgres cannot keep `text` (is_storable).
+
+    For every text of a caller that goes there, before anything is paid for.
+    Refused by Postgres, a NUL undid the whole write after its rows were on
+    the disk (SEC-R5-1), and read as an outage: a 503 that said to try again,
+    or a 200 for what only this process's memory had.
+    """
+    if not is_storable(text):
+        raise GatewayError(400, f"{where} {_NOT_STORABLE if is_unicode(text) else _NOT_TEXT}", code="invalid_value",
+                           param=where)
 
 
 async def refuse_lone_surrogates(body: dict, *, skip: tuple[str, ...] = ()) -> None:

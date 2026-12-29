@@ -89,7 +89,7 @@ from app.gateway.body import (
 from app.gateway.request_caps import check_chat_counts
 from app.gateway.streaming import ChatCompletionStream, EventStreamResponse, StreamResult
 from app.gateway.tenancy import upstream_id_for
-from app.gateway.text_check import is_unicode, refuse_lone_surrogates
+from app.gateway.text_check import refuse_lone_surrogates, refuse_unstorable
 from app.gateway.billing_context import (
     GATEWAY_INTERNAL,
     BillingContext,
@@ -120,6 +120,7 @@ from app.observability.metrics import (
 from app.observability.trace_context import TraceContext
 from app.observability.usage_metrics import record_billed_usage
 from app.core.connection_share import PoolBusy
+from app.core.tenant_storage import DataRefused
 from app.core.database import db
 from app.core.config import settings
 from app.rag.embeddings import EmbeddingCall, held_bytes
@@ -1364,19 +1365,23 @@ _CONTROL_CHARACTER = re.compile(r"[\x00-\x1f\x7f]")
 def _check_feedback_text(trace_id, comment) -> None:
     """A 400 for a trace id or comment that is not a short string: each entry is kept in memory too.
 
-    A lone surrogate is refused too: Postgres cannot store one, and the reply
-    echoing the trace id failed on it, a 500 after the feedback was recorded.
+    So is what Postgres cannot store: a comment with a NUL was answered as
+    recorded and was not, and the reply echoing a trace id with a lone
+    surrogate failed on it, a 500 after the feedback was recorded.
     """
     if (not isinstance(trace_id, str) or len(trace_id) > _MAX_FEEDBACK_TRACE_ID_CHARS
-            or not is_unicode(trace_id) or _CONTROL_CHARACTER.search(trace_id)):
+            or _CONTROL_CHARACTER.search(trace_id)):
         # A control character (a newline) would let the id forge a line of the text log.
         raise GatewayError(400, f"trace_id must be a string of at most {_MAX_FEEDBACK_TRACE_ID_CHARS} characters, "
-                                "with no lone surrogate and no control character", code="invalid_value",
-                           param="trace_id")
+                                "with no control character", code="invalid_value", param="trace_id")
+    refuse_unstorable(trace_id, "trace_id")
+    if comment is None:
+        return
     limit = settings.feedback_max_comment_chars
-    if comment is not None and (not isinstance(comment, str) or len(comment) > limit or not is_unicode(comment)):
-        raise GatewayError(400, f"comment must be a string of at most {limit} characters, with no lone surrogate",
-                           code="invalid_value", param="comment")
+    if not isinstance(comment, str) or len(comment) > limit:
+        raise GatewayError(400, f"comment must be a string of at most {limit} characters", code="invalid_value",
+                           param="comment")
+    refuse_unstorable(comment, "comment")
 
 
 @router.get("/v1/feedback/stats")
@@ -1471,14 +1476,15 @@ _MAX_RAG_DOCUMENT_METADATA_BYTES = 40 * 1024
 _MAX_RAG_DOCUMENT_METADATA_DEPTH = 32
 
 
-def _compact_json_bytes(value: object, *, max_depth: int, max_bytes: int) -> int | None:
+def _compact_json_bytes(value: object, *, max_depth: int, max_bytes: int, where: str) -> int | None:
     """The UTF-8 bytes of `value` (parsed JSON) as compact JSON, or None if it cannot be kept.
 
     None when it nests deeper than `max_depth`, passes `max_bytes`, or holds
-    what no JSON reply can carry: a lone surrogate such as "\\ud800" (json.loads
-    takes it; a reply's strict UTF-8 encode raises) or NaN and Infinity
-    (json.loads takes them; a reply is encoded with allow_nan=False). Stored,
-    either made every later /v1/rag/query that returned the document a 500.
+    NaN or Infinity (json.loads takes them; a reply is encoded with
+    allow_nan=False). A 400 that names `where` when a key or a text in it is
+    one that Postgres cannot keep (refuse_unstorable): a NUL, or a lone
+    surrogate, which a reply's strict UTF-8 encode raises on as well. Stored,
+    these made every later /v1/rag/query that returned the document a 500.
 
     Counted by walking the value with a loop instead of json.dumps(): dumps
     recurses, so metadata nested some 70,000 deep raised RecursionError (a
@@ -1506,8 +1512,9 @@ def _compact_json_bytes(value: object, *, max_depth: int, max_bytes: int) -> int
                 pending.extend((member, depth + 1) for member in item)
             continue
         if isinstance(item, str):
-            if len(item) + 2 > max_bytes - total or not is_unicode(item):  # each character is a byte or more
+            if len(item) + 2 > max_bytes - total:  # each character is a byte or more
                 return None
+            refuse_unstorable(item, where)
             total += len(json.dumps(item, ensure_ascii=False).encode("utf-8"))
         elif isinstance(item, float) and not math.isfinite(item):
             return None
@@ -1519,14 +1526,14 @@ def _compact_json_bytes(value: object, *, max_depth: int, max_bytes: int) -> int
 
 
 def _check_document_id(doc_id, where: str) -> None:
-    if (not isinstance(doc_id, str) or not doc_id or len(doc_id) > RAG_DOCUMENT_ID_MAX_CHARS
-            or not is_unicode(doc_id)):
+    if not isinstance(doc_id, str) or not doc_id or len(doc_id) > RAG_DOCUMENT_ID_MAX_CHARS:
         raise GatewayError(400, f"{where} must be a non-empty string of at most {RAG_DOCUMENT_ID_MAX_CHARS} "
-                                "characters, with no lone surrogate", code="invalid_value", param=where)
+                                "characters", code="invalid_value", param=where)
+    refuse_unstorable(doc_id, where)
 
 
 def _check_rag_documents(documents: list[dict]) -> None:
-    """A 400 naming the first document field (`documents[i].id` or `.metadata`) the RAG store cannot keep.
+    """A 400 naming the first document field (`documents[i].id`, `.content` or `.metadata`) the RAG store cannot keep.
 
     An id must be a non-empty string the RAG table can hold: Postgres refused
     any other, so the document lived in one instance's memory only (a 200
@@ -1538,16 +1545,19 @@ def _check_rag_documents(documents: list[dict]) -> None:
     """
     for i, document in enumerate(documents):
         _check_document_id(document["id"], f"documents[{i}].id")
+        content = document.get("content")
+        if isinstance(content, str) and "\0" in content:  # the rest about it, _embedding_inputs says
+            refuse_unstorable(content, f"documents[{i}].content")
         metadata = document.get("metadata")
         if metadata is None:
             continue
         if not isinstance(metadata, dict) or _compact_json_bytes(
                 metadata, max_depth=_MAX_RAG_DOCUMENT_METADATA_DEPTH,
-                max_bytes=_MAX_RAG_DOCUMENT_METADATA_BYTES) is None:
+                max_bytes=_MAX_RAG_DOCUMENT_METADATA_BYTES, where=f"documents[{i}].metadata") is None:
             raise GatewayError(400, f"documents[{i}].metadata must be an object of at most "
                                     f"{_MAX_RAG_DOCUMENT_METADATA_BYTES} bytes as compact JSON, nested at "
-                                    f"most {_MAX_RAG_DOCUMENT_METADATA_DEPTH} levels deep, with no lone "
-                                    "surrogate and no NaN or Infinity",
+                                    f"most {_MAX_RAG_DOCUMENT_METADATA_DEPTH} levels deep, with no NaN "
+                                    "and no Infinity",
                                code="invalid_value", param=f"documents[{i}].metadata")
 
 
@@ -1790,6 +1800,7 @@ async def rag_query(request: Request):
     if not query:
         raise HTTPException(status_code=400, detail="query required")
     texts = _embedding_inputs(query, "query")
+    refuse_unstorable(query, "query")  # no document holds what Postgres cannot keep
 
     rag_service = getattr(request.app.state, "rag_service", None)
     if rag_service is None:
@@ -1852,7 +1863,7 @@ async def rag_upsert(request: Request):
                  "table to per-tenant document ids, and none of this request's documents were stored. Retry "
                  "later.", error_type="server_error", code="rag_store_migrating", param="documents",
             headers={"Retry-After": str(_RAG_KEY_RETRY_AFTER_S)}) from None
-    # persisted false: the documents are in this instance's memory only (Postgres is away or refused them).
+    # persisted false: the documents are in this instance's memory only (Postgres is away, or a write failed in it).
     return {"status": "upserted", "count": result.count, "namespace": namespace, "persisted": result.persisted}
 
 
@@ -1881,7 +1892,7 @@ async def rag_delete(request: Request):
     try:
         count = await deadline.run(lambda: rag_service.delete(
             principal.tenant_id, namespace, ids, max_stored_bytes=_tenant_caps(principal).rag_storage_bytes))
-    except (GatewayError, PoolBusy):
+    except (GatewayError, PoolBusy, DataRefused):
         raise
     except Exception as e:  # asyncpg, connection and backoff errors alike
         logger.warning("RAG documents could not be deleted: %s", told(e))
@@ -2189,6 +2200,7 @@ async def get_routing_config(config_id: str, request: Request):
     """Get a specific routing config."""
     config_registry = _config_registry(request)
     tenant_id = _config_reader_tenant_id(request)
+    refuse_unstorable(config_id, "config_id")  # %00 in the path: Postgres cannot look it up
     try:
         config = await config_registry.get(tenant_id, config_id)
     except ConfigLookupFailed as e:

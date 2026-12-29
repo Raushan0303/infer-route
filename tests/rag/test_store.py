@@ -2,9 +2,11 @@ import asyncio
 import contextlib
 from types import SimpleNamespace
 
+import asyncpg
 import pytest
 
 from app.core.database import DatabaseUnavailable
+from app.core.tenant_storage import DataRefused
 from app.rag import store as store_module
 from app.rag.degraded import watching_searches
 from app.rag.store import Document, DocumentIdTaken, UpsertResult, VectorStore
@@ -184,6 +186,45 @@ async def test_an_id_the_earlier_key_gives_to_another_tenant_stores_nothing_of_i
     assert await store.query_bm25("tenant_b", "faq", "our own words") == []
 
 
+class _RefusingTable(_EarlierKeyTable):
+    """A table whose INSERT and DELETE Postgres refuses with `error`."""
+
+    def __init__(self, error: Exception):
+        super().__init__(taken=set())
+        self._error = error
+
+    async def fetch(self, sql: str, *args):
+        if "INSERT" in sql or "DELETE" in sql:
+            raise self._error
+        return await super().fetch(sql, *args)
+
+
+@pytest.mark.asyncio
+async def test_what_postgres_can_never_keep_is_refused_and_is_not_kept_in_memory_either():
+    refused = _RefusingTable(asyncpg.CharacterNotInRepertoireError("invalid byte sequence: 'a customer's words'"))
+    store = VectorStore(refused)
+
+    with pytest.raises(DataRefused) as upsert:
+        await store.upsert("tenant_a", "faq", [Document(id="faq-1", content="refunds take five days")])
+    with pytest.raises(DataRefused) as deletion:
+        await store.delete("tenant_a", "faq", ["faq-1"])
+
+    assert [str(upsert.value), str(deletion.value)] == [
+        "Postgres cannot store the text of this request (SQLSTATE 22021)"] * 2  # and none of the text
+    assert refused.rolled_back
+    assert await store.get_document("tenant_a", "faq", "faq-1") is None
+
+
+@pytest.mark.asyncio
+async def test_a_vector_of_the_wrong_size_is_not_the_callers_fault():
+    # pgvector's own refusal, a plain 22000: the documents still serve this process, and the answer says so.
+    store = VectorStore(_RefusingTable(asyncpg.DataError("expected 1536 dimensions, not 3")))
+    doc = Document(id="faq-1", content="refunds take five days", embedding=[1.0, 0.0, 0.0])
+
+    assert await store.upsert("tenant_a", "faq", [doc]) == UpsertResult(count=1, persisted=False)
+    assert (await store.get_document("tenant_a", "faq", "faq-1")).content == "refunds take five days"
+
+
 class _RecordingTable(_EarlierKeyTable):
     """A table that takes every document, and records what each INSERT wrote, in order."""
 
@@ -195,6 +236,19 @@ class _RecordingTable(_EarlierKeyTable):
         if sql.startswith("INSERT"):
             self.inserted += zip(args[2], args[3], strict=True)
         return await super().fetch(sql, *args)
+
+
+@pytest.mark.asyncio
+async def test_each_part_of_a_batch_is_told_of_before_its_statement_goes_out():
+    # From then on its rows may be on the disk, so it counts against the hour whatever becomes of the batch.
+    table = _RecordingTable()
+    batch = [Document(id=f"{i:03}", content="x") for i in range(250)]
+    told = []
+
+    await store_module._write_documents(table, "tenant_a", "faq", batch,
+                                        sending=lambda part: told.append((len(part), len(table.inserted))))
+
+    assert told == [(100, 0), (100, 100), (50, 200)]  # (of this part, written before it)
 
 
 @pytest.mark.asyncio

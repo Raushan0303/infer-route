@@ -139,16 +139,87 @@ async def test_metadata_at_a_limit_is_kept(harness, monkeypatch, limit, room):
 @pytest.mark.parametrize("value", [METADATA, {}, [], [[]], [1, 2], {"a": 1, "b": 2}, "", "é\n", 12, -1.5, True, None])
 def test_what_json_takes_is_counted_to_the_byte(value):
     size = len(json.dumps(value, ensure_ascii=False, separators=(",", ":")).encode())
-    assert routes._compact_json_bytes(value, max_depth=9, max_bytes=size) == size
-    assert routes._compact_json_bytes(value, max_depth=9, max_bytes=size - 1) is None
+    assert routes._compact_json_bytes(value, max_depth=9, max_bytes=size, where="metadata") == size
+    assert routes._compact_json_bytes(value, max_depth=9, max_bytes=size - 1, where="metadata") is None
 
 
 @pytest.mark.parametrize("value", [[[[]]], {"a": {"b": {}}}, [{"a": []}]])
 def test_every_object_and_array_is_a_level(value):
-    assert routes._compact_json_bytes(value, max_depth=3, max_bytes=100) is not None
-    assert routes._compact_json_bytes(value, max_depth=2, max_bytes=100) is None
+    assert routes._compact_json_bytes(value, max_depth=3, max_bytes=100, where="metadata") is not None
+    assert routes._compact_json_bytes(value, max_depth=2, max_bytes=100, where="metadata") is None
 
 
-@pytest.mark.parametrize("value", [float("nan"), float("inf"), "\ud800", {"\ud800": 1}, [[float("-inf")]]])
+@pytest.mark.parametrize("value", [float("nan"), float("inf"), [[float("-inf")]]])
 def test_what_no_reply_can_carry_is_not_kept(value):
-    assert routes._compact_json_bytes(value, max_depth=9, max_bytes=1000) is None
+    assert routes._compact_json_bytes(value, max_depth=9, max_bytes=1000, where="metadata") is None
+
+
+# -- what Postgres cannot keep (SEC-R5-1, SEC-R5-2) -------------------------------------------------------------
+
+FINE, NUL = {"id": "fine", "content": "a", "metadata": {"page": 1}}, "page 1\0page 2"
+
+
+def _upsert_of(**document) -> tuple[str, dict]:
+    return "/v1/rag/upsert", {"documents": [FINE, {"id": "d2", "content": "b", **document}]}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("path, body, param, what", [
+    (*_upsert_of(id=NUL), "documents[1].id", "NUL"),
+    (*_upsert_of(content=NUL), "documents[1].content", "NUL"),
+    (*_upsert_of(metadata={"text": NUL}), "documents[1].metadata", "NUL"),
+    (*_upsert_of(metadata={NUL: 1}), "documents[1].metadata", "NUL"),
+    (*_upsert_of(metadata={"pages": [1, {"text": ["fine", NUL]}]}), "documents[1].metadata", "NUL"),
+    (*_upsert_of(id="\ud800"), "documents[1].id", "lone surrogate"),
+    (*_upsert_of(metadata={"a": ["\ud800"]}), "documents[1].metadata", "lone surrogate"),
+    ("/v1/rag/upsert", {"documents": [FINE], "namespace": "kb\0"}, "namespace", "namespace must be"),
+    ("/v1/rag/delete", {"ids": ["fine", NUL]}, "ids[1]", "NUL"),
+    ("/v1/rag/delete", {"ids": ["fine"], "namespace": "kb\0"}, "namespace", "namespace must be"),
+    ("/v1/rag/query", {"query": NUL}, "query", "NUL"),
+    ("/v1/rag/query", {"query": "a", "namespace": "kb\0"}, "namespace", "namespace must be"),
+    ("/v1/feedback", {"trace_id": "t1", "thumbs": "up", "comment": NUL}, "comment", "NUL"),
+    ("/v1/feedback", {"trace_id": NUL, "thumbs": "up"}, "trace_id", "control character"),
+])
+async def test_text_postgres_cannot_keep_is_a_400_that_names_it_before_anything_is_paid_for(harness, path, body, param, what):
+    """One such text undid the whole batch after its rows were on the disk, under a 200 that did not say why."""
+    class Untouched:
+        def __getattr__(self, name):
+            raise AssertionError(f"it asked for {name}")
+
+    harness.open_mode()
+    harness.set_state(rag_service=Untouched(), rag_embedding=Untouched(), feedback_store=Untouched())
+    r = await harness.request("POST", path, content=json.dumps(body).encode(),
+                              headers={"Content-Type": "application/json"})
+    error = r.json()["error"]
+    assert (r.status_code, error["code"], error["param"]) == (400, "invalid_value", param), r.text
+    assert what in error["message"] and r.headers["x-inferroute-billed"] == "no"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("path", ["/v1/usage?group_by=metadata.a%00", "/v1/usage?group_by=model&after=a%00",
+                                  "/v1/routing/configs/a%00"])
+async def test_a_read_that_names_what_postgres_cannot_keep_is_a_400_and_no_outage(harness, path):
+    class Untouched:
+        async def get(self, *args):
+            raise AssertionError("it asked Postgres")
+
+    harness.open_mode()
+    harness.set_state(config_registry=Untouched())
+    r = await harness.request("GET", path)
+    assert (r.status_code, r.json()["error"]["code"]) == (400, "invalid_value"), r.text
+    assert "NUL" in r.json()["error"]["message"]
+
+
+@pytest.mark.asyncio
+async def test_a_text_that_is_only_embedded_may_hold_a_nul(harness):
+    """/v1/embeddings stores nothing: what its text may be is the provider's to say."""
+    class Embedder:
+        model = "text-embedding-3-small"
+
+        async def embed_with_usage(self, texts, **_):
+            return [[0.5] for _ in texts], len(texts)
+
+    harness.open_mode()
+    harness.set_state(rag_embedding=Embedder())
+    r = await harness.request("POST", "/v1/embeddings", json={"input": ["fine", NUL], "model": "text-embedding-3-small"})
+    assert r.status_code == 200, r.text

@@ -44,7 +44,7 @@ from app.budget.ledger import BudgetExceeded, BudgetStoreUnavailable
 from app.core.config import settings
 from app.core.connection_share import PoolBusy
 from app.core.foreign_text import repeatable, shortened
-from app.core.tenant_storage import StorageFull, WrittenTooMuch
+from app.core.tenant_storage import DataRefused, StorageFull, WrittenTooMuch
 from app.gateway import models as gateway_models
 from app.gateway.billing_signal import BILLED_HEADER, SHOULD_RETRY_HEADER, Billed, most
 from app.gateway.models import UnsupportedValue
@@ -152,6 +152,7 @@ def add_framework_error_handlers(app) -> None:
     app.add_exception_handler(StarletteHTTPException, http_error_handler)
     app.add_exception_handler(RequestValidationError, request_validation_handler)
     app.add_exception_handler(PoolBusy, pool_busy_handler)
+    app.add_exception_handler(DataRefused, data_refused_handler)
     app.add_exception_handler(StorageFull, storage_refused_handler)
     app.add_exception_handler(WrittenTooMuch, storage_refused_handler)
 
@@ -163,6 +164,13 @@ async def pool_busy_handler(request: Request, exc: PoolBusy) -> JSONResponse:
     return await gateway_error_handler(request, GatewayError(
         503, "The gateway's Postgres connections are all in use, and nothing of this request was stored. Try again "
              "shortly", error_type="server_error", code="gateway_overloaded", headers={"Retry-After": "1"}))
+
+
+async def data_refused_handler(request: Request, exc: DataRefused) -> JSONResponse:
+    """Postgres itself refused what the caller sent, which the checks before it let through: no retry can store it."""
+    logger.error("Postgres refused a caller's data that the gateway's own checks had let through: %s", exc)
+    return await gateway_error_handler(request, GatewayError(
+        400, f"{exc}. Nothing was stored, and it would be refused again", code="invalid_value"))
 
 
 async def storage_refused_handler(request: Request, exc: StorageFull | WrittenTooMuch) -> JSONResponse:

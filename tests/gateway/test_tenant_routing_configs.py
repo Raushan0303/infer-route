@@ -242,6 +242,9 @@ async def test_the_budget_hold_covers_the_targets_model(harness):
     ({"retry_attempts": 0}, "retry_attempts"),
     ({"retry_attempts": 11}, "retry_attempts"),
     ({"cost_ceiling": -1}, "cost_ceiling"),
+    ({"name": "cheap\0"}, "name"),
+    ({"config_id": "cfg\0"}, "config_id"),
+    ({"targets": [{"provider": "anthropic", "model": "m\0"}]}, "targets[0].model"),
 ])
 async def test_a_config_the_gateway_cannot_honour_is_the_admins_400(harness, body, param):
     from tests.gateway.app_harness import ADMIN_TOKEN

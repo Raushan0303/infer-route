@@ -29,6 +29,8 @@ UndefinedTableError = asyncpg.UndefinedTableError
 UndefinedColumnError = asyncpg.UndefinedColumnError
 # What a wait for a lock that outlasted its lock_timeout raises (app/core/tenant_storage.py).
 LockNotAvailableError = asyncpg.LockNotAvailableError
+# What a value that Postgres cannot keep raises, SQLSTATE class 22: it says so again however often it is sent.
+DataError = asyncpg.DataError
 # What a statement that outlasted its statement_timeout raises (app/budget/rebuild.py).
 QueryCanceledError = asyncpg.QueryCanceledError
 

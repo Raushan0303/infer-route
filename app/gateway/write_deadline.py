@@ -23,7 +23,8 @@ may use was taken before that, app/auth/authenticator.py _lookup):
 
 When the deadline passes, the task is cancelled where it waits. A store write
 runs in one transaction, so a cancelled one never sends its COMMIT and
-Postgres rolls it back: nothing is committed after the deadline. What can
+Postgres rolls it back: nothing is committed after the deadline but that the
+write was tried, which counts (app/core/tenant_storage.py counted()). What can
 still land is a COMMIT already sent just before it, which Postgres applies
 in the milliseconds after; tenant_deletion.COMMIT_MARGIN_S covers that.
 Both answers carry Retry-After, and meshloop retries both.
