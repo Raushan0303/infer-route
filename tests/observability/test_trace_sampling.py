@@ -279,11 +279,12 @@ def test_a_ratio_outside_0_to_1_stops_the_start(ratio):
         Settings(_env_file=None, trace_sample_ratio=ratio)
 
 
-def test_choosing_langsmith_stops_the_start_and_says_why():
+def test_choosing_langsmith_stops_the_start_and_says_why(monkeypatch):
     """RUN-O5: it logged "initialized" and sent nothing, so whoever chose it had no traces and did not know."""
     with pytest.raises(ValidationError, match="never sent anything to LangSmith.*remove INFERROUTE_TRACING_SERVICE"):
         Settings(_env_file=None, tracing_service="langsmith")
     # Each half of what it advises starts: the setting gone, and tracing off besides.
+    monkeypatch.delenv("INFERROUTE_TRACING_ENABLED", raising=False)  # `make test-ci` switches tracing off
     assert Settings(_env_file=None).tracing_enabled and not Settings(_env_file=None, tracing_enabled=False).tracing_enabled
     # A key left over in an env file is no reason not to start: it is named in a warning.
     assert Settings(_env_file=None, langsmith_api_key="x").tracing_service == "langfuse"

@@ -90,11 +90,12 @@ async def test_a_plain_reply_does_not_wait_for_postgres(harness, monkeypatch):
 
 @pytest.mark.asyncio
 async def test_rows_go_in_batches_of_at_most_the_batch_size(monkeypatch):
-    monkeypatch.setattr(settings, "usage_batch_max_rows", 3)
+    monkeypatch.setattr(settings, "usage_batch_max_wait_ms", 60_000)  # nothing is written before all seven are there
     db = SlowDB()
     monkeypatch.setattr(usage_writer, "db", db)
     for n in range(7):
         await _log(f"req_{n}")
+    monkeypatch.setattr(settings, "usage_batch_max_rows", 3)
     await usage_writer.flush_usage()
     assert [len(batch) for batch in db.batches] == [3, 3, 1]
     assert [row[10] for row in db.rows] == [f"req_{n}" for n in range(7)]  # in the order they were made
