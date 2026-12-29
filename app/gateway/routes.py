@@ -2014,6 +2014,7 @@ async def mcp_register_server(request: Request):
 async def mcp_register(tool_name: str, request: Request):
     body = parse_body(McpRegisterBody, await _json_body(request))
     replica_id, endpoint = body.replica_id, body.endpoint
+    refuse_unstorable(tool_name, "tool_name")
 
     mcp_registry = getattr(request.app.state, "mcp_registry", None)
     if mcp_registry is None:
@@ -2220,6 +2221,7 @@ async def delete_routing_config(config_id: str, request: Request):
     config_registry = _config_registry(request)
     params = request.query_params
     tenant_id = admin_named_tenant_id(params.get("tenant"), params.get("tenant_id"))
+    refuse_unstorable(config_id, "config_id")
     success = await config_registry.delete(tenant_id, config_id)
     if not success:
         raise HTTPException(status_code=404, detail="Config not found")
@@ -2238,7 +2240,10 @@ async def mcp_remove_replica(replica_id: str, request: Request):
     mcp_registry = getattr(request.app.state, "mcp_registry", None)
     if mcp_registry is None:
         raise _mcp_off()
-    tools, persisted = await mcp_registry.remove(replica_id, request.query_params.get("tool"))
+    tool = request.query_params.get("tool")
+    refuse_unstorable(replica_id, "replica_id")
+    refuse_unstorable(tool or "", "tool")
+    tools, persisted = await mcp_registry.remove(replica_id, tool)
     if not tools:
         if not persisted:  # nothing here, and Postgres, which may have it, was not reached: worth a retry
             raise HTTPException(status_code=503, detail="Postgres was not reached: nothing was removed")

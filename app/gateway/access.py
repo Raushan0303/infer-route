@@ -20,6 +20,7 @@ from app.auth.authenticator import Principal
 from app.gateway.errors import GatewayError
 from app.gateway.middleware import get_authenticator
 from app.gateway.tenancy import ANONYMOUS, tenant_id_for_name
+from app.gateway.text_check import refuse_unstorable
 
 
 def current_principal(request: Request) -> Principal:
@@ -81,6 +82,11 @@ def admin_named_tenant_id(tenant: str | None, tenant_id: str | None) -> str:
     if tenant and tenant_id:
         raise GatewayError(400, "Name the tenant once: tenant or tenant_id, not both", code="invalid_value",
                            param="tenant")
+    for name, where in ((tenant, "tenant"), (tenant_id, "tenant_id")):
+        if name:
+            if not isinstance(name, str):  # a body may give anything
+                raise GatewayError(400, f"{where} must be a string", code="invalid_value", param=where)
+            refuse_unstorable(name, where)
     if tenant:
         return tenant_id_for_name(tenant)
     if tenant_id:

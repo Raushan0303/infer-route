@@ -202,13 +202,14 @@ class _Pauses:
 
 async def _write_documents(conn, tenant_id: str, namespace: str, documents: list[Document], *,
                            model: str | None = None,
-                           sending: Callable[[list[Document]], None] = lambda part: None) -> str | None:
+                           sending: Callable[[list[Document], int], None] = lambda part, times: None) -> str | None:
     """Insert `documents` (_in_id_order), or replace those the tenant's namespace holds with their ids.
 
     Returns the first id that is held by another tenant or namespace under
     the old id-only key, or None when all are written. `model`: the one the
     vectors were made with, when the table has a column for it. `sending` hears
-    of each part before it goes out: from then on its rows may be on the disk.
+    of each part before it goes out, once (1): from then on its rows may be on
+    the disk. And of those an INSERT turned out to have left alone (-1).
     Runs inside the batch's transaction, in two passes over the whole batch:
 
     1. What is new goes in. ON CONFLICT DO NOTHING with no target checks every
@@ -232,17 +233,21 @@ async def _write_documents(conn, tenant_id: str, namespace: str, documents: list
     there = []
     for start in range(0, len(documents), _DOCUMENTS_PER_STATEMENT):
         part = documents[start:start + _DOCUMENTS_PER_STATEMENT]
-        sending(part)
-        inserted = {row["id"] for row in await conn.fetch(
-            insert, tenant_id, namespace, *await _columns(part, pauses), *models)}
-        there += [doc for doc in part if doc.id not in inserted]
+        columns = await _columns(part, pauses)
+        sending(part, 1)
+        inserted = {row["id"] for row in await conn.fetch(insert, tenant_id, namespace, *columns, *models)}
+        left_alone = [doc for doc in part if doc.id not in inserted]
+        sending(left_alone, -1)
+        there += left_alone
     for start in range(0, len(there), _DOCUMENTS_PER_STATEMENT):
         part = there[start:start + _DOCUMENTS_PER_STATEMENT]
         own = {row["id"] for row in await conn.fetch(_LOCK_DOCUMENTS, tenant_id, namespace, [doc.id for doc in part])}
         taken = next((doc.id for doc in part if doc.id not in own), None)
         if taken is not None:
             return taken
-        await conn.execute(update, tenant_id, namespace, *await _columns(part, pauses), *models)
+        columns = await _columns(part, pauses)
+        sending(part, 1)
+        await conn.execute(update, tenant_id, namespace, *columns, *models)
     return None
 
 
@@ -628,7 +633,8 @@ class VectorStore:
             async with tenant_connection(self._db, tenant_id) as conn:
                 if not await self._counts(conn):
                     return
-                held = await tenant_storage.read(conn, tenant_id, RAG_STORE, self._limit(max_stored_bytes))
+                held = await tenant_storage.read(conn, tenant_id, RAG_STORE, self._limit(max_stored_bytes),
+                                                 before_a_write=True)
                 there = int(await conn.fetchval(_BYTES_OF_THESE, tenant_id, namespace, list(sizes)))
         except Exception as e:
             logger.debug("Could not look up a tenant's storage before its upsert: %s", e)
@@ -675,9 +681,9 @@ class VectorStore:
                             if await self._counts(conn) else conn.transaction()) as write:
                     before = await bytes_there() if write is not None else 0
 
-                    def sending(part: list[Document]) -> None:
+                    def sending(part: list[Document], times: int) -> None:
                         if write is not None:
-                            write.sending(sum(sizes[doc.id] for doc in part))
+                            write.sending(times * sum(sizes[doc.id] for doc in part))
 
                     taken = await _write_documents(conn, tenant_id, namespace, documents, model=model, sending=sending)
                     if taken is not None:

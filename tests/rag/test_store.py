@@ -246,9 +246,29 @@ async def test_each_part_of_a_batch_is_told_of_before_its_statement_goes_out():
     told = []
 
     await store_module._write_documents(table, "tenant_a", "faq", batch,
-                                        sending=lambda part: told.append((len(part), len(table.inserted))))
+                                        sending=lambda part, times: told.append((times * len(part), len(table.inserted))))
 
-    assert told == [(100, 0), (100, 100), (50, 200)]  # (of this part, written before it)
+    assert [told[n] for n in (0, 2, 4)] == [(100, 0), (100, 100), (50, 200)]  # (of this part, written before it)
+    assert {of_the_rest for of_the_rest, _ in told[1::2]} == {0}  # no document was there, so no INSERT left one alone
+
+
+@pytest.mark.asyncio
+async def test_a_document_that_is_replaced_is_told_of_before_its_update_and_not_for_the_insert_that_left_it_alone():
+    class Table(_EarlierKeyTable):
+        async def fetch(self, sql, *args):
+            steps.append(sql.split()[0])
+            return await super().fetch(sql, *args) if sql.startswith("INSERT") else [{"id": doc_id} for doc_id in args[2]]
+
+        async def execute(self, sql, *args):
+            steps.append(sql.split()[0])
+
+    steps, batch = [], [Document(id=f"{i:03}", content="x") for i in range(150)]
+    table = Table(taken={doc.id for doc in batch[10:]})  # this namespace's own, bar the first ten
+
+    await store_module._write_documents(table, "tenant_a", "faq", batch,
+                                        sending=lambda part, times: steps.append(times * len(part)))
+
+    assert steps == [100, "INSERT", -90, 50, "INSERT", -50, "SELECT", 100, "UPDATE", "SELECT", 40, "UPDATE"]
 
 
 @pytest.mark.asyncio

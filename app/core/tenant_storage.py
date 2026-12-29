@@ -143,9 +143,18 @@ def _held(row: Any, store: Store, limit: int, counted: int) -> Held:
     return Held(store, limit, counted, max(row["written"] - made_good, 0.0))
 
 
-async def read(conn: Any, tenant_id: str, store: Store, limit: int) -> Held:
-    """What the tenant holds now: for a look before the write, which hold() decides."""
+async def read(conn: Any, tenant_id: str, store: Store, limit: int, *, before_a_write: bool = False) -> Held:
+    """What the tenant holds now, for a look that locks nothing: hold() decides.
+
+    `before_a_write`: a count that is due (none yet, or RECOUNT_AFTER) is made
+    here and kept, as hold() does. A look that went by the old one refused a
+    full tenant whose rows an operator had deleted, so no write came that
+    counts again.
+    """
     row = await conn.fetchrow(_READ, tenant_id, store.name)
+    if before_a_write and row is not None and (row["bytes"] is None or not row["counted_lately"]):
+        async with conn.transaction():
+            return await hold(conn, tenant_id, store, limit)
     counted = row["bytes"] if row is not None else None
     if counted is None:
         counted = int(await conn.fetchval(store.count_sql, tenant_id))
@@ -194,7 +203,7 @@ class Write:
 
     def sending(self, size: int) -> None:
         """`size` bytes go to Postgres now. Before the statement: how far one that fails has come, nobody hears."""
-        self.sent += size
+        self.sent += size  # less than nothing: a statement that went out has left that much alone
 
 
 async def _nothing() -> int:
@@ -209,6 +218,7 @@ async def counted(database: Any, conn: Any, tenant_id: str, store: Store, limit:
     The block says what it sends (Write.sending), and calls finish() when all
     is written. Raises StorageFull, WrittenTooMuch or PoolBusy before the block.
     """
+    refused: StorageFull | WrittenTooMuch | None = None
     async with conn.transaction():
         # The count need not outlive a crash of Postgres itself, which no tenant can bring about; of this process it
         # does. So this commit waits for no disk, and costs a few round trips.
@@ -216,8 +226,13 @@ async def counted(database: Any, conn: Any, tenant_id: str, store: Store, limit:
         with _busy_past_the_wait():
             await conn.execute(_TURN, tenant_id, store.name)
         held = await _locked(conn, tenant_id, store, limit)
-        held.refuse(size - await replaced(), size)
-        await add(conn, tenant_id, held, 0, size)
+        try:
+            held.refuse(size - await replaced(), size)
+            await add(conn, tenant_id, held, 0, size)
+        except (StorageFull, WrittenTooMuch) as e:
+            refused = e  # raised below: rolled back, a count that was due would be made again at each refusal
+    if refused is not None:
+        raise refused
     write = None
     try:
         async with conn.transaction():
@@ -254,12 +269,15 @@ async def _give_back(database: Any, tenant_id: str, store: Store, limit: int, si
         rest = math.floor(size - (time.monotonic() - since) * limit * WRITTEN_PER_S)
         if rest <= 0:
             return
+        asked = False
         try:
             async with tenant_connection(database, tenant_id, many_rows=True) as conn:
+                asked = True
                 await conn.execute(_GIVE_BACK, tenant_id, store.name, rest)
-            return
         except Exception as e:
             logger.debug("Could not give back what a failed write did not send: %s", e)
+        if asked:  # a lost connection does not say whether it was done: twice would let the tenant write more than its limit
+            return
 
 
 async def note_deletion(conn: Any, tenant_id: str, store: Store, namespace: str) -> None:
