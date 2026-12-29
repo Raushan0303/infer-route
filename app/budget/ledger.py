@@ -64,6 +64,7 @@ from typing import Sequence
 
 from app.budget.late_closes import LateCloses
 from app.budget.shared_runs import SharedRuns, StillRunning, rebuilds_at_once
+from app.core.loop_lateness import LoopLateness
 from app.core.redis_store import RedisUnavailable, retry_after_s
 from app.observability.metrics import budget_ledger_rebuilds_total
 
@@ -511,6 +512,7 @@ class BudgetLedger:
         self._redis = redis
         self._reservation_ttl_ms = int(reservation_ttl_s * 1000)
         self._timeout_s = timeout_s
+        self._lateness = LoopLateness()
         self._spend_log = spend_log
         # A hold's expiry is known for EXPIRED_MEMORY_MS after it: later than that, no close can take it back.
         self.late_closes = LateCloses("budget hold", keep_s=reservation_ttl_s + EXPIRED_MEMORY_MS / 1000)
@@ -664,7 +666,8 @@ class BudgetLedger:
 
     async def _run(self, script, keys: list[str], args: list):
         try:
-            async with asyncio.timeout(self._timeout_s):
+            # Not asyncio's: a late event loop used it up, and refused holds that still waited for a connection.
+            async with self._lateness.timeout(self._timeout_s):
                 return await script(keys=keys, args=[str(a) for a in args])
         except Exception as e:  # connection refused, timeouts, script errors alike
             raise BudgetStoreUnavailable(f"{type(e).__name__}: {e}", retry_after_s=retry_after_s(e),

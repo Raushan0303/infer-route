@@ -1,14 +1,15 @@
 """An event loop whose time passes only when nothing is left to run, for simulations (SK3-ROUTE-1).
 
 Two minutes of calls, waits and retries take as long as their Python does, and go the same way on every
-machine: nothing sleeps, and a slow machine moves no event before another. Only for code that waits on the
-loop alone: a real socket or thread would find that hours had passed.
+machine: nothing sleeps, and a slow machine moves no event before another. Work handed to a thread is done on
+the loop, and takes no time. Only for code that waits on the loop alone: a real socket, or a thread of
+somebody's own, would find that hours had passed.
 
     elapsed = run_in_virtual_time(scenario())   # inside: asyncio.sleep(), asyncio.get_running_loop().time()
 """
 import asyncio
 import selectors
-from collections.abc import Coroutine
+from collections.abc import Callable, Coroutine
 from typing import Any
 
 
@@ -35,6 +36,22 @@ class _VirtualTimeLoop(asyncio.SelectorEventLoop):
 
     def time(self) -> float:
         return self._skipping.now
+
+    def run_in_executor(self, executor: Any, func: Callable[..., Any], *args: Any) -> asyncio.Future:
+        """Here, at the loop's next turn, and in no thread: the time would run on ahead of one (Claude's client asks its
+        platform in one). Nor could the loop close: it waits for its threads, on Python 3.11 with no timer to skip to."""
+        done = self.create_future()
+
+        def work() -> None:
+            if done.cancelled():
+                return
+            try:
+                done.set_result(func(*args))
+            except Exception as error:
+                done.set_exception(error)
+
+        self.call_soon(work)
+        return done
 
 
 def stall(seconds: float) -> None:

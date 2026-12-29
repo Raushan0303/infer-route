@@ -439,10 +439,12 @@ async def test_a_redis_that_takes_no_more_of_a_large_command_opens_the_breaker(q
     server = await asyncio.start_server(_stops_reading, "127.0.0.1", 0)
     client = redis_client(f"redis://127.0.0.1:{server.sockets[0].getsockname()[1]}/0", name="stops-reading")
     try:
-        for _ in range(settings.redis_breaker_failures):
+        tries = 0
+        while not client.connection_pool.breaker.is_open and tries < 40:  # on a busy machine some find the loop late
             with pytest.raises(RedisTimeoutError, match="writing"):
                 await client.set("k", "x" * 20_000_000)
-        assert client.connection_pool.breaker.is_open
+            tries += 1
+        assert client.connection_pool.breaker.is_open and tries >= settings.redis_breaker_failures
     finally:
         await client.aclose()
         server.close()
@@ -470,6 +472,23 @@ async def test_a_redis_that_answers_only_the_handshake_still_opens_the_breaker(q
                 await client.get("k")
         assert client.connection_pool.breaker.is_open
     finally:
+        await client.aclose()
+        server.close()
+
+
+@pytest.mark.asyncio
+async def test_a_wait_the_caller_set_itself_is_not_cut_at_the_socket_timeout(quick_breaker):
+    # As a subscription's: redis-py answers None when it ends, and keeps the connection.
+    server = await asyncio.start_server(_silent_after_the_handshake, "127.0.0.1", 0)
+    client = redis_client(f"redis://127.0.0.1:{server.sockets[0].getsockname()[1]}/0", name="own-wait")
+    connection = client.connection_pool.make_connection()
+    try:
+        await connection.connect()
+        await connection.send_command("GET", "k")
+        assert await connection.read_response(timeout=0.5) is None
+        assert connection.is_connected
+    finally:
+        await connection.disconnect()
         await client.aclose()
         server.close()
 

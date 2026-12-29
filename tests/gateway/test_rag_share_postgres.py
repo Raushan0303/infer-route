@@ -93,7 +93,9 @@ async def test_an_upsert_that_gets_no_connection_is_a_503_and_kept_nowhere(harne
     monkeypatch.setattr(connection_share, "WRITE_PLACE_WAIT_S", 0.3)
     key, other = await harness.issue("acme"), await harness.issue("globex")
     async with pool.acquire() as conn, conn.transaction():
-        await conn.execute("LOCK TABLE rag_documents IN ACCESS EXCLUSIVE MODE")
+        # Reads go on. Upserts read before they take a place, and shut out too, all three waited there for 30 s and
+        # then raced for the two places.
+        await conn.execute("LOCK TABLE rag_documents IN EXCLUSIVE MODE")
         writes = [asyncio.create_task(_upsert(harness, await harness.issue(f"t{i}"), "faq", BATCH[:1]))
                   for i in range(2)]  # every place for writes is taken
         for _ in range(2_000):

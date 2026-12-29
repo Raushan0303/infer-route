@@ -41,9 +41,16 @@ def quick_breaker(monkeypatch):
 
 
 class _Healthy(socketserver.BaseRequestHandler):
+    # The loop to make late in place of an answer: held for 0.3 s once the command that Redis has just got waits for
+    # its reply. Sooner, and a machine could be done with the connect alone.
+    hold: asyncio.AbstractEventLoop | None = None
+
     def handle(self) -> None:
         while data := self.request.recv(65536):
-            self.request.sendall(_simple_answers(data))
+            if self.hold and (b"GET" in data or b"EVALSHA" in data):
+                self.hold.call_soon_threadsafe(self.hold.call_later, 0.01, time.sleep, 0.3)
+            else:
+                self.request.sendall(_simple_answers(data))
 
 
 @pytest.fixture
@@ -63,22 +70,52 @@ async def _late_for_its_connect(client) -> None:
 
 
 @LOOPS
-def test_timeouts_of_a_late_loop_do_not_open_the_breaker_and_a_cap_still_refuses(new_loop, healthy_redis):
-    # What opened it under load: more commands at once than connections, so new ones, each a few rounds of the loop.
+@pytest.mark.parametrize("waits_for", ["its connect", "its answer"])
+def test_a_command_that_waits_only_for_a_late_loop_gets_its_answer(new_loop, healthy_redis, waits_for):
+    """On a slow machine a hundred connects of one burst all ran out of time: their holds were refused, Redis well."""
     async def main():
+        client = redis_client(healthy_redis, name="late-answer")
+        before = redis_late_loop_timeouts_total._value.get()
+        try:
+            for _ in range(3):
+                if waits_for == "its connect":
+                    await _late_for_its_connect(client)
+                else:
+                    await client.get("x")  # opens the connection that the next one uses
+                    asyncio.get_running_loop().call_soon(time.sleep, 0.3)
+                assert await client.get("x") is not None
+            assert redis_late_loop_timeouts_total._value.get() == before
+            connection = client.connection_pool.make_connection()  # its limits are the settings' again after each wait
+            await connection.connect()
+            await connection.send_command("GET", "x")
+            await connection.read_response()
+            assert (connection.socket_connect_timeout, connection.socket_timeout) == (0.2, 0.2)
+            await connection.disconnect()
+        finally:
+            await client.aclose()
+
+    run(new_loop, main())
+
+
+@LOOPS
+def test_timeouts_of_a_late_loop_do_not_open_the_breaker_and_a_cap_still_refuses(new_loop, healthy_redis, monkeypatch):
+    # What opened it under load: more commands at once than connections, so new ones, each a few rounds of the loop.
+    monkeypatch.setattr("app.core.loop_lateness.FORGIVEN_S", 0.0)  # past it, that is: 3 s of holding the loop
+
+    async def main():
+        monkeypatch.setattr(_Healthy, "hold", asyncio.get_running_loop())
         client = redis_client(healthy_redis, name="late-loop")
         breaker, before = client.connection_pool.breaker, redis_late_loop_timeouts_total._value.get()
         try:
             for _ in range(settings.redis_breaker_failures + 1):
-                await _late_for_its_connect(client)
                 with pytest.raises(RedisTimeoutError):
                     await client.get("x")
                 assert not breaker.is_open
             assert redis_late_loop_timeouts_total._value.get() == before + settings.redis_breaker_failures + 1
-            await _late_for_its_connect(client)
             with pytest.raises(BudgetStoreUnavailable):
                 await BudgetLedger(client).reserve(
                     budget_scopes("t-late", None, tenant_monthly_usd=1.0, tenant_daily_usd=None), 0.10)
+            monkeypatch.setattr(_Healthy, "hold", None)
             assert await client.get("x") is not None  # and Redis is still asked
         finally:
             await client.aclose()
@@ -109,6 +146,15 @@ def test_a_hung_redis_opens_the_breaker_on_a_loop_that_is_busy_too(new_loop):
             hung.close()
 
     assert run(new_loop, main())
+
+
+@pytest.mark.parametrize("late_s, counted", [(0.0, True), (0.45, True), (0.55, False)])
+def test_a_timeout_counts_when_the_loop_was_on_time_for_half_of_it(late_s, counted):
+    connection = redis_client("redis://127.0.0.1:1/0", name="late-half").connection_pool.make_connection()
+    breaker = connection.breaker
+    breaker.lateness.late_since = lambda began: late_s
+    connection._record_failure(TimeoutError(), time.monotonic() - 1.0, 1.0)
+    assert (breaker._failures, breaker._late_timeouts) == ((1, 0) if counted else (0, 1))
 
 
 def test_a_test_command_that_met_a_late_loop_leaves_the_breaker_open_and_the_next_one_tests():
@@ -178,6 +224,24 @@ def test_as_many_late_timeouts_as_failures_open_it_and_the_log_says_how_many(cap
         clock.now += 5.0
     assert breaker.is_open
     assert "Redis (late-count) failed 3 times in a row (TimeoutError: no answer)" in caplog.records[-1].getMessage()
+
+
+def test_the_two_cooldowns_begin_with_the_first_wait_or_with_the_last_answer():
+    """A wait may be seconds long. Counted from its end, a hung Redis kept an overloaded gateway waiting that much longer."""
+    clock = Clock()
+    breaker = RedisBreaker("late-since", failures=2, cooldown_s=5.0, clock=clock)
+    start = clock.now
+
+    def late(began: float, ended: float) -> bool:
+        clock.now = start + ended
+        breaker.record_late_loop(TimeoutError(), start + began, 1.0)
+        return breaker.is_open
+
+    assert not late(0.0, 4.0) and not late(4.0, 9.9)
+    clock.now = start + 9.95
+    breaker.record_success()
+    assert not late(9.0, 14.0) and not late(14.0, 19.9)  # it answered a while after the first of them began
+    assert late(14.0, 19.95)
 
 
 def test_a_late_loop_is_logged_once_a_cooldown(caplog):
@@ -312,6 +376,51 @@ def test_a_timer_left_from_an_earlier_watch_of_the_same_loop_notes_no_stall(monk
         clock.now += 100
         one.run(watch(then_wait_s=0.2))  # both of its timers fire
         assert lateness.late_since(clock.now - 50) == 0
+
+
+@pytest.mark.parametrize("held_s, ends_after_s", [
+    ((), 1.0),
+    ((0.95,), 1.9),        # the first 0.05 s of each are not known to be late
+    ((0.95, 0.95), 2.8),
+    ((2.05,), 3.0),
+    ((3.05,), 4.0),
+    ((3.5,), 4.0),         # 3 s are forgiven, and no more
+    ((9.0,), 9.0),
+])
+def test_a_timeout_gives_back_the_time_the_loop_was_late_up_to_three_seconds(monkeypatch, held_s, ends_after_s):
+    async def scenario(lateness, now):
+        began = now()
+        with pytest.raises(TimeoutError):
+            async with lateness.timeout(1.0):
+                for seconds in held_s:
+                    stall(seconds)
+                    await asyncio.sleep(0.01)
+                await asyncio.Event().wait()
+        assert now() - began == pytest.approx(ends_after_s, abs=0.03)
+
+    _watched(monkeypatch, scenario)
+
+
+def test_a_timeout_ends_nothing_that_is_done_and_passes_on_a_cancellation(monkeypatch):
+    async def scenario(lateness, now):
+        problems = []
+        asyncio.get_running_loop().set_exception_handler(lambda _loop, context: problems.append(context))
+        async with lateness.timeout(1.0):
+            stall(2.0)
+        await asyncio.sleep(10)  # past its time: this task is not cancelled for it, and no timer is left
+        assert not problems
+
+        async def waits():
+            async with lateness.timeout(1.0):
+                await asyncio.Event().wait()
+
+        waiting = asyncio.ensure_future(waits())
+        await asyncio.sleep(0.5)
+        waiting.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await waiting
+
+    _watched(monkeypatch, scenario)
 
 
 @LOOPS

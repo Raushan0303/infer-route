@@ -6,14 +6,16 @@ a limit twice as long passed every one (tests/mutation/equivalent.json called th
 """
 import asyncio
 from datetime import datetime, timezone
+from types import SimpleNamespace
 
 import fakeredis
 import pytest
 
 from app.budget import rebuild
 from app.budget.ledger import BudgetLedger, BudgetStoreUnavailable, budget_scopes
+from app.core.loop_lateness import FORGIVEN_S
 from tests.budget.test_hung_postgres import HungPostgres
-from tests.virtual_time import run_in_virtual_time
+from tests.virtual_time import run_in_virtual_time, stall
 
 
 async def never(*_args, **_options):
@@ -39,6 +41,32 @@ def seconds_until(error: type[Exception], call) -> float:
         return loop.time() - began
 
     return run_in_virtual_time(timed())
+
+
+class RedisThatAnswersAfter:
+    def __init__(self, seconds: float):
+        self._seconds = seconds
+
+    def register_script(self, _source):
+        async def script(keys, args):
+            await asyncio.sleep(self._seconds)
+            return [1]
+        return script
+
+
+@pytest.mark.parametrize("held_s, waits_s", [(0.0, 2.0), (1.0, 3.0), (9.0, 9.0)])
+def test_a_hold_waits_two_seconds_for_redis_and_the_time_the_event_loop_was_late(monkeypatch, held_s, waits_s):
+    """In a burst on a slow machine the 2 s were over while holds still waited for a connection, Redis well."""
+    async def reserve(redis):
+        loop = asyncio.get_running_loop()
+        monkeypatch.setattr("app.core.loop_lateness.time", SimpleNamespace(monotonic=loop.time))
+        loop.call_soon(stall, held_s)  # while the hold waits
+        return await BudgetLedger(redis).reserve([month()], 1.0)
+
+    if held_s <= FORGIVEN_S:
+        assert run_in_virtual_time(reserve(RedisThatAnswersAfter(waits_s - 0.1))).scopes
+    hung = RedisThatAnswersAfter(1e6)
+    assert seconds_until(BudgetStoreUnavailable, lambda: reserve(hung)) == pytest.approx(waits_s, abs=0.06)
 
 
 def test_a_call_waits_ten_seconds_for_its_tenants_ledger_to_be_rebuilt():
