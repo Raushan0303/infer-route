@@ -998,5 +998,17 @@
  {
   "id": "app/rag/store.py::VectorStore.query_bm25::constant::'0.0'->'1.0'#2",
   "why": "A document that has none of the words has no word to score, so its norm is never read."
+ },
+ {
+  "id": "app/rag/store.py::Document::constant::'0.0'->'1.0'#1",
+  "why": "Read only of a document Postgres did not take, and every upsert sets it. One that is loaded from Postgres is persisted."
+ },
+ {
+  "id": "app/rag/store.py::VectorStore.recheck_unpersisted::compare::'<'->'<='#2",
+  "why": "The upsert and the deletion at the same instant, by two clocks and to the last digit: either order is true."
+ },
+ {
+  "id": "app/rag/store.py::VectorStore.get_document::compare::'<'->'<='#1",
+  "why": "The upsert and the deletion at the same instant, by two clocks and to the last digit: either order is true."
  }
 ]

@@ -14,8 +14,8 @@ logger = logging.getLogger("inferroute")
 _ENTRY_BYTES = 350
 FEEDBACK_STORE = Store(
     "feedback", "feedback", "Ask the operator to raise INFERROUTE_FEEDBACK_MAX_BYTES_PER_TENANT or remove old entries",
-    f"SELECT COALESCE(sum({_ENTRY_BYTES} + 2 * octet_length(trace_id) + octet_length(comment)), 0) FROM feedback "
-    "WHERE tenant_id = $1")
+    f"SELECT COALESCE(sum({_ENTRY_BYTES} + 2 * octet_length(trace_id) + COALESCE(octet_length(comment), 0)), 0) "
+    "FROM feedback WHERE tenant_id = $1")
 
 
 @dataclass

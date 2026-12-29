@@ -59,13 +59,14 @@ class DocumentTable(_Connection):
         return newest()
 
     async def fetchval(self, sql, *args):
-        return args == ("embedding_model",)  # not stored_bytes: what a tenant may store is tested on a real Postgres
+        # Not tenant_storage's: what a tenant may store, and its deletions, are tested on a real Postgres.
+        return args == ("rag_documents", "embedding_model")
 
     def _write(self, tenant, namespace, ids, contents, metadata):
         for doc_id, content, of_it in zip(ids, contents, metadata, strict=True):
             self.rows[tenant, namespace, doc_id] = (content, json.loads(of_it))
 
-    async def execute(self, sql, tenant, namespace, ids, contents, embeddings, metadata, sizes, *model):
+    async def execute(self, sql, tenant, namespace, ids, contents, embeddings, metadata, *model):
         assert sql.startswith("UPDATE")
         self._write(tenant, namespace, ids, contents, metadata)
 

@@ -555,8 +555,9 @@ def _check_model_allowed(request: Request, principal: Principal, requested: str)
 def _call_metadata(request: Request, principal: Principal, internal_request: InferRouteRequest) -> dict[str, str]:
     try:
         metadata = merged_metadata(internal_request.metadata, request.headers.get(METADATA_HEADER))
-        metadata_allowance.take(principal.tenant_id, metadata,
-                                principal.tenant_limits.requests_per_minute or default_requests_per_minute())
+        rate = principal.tenant_limits.requests_per_minute
+        if rate or settings.rate_limit_enabled:  # else no rate was ever named for the tenant to stay under
+            metadata_allowance.take(principal.tenant_id, metadata, rate or default_requests_per_minute())
     except UnsupportedValue as e:
         raise GatewayError(400, str(e), code=e.code, param=e.param) from None
     except TooMuchMetadata as e:

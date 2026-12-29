@@ -95,13 +95,13 @@ async def test_with_migrations_off_a_start_on_a_current_schema_serves(fresh_dsn,
 async def test_with_migrations_off_a_start_without_a_rag_migration_serves_and_says_so(fresh_dsn, caplog):
     await (await migrated(fresh_dsn)).close()
     conn = await asyncpg.connect(fresh_dsn)
-    await conn.execute("DELETE FROM schema_migrations WHERE version = 10")
+    await conn.execute("DELETE FROM schema_migrations WHERE version = 5")
     await conn.close()
     db = Database()
     await db.init(dsn=fresh_dsn, min_size=1, max_size=2, migrate=False)
     try:
-        assert db.migration["schema"] == "ok" and db.migration["rag"] == "behind: 10 RAG document sizes"
-        assert "Postgres lacks the RAG migrations (10 RAG document sizes)" in caplog.text
+        assert db.migration["schema"] == "ok" and db.migration["rag"] == "behind: 5 RAG embedding model"
+        assert "Postgres lacks the RAG migrations (5 RAG embedding model)" in caplog.text
     finally:
         await db.close()
 
@@ -202,8 +202,9 @@ async def test_schema_status_says_what_is_missing_and_whether_the_schema_is_curr
         status = await schema_status(db)
         assert not status.current and status.error is None
         assert status.missing == ("1 core tables", "2 bill of record", "3 MCP registrations", "6 MCP grants",
-                                  "7 charged amount", "8 plan semantic cache", "9 tenant storage")
-        assert status.rag_missing == ("4 RAG documents", "5 RAG embedding model", "10 RAG document sizes")
+                                  "7 charged amount", "8 plan semantic cache", "9 tenant storage",
+                                  "10 tenant deletions")
+        assert status.rag_missing == ("4 RAG documents", "5 RAG embedding model")
         assert await schema_is_current(db) is False
         await db.migrate()
         await db.wait_for_background()

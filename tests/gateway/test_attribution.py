@@ -6,7 +6,7 @@ from pydantic import ValidationError
 
 from app.adapters.openai import build_payload
 from app.auth.keys import Limits
-from app.gateway import models, routes
+from app.gateway import attribution, models, routes
 from app.gateway.attribution import METADATA_BYTES_A_CALL, MetadataAllowance, TooMuchMetadata
 from app.gateway.tenancy import tenant_id_for_name
 from app.gateway.models import InferRouteRequest, InferRouteUsage, ModelUsage
@@ -268,3 +268,19 @@ async def test_a_call_with_too_much_metadata_is_a_429_that_says_so_and_goes_nowh
     assert error["limit_bytes"] == 14_745_600 and "14745600 bytes a day" in error["message"]
     assert not adapter.requests and not harness.usage_rows
     assert (await harness.chat(api_key, metadata={"campaign": "q4"})).status_code == 200
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("enabled, plans_rate, answer", [(False, None, 200), (False, 10, 429), (True, None, 429)])
+async def test_with_no_rate_to_stay_under_there_is_no_allowance_of_metadata(harness, monkeypatch, enabled, plans_rate, answer):
+    """With rate limits off, a tenant at 100 calls a second was held to the metadata of the default 10."""
+    harness.sonnet()
+    harness.keys_mode()
+    monkeypatch.setattr(routes.settings, "rate_limit_enabled", enabled)
+    monkeypatch.setattr(attribution, "_DAY_S", 60)
+    allowance = MetadataAllowance(Clock())
+    monkeypatch.setattr(routes, "metadata_allowance", allowance)
+    api_key = await harness.issue()
+    await harness.keys.set_tenant_limits("acme", Limits(requests_per_minute=plans_rate))
+    allowance.take(tenant_id_for_name("acme"), {"k": "v" * 700_000}, 600)  # more than a minute's at the default rate
+    assert (await harness.chat(api_key, metadata=MOST)).status_code == answer

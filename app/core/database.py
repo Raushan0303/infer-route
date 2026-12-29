@@ -472,10 +472,10 @@ CREATE TABLE IF NOT EXISTS tenant_storage (
 """)
 
 
-# Migration 10 (needs pgvector): the bytes a RAG document counts for, so that replacing or deleting it gives back
-# what it took. No default: instant. NULL (a row an earlier release wrote) is worked out when read (app/rag/store.py).
-RAG_STORED_BYTES_SQL = _when_missing("""
-ALTER TABLE rag_documents ADD COLUMN IF NOT EXISTS stored_bytes INTEGER;
+# Migration 10: when a tenant last deleted documents, for the instances that have one in memory only.
+TENANT_DELETIONS_SQL = _when_missing("""
+-- {"namespace": seconds since 1970, by this server's clock} (app/core/tenant_storage.py note_deletion).
+ALTER TABLE tenant_storage ADD COLUMN IF NOT EXISTS deletions JSONB;
 """)
 
 
@@ -501,7 +501,7 @@ MIGRATIONS: tuple[Migration, ...] = (
     Migration(7, "charged amount", CHARGED_USD_SQL),
     Migration(8, "plan semantic cache", PLAN_SEMANTIC_CACHE_SQL),
     Migration(9, "tenant storage", TENANT_STORAGE_SQL),
-    Migration(10, "RAG document sizes", RAG_STORED_BYTES_SQL, needs_pgvector=True),
+    Migration(10, "tenant deletions", TENANT_DELETIONS_SQL),
 )
 
 # Each migration's transaction takes this lock first: instances starting

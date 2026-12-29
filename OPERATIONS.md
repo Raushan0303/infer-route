@@ -469,7 +469,7 @@ Then what stays when the call is over:
 |---|---|---|---|
 | Postgres: `rag_documents` | its plan's `rag_storage_bytes`, by default `INFERROUTE_RAG_STORAGE_MAX_BYTES_PER_TENANT` (1 GiB) held, and as much written in an hour; it can delete them | no limit: tenants x theirs, twice for the room of replaced rows | `app/rag/store.py`, `app/core/tenant_storage.py` |
 | Postgres: `feedback` | `INFERROUTE_FEEDBACK_MAX_BYTES_PER_TENANT` (256 MiB) | no limit: tenants x that | `app/evals/feedback.py` |
-| Postgres: `usage_log`, a row for each billed call and cache hit | **no limit on rows**: they are the bill. 0.8 KB each, so 0.7 GB a day at the default 10 calls a second, for nothing when they are cache hits, and kept `INFERROUTE_USAGE_RETENTION_DAYS` (400). A lower `requests_per_minute` lowers it. Their metadata: 1 KB a call, and as much again on average, a day's worth at once; then 429 `metadata_limit`. So 2.5 GB a day at most, and 0.9 GB once more on the first | tenants x that | `app/gateway/attribution.py`, `app/gateway/usage_retention.py` |
+| Postgres: `usage_log`, a row for each billed call and cache hit | **no limit on rows**: they are the bill. 0.8 KB each, so 0.7 GB a day at the default 10 calls a second, for nothing when they are cache hits, and kept `INFERROUTE_USAGE_RETENTION_DAYS` (400). A lower `requests_per_minute` lowers it. Their metadata: 1 KB a call, and as much again on average, a day's worth at once; then 429 `metadata_limit`. So 2.5 GB a day at most, and 0.9 GB once more on the first. **No limit** on either with `INFERROUTE_RATE_LIMIT_ENABLED=false` and no `requests_per_minute` in the plan | tenants x that | `app/gateway/attribution.py`, `app/gateway/usage_retention.py` |
 | Postgres: `api_keys`, `tenant_limits`, `provisioning_tokens`, `audit_log`, `deleted_tenants`, `routing_configs`, `mcp_replicas`, `usage_periods` | nothing: no tenant's key writes there, only the admin and provisioning tokens. `tenant_storage`: 2 small rows | no limit: a provisioning token adds a key and an audit row a call | `app/auth/store.py`, `app/gateway/access.py` |
 | The outbox volume, while Postgres is away: usage rows and the journal of attempts | **no limit of its own**: its usage rows as above, metadata too, for as long as the outage lasts | the volume. Under 256 MiB free the instance is unready and [OutboxDiskLow](#outboxdisklow) has fired | `app/gateway/usage_outbox.py` |
 | The ledger Redis: rate buckets, token quotas, USD budgets, the holds of calls in flight | a few keys for itself and for each of its API keys, and an entry for each call in flight (gone after `INFERROUTE_BUDGET_RESERVATION_TTL_S`, 15 minutes, at the latest); buckets expire in minutes, quotas in 2 and 35 days | the keys issued | `app/ratelimit/`, `app/budget/ledger.py` |
@@ -503,9 +503,11 @@ SELECT tenant_id, store, pg_size_pretty(bytes) FROM tenant_storage ORDER BY byte
 SELECT pg_size_pretty(pg_total_relation_size('rag_documents'));
 ```
 
-The bytes are an estimate, 1.03 times what Postgres takes for documents with a vector and up to several times for text
-it packs well, and never less in what we measured. A tenant is counted at its first write after the upgrade, and again
-once a day; after a DELETE of your own, `DELETE FROM tenant_storage WHERE tenant_id = '...'` has it counted at the next write.
+The bytes are an estimate: 1.03 times what Postgres takes for documents with a vector, up to several times for text it
+packs well, and at the least 0.93 times in what we measured (a text and metadata of 1.6 KB each). A tenant is counted at
+its first write after the upgrade, and again once a day. After a DELETE of your own,
+`UPDATE tenant_storage SET bytes = NULL WHERE tenant_id = '...'` has it counted at the next write. (Do not delete the
+row: it also has the times of the tenant's deletions, by which every instance forgets what was deleted.)
 
 Deleting documents or a whole tenant deletes the rows at once, not the room. Autovacuum makes it free for new rows a
 minute or two later (121 s after a tenant with 1 GiB was deleted, with Postgres's default settings; a table of many

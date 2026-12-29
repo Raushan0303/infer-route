@@ -69,8 +69,10 @@ class MetadataAllowance:
     characters of four bytes; without metadata, 0.7. So what a call carries
     past METADATA_BYTES_A_CALL is counted, and a tenant may have that same
     number for each call its plan's rate admits, a day's worth at once if it
-    likes. Any one call may carry all that OpenAI allows. Counted in each
-    process, as calls in flight are.
+    likes. Any one call may carry all that OpenAI allows. With rate limits off
+    and none in the plan there is no allowance either: the default rate would
+    be one the tenant never heard of. Counted in each process, as calls in
+    flight are.
     """
 
     def __init__(self, clock: Callable[[], float] = time.monotonic):

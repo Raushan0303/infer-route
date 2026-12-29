@@ -16,11 +16,16 @@ The row is locked for the write's own transaction, so a tenant's writes wait
 for each other in every gateway process, and each sees what the one before
 it left. A write that does not commit changes no count.
 
+The row also keeps when the tenant last deleted something, by namespace
+(note_deletion): an instance may have a document that Postgres never took, and
+so finds no missing row to tell it that the document is deleted.
+
 A tenant's row is made, and its bytes counted from the table itself, at its
 first write; no migration has to count a large table. They are counted again
 at the first write after RECOUNT_AFTER: rows come and go that no count hears
 of (the release before this one during a deploy, an operator's DELETE).
 """
+import json
 import math
 from dataclasses import dataclass
 from typing import Any
@@ -41,6 +46,12 @@ _READ = f"""SELECT bytes, counted_at > clock_timestamp() - interval '{RECOUNT_AF
 _COUNTED = "UPDATE tenant_storage SET bytes = $3, counted_at = clock_timestamp() WHERE tenant_id = $1 AND store = $2"
 _ADD = """UPDATE tenant_storage SET bytes = GREATEST(bytes + $3, 0), written = $4, written_at = clock_timestamp()
     WHERE tenant_id = $1 AND store = $2"""
+_DELETIONS = """SELECT deletions, EXTRACT(EPOCH FROM clock_timestamp())::float8 AS now FROM tenant_storage
+    WHERE tenant_id = $1 AND store = $2"""
+_NOTE_DELETION = "UPDATE tenant_storage SET deletions = $3::jsonb WHERE tenant_id = $1 AND store = $2"
+# A tenant makes up as many namespaces as it likes: past this many, the oldest deletion counts for all of them.
+_DELETIONS_KEPT = 20
+_ANY_NAMESPACE = ""  # no namespace has this name (check_namespace)
 
 
 @dataclass(frozen=True)
@@ -126,3 +137,24 @@ async def hold(conn: Any, tenant_id: str, store: Store, limit: int) -> Held:
 async def add(conn: Any, tenant_id: str, held: Held, change: int, written: int = 0) -> None:
     """Count a write made in this transaction, under hold()'s lock."""
     await conn.execute(_ADD, tenant_id, held.store.name, change, math.ceil(held.written) + written)
+
+
+async def note_deletion(conn: Any, tenant_id: str, store: Store, namespace: str) -> None:
+    """Something of the namespace is deleted in this transaction, under hold()'s lock."""
+    row = await conn.fetchrow(_DELETIONS, tenant_id, store.name)
+    deletions = json.loads(row["deletions"] or "{}")
+    of_the_rest = deletions.pop(_ANY_NAMESPACE, 0.0)
+    deletions[namespace] = row["now"]
+    if len(deletions) > _DELETIONS_KEPT:
+        of_the_rest = max(of_the_rest, deletions.pop(min(deletions, key=deletions.__getitem__)))
+    if of_the_rest:
+        deletions[_ANY_NAMESPACE] = of_the_rest
+    await conn.execute(_NOTE_DELETION, tenant_id, store.name, json.dumps(deletions))
+
+
+async def since_deletion(conn: Any, tenant_id: str, store: Store, namespace: str) -> float:
+    """How many seconds ago, by Postgres's clock, the tenant last deleted something of the namespace: inf for never."""
+    row = await conn.fetchrow(_DELETIONS, tenant_id, store.name)
+    deletions = json.loads(row["deletions"] or "{}") if row is not None else {}
+    return min((row["now"] - deletions[name] for name in (namespace, _ANY_NAMESPACE) if name in deletions),
+               default=math.inf)

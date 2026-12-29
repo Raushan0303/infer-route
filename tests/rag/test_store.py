@@ -302,7 +302,7 @@ async def test_work_on_many_documents_may_pause_at_each(monkeypatch):
     documents = [Document(id=str(n), content="refund", embedding=[1.0]) for n in range(7)]
     await store._sizes("tenant_a", "faq", documents)
     assert counted() == 7
-    await store_module._columns(documents, {}, store_module._Pauses())
+    await store_module._columns(documents, store_module._Pauses())
     assert counted() == 7
     await store._remember("tenant_a", "faq", documents)
     assert counted() == 7
