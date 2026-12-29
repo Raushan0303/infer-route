@@ -60,6 +60,7 @@ from app.adapters.schema_check import DEFAULT_LIMIT_S, SchemaChecker, SchemaChec
 from app.adapters.silence import ClaudeEvents, WentSilent, silence_limit_s
 from app.adapters.token_counts import token_count, total_count
 from app.core.foreign_text import writable_text
+from app.core.per_object import once_per_object
 from app.resilience.billable_attempts import report_billable_attempt, report_cancelled_attempt
 from app.resilience.timeouts import ReadTimeouts
 from app.adapters.stream_events import (
@@ -685,7 +686,7 @@ class AnthropicAdapter:
         translated: list[dict] = []
         leading = True  # system/developer messages before the first turn become `system`
         tool_results: list[dict] | None = None  # the open user message of tool_result blocks
-        question: str | None = None  # the digest of the last user message so far
+        question: InferRouteMessage | None = None  # the last user message so far
 
         for index, message in enumerate(messages):
             if message.role in ("system", "developer"):
@@ -730,7 +731,7 @@ class AnthropicAdapter:
                     translated.append({"role": "assistant", "content": blocks})
             else:
                 translated.append({"role": "user", "content": self._user_content(message, index)})
-                question = question_digest(message)
+                question = message
         turns = _place_system_messages(translated, native=accepts_mid_conversation_system(model))
         self._check_turns(turns, model)
         return self._system_blocks(system_messages), turns
@@ -896,7 +897,7 @@ class AnthropicAdapter:
         raise ProviderError.unsupported(self._provider_id, "image_url must be an http(s) URL or a base64 data URL",
                                    param=param)
 
-    def _assistant_blocks(self, message: InferRouteMessage, index: int, question: str | None,
+    def _assistant_blocks(self, message: InferRouteMessage, index: int, question: InferRouteMessage | None,
                           thoughts: "_Thoughts") -> list[dict]:
         """The turn's text and tool calls, with Claude's own blocks put back where they were.
 
@@ -908,8 +909,8 @@ class AnthropicAdapter:
         much of the text and how many tool calls came before it. Between two of
         them the text goes first, then the tool calls, as Claude writes them.
         Each thinking block goes into `thoughts` with the note it carries and
-        `question`, the digest of the question the turn answers as it is sent
-        now: _leave_out_stale_thinking() decides whether it still fits.
+        `question`, the question the turn answers as it is sent now:
+        _leave_out_stale_thinking() decides whether it still fits.
         """
         text, calls = message.text, message.tool_calls or []
         blocks: list[dict] = []
@@ -1429,10 +1430,12 @@ def _adjusted_params(request: InferRouteRequest, params: dict) -> dict[str, str]
 # exactly as it came: Claude checks a thinking block's text and signature.
 
 # The thinking blocks of a request being built, by id(): the block itself (held, so that no other gets its id), the
-# note it carries (ReasoningDetail.question_digest), and the digest of the question it answers, as that is sent now.
-_Thoughts = dict[int, tuple[dict, str | None, str | None]]
+# note it carries (ReasoningDetail.question_digest), and the question it answers, as that is sent now.
+_Thoughts = dict[int, tuple[dict, str | None, InferRouteMessage | None]]
+_READ_STEP = 1024 * 1024  # letters of a long text that are digested at a time
 
 
+@once_per_object  # each piece of old thinking of one turn asks for the same question
 def question_digest(message: InferRouteMessage) -> str:
     """A fingerprint of a user message's content, exactly as it goes to Claude.
 
@@ -1446,16 +1449,37 @@ def _content_blocks(content: str | list[dict]) -> list[dict]:
     return [{"type": "text", "text": content}] if isinstance(content, str) else content
 
 
-def _as_compared(block: dict) -> bytes:
-    """A block or a tool as Claude compares it: whatever the order of its keys, and without a cache breakpoint.
+def _as_compared(block: dict) -> tuple[dict, str]:
+    """A block or a tool as Claude compares it, and apart from it the text or the image it holds, which may be long.
 
-    Claude compares the bytes behind an image's address, not the address, so
-    one that was signed again (its query) is the same image.
+    Neither a cache breakpoint nor blank space around a text block counts,
+    and 1.0 is 1 (shared/preserved-thinking-migration/causes.md, "Keep list"):
+    a client that trims the text, or reads a tool call's arguments and writes
+    them anew, has changed nothing. Any other change of a number or a text
+    counts. So does the space around a tool's result, of which the reference
+    says both. Claude compares the bytes behind an image's address, not the
+    address, so one that was signed again (its query) is the same image.
     """
-    block = {key: value for key, value in block.items() if key != "cache_control"}
-    if block.get("type") == "image" and block["source"]["type"] == "url":
-        block["source"] = block["source"]["url"].partition("?")[0]
-    return json.dumps(block, sort_keys=True).encode()
+    block = {key: _numbers_as_compared(value) for key, value in block.items() if key != "cache_control"}
+    if block.get("type") == "text":
+        return block, block.pop("text").strip()
+    if block.get("type") == "tool_result":
+        return block, block.pop("content", "")
+    if block.get("type") == "image":
+        if block["source"]["type"] == "url":
+            return block, block.pop("source")["url"].partition("?")[0]
+        return block, block["source"].pop("data")
+    return block, ""
+
+
+def _numbers_as_compared(value):
+    if isinstance(value, dict):
+        return {key: _numbers_as_compared(inner) for key, inner in value.items()}
+    if isinstance(value, list):
+        return [_numbers_as_compared(inner) for inner in value]
+    if isinstance(value, float) and value.is_integer() and abs(value) < 2**63:  # the reference's differ stops there
+        return int(value)
+    return value
 
 
 class _Conversation:
@@ -1484,7 +1508,7 @@ class _Conversation:
             self.add(block)
 
     def _digest(self, value: bytes, length: int) -> str:
-        return hmac.new(self._key, value, hashlib.sha256).hexdigest()[:length]
+        return hmac.digest(self._key, value, "sha256").hex()[:length]
 
     def begin(self, role: str) -> None:
         self._read.update(f"\n{role}\n".encode())
@@ -1492,14 +1516,19 @@ class _Conversation:
     def add(self, block: dict, note: str | None = None) -> None:
         if block.get("type") in ("thinking", "redacted_thinking"):  # checked, and not part of what is compared
             self._thought, self._thought_note = block.get("signature") or block.get("data") or "", note
-        else:
-            self._read.update(_as_compared(block) + b"\n")
+            return
+        compared, text = _as_compared(block)
+        if compared == {"type": "text"} and not text:
+            return  # Claude passes over a blank one
+        self._read.update(json.dumps([compared, len(text)], sort_keys=True).encode() + b"\n")
+        for start in range(0, len(text), _READ_STEP):  # not as JSON: 30 MB of it took four times as long
+            self._read.update(text[start:start + _READ_STEP].encode("utf-8", "surrogatepass"))
 
     def note(self) -> str:
         """The note for a thinking block that comes next."""
         return f"{self._key_id}.{self._read.hexdigest()[:32]}.{self._digest(self._thought.encode(), 16)}"
 
-    def fits(self, note: str | None, question: str | None) -> bool:
+    def fits(self, note: str | None, question: InferRouteMessage | None) -> bool:
         """Whether a thinking block that carries `note`, and answers `question`, may come next.
 
         One without a note, or signed with another key (the provider's API
@@ -1514,7 +1543,8 @@ class _Conversation:
         if "." not in note:
             # An earlier release's: the digest of the question alone. That release leaves out thinking with a note
             # of this one, so what it wrote after such thinking (a deploy taken back) was written without it.
-            return note == question and "." not in (self._thought_note or "")
+            return (question is not None and note == question_digest(question)
+                    and "." not in (self._thought_note or ""))
         now = self.note()
         if note == now or not note.startswith(self._key_id + "."):
             return True

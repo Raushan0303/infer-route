@@ -9,7 +9,8 @@ itself, so an agent with the time in its system prompt got a 400 on turn 2.
 
 `Claude` below keeps that check as the reference's own differ describes it
 (preserved-thinking-migration/prefix_diff.py): cache breakpoints, the order
-of the tools and of a schema's keys, and an image's signed address do not count.
+of the tools and of a schema's keys, an image's signed address, blank space
+around a text and 1.0 for 1 do not count.
 """
 import hashlib
 import json
@@ -17,6 +18,7 @@ import random
 
 import pytest
 
+from app.adapters import anthropic
 from app.adapters.anthropic import AnthropicAdapter, question_digest
 from app.gateway.models import InferRouteMessage, InferRouteRequest, ReasoningDetail
 from app.gateway.openai_format import assistant_message
@@ -42,8 +44,18 @@ def _blocks(content) -> list[dict]:
     return [{"type": "text", "text": content}] if isinstance(content, str) else content
 
 
+def _whole_numbers(value):
+    if isinstance(value, dict):
+        return {key: _whole_numbers(inner) for key, inner in value.items()}
+    if isinstance(value, list):
+        return [_whole_numbers(inner) for inner in value]
+    return int(value) if isinstance(value, float) and value.is_integer() and abs(value) < 2**63 else value
+
+
 def _compared(block: dict) -> dict:
-    kept = {key: value for key, value in block.items() if key != "cache_control"}
+    kept = {key: _whole_numbers(value) for key, value in block.items() if key != "cache_control"}
+    if kept.get("type") == "text":
+        kept["text"] = kept["text"].strip()
     if kept.get("type") == "image" and kept["source"]["type"] == "url":
         kept["source"] = kept["source"]["url"].split("?")[0]
     return kept
@@ -91,7 +103,8 @@ class Claude:
                 last = "s" + name
                 written.append({"type": "thinking", "thinking": "", "signature": last})
                 continue
-            written.append(text(f"say {name}. ") if kind == "t" else tool_use("c" + name, "ls", {"n": 1.5}))
+            written.append(text(f"say {name}. ") if kind == "t" else tool_use(
+                "c" + name, "ls", {"n": 1.5, "of": [{"n": 2.0, "none": None}]}))
             before.append(["assistant", _compared(written[-1])])
         return written
 
@@ -162,6 +175,17 @@ def _edited(rng: random.Random, history: list[dict], fields: dict) -> list[dict]
     return history
 
 
+def _written_anew(rng: random.Random, answer: dict) -> dict:
+    """`answer` from a client that trims its text and reads its arguments, as JavaScript's trim() and JSON do."""
+    if rng.random() < 0.5 and answer.get("content"):
+        answer["content"] = answer["content"].strip()
+    if rng.random() < 0.5:
+        for call in answer.get("tool_calls") or ():
+            arguments = _whole_numbers(json.loads(call["function"]["arguments"]))
+            call["function"]["arguments"] = json.dumps(arguments, separators=(",", ":"))
+    return answer
+
+
 async def _conversation(seed: int, *, edits: bool, models: tuple[str, ...]) -> tuple[int, int]:
     """One conversation of six turns: the thinking blocks the client carried, and those Claude was sent."""
     rng, claude, fake = random.Random(seed), Claude(), FakeAnthropic()
@@ -181,6 +205,7 @@ async def _conversation(seed: int, *, edits: bool, models: tuple[str, ...]) -> t
 
         answer = await _turn(adapter, fake, request, *claude.write(params, rng.choice(
             ["Tt", "Tu", "TtTu", "TtuTu", "Ttu", "t", "TTu", "TuTu"])))
+        answer = _written_anew(rng, answer)
         history = [*history, answer, *({"role": "tool", "tool_call_id": call["id"], "content": "r"}
                                        for call in answer.get("tool_calls") or ())]
         if rng.random() < 0.3:
@@ -280,6 +305,51 @@ async def test_an_image_whose_address_was_signed_again_is_the_same_image():
         assert _thinking_sent(params) == sent
 
 
+CALLED = {"n": 2.0, "big": 2.0**63, "deep": [{"none": None, "text": "a b"}], "yes": True}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("arguments,content,kept", [
+    ({}, "Looking.\n", True),  # as it came, written with other spaces and the keys in another order
+    ({"n": 2}, "Looking.", True), ({}, "\n Looking.", True),
+    ({"n": 2.5}, "Looking.\n", False), ({"n": "2"}, "Looking.\n", False), ({"yes": 1}, "Looking.\n", False),
+    ({"deep": [{"text": "a b"}]}, "Looking.\n", False), ({"deep": [{"none": None, "text": "a b "}]}, "Looking.\n", False),
+    ({"big": 2**63}, "Looking.\n", False),  # the reference's differ takes 1.0 for 1 only below 2**63
+    ({}, "Look ing.", False),
+])
+async def test_a_client_that_writes_a_turn_anew_changes_nothing_as_long_as_it_says_the_same(arguments, content, kept):
+    # shared/preserved-thinking-migration/causes.md, "what never to flag": "leading or trailing whitespace of a text
+    # block; whitespace-only text blocks; JSON key order; `1` versus `1.0`".
+    fake = FakeAnthropic()
+    adapter = _adapter(fake)
+    first = await _turn(adapter, fake, _request([ASK]), text("Looking.\n"), tool_use("c1", "ls", CALLED))
+    asked = [ASK, first, {"role": "tool", "tool_call_id": "c1", "content": "r"}]
+    second = await _turn(adapter, fake, _request(asked), _thought("s1"), text("Yes."))
+
+    first["content"] = content
+    first["tool_calls"][0]["function"]["arguments"] = json.dumps(
+        dict(reversed({**CALLED, **arguments}.items())), separators=(" ,", " : "))
+    assert _thinking_sent(adapter.build_params(_request([*asked, second, ASK]))[0]) == (["s1"] if kept else [])
+
+
+@pytest.mark.asyncio
+async def test_a_blank_part_and_a_tool_results_edges():
+    fake = FakeAnthropic()
+    adapter = _adapter(fake)
+    call = {"role": "assistant", "content": None, "tool_calls": [
+        {"id": "c1", "type": "function", "function": {"name": "ls", "arguments": "{}"}}]}
+
+    def asked(result: str, *blank: dict) -> list[dict]:
+        return [{"role": "user", "content": [{"type": "text", "text": "Is it?"}, *blank]}, call,
+                {"role": "tool", "tool_call_id": "c1", "content": result}]
+
+    answer = await _turn(adapter, fake, _request(asked("r\n")), _thought("s1"), text("Yes."))
+    blank = {"type": "text", "text": " \n"}
+    # The reference says both of a result's edges (the differ's text counts them, its code trims them): they count.
+    for messages, sent in ((asked("r\n", blank), ["s1"]), (asked("r"), []), (asked("R\n"), [])):
+        assert _thinking_sent(adapter.build_params(_request([*messages, answer, ASK]))[0]) == sent
+
+
 @pytest.mark.asyncio
 async def test_thinking_taken_from_the_middle_takes_the_thinking_after_it_along():
     fake = FakeAnthropic()
@@ -317,6 +387,59 @@ async def test_a_turn_that_is_left_out_whole_does_not_take_another_block_with_it
     result = {"role": "tool", "tool_call_id": "c1", "content": "r"}
     params, _ = _adapter().build_params(_request([ASK, *([alone, ASK, call, result] * 50)]))
     assert [len(t["content"]) for t in params["messages"] if t["role"] == "assistant"] == [2] * 50
+
+
+# ----------------------------------------------------------------------
+# A large history: what is done with it on the event loop
+# ----------------------------------------------------------------------
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("large", [
+    {"role": "user", "content": "abc " * 1_500_000}, {"role": "user", "content": "\u0928\u092e\U0001f600 " * 1_500_000},
+    {"role": "user", "content": [{"type": "image_url", "image_url": {
+        "url": "data:image/png;base64," + "QUJD" * 1_500_000}}]},
+    {"role": "tool", "tool_call_id": "c1", "content": "abc " * 1_500_000}], ids=["text", "letters", "image", "result"])
+async def test_a_long_text_is_digested_in_pieces_and_never_written_as_json(monkeypatch, large):
+    # As JSON, a 30 MB history held the event loop for 60 ms more at the request and as long again at the reply.
+    fake = FakeAnthropic()
+    adapter = _adapter(fake)
+    call = {"role": "assistant", "content": None, "tool_calls": [
+        {"id": "c1", "type": "function", "function": {"name": "ls", "arguments": "{}"}}]}
+    asked = [ASK, call, large] if large["role"] == "tool" else [large]
+    answer = await _turn(adapter, fake, _request(asked), _thought("s1"), text("Yes."))
+    written = []
+
+    class Json:
+        loads = staticmethod(json.loads)
+
+        @staticmethod
+        def dumps(value, **options):
+            written.append(json.dumps(value, **options))
+            return written[-1]
+
+    monkeypatch.setattr(anthropic, "json", Json)
+    monkeypatch.setattr(anthropic, "question_digest", lambda message: pytest.fail("no old note asks for it"))
+    history = [*asked, answer, ASK]
+    params, _ = adapter.build_params(_request(history))
+    assert _thinking_sent(params) == ["s1"] and written and max(map(len, written)) < 1000
+    assert len(json.dumps(params["messages"])) > 6_000_000  # what is digested still goes out whole
+    reply = await adapter.complete(_request(history))  # and its note
+    assert reply.reasoning_details[0].question_digest and max(map(len, written)) < 1000
+
+
+def test_a_text_and_its_pieces_cannot_be_told_as_others():
+    # The digest takes a text in pieces beside its length, so no two conversations may read the same.
+    notes = {conversation.note() for conversation in map(_read, [
+        ["ab", "c"], ["a", "bc"], ["abc"], ["abcx"], ['[{"type": "text"}, 1]\nc'], ["x" * 1_048_576 + "y"],
+        ["x" * 1_048_576, "y"], ["x" * 1_048_575 + "y"]])}
+    assert len(notes) == 8
+
+
+def _read(texts: list[str]) -> anthropic._Conversation:
+    conversation = anthropic._Conversation(b"key", {})
+    for said in texts:
+        conversation.add({"type": "text", "text": said})
+    return conversation
 
 
 # ----------------------------------------------------------------------

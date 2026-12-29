@@ -4053,7 +4053,7 @@ A deploy, and the small faults around it. Measured with real processes, a slow f
 
 - What was wrong. Claude ties each thinking block to the system prompt, the tools and the messages before it, and to the thinking block before it. Its newest models (Opus 5.5-5.6, Sonnet 5.5-5.6, Haiku 5.5, Fable and Mythos 5.1-5.2) check that, and refuse the whole request when it has changed. The gateway hands thinking out as `reasoning_details` and the OpenAI SDK sends it back by itself, so an agent with the time in its system prompt got a 400 on turn 2 ("the provider refused the request as invalid"). The gateway covered one edit only: a question whose RAG context had changed.
 - What changed. The note on each piece of thinking (`question_digest`) is now a keyed digest of all that Claude had read when it wrote it, and of the thinking before it. When the thinking comes back and the note no longer fits, the gateway leaves it out, and `x_routing.dropped_params` names `messages.reasoning_details`. This also covers the RAG edits.
-- What does not count as an edit, as at Claude: cache breakpoints, the order of the tools and of a schema's keys, an image's address signed again, another model, effort or `max_tokens`. Cutting old turns off in front is an edit: the thinking of the turns that stay goes, and what is written after the cut is kept for as long as the history only grows.
+- What does not count as an edit, as at Claude: cache breakpoints, the order of the tools and of a schema's keys, an image's address signed again, blank space around a text, a blank text block, 1.0 for 1, another model, effort or `max_tokens`. Cutting old turns off in front is an edit: the thinking of the turns that stay goes, and what is written after the cut is kept for as long as the history only grows.
 - A tool call that still waits for its result goes back without its thinking when that no longer fits. The reference says so of its own `drop_block`: it drops "blocks in an assistant turn whose `tool_use` is still waiting", and the request proceeds.
 - Models that do not check (Opus 5, Sonnet 5, Fable 5, Mythos 5, Claude 4.x and older) get all their thinking back, also after an edit. The old rule took thinking from them for nothing.
 - The note tells nothing about the prompt. Its key is made from the provider's API key and the tenant, so nobody can test a guess against it, another tenant neither. A forged note decides only whether the forger's own thinking is sent.
@@ -4067,7 +4067,17 @@ A deploy, and the small faults around it. Measured with real processes, a slow f
 | Edited histories, models that do not check: blocks sent | 8,485 of 8,944 | 8,944 of 8,944 |
 
 - The check of the review, 4,800 pairs of append-only turns, still keeps every block. The cache breakpoints are placed as before, and thinking is left out only where the prefix before it has changed, which has already ended the cache there.
-- The price is time on the event loop, only for a history with thinking: 4 ms more for 1 MB and 13 ms more for 5 MB, and about that again when the reply holds thinking.
+- The price is time on the event loop, only where there is thinking: the whole history is digested once for the request and once for a reply that holds thinking. The first version wrote it out as JSON for that. Now long texts and images go in as they are, a piece at a time, and the older digest of the question, which every call paid for, is worked out only for a note that has it. CPU time on a loaded laptop, request and reply:
+
+| History with thinking | Release before | First version | Now |
+|---|---|---|---|
+| 1 MB of text | 1.2 + 0 ms | 4.2 + 3.0 ms | 0.7 + 0.7 ms |
+| 30 MB of text | 45 + 0 ms | 133 + 89 ms | 21 + 20 ms |
+| 30 MB, one image | 45 + 0 ms | 125 + 90 ms | 20 + 19 ms |
+| 2,046 tool turns, as many as a request may hold | 16 + 0 ms | 41 + 16 ms | 47 + 19 ms |
+
+  Without thinking the 30 MB take under 1 ms here (45 before) and the 2,046 turns 14 ms. A thread was not needed: the longest step of such a call is the Claude SDK writing it out.
+- An independent check found the first version too strict: a client that reads a tool call's arguments and writes them anew lost 117 of 4,491 blocks that Claude would have taken, and one that trims the text 292. Now none, judged by the reference's own differ, and still no turn is refused.
 
 **MONEY-R5-1: a web search was billed without its fee, and said "priced"**
 
@@ -4084,6 +4094,7 @@ A deploy, and the small faults around it. Measured with real processes, a slow f
 
 - Thinking an earlier release handed out carries the digest of its question alone. It goes back as before, so an edit elsewhere is still a 400 for it, until that conversation ends. After a deploy is taken back, the older release leaves out the thinking this one handed out.
 - Thinking without a note (the client removed it), or with a note from another key (the provider's API key was changed), is sent as it came: right for an agent that only adds messages, a 400 for one that edits.
+- Some rewrites still count as edits. Where the reference is of two minds the gateway is strict, since a kept block that Claude refuses is a 400: blank space around a tool's result (the differ's code trims it, its text says it counts), whole numbers from 2^63 on, two user messages made into one. A client that trims blank space in front of a text also moves the places where the thinking after it sat: 57 of 4,491 blocks in the check, which Claude would refuse too.
 - An image whose address stays the same and serves other bytes is an edit to Claude, and the gateway cannot see it.
 - The rule is read from the reference, and the simulated Claude is written from it too. No live call has confirmed either.
 - The fee of a search is not in the price table: the reply does not say how many ran, and nobody has read the price from OpenAI's page here. That only OpenAI's search models take `web_search_options` is not confirmed live either.
@@ -4091,8 +4102,8 @@ A deploy, and the small faults around it. Measured with real processes, a slow f
 
 **Tests**
 
-- `tests/adapters/test_thinking_after_an_edit.py`: whole conversations against the simulated Claude, append-only and edited at random; what is an edit and what is not; older, foreign and forged notes; what a note tells. 13 of its 21 cases fail on the code before; the other eight hold on both.
-- `tests/gateway/test_thinking_round_trip.py`: the agent with the time in its system prompt, plain and streamed, through the app. `tests/adapters/test_claude_model_rules.py` has a column for which model checks.
+- `tests/adapters/test_thinking_after_an_edit.py`: whole conversations against the simulated Claude, append-only and edited at random; what is an edit and what is not; a client that writes a turn anew; that a long text is digested in pieces and never written as JSON; older, foreign and forged notes; what a note tells. 26 of its 37 cases fail on the code before the lane, the other eleven hold on both. Eight of the 37 fail on the first version.
+- `tests/gateway/test_thinking_round_trip.py`: through the app: the agent with the time in its system prompt, plain and streamed; the provider's key changed in the middle of a conversation; two tenants that say the same; forged notes; notes from the release before. `tests/adapters/test_claude_model_rules.py` has a column for which model checks.
 - `tests/gateway/test_web_search_cost.py`, and a case for shadow traffic in `test_gateway_internal_usage.py`.
 
 **Defaults taken**

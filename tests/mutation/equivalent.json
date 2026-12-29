@@ -560,6 +560,14 @@
   "why": "How many models the free probe asks for. Only whether Anthropic answers is read, never the list."
  },
  {
+  "id": "app/adapters/anthropic.py::<module>::constant::'1024'->'1025'#1",
+  "why": "How many letters of a long text are digested at a time: the digest is the same for any number."
+ },
+ {
+  "id": "app/adapters/anthropic.py::<module>::constant::'1024'->'1025'#2",
+  "why": "How many letters of a long text are digested at a time: the digest is the same for any number."
+ },
+ {
   "id": "app/adapters/anthropic.py::AnthropicAdapter._sign_thinking::constant::'0'->'1'#1",
   "why": "The turn's place in the request, which only an error's text names, and here that error is caught and read by nobody."
  },
