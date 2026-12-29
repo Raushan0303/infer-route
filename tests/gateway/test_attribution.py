@@ -7,6 +7,8 @@ from pydantic import ValidationError
 from app.adapters.openai import build_payload
 from app.auth.keys import Limits
 from app.gateway import models, routes
+from app.gateway.attribution import METADATA_BYTES_A_CALL, MetadataAllowance, TooMuchMetadata
+from app.gateway.tenancy import tenant_id_for_name
 from app.gateway.models import InferRouteRequest, InferRouteUsage, ModelUsage
 from tests.gateway.app_harness import SONNET, FakeAdapter, reply
 
@@ -181,3 +183,88 @@ async def test_a_crash_is_an_openai_shaped_500_with_a_request_id(harness, monkey
     assert r.status_code == 500
     assert r.json()["error"]["code"] == "internal_error" and r.headers["x-request-id"].startswith("req_")
     assert "a bug" not in r.text  # internals stay in the log
+
+
+# --- What a tenant's metadata may take of the disk every tenant's bill is on ---
+
+MOST = {f"{i:02d}" + "k" * 62: "v" * 512 for i in range(16)}  # the most OpenAI's limits allow: 9,216 bytes
+MOST_BYTES = 16 * (64 + 512)
+DAY_S = 24 * 3600
+
+
+class Clock:
+    now = 1000.0
+
+    def __call__(self) -> float:
+        return self.now
+
+
+def refusal(allowance: MetadataAllowance, metadata: dict[str, str], tenant: str = "t", rate: float = 60) -> int | None:
+    """Seconds to wait, or None when the call was let through and counted."""
+    try:
+        allowance.take(tenant, metadata, rate)
+    except TooMuchMetadata as e:
+        assert e.a_day == rate * 60 * 24 * METADATA_BYTES_A_CALL
+        return e.retry_after_s
+    return None
+
+
+def let_through(allowance: MetadataAllowance, metadata: dict[str, str], rate: float) -> int:
+    """How many calls, one after the other, go through before one is refused."""
+    for calls in range(20_000):
+        if refusal(allowance, metadata, rate=rate) is not None:
+            return calls
+    pytest.fail("no call was refused")
+
+
+def test_a_tenants_metadata_is_held_to_what_its_rate_admits():
+    """At 10 calls a second, each with all that OpenAI allows, a tenant's free cache hits wrote 9 GB a day."""
+    clock = Clock()
+    allowance = MetadataAllowance(clock)
+    past = MOST_BYTES - METADATA_BYTES_A_CALL
+    a_day = 60 * 60 * 24 * METADATA_BYTES_A_CALL  # of a plan with 60 calls a minute
+    assert let_through(allowance, MOST, rate=60) == a_day // past == 10_800  # a day's worth at once
+    wait = refusal(allowance, MOST)
+    assert wait == 8  # of 8 KB more, at 1 KB a second
+    assert refusal(allowance, MOST, tenant="other") is None  # each tenant has its own
+    clock.now += wait - 1
+    assert refusal(allowance, MOST) == 1
+    clock.now += 1
+    assert refusal(allowance, MOST) is None and refusal(allowance, MOST) == 8
+    clock.now += DAY_S
+    assert let_through(allowance, MOST, rate=60) == 10_800  # made good in a day
+
+
+def test_metadata_is_counted_in_bytes_and_a_plan_with_a_higher_rate_may_have_more():
+    # Characters of four bytes took 31 GB a day.
+    wide = {f"{i}": "\U00020000" * 512 for i in range(4)}  # 8,196 bytes: 7,172 past the first 1,024
+    for rate in (1, 5):
+        assert let_through(MetadataAllowance(Clock()), wide, rate) == rate * 60 * 24 * 1024 // 7_172
+
+
+def test_a_kilobyte_a_call_is_never_refused_nor_counted():
+    allowance = MetadataAllowance(Clock())
+    let_through(allowance, MOST, rate=2)  # and then the plan's rate is halved
+    kilobyte = {"k" * 24: "v" * 500, "l" * 24: "v" * 476}
+    assert [refusal(allowance, kilobyte, rate=1) for _ in range(1000)] == [None] * 1000
+    assert refusal(allowance, {**kilobyte, "k" * 24: "v" * 501}, rate=2) == 1
+
+
+@pytest.mark.asyncio
+async def test_a_call_with_too_much_metadata_is_a_429_that_says_so_and_goes_nowhere(harness, monkeypatch):
+    adapter = harness.sonnet()
+    harness.keys_mode()
+    monkeypatch.setattr(routes, "metadata_allowance", MetadataAllowance(Clock()))
+    api_key = await harness.issue()
+    await harness.keys.set_tenant_limits("acme", Limits(requests_per_minute=10))
+    few = 10 * 60 * 24 * METADATA_BYTES_A_CALL // (MOST_BYTES - METADATA_BYTES_A_CALL)
+    for _ in range(few):
+        routes.metadata_allowance.take(tenant_id_for_name("acme"), MOST, 10)
+    r = await harness.chat(api_key, metadata=MOST)
+    error = r.json()["error"]
+    assert (r.status_code, error["type"], error["code"], error["param"]) == (
+        429, "rate_limit_error", "metadata_limit", "metadata"), r.text
+    assert r.headers["retry-after"] == str(error["retry_after"]) == "48"  # 8 KB at 10 calls a minute
+    assert error["limit_bytes"] == 14_745_600 and "14745600 bytes a day" in error["message"]
+    assert not adapter.requests and not harness.usage_rows
+    assert (await harness.chat(api_key, metadata={"campaign": "q4"})).status_code == 200

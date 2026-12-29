@@ -35,7 +35,7 @@ from app.gateway.access import (
     require_tenant,
     tenant_with_scope,
 )
-from app.gateway.attribution import METADATA_HEADER, merged_metadata
+from app.gateway.attribution import METADATA_HEADER, TooMuchMetadata, merged_metadata, metadata_allowance
 from app.gateway.billing_signal import SHOULD_RETRY_HEADER, mark_billed
 from app.gateway.call_deadline import REQUEST_TIMEOUT_HEADER, bounded_call, requested_deadline_s
 from app.gateway.bodies import (
@@ -103,12 +103,13 @@ from app.observability.build import build_details
 from app.gateway import usage_writer
 from app.gateway.usage_writer import _kept_in_one_write, _log_usage
 from app.gateway.write_deadline import WriteDeadline
-from app.observability.log_words import may_quote
+from app.observability.log_words import may_quote, told
 from app.observability.metrics import (
     gateway_overloaded_total,
     quota_exceeded_total,
     request_total,
     request_duration,
+    storage_refused_total,
     rag_augmented_total,
     rag_context_tokens,
     time_to_first_token,
@@ -117,6 +118,7 @@ from app.observability.metrics import (
 )
 from app.observability.trace_context import TraceContext
 from app.observability.usage_metrics import record_billed_usage
+from app.core.connection_share import PoolBusy
 from app.core.database import db
 from app.core.config import settings
 from app.rag.embeddings import EmbeddingCall, held_bytes
@@ -549,11 +551,20 @@ def _check_model_allowed(request: Request, principal: Principal, requested: str)
                            error_type="permission_error", code="model_not_allowed", param="model")
 
 
-def _call_metadata(request: Request, internal_request: InferRouteRequest) -> dict[str, str]:
+def _call_metadata(request: Request, principal: Principal, internal_request: InferRouteRequest) -> dict[str, str]:
     try:
-        return merged_metadata(internal_request.metadata, request.headers.get(METADATA_HEADER))
+        metadata = merged_metadata(internal_request.metadata, request.headers.get(METADATA_HEADER))
+        metadata_allowance.take(principal.tenant_id, metadata,
+                                principal.tenant_limits.requests_per_minute or default_requests_per_minute())
     except UnsupportedValue as e:
         raise GatewayError(400, str(e), code=e.code, param=e.param) from None
+    except TooMuchMetadata as e:
+        storage_refused_total.labels(store="usage_metadata", tenant_id=principal.tenant_id).inc()
+        raise GatewayError(429, f"{e}. Try again in {e.retry_after_s} s, or send this call with less",
+                           error_type="rate_limit_error", code="metadata_limit", param="metadata",
+                           headers={"Retry-After": str(e.retry_after_s)},
+                           extra={"limit_bytes": e.a_day, "retry_after": e.retry_after_s}) from None
+    return metadata
 
 
 def _augment(message, context: str):
@@ -1178,8 +1189,8 @@ async def _chat_completions(request: Request, response_headers: Response):
     caller_user = internal_request.user  # the caller's own end-user id: A/B stickiness, never sent upstream
     internal_request = _named_upstream(internal_request, principal.tenant_id)
     request.state.internal_request = internal_request
-    metadata = _call_metadata(request, internal_request)
     _check_model_allowed(request, principal, internal_request.model)
+    metadata = _call_metadata(request, principal, internal_request)
     tenant_id = principal.tenant_id
     extra_headers = _routing_headers(request, tenant_id)
     # Not reset when the route returns: a stream's calls and books come after.
@@ -1505,6 +1516,13 @@ def _compact_json_bytes(value: object, *, max_depth: int, max_bytes: int) -> int
     return total
 
 
+def _check_document_id(doc_id, where: str) -> None:
+    if (not isinstance(doc_id, str) or not doc_id or len(doc_id) > RAG_DOCUMENT_ID_MAX_CHARS
+            or not is_unicode(doc_id)):
+        raise GatewayError(400, f"{where} must be a non-empty string of at most {RAG_DOCUMENT_ID_MAX_CHARS} "
+                                "characters, with no lone surrogate", code="invalid_value", param=where)
+
+
 def _check_rag_documents(documents: list[dict]) -> None:
     """A 400 naming the first document field (`documents[i].id` or `.metadata`) the RAG store cannot keep.
 
@@ -1517,12 +1535,7 @@ def _check_rag_documents(documents: list[dict]) -> None:
     reply can carry.
     """
     for i, document in enumerate(documents):
-        doc_id = document["id"]
-        if (not isinstance(doc_id, str) or not doc_id or len(doc_id) > RAG_DOCUMENT_ID_MAX_CHARS
-                or not is_unicode(doc_id)):
-            raise GatewayError(400, f"documents[{i}].id must be a non-empty string of at most "
-                                    f"{RAG_DOCUMENT_ID_MAX_CHARS} characters, with no lone surrogate",
-                               code="invalid_value", param=f"documents[{i}].id")
+        _check_document_id(document["id"], f"documents[{i}].id")
         metadata = document.get("metadata")
         if metadata is None:
             continue
@@ -1811,6 +1824,10 @@ async def rag_upsert(request: Request):
 
     rag_embedding = getattr(request.app.state, "rag_embedding", None)
     embeddings = None
+    max_stored_bytes = _tenant_caps(principal).rag_storage_bytes
+    # StorageFull and WrittenTooMuch, here before the embeddings are paid for and again from the upsert: app/gateway/errors.py
+    await deadline.run(lambda: rag_service.refuse_past_limit(
+        tenant_id, namespace, documents, with_vectors=bool(rag_embedding), max_stored_bytes=max_stored_bytes))
     if rag_embedding:
         hold_vectors(request, held_bytes(len(texts), settings.rag_embedding_dim))
         embeddings = await _metered_embedding(request, principal, rag_embedding.model, texts,
@@ -1820,7 +1837,8 @@ async def rag_upsert(request: Request):
         mark_billed("yes")  # the documents' embeddings are billed: a store that fails now loses them
 
     try:
-        result = await deadline.run(lambda: rag_service.upsert(tenant_id, namespace, documents, embeddings))
+        result = await deadline.run(lambda: rag_service.upsert(tenant_id, namespace, documents, embeddings,
+                                                               max_stored_bytes=max_stored_bytes))
     except DocumentIdTaken as e:
         # The gateway's own state, not the caller's mistake: ids are per tenant
         # and namespace once the RAG table's key has moved, and a retry then
@@ -1832,6 +1850,41 @@ async def rag_upsert(request: Request):
             headers={"Retry-After": str(_RAG_KEY_RETRY_AFTER_S)}) from None
     # persisted false: the documents are in this instance's memory only (Postgres is away or refused them).
     return {"status": "upserted", "count": result.count, "namespace": namespace, "persisted": result.persisted}
+
+
+@router.post("/v1/rag/delete")
+async def rag_delete(request: Request):
+    """Delete documents of the caller's own namespace: those named in `ids`, or with `"all": true` every one."""
+    principal = require_tenant(request, "rag")
+    deadline = WriteDeadline.of(request)  # a tenant-data write, as the upsert is
+    body = await deadline.read_body(lambda: _json_body(request))
+    refuse_unknown_fields(body, ("namespace", "ids", "all"))
+    namespace = _body_namespace(body)
+    ids, everything = body.get("ids"), body.get("all", False)
+    if not isinstance(everything, bool) or everything == (ids is not None):
+        raise GatewayError(400, 'name the documents in ids, or say "all": true for the whole namespace, and not both',
+                           code="invalid_value", param="ids")
+    if not everything:
+        if not isinstance(ids, list) or not 0 < len(ids) <= settings.embedding_max_inputs:
+            raise GatewayError(400, f"ids must be a list of 1 to {settings.embedding_max_inputs} document ids",
+                               code="invalid_value", param="ids")
+        for i, doc_id in enumerate(ids):
+            _check_document_id(doc_id, f"ids[{i}]")
+
+    rag_service = getattr(request.app.state, "rag_service", None)
+    if rag_service is None:
+        raise HTTPException(status_code=503, detail="RAG service not available")
+    try:
+        count = await deadline.run(lambda: rag_service.delete(
+            principal.tenant_id, namespace, ids, max_stored_bytes=_tenant_caps(principal).rag_storage_bytes))
+    except (GatewayError, PoolBusy):
+        raise
+    except Exception as e:  # asyncpg, connection and backoff errors alike
+        logger.warning("RAG documents could not be deleted: %s", told(e))
+        raise GatewayError(503, "The document store did not answer, so the documents may still be there. Send the "
+                                "request again", error_type="server_error", code="rag_store_unavailable",
+                           headers={"Retry-After": "5"}) from None
+    return {"status": "deleted", "count": count, "namespace": namespace}
 
 
 # --- MCP Endpoints ---

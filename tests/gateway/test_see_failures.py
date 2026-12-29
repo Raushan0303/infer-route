@@ -811,8 +811,8 @@ async def test_paths_a_caller_makes_up_add_no_series(harness):
         assert r.status_code == 404
     after = {metric.name: len(metric.samples) for metric in REGISTRY.collect()
              if metric.name == "inferroute_http_responses"}
-    # One unmatched series (its _total and _created), however many paths.
-    assert after["inferroute_http_responses"] - series.get("inferroute_http_responses", 0) <= 2
+    # One unmatched series, however many paths.
+    assert after["inferroute_http_responses"] - series.get("inferroute_http_responses", 0) <= 1
     assert _sample("inferroute_http_responses_total", route="unmatched", status_code="404",
                    cause="invalid_request", provider="none") >= 30
     assert len(list(REGISTRY.collect())) == before

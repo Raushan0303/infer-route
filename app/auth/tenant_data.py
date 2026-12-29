@@ -10,8 +10,10 @@ usage_retention_days and then purged with every other tenant's old rows
 (app/gateway/usage_retention.py).
 """
 
-# table -> its tenant column. rag_documents exists only where pgvector does.
-TENANT_TABLES = (("rag_documents", "tenant_id"), ("routing_configs", "tenant_id"), ("feedback", "tenant_id"))
+# table -> its tenant column. rag_documents exists only where pgvector does. tenant_storage first, the order a write
+# takes (app/core/tenant_storage.py): the deletion then waits for one under way, and deletes what it stored too.
+TENANT_TABLES = (("tenant_storage", "tenant_id"), ("rag_documents", "tenant_id"), ("routing_configs", "tenant_id"),
+                 ("feedback", "tenant_id"))
 
 
 async def delete_tenant_rows(conn, tenant_id: str) -> dict[str, int]:

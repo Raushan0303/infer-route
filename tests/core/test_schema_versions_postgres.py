@@ -38,7 +38,7 @@ async def _tables(dsn: str) -> set[str]:
 
 
 @pytest.mark.asyncio
-async def test_each_migration_is_recorded_once_and_a_current_schema_runs_none(fresh_dsn):
+async def test_each_migration_is_recorded_once_and_a_current_schema_runs_none(fresh_dsn, monkeypatch):
     await (await migrated(fresh_dsn)).close()
     assert await _versions(fresh_dsn) == ALL_VERSIONS
     conn = await asyncpg.connect(fresh_dsn)
@@ -46,6 +46,7 @@ async def test_each_migration_is_recorded_once_and_a_current_schema_runs_none(fr
     await conn.close()
     assert all(row["applied_by"].startswith("gateway startup on ") for row in applied_at)
 
+    monkeypatch.setattr(Database, "_apply", None)  # not even the look under the migrations' lock
     await (await migrated(fresh_dsn)).close()  # the next start finds every version and applies none
     conn = await asyncpg.connect(fresh_dsn)
     again = await conn.fetch("SELECT version, applied_at, applied_by FROM schema_migrations ORDER BY version")
@@ -78,13 +79,29 @@ async def test_with_migrations_off_a_start_on_a_schema_behind_is_refused_and_cha
 
 
 @pytest.mark.asyncio
-async def test_with_migrations_off_a_start_on_a_current_schema_serves(fresh_dsn):
+async def test_with_migrations_off_a_start_on_a_current_schema_serves(fresh_dsn, caplog):
     await (await migrated(fresh_dsn)).close()
     db = Database()
     await db.init(dsn=fresh_dsn, min_size=1, max_size=2, migrate=False)
     try:
         assert db.migration == {"schema": "ok", "rag": "ok", "indexes": "ok"}
+        assert "RAG migrations" not in caplog.text
         assert db._background is None  # nothing built or retried in the background either
+    finally:
+        await db.close()
+
+
+@pytest.mark.asyncio
+async def test_with_migrations_off_a_start_without_a_rag_migration_serves_and_says_so(fresh_dsn, caplog):
+    await (await migrated(fresh_dsn)).close()
+    conn = await asyncpg.connect(fresh_dsn)
+    await conn.execute("DELETE FROM schema_migrations WHERE version = 10")
+    await conn.close()
+    db = Database()
+    await db.init(dsn=fresh_dsn, min_size=1, max_size=2, migrate=False)
+    try:
+        assert db.migration["schema"] == "ok" and db.migration["rag"] == "behind: 10 RAG document sizes"
+        assert "Postgres lacks the RAG migrations (10 RAG document sizes)" in caplog.text
     finally:
         await db.close()
 
@@ -108,8 +125,60 @@ async def test_with_migrations_off_a_postgres_late_at_start_is_not_served_on_whi
         await (await migrated(fresh_dsn)).close()  # the migration job runs
         assert await db.get_pool() is not None  # the next reconnect serves
         assert db.migration["schema"] == "ok" and await schema_is_current(db)
-        assert db.migration["indexes"] == "ok"  # it stayed "pending" for the life of the process
+        # "indexes" stayed "pending" for the life of the process.
+        assert db.migration == {"schema": "ok", "rag": "ok", "indexes": "ok"}
     finally:
+        await db.close()
+
+
+async def _connections_open(watcher, name: str) -> int:
+    return await watcher.fetchval("SELECT count(*) FROM pg_stat_activity WHERE datname = $1", name)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("why", ["the schema is behind", "its version cannot be read", "the caller leaves"])
+async def test_a_pool_that_is_not_served_on_leaves_no_connection_open(fresh_dsn, monkeypatch, why):
+    """Each reconnect made one, every 30 s for as long as nobody migrated: Postgres's 100 were gone in half an hour."""
+    monkeypatch.setattr(database.settings, "postgres_dsn", fresh_dsn)
+    db = Database(reconnect_backoff_s=0.0)
+    db._checks_schema = True  # as init() with migrations off leaves it, when Postgres is away
+    reads = asyncio.Event()
+
+    async def unreadable(pool):
+        async with pool.acquire() as conn:
+            if why == "the caller leaves":
+                reads.set()
+                await asyncio.Event().wait()
+            await conn.fetch("SELECT version FROM no_such_table")
+
+    if why != "the schema is behind":
+        monkeypatch.setattr(database, "_status_in", unreadable)
+    server, name = fresh_dsn.rsplit("/", 1)
+    watcher = await asyncpg.connect(f"{server}/postgres")
+    try:
+        for _ in range(5):
+            reads.clear()
+            connecting = asyncio.create_task(db.get_pool())
+            if why == "the caller leaves":
+                await reads.wait()
+                connecting.cancel()
+            with pytest.raises((SchemaBehind, asyncio.CancelledError)):
+                await connecting
+        async with asyncio.timeout(10):
+            while await _connections_open(watcher, name):  # noqa: ASYNC110 - the server's side ends a moment later
+                await asyncio.sleep(0.02)
+        db.reconnect_backoff_s = 60.0
+        with pytest.raises((SchemaBehind, asyncio.CancelledError)):
+            reads.clear()
+            connecting = asyncio.create_task(db.get_pool())
+            if why == "the caller leaves":
+                await reads.wait()
+                connecting.cancel()
+            await connecting
+        with pytest.raises(database.DatabaseUnavailable):  # and the next waits, as with Postgres away
+            await db.get_pool()
+    finally:
+        await watcher.close()
         await db.close()
 
 
@@ -133,8 +202,8 @@ async def test_schema_status_says_what_is_missing_and_whether_the_schema_is_curr
         status = await schema_status(db)
         assert not status.current and status.error is None
         assert status.missing == ("1 core tables", "2 bill of record", "3 MCP registrations", "6 MCP grants",
-                                  "7 charged amount", "8 plan semantic cache")
-        assert status.rag_missing == ("4 RAG documents", "5 RAG embedding model")
+                                  "7 charged amount", "8 plan semantic cache", "9 tenant storage")
+        assert status.rag_missing == ("4 RAG documents", "5 RAG embedding model", "10 RAG document sizes")
         assert await schema_is_current(db) is False
         await db.migrate()
         await db.wait_for_background()

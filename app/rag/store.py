@@ -13,8 +13,10 @@ from itertools import chain
 from weakref import WeakValueDictionary
 
 from app.core.config import settings
+from app.core import tenant_storage
 from app.core.connection_share import PoolBusy, tenant_connection
 from app.core.database import POOL_ACQUIRE_TIMEOUT_S, Database, UndefinedColumnError, UndefinedTableError, db
+from app.core.tenant_storage import Held, StorageFull, Store, WrittenTooMuch
 from app.observability.metrics import rag_documents_forgotten_total
 from app.rag.degraded import note_degraded_search
 
@@ -67,27 +69,58 @@ class DocumentIdTaken(Exception):
 # failed every upsert until the step finished, which on a large table takes a while.
 # Many documents a statement: with one or two of its own for each of 2,048
 # documents, an upsert held its connection for seconds (SEC-S1).
-# {column} and {value} are the model the vectors were made with ($7), once the
-# table has the column (migration 5). Until then a row stores none, and takes
-# the column's default, the model configured when it is added, which is the
-# one that made it.
+# {columns} and {values} are the bytes each document counts for (_stored_bytes)
+# and the model the vectors were made with ($8), once the table has the columns
+# (migrations 10 and 5). Until then a row stores no model, and takes the
+# column's default, the model configured when it is added, which is the one
+# that made it.
 # COLLATE "C" is the order Python sorts the ids in (_in_id_order), whatever the database's own is.
-_GIVEN = """unnest($3::text[], $4::text[], $5::text[], $6::text[]) AS given(id, content, embedding, metadata)"""
-_INSERT_DOCUMENTS = f"""INSERT INTO rag_documents (id, tenant_id, namespace, content, embedding, metadata{{column}})
-    SELECT given.id, $1, $2, given.content, given.embedding::vector, given.metadata::jsonb{{value}} FROM {_GIVEN}
+_GIVEN = """unnest($3::text[], $4::text[], $5::text[], $6::text[], $7::int[])
+    AS given(id, content, embedding, metadata, stored_bytes)"""
+_INSERT_DOCUMENTS = f"""INSERT INTO rag_documents (id, tenant_id, namespace, content, embedding, metadata{{columns}})
+    SELECT given.id, $1, $2, given.content, given.embedding::vector, given.metadata::jsonb{{values}} FROM {_GIVEN}
     ORDER BY given.id COLLATE "C" ON CONFLICT DO NOTHING RETURNING id"""
 _LOCK_DOCUMENTS = """SELECT id FROM rag_documents WHERE tenant_id = $1 AND namespace = $2 AND id = ANY($3::text[])
     ORDER BY id COLLATE "C" FOR UPDATE"""
 _UPDATE_DOCUMENTS = f"""UPDATE rag_documents d SET content = given.content, embedding = given.embedding::vector,
-    metadata = given.metadata::jsonb{{column}} FROM {_GIVEN}
+    metadata = given.metadata::jsonb{{changes}} FROM {_GIVEN}
     WHERE d.tenant_id = $1 AND d.namespace = $2 AND d.id = given.id"""
 # How many documents a statement writes: a hundred with vectors are 2 MB of text, made on the event loop.
 _DOCUMENTS_PER_STATEMENT = 100
 # The event loop is let go this often while documents are made ready for Postgres or indexed: a full batch is 0.3 s
 # of work for each, in which no other tenant's call moves.
 _STEP_S = 0.005
-_HAS_MODEL_COLUMN = """SELECT EXISTS (SELECT FROM pg_attribute WHERE attrelid = to_regclass('rag_documents')
-    AND attname = 'embedding_model' AND NOT attisdropped)"""
+_HAS_COLUMN = """SELECT EXISTS (SELECT FROM pg_attribute WHERE attrelid = to_regclass('rag_documents')
+    AND attname = $1 AND NOT attisdropped)"""
+
+# What a document takes of the disk. Its row, and its names, which are in the row and in both indexes, whose pages
+# are part empty. Its vector: 6 KB, in a page of its own. A text or metadata over 2 KB is kept in pieces of that
+# size, each with a head and an index entry, and the last leaves room that others seldom fill.
+# tests/rag/test_storage_limit_postgres.py holds these to what a real table grows by.
+_ROW_BYTES = 480
+_NAMES_KEPT = 4
+_VECTOR_BYTES = 8400
+_PIECE_BYTES = 2000
+_LAST_PIECE_BYTES = 1000
+_PIECES = 1.07
+
+
+def _held_sql(size: str) -> str:
+    return f"{_PIECES} * ({size} + CASE WHEN {size} > {_PIECE_BYTES} THEN {_LAST_PIECE_BYTES} ELSE 0 END)"
+
+
+# As _stored_bytes, for a row an earlier release wrote: worked out from the row alone, no long value is fetched.
+_DOCUMENT_BYTES = f"""COALESCE(stored_bytes, ({_ROW_BYTES} + {_NAMES_KEPT} * (octet_length(id) + octet_length(tenant_id)
+    + octet_length(namespace)) + CASE WHEN embedding IS NULL THEN 0 ELSE {_VECTOR_BYTES} END
+    + {_held_sql("octet_length(content)")} + {_held_sql("COALESCE(pg_column_size(metadata), 0)")})::int)"""
+RAG_STORE = Store("rag", "RAG documents",
+                  "Delete documents it no longer needs (POST /v1/rag/delete), or ask the operator for a larger plan",
+                  f"SELECT COALESCE(sum({_DOCUMENT_BYTES}), 0) FROM rag_documents WHERE tenant_id = $1")
+_BYTES_OF_THESE = f"""SELECT COALESCE(sum({_DOCUMENT_BYTES}), 0) FROM rag_documents
+    WHERE tenant_id = $1 AND namespace = $2 AND id = ANY($3::text[])"""
+# $3 NULL: every document of the namespace.
+_DELETE_DOCUMENTS = """DELETE FROM rag_documents WHERE tenant_id = $1 AND namespace = $2
+    AND ($3::text[] IS NULL OR id = ANY($3::text[])) RETURNING id{size}"""
 # Each tenant's newest documents, as many as memory keeps (the keyword index's start, warm()),
 # newest first across tenants: a process-wide budget then fills with what was written last.
 _NEWEST_DOCUMENTS = """SELECT tenant_id, namespace, id, content, metadata FROM (
@@ -117,6 +150,36 @@ def _vector(embedding: Sequence[float]) -> str | None:
     return f"[{','.join(str(x) for x in embedding)}]" if embedding else None
 
 
+def _utf8(text: str) -> int:
+    return len(text) if text.isascii() else len(text.encode("utf-8", "surrogatepass"))
+
+
+def _jsonb_bytes(value: object) -> int:
+    """About what Postgres makes of a parsed JSON value, before it packs any: a small number takes more than its digits."""
+    total, pending = 0, [value]
+    while pending:
+        item = pending.pop()
+        total += 4  # its place in the container
+        if isinstance(item, dict):
+            pending.extend(item)
+            pending.extend(item.values())
+        elif isinstance(item, (list, tuple)):
+            pending.extend(item)
+        elif isinstance(item, str):
+            total += _utf8(item)
+        elif isinstance(item, (int, float)) and not isinstance(item, bool):
+            total += 8 + len(repr(item)) // 2
+    return total
+
+
+def _stored_bytes(tenant_id: str, namespace: str, doc: Document, *, with_vector: bool) -> int:
+    """What `doc` counts for in its tenant's storage: what Postgres takes for it, or more where it packs the text."""
+    names = _utf8(doc.id) + _utf8(tenant_id) + _utf8(namespace)
+    held = sum(size + (_LAST_PIECE_BYTES if size > _PIECE_BYTES else 0)
+               for size in (_utf8(doc.content), _jsonb_bytes(doc.metadata)))
+    return _ROW_BYTES + _NAMES_KEPT * names + (_VECTOR_BYTES if with_vector else 0) + math.ceil(_PIECES * held)
+
+
 class _Pauses:
     """Lets the event loop go when a long piece of work on it has gone on for _STEP_S."""
 
@@ -130,13 +193,14 @@ class _Pauses:
 
 
 async def _write_documents(conn, tenant_id: str, namespace: str, documents: list[Document], *,
-                           model: str | None = None) -> str | None:
+                           model: str | None = None, sizes: dict[str, int] | None = None) -> str | None:
     """Insert `documents` (_in_id_order), or replace those the tenant's namespace holds with their ids.
 
     Returns the first id that is held by another tenant or namespace under
     the old id-only key, or None when all are written. `model`: the one the
-    vectors were made with, when the table has a column for it. Runs inside
-    the batch's transaction, in two passes over the whole batch:
+    vectors were made with, and `sizes`: the bytes each id counts for, when
+    the table has a column for it. Runs inside the batch's transaction, in
+    two passes over the whole batch:
 
     1. What is new goes in. ON CONFLICT DO NOTHING with no target checks every
        unique index the table has, the new key's too while its build runs, so
@@ -152,13 +216,17 @@ async def _write_documents(conn, tenant_id: str, namespace: str, documents: list
     tests/rag/test_store_postgres.py has the races on a real Postgres.
     """
     pauses = _Pauses()
-    column, value, models = ("", "", []) if model is None else (", embedding_model", ", $7", [model])
+    given = {"stored_bytes": "given.stored_bytes"} if sizes is not None else {}
+    given |= {"embedding_model": "$8"} if model is not None else {}
+    insert = _INSERT_DOCUMENTS.format(columns="".join(f", {column}" for column in given),
+                                      values="".join(f", {value}" for value in given.values()))
+    update = _UPDATE_DOCUMENTS.format(changes="".join(f", {column} = {value}" for column, value in given.items()))
+    models = [] if model is None else [model]
     there = []
     for start in range(0, len(documents), _DOCUMENTS_PER_STATEMENT):
         part = documents[start:start + _DOCUMENTS_PER_STATEMENT]
         inserted = {row["id"] for row in await conn.fetch(
-            _INSERT_DOCUMENTS.format(column=column, value=value), tenant_id, namespace, *await _columns(part, pauses),
-            *models)}
+            insert, tenant_id, namespace, *await _columns(part, sizes or {}, pauses), *models)}
         there += [doc for doc in part if doc.id not in inserted]
     for start in range(0, len(there), _DOCUMENTS_PER_STATEMENT):
         part = there[start:start + _DOCUMENTS_PER_STATEMENT]
@@ -166,19 +234,19 @@ async def _write_documents(conn, tenant_id: str, namespace: str, documents: list
         taken = next((doc.id for doc in part if doc.id not in own), None)
         if taken is not None:
             return taken
-        await conn.execute(_UPDATE_DOCUMENTS.format(column=", embedding_model = $7" if models else ""),
-                           tenant_id, namespace, *await _columns(part, pauses), *models)
+        await conn.execute(update, tenant_id, namespace, *await _columns(part, sizes or {}, pauses), *models)
     return None
 
 
-async def _columns(documents: list[Document], pauses: _Pauses) -> tuple[list, list, list, list]:
-    """The documents' ids, texts, vectors and metadata, as the statements' unnest() takes them."""
+async def _columns(documents: list[Document], sizes: dict[str, int],
+                   pauses: _Pauses) -> tuple[list, list, list, list, list]:
+    """The documents' ids, texts, vectors, metadata and sizes, as the statements' unnest() takes them."""
     vectors = []
     for doc in documents:
         vectors.append(_vector(doc.embedding))
         await pauses.point()
     return ([doc.id for doc in documents], [doc.content for doc in documents], vectors,
-            [json.dumps(doc.metadata) for doc in documents])
+            [json.dumps(doc.metadata) for doc in documents], [sizes.get(doc.id) for doc in documents])
 
 
 def _in_id_order(documents: list[Document]) -> list[Document]:
@@ -336,7 +404,7 @@ class VectorStore:
         # model's, even of the same size, cannot be compared with it.
         self._embedding_model = embedding_model or settings.rag_embedding_model
         self._rechecked_at: dict[str, float] = {}  # "tenant:namespace" -> when recheck_unpersisted last asked
-        self._model_column = False  # whether rag_documents has embedding_model yet (_has_model_column)
+        self._later_columns: set[str] = set()  # those that later migrations add and rag_documents has (_has_column)
 
     @property
     def _cut_back_to(self) -> int:
@@ -351,14 +419,17 @@ class VectorStore:
         tenant_id: str,
         namespace: str,
         documents: list[Document],
+        *,
+        max_stored_bytes: int | None = None,
     ) -> UpsertResult:
         """Store `documents` in this tenant's namespace, each replacing the one with its id there.
 
         Postgres first, all of the batch or none of it; then this process's
         memory, which BM25 search reads. Raises, storing nothing:
         DocumentIdTaken when the table's earlier key gives a document's id to
-        another tenant or namespace, and PoolBusy when Postgres had no
-        connection to spare in time.
+        another tenant or namespace, PoolBusy when Postgres had no
+        connection to spare in time, and StorageFull or WrittenTooMuch when
+        the tenant is at its limit: `max_stored_bytes`, or the gateway's.
         """
         for doc in documents:
             doc.namespace = namespace
@@ -366,7 +437,7 @@ class VectorStore:
         ns_key = self._ns_key(tenant_id, namespace)
         persisted = False
         try:
-            persisted = await self._persist(tenant_id, namespace, documents)
+            persisted = await self._persist(tenant_id, namespace, documents, self._limit(max_stored_bytes))
             for doc in documents:
                 doc.persisted = persisted
                 _as_remembered(doc)
@@ -505,18 +576,50 @@ class VectorStore:
             return {}  # no RAG table, or one the migrations have not reached: nothing to compare yet
         return {row["embedding_model"] or "(unknown)": row["documents"] for row in rows}
 
-    async def _has_model_column(self, conn) -> bool:
-        """Whether rag_documents has its embedding_model column yet: asked until it has (a catalog lookup), then never again.
+    async def _has_column(self, conn, name: str) -> bool:
+        """Whether rag_documents has this later column yet: asked until it has (a catalog lookup), then never again.
 
         A migration a busy table held off, or a start before the migrations
         reached the table, leaves it out for a while; the store works without
         it meanwhile, as the release before did.
         """
-        if not self._model_column:
-            self._model_column = bool(await conn.fetchval(_HAS_MODEL_COLUMN))
-        return self._model_column
+        if name not in self._later_columns and await conn.fetchval(_HAS_COLUMN, name):
+            self._later_columns.add(name)
+        return name in self._later_columns
 
-    async def _persist(self, tenant_id: str, namespace: str, documents: list[Document]) -> bool:
+    @staticmethod
+    def _limit(max_stored_bytes: int | None) -> int:
+        return max_stored_bytes or settings.rag_storage_max_bytes_per_tenant
+
+    async def refuse_past_limit(self, tenant_id: str, namespace: str, documents: list[Document], *,
+                                with_vectors: bool, max_stored_bytes: int | None = None) -> None:
+        """Raise StorageFull or WrittenTooMuch if an upsert of `documents` would now: asked before their embeddings
+        are paid for. The upsert decides, under a lock; when Postgres cannot say now, nothing is refused here."""
+        documents = _in_id_order(documents)
+        sizes = await self._sizes(tenant_id, namespace, documents, with_vectors=with_vectors)
+        try:
+            async with tenant_connection(self._db, tenant_id) as conn:
+                if not await self._has_column(conn, "stored_bytes"):
+                    return
+                held = await tenant_storage.read(conn, tenant_id, RAG_STORE, self._limit(max_stored_bytes))
+                there = int(await conn.fetchval(_BYTES_OF_THESE, tenant_id, namespace, list(sizes)))
+        except Exception as e:
+            logger.debug("Could not look up a tenant's storage before its upsert: %s", e)
+            return
+        held.refuse(sum(sizes.values()) - there, sum(sizes.values()))
+
+    @staticmethod
+    async def _sizes(tenant_id: str, namespace: str, documents: list[Document], *,
+                     with_vectors: bool = False) -> dict[str, int]:
+        """The bytes each document counts for, by its id; `with_vectors`: each is still to get its vector."""
+        sizes, pauses = {}, _Pauses()
+        for doc in documents:
+            sizes[doc.id] = _stored_bytes(tenant_id, namespace, doc,
+                                          with_vector=with_vectors or len(doc.embedding) > 0)
+            await pauses.point()
+        return sizes
+
+    async def _persist(self, tenant_id: str, namespace: str, documents: list[Document], limit: int) -> bool:
         """Write the batch to Postgres in one transaction. False when Postgres was not reached or refused it.
 
         PoolBusy when no connection came free: Postgres is well, so the
@@ -528,13 +631,23 @@ class VectorStore:
         A cancellation is not caught here: it is no Postgres failure, and the
         batch must not then be kept in memory either.
         """
+        documents = _in_id_order(documents)
+        sizes = await self._sizes(tenant_id, namespace, documents)
+        written = sum(sizes.values())
         try:
             async with tenant_connection(self._db, tenant_id, many_rows=True) as conn, conn.transaction():
-                model = self._embedding_model if await self._has_model_column(conn) else None
-                taken = await _write_documents(conn, tenant_id, namespace, _in_id_order(documents), model=model)
+                model = self._embedding_model if await self._has_column(conn, "embedding_model") else None
+                held: Held | None = None
+                if await self._has_column(conn, "stored_bytes"):
+                    held = await tenant_storage.hold(conn, tenant_id, RAG_STORE, limit)
+                    change = written - int(await conn.fetchval(_BYTES_OF_THESE, tenant_id, namespace, list(sizes)))
+                    held.refuse(change, written)
+                    await tenant_storage.add(conn, tenant_id, held, change, written)
+                taken = await _write_documents(conn, tenant_id, namespace, documents, model=model,
+                                               sizes=sizes if held is not None else None)
                 if taken is not None:
                     raise DocumentIdTaken(taken)  # rolls the whole batch back
-        except (DocumentIdTaken, PoolBusy):
+        except (DocumentIdTaken, PoolBusy, StorageFull, WrittenTooMuch):
             raise
         except Exception as e:
             logger.warning("Failed to persist RAG documents to Postgres (kept in this process's memory only): %s", e)
@@ -624,6 +737,41 @@ class VectorStore:
         self._rechecked_at = {k: at for k, at in self._rechecked_at.items() if not k.startswith(prefix)}
         return forgotten
 
+    async def delete(self, tenant_id: str, namespace: str, ids: list[str] | None = None, *,
+                     max_stored_bytes: int | None = None) -> int:
+        """Delete the tenant's documents with these ids in its namespace, or all of it (None): how many there were.
+
+        From Postgres, all or none, then from this process's memory. Another
+        instance that has one in memory leaves it out of what it finds, and
+        forgets it, when it asks Postgres for its text (get_document). Raises
+        when Postgres cannot be asked: a document is not deleted while it is
+        still there. One an upsert puts in meanwhile, after this deletion, stays.
+        """
+        ns_key = self._ns_key(tenant_id, namespace)
+        here = dict(self._store.get(ns_key, {}))
+        if ids is not None:
+            here = {doc_id: here[doc_id] for doc_id in ids if doc_id in here}
+        try:
+            async with tenant_connection(self._db, tenant_id, many_rows=True) as conn, conn.transaction():
+                counted = await self._has_column(conn, "stored_bytes")
+                # The lock an upsert takes too, and before it touches a document, so neither waits for the other in turn.
+                held = await tenant_storage.hold(conn, tenant_id, RAG_STORE,
+                                                 self._limit(max_stored_bytes)) if counted else None
+                rows = await conn.fetch(_DELETE_DOCUMENTS.format(
+                    size=f", {_DOCUMENT_BYTES} AS bytes" if counted else ""), tenant_id, namespace, ids)
+                if held is not None:
+                    await tenant_storage.add(conn, tenant_id, held, -sum(row["bytes"] for row in rows))
+            deleted = {row["id"] for row in rows}
+        except UndefinedTableError:
+            deleted = set()  # Postgres answered: it has no RAG table, so memory is all there is
+        for doc_id, doc in here.items():
+            if self._store.get(ns_key, {}).get(doc_id) is doc:
+                self._forget(tenant_id, ns_key, doc_id)
+        if self._loads:
+            self._ask_again(tenant_id)  # one under way may have read them before they went
+        logger.info("Deleted %d documents from namespace '%s'", len(deleted | here.keys()), ns_key)
+        return len(deleted | here.keys())
+
     def _forget(self, tenant_id: str, ns_key: str, doc_id: str) -> None:
         order = self._remembered[tenant_id]
         cost = order.pop((ns_key, doc_id))
@@ -689,7 +837,7 @@ class VectorStore:
                 # the query's. Without the column every row is of the model configured
                 # when it comes (its default).
                 of_this_model, model = ("AND embedding_model = $5", [self._embedding_model]) \
-                    if await self._has_model_column(conn) else ("", [])
+                    if await self._has_column(conn, "embedding_model") else ("", [])
                 rows = await conn.fetch(
                     f"""SELECT id, 1 - (embedding <=> $1::vector) as similarity
                     FROM rag_documents
@@ -772,6 +920,8 @@ class VectorStore:
         return scores[:top_k or settings.rag_top_k]
 
     async def get_document(self, tenant_id: str, namespace: str, doc_id: str) -> Document | None:
+        ns_key = self._ns_key(tenant_id, namespace)
+        remembered = self._store.get(ns_key, {}).get(doc_id)
         # Try Postgres first
         try:
             async with tenant_connection(self._db, tenant_id) as conn:
@@ -786,13 +936,17 @@ class VectorStore:
                         namespace=row["namespace"],
                         metadata=json.loads(row["metadata"]) if row["metadata"] else {},
                     )
+                if remembered is not None and remembered.persisted:
+                    # Postgres had it and has it no more: deleted, by another instance (delete()).
+                    if self._store.get(ns_key, {}).get(doc_id) is remembered:
+                        self._forget(tenant_id, ns_key, doc_id)
+                    return None
         except UndefinedTableError:
             pass
         except Exception as e:
             note_degraded_search()
             logger.debug("Postgres get_document failed, falling back to in-memory: %s", e)
 
-        ns_key = self._ns_key(tenant_id, namespace)
         return self._store.get(ns_key, {}).get(doc_id)
 
     async def list_namespaces(self, tenant_id: str) -> list[str]:

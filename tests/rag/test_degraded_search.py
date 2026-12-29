@@ -1,5 +1,6 @@
 """What is made while Postgres is away is served once, and never cached (CACHE-SK10); sharing returns (CACHE-SK11)."""
 import asyncio
+from types import SimpleNamespace
 
 import fakeredis
 import pytest
@@ -115,7 +116,7 @@ async def test_the_same_on_a_real_postgres(fresh_dsn, redis, index_loaded):
 
 @pytest.mark.asyncio
 async def test_a_text_that_could_not_be_read_from_postgres_is_not_cached(redis):
-    """Postgres goes away between the search and the read of what it found: the result has an empty text."""
+    """Postgres goes away between the search and the read of what it found: the result is left out, not empty."""
     a, b = Instance(redis, DocumentTable()), Instance(redis, DocumentTable())
     b.link.table = a.link.table
     await a.take()
@@ -127,7 +128,7 @@ async def test_a_text_that_could_not_be_read_from_postgres_is_not_cached(redis):
         return found
 
     b.store.query_dense = then_away
-    assert await b.search() == [""]
+    assert await b.search() == []
     assert await a.search() == ["price 10"]
 
 
@@ -229,6 +230,37 @@ async def test_postgres_is_asked_about_unpersisted_documents_now_and_then_not_at
     assert table.asked == 3 and not await _apart(a, b)
     await a.rag.query("t", "faq", "with nothing left to ask about")
     assert table.asked == 3
+
+
+@pytest.mark.asyncio
+async def test_the_wait_between_two_questions_is_over_after_just_that_time_and_ends_with_the_documents(
+        redis, monkeypatch):
+    now = [1000.0]
+    monkeypatch.setattr(store_module, "time", SimpleNamespace(monotonic=lambda: now[0]))
+    table = DocumentTable()
+    a, b = await _unpersisted_then_retried(redis, table, "price 99")
+    asked = []
+    for now[0] in (1000.0, 1029.0, 1030.0):
+        await a.store.recheck_unpersisted("t", "faq")
+        asked.append(table.asked)
+    assert asked == [1, 1, 2]
+
+    assert await a.store.delete("t", "faq", ["1"]) == 1
+    a.link.cut = True
+    await a.take("price 11")
+    a.link.cut = False
+    await a.store.recheck_unpersisted("t", "faq")
+    assert table.asked == 3, "another document waited for the time of one that is deleted"
+
+    await b.take("price 11")
+    now[0] = 1060.0
+    await a.store.recheck_unpersisted("t", "faq")
+    assert table.asked == 4 and not a.store.holds_unpersisted("t", "faq")
+    a.link.cut = True
+    await a.take("price 12")
+    a.link.cut = False
+    await a.store.recheck_unpersisted("t", "faq")
+    assert table.asked == 5, "a later document waited for the time of one that is stored"
 
 
 @pytest.mark.asyncio

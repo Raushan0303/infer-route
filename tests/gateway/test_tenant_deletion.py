@@ -140,7 +140,8 @@ async def test_deleting_a_tenant_removes_its_keys_plan_documents_feedback_and_ca
     # Postgres was asked to delete the tenant's documents, configs and feedback, in one transaction,
     # and never its usage rows (the billing record).
     tables = {sql.split()[2]: (args, in_tx) for sql, args, in_tx in database.deletes}
-    assert tables == {name: ((ACME,), True) for name in ("rag_documents", "routing_configs", "feedback")}
+    assert tables == {name: ((ACME,), True) for name in ("tenant_storage", "rag_documents", "routing_configs",
+                                                         "feedback")}
     # Nothing of it is left in this process.
     assert (await app.state.rag_service.query_with_usage(ACME, "faq", "refund policy")).documents == []
     assert [e for e in app.state.feedback_store.get_entries() if e.tenant_id == ACME] == []

@@ -858,5 +858,97 @@
  {
   "id": "app/mcp/registry.py::MCPReplica::constant::'0.0'->'1.0'#2",
   "why": "The default is never read: only an unhealthy replica's trial counts, and mark_unhealthy() sets both fields when it makes it one."
+ },
+ {
+  "id": "app/core/database.py::<module>::constant::'5.0'->'10.0'#1",
+  "why": "Tuning: how long a write waits for a connection of a busy pool before its 503. The request's deadline bounds the whole write."
+ },
+ {
+  "id": "app/core/database.py::<module>::constant::'7349002'->'7349003'#1",
+  "why": "The number of an advisory lock: any that nothing else takes will do."
+ },
+ {
+  "id": "app/core/database.py::<module>::constant::'6'->'7'#1",
+  "why": "Tuning: how long an index build may take, which on a large table is minutes; the seventh hour is there only so that one that hangs ends."
+ },
+ {
+  "id": "app/core/database.py::<module>::constant::'2.0'->'4.0'#1",
+  "why": "Tuning: how long the look at the schema's version waits for Postgres before it says that it cannot tell."
+ },
+ {
+  "id": "app/core/database.py::Database._open::constant::'0.0'->'1.0'#1",
+  "why": "It is a time of the monotonic clock, held against now: that clock is past 1.0 one second after the host starts."
+ },
+ {
+  "id": "app/core/database.py::Database._build_online_indexes::drop-call::'await conn.execute(\"SELECT pg_advisory_unlock($1)\", _INDEX_LOCK)'->'pass'#1",
+  "why": "asyncpg lets go of a connection's advisory locks itself (pg_advisory_unlock_all) when the pool takes it back, on the next line."
+ },
+ {
+  "id": "app/core/database.py::Database.get_pool::drop-call::'self._raise_if_backing_off()'->'pass'#1",
+  "why": "The look before the lock saves a caller the wait for it. The same look, once it has the lock, gives the same answer."
+ },
+ {
+  "id": "app/core/database.py::<module>::constant::'3600'->'3601'#1",
+  "why": "Tuning: how long an index build may take. Six seconds more of six hours."
+ },
+ {
+  "id": "app/core/database.py::<module>::constant::'1.0'->'2.0'#1",
+  "why": "Tuning: how often an instance asks for the index lock that another holds. Nobody waits for the answer."
+ },
+ {
+  "id": "app/core/database.py::Database.__init__::constant::'0.0'->'1.0'#1",
+  "why": "It is a time of the monotonic clock, held against now: that clock is past 1.0 one second after the host starts."
+ },
+ {
+  "id": "app/rag/store.py::<module>::constant::'100'->'101'#1",
+  "why": "Tuning: how many documents one statement writes. One more makes it 20 KB longer."
+ },
+ {
+  "id": "app/rag/store.py::<module>::constant::'0.005'->'0.01'#1",
+  "why": "Tuning: how long a stretch of work may hold the event loop. The pauses are counted with a clock moved by hand."
+ },
+ {
+  "id": "app/rag/store.py::<module>::constant::'200'->'201'#1",
+  "why": "Tuning: how many rows are read a round trip. The same documents are loaded."
+ },
+ {
+  "id": "app/rag/store.py::_md5::constant::'False'->'True'#1",
+  "why": "It tells a Python built for FIPS that this MD5 guards nothing. Any other gives the same digest."
+ },
+ {
+  "id": "app/rag/store.py::<module>::constant::'640'->'641'#1",
+  "why": "A size measured and rounded up: 550 bytes came to 640. One more a document is less than what it is off by."
+ },
+ {
+  "id": "app/rag/store.py::<module>::constant::'64'->'65'#1",
+  "why": "Tuning: how much of a long query is searched, chosen for how long the reading takes."
+ },
+ {
+  "id": "app/rag/store.py::<module>::constant::'1024'->'1025'#1",
+  "why": "Tuning: how much of a long query is searched, chosen for how long the reading takes."
+ },
+ {
+  "id": "app/rag/store.py::_parsed_json_size::constant::'0'->'1'#1",
+  "why": "One byte of an estimate that is off by more than that."
+ },
+ {
+  "id": "app/rag/store.py::VectorStore.warm::constant::'0'->'1'#1",
+  "why": "A budget of one byte loads nothing either: every document costs more than 640."
+ },
+ {
+  "id": "app/rag/store.py::VectorStore._load::constant::'True'->'False'#1",
+  "why": "The one statement of the transaction is a SELECT. It says what the code does, and Postgres would hold a later one to it."
+ },
+ {
+  "id": "app/rag/store.py::VectorStore._load::drop-call::'_as_remembered(doc)'->'pass'#1",
+  "why": "The rows it reads bring no vector, so there is none to leave out: only no list becomes an empty array, and both read as no vector."
+ },
+ {
+  "id": "app/rag/store.py::VectorStore.query_bm25::constant::'0'->'1'#1",
+  "why": "No word is in more documents than there are, so the fraction is above 0 and the sum above 1: neither floor is ever reached."
+ },
+ {
+  "id": "app/rag/store.py::VectorStore.query_bm25::constant::'0.0'->'1.0'#2",
+  "why": "A document that has none of the words has no word to score, so its norm is never read."
  }
 ]

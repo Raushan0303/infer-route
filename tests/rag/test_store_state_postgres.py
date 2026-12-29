@@ -9,8 +9,9 @@ import asyncpg
 import pytest
 
 from app.core.connection_share import PoolBusy
+from app.core.config import settings
 from app.rag.degraded import watching_searches
-from app.rag.store import Document, VectorStore, _as_remembered, _keyword_entry, _memory_cost
+from app.rag.store import Document, VectorStore, _as_remembered, _keyword_entry, _memory_cost, _Pauses
 from tests.postgres_server import migrated
 from tests.rag.test_store_postgres import EARLIER_RAG_DOCUMENTS, _axis
 
@@ -168,6 +169,43 @@ async def test_a_tenant_whose_documents_were_pushed_out_is_answered_as_before(fr
 
 
 @pytest.mark.asyncio
+async def test_a_tenant_s_documents_are_loaded_once_and_within_its_caps(fresh_dsn, monkeypatch):
+    db = await migrated(fresh_dsn)
+    try:
+        # Of one size, so that the cap in bytes has room for three of them.
+        await VectorStore(db).upsert("t_a", "kb", [Document(id=f"d{i}", content="policy") for i in range(5)])
+        doc = Document(id="d0", content="policy")
+        _as_remembered(doc)
+        store = VectorStore(db, max_bytes=3 * _memory_cost(doc, _keyword_entry(doc)))
+        loads, points, load = [], 0, store._load
+
+        async def counted(*args, **kwargs):
+            loads.append(args)
+            return await load(*args, **kwargs)
+
+        async def point(self):
+            nonlocal points
+            points += 1
+
+        monkeypatch.setattr(store, "_load", counted)
+        monkeypatch.setattr(_Pauses, "point", point)
+        assert await _hits(store, "t_a", "kb", "nothing") == set()
+        # A pause for each document read (the fourth finds no room, and the load ends), noted from memory, and scored.
+        assert points == 4 + 3 + 3
+        assert len(store._store["t_a:kb"]) == 3
+        assert await _hits(store, "t_a", "kb", "policy") == set(store._store["t_a:kb"])
+        assert len(loads) == 1 and store._loads == []
+        # The start loads every tenant's, and of each no more than its cap has room for.
+        assert await VectorStore(db, max_bytes=store._max_bytes).warm() == 3
+        # The room for the start's load is what is free of a full memory's nine tenths, and with none it asks nobody.
+        full = VectorStore(None, max_total_bytes=1000)
+        full._total_bytes = 900
+        assert await full.warm() == 0
+    finally:
+        await db.close()
+
+
+@pytest.mark.asyncio
 async def test_what_leaves_while_it_is_loaded_is_loaded_again(fresh_dsn, monkeypatch):
     db = await migrated(fresh_dsn)
     try:
@@ -175,17 +213,19 @@ async def test_what_leaves_while_it_is_loaded_is_loaded_again(fresh_dsn, monkeyp
         store = VectorStore(db)
         load = store._load
 
-        async def then_pushed_out(*args):
-            found = await load(*args)
+        async def then_pushed_out(*args, **kwargs):
+            found = await load(*args, **kwargs)
             store._max_total_bytes, limit = 1, store._max_total_bytes
             store._push_out_past_the_total()
             store._max_total_bytes = limit
             return found
 
         monkeypatch.setattr(store, "_load", then_pushed_out)
-        assert await _hits(store, "t_a", "kb", "policy") == set()
+        everything = {f"d{i}" for i in range(5)}
+        assert await _hits(store, "t_a", "kb", "policy") == everything  # the search noted them as they came by
+        assert not store._store
         monkeypatch.setattr(store, "_load", load)
-        assert await _hits(store, "t_a", "kb", "policy") == {f"d{i}" for i in range(5)}
+        assert await _hits(store, "t_a", "kb", "policy") == everything and len(store._store["t_a:kb"]) == 5
     finally:
         await db.close()
 
@@ -282,5 +322,35 @@ async def test_after_any_mix_of_upserts_searches_and_cuts_a_search_finds_what_po
                 held = store._store.get(f"{tenant}:kb", {})
                 assert {doc_id: doc.content for doc_id, doc in held.items()}.items() <= rows[tenant].items()
             assert store._total_bytes == sum(sum(costs.values()) for costs in store._remembered.values())
+    finally:
+        await db.close()
+
+
+@pytest.mark.asyncio
+async def test_the_namespaces_of_a_tenant_come_from_postgres_and_from_memory_while_it_is_away(fresh_dsn):
+    db = await migrated(fresh_dsn)
+    try:
+        here, elsewhere = VectorStore(db), VectorStore(db)
+        await here.upsert("t_a", "faq", [Document(id="1", content="here")])
+        await elsewhere.upsert("t_a", "team:kb", [Document(id="1", content="on another instance")])
+        await elsewhere.upsert("t_b", "other", [Document(id="1", content="another tenant's")])
+        assert sorted(await here.list_namespaces("t_a")) == ["faq", "team:kb"]
+    finally:
+        await db.close()
+    assert await here.list_namespaces("t_a") == ["faq"]
+    assert await elsewhere.list_namespaces("t_a") == ["team:kb"]
+
+
+@pytest.mark.asyncio
+async def test_dense_search_in_postgres_gives_the_nearest_and_as_many_as_asked_for(fresh_dsn):
+    db = await migrated(fresh_dsn)
+    try:
+        store = VectorStore(db)
+        documents = [Document(id=f"d{i}", content="x", embedding=[1.0, i / 10] + [0.0] * (settings.rag_embedding_dim - 2))
+                     for i in range(settings.rag_top_k + 1)]
+        await store.upsert("t_a", "kb", documents[::-1])
+        nearest = [doc.id for doc in documents]
+        assert [doc_id for doc_id, _ in await store.query_dense("t_a", "kb", _axis(0), top_k=2)] == nearest[:2]
+        assert [doc_id for doc_id, _ in await store.query_dense("t_a", "kb", _axis(0))] == nearest[:settings.rag_top_k]
     finally:
         await db.close()

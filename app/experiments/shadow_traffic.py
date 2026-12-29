@@ -1,11 +1,15 @@
 import asyncio
 import logging
 import time
+from collections import deque
+
 from app.core.config import settings
 from app.gateway.billing_context import report_gateway_reply
 from app.observability.metrics import shadow_traffic_total
 
 logger = logging.getLogger("inferroute")
+
+RESULTS_KEPT = 100  # whole replies: every one of them was kept until the process ended
 
 
 class ShadowTrafficManager:
@@ -13,7 +17,7 @@ class ShadowTrafficManager:
     def __init__(self):
         self._percentage = settings.shadow_traffic_percentage
         self._target_provider = settings.shadow_target_provider
-        self._results: list[dict] = []
+        self._results: deque[dict] = deque(maxlen=RESULTS_KEPT)
 
     def _should_shadow(self) -> bool:
         import random

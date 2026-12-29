@@ -120,14 +120,14 @@ async def test_list_keys_filters_by_tenant():
 @pytest.mark.asyncio
 async def test_tenant_policies_upsert():
     conn = FakeConnection(rows=[{"tenant": "acme", "limits": {"requests_per_minute": 60}, "updated_at": CREATED,
-                                 "mcp_tools": None, "semantic_cache": None}])
+                                 "mcp_tools": None, "semantic_cache": None, "rag_storage_bytes": 5000}])
     store = PostgresKeyStore(FakeDatabase(conn))
     await store.set_tenant(TenantPolicy(tenant="acme", limits=Limits(requests_per_minute=60), updated_at=CREATED),
                            AUDIT)
     assert_tenant_locked_and_checked(conn.calls[1:3], "acme")
     assert "ON CONFLICT (tenant) DO UPDATE" in conn.calls[3][1]
     policy = await store.get_tenant("acme")
-    assert policy.limits == Limits(requests_per_minute=60)
+    assert policy.limits == Limits(requests_per_minute=60, rag_storage_bytes=5000)
     assert [p.tenant for p in await store.list_tenants()] == ["acme"]
 
 

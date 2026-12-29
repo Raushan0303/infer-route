@@ -154,6 +154,7 @@ def default_tenant_limits() -> Limits:
         monthly_tokens=settings.quota_monthly_token_limit,
         daily_usd=settings.budget_default_daily_usd,
         monthly_usd=settings.budget_default_monthly_usd,
+        rag_storage_bytes=settings.rag_storage_max_bytes_per_tenant,
     )
 
 

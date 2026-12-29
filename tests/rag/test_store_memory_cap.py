@@ -79,6 +79,41 @@ async def test_upserting_an_id_again_counts_it_once_and_makes_it_the_newest():
     assert await keyword_hits(store, "tenant-cap-again") == {"a", "b"}
     await store.upsert("tenant-cap-again", "faq", [doc("c")])
     assert await keyword_hits(store, "tenant-cap-again") == {"a", "c"}  # b was the oldest
+    order = store._remembered["tenant-cap-again"]
+    assert sum(order.values()) == store._remembered_bytes["tenant-cap-again"] == store._total_bytes
+
+
+@pytest.mark.asyncio
+async def test_a_tenant_may_fill_its_caps_to_the_last_byte_and_the_process_too():
+    cost = await remembered_bytes(doc("a"))
+    store = VectorStore(_UnreachableDatabase(), max_bytes=3 * cost, max_documents=3)
+    await store.upsert("t", "faq", [doc("a"), doc("b"), doc("c")])
+    assert await keyword_hits(store, "t") == {"a", "b", "c"}
+    store._max_total_bytes = 3 * cost
+    store._push_out_past_the_total()
+    assert await keyword_hits(store, "t") == {"a", "b", "c"}
+    store._max_total_bytes -= 1  # now it is cut back to nine tenths: one of the three leaves
+    store._push_out_past_the_total()
+    assert await keyword_hits(store, "t") == {"b", "c"}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("short_by, left", [(0, 9), (1, 8)])
+async def test_a_full_memory_lets_go_of_no_more_than_it_must(short_by, left, caplog):
+    cost = await remembered_bytes(doc("a"))
+    store = VectorStore(_UnreachableDatabase(), max_total_bytes=10 * cost - short_by)  # nine tenths are nine, or not quite
+    await store.upsert("t", "faq", [doc(name) for name in "abcdef"])
+    await store.upsert("u", "faq", [doc(name) for name in "ghijk"])
+    assert len(store._store["t:faq"]) + len(store._store["u:faq"]) == left
+    assert f"{11 - left} documents of 1 tenants left it, {11 - left} of them held nowhere else" in caplog.text
+
+
+@pytest.mark.asyncio
+async def test_an_upsert_is_a_use_of_the_tenant_s_documents():
+    store = VectorStore(_UnreachableDatabase(), max_total_bytes=await remembered_bytes(doc("a")) * 7 // 2)
+    for tenant, doc_id in (("t-a", "a"), ("t-b", "b"), ("t-a", "a"), ("t-c", "c"), ("t-d", "d")):
+        await store.upsert(tenant, "faq", [doc(doc_id)])
+    assert "t-b" not in store._remembered and "t-a" in store._remembered
 
 
 def test_the_caps_default_to_the_settings(monkeypatch):
@@ -263,3 +298,16 @@ async def test_equal_matches_come_in_the_same_order_however_they_were_loaded():
     store = VectorStore(_UnreachableDatabase())
     await store.upsert("t", "faq", [doc("b"), doc("c"), doc("a")])
     assert [doc_id for doc_id, _ in await store.query_bm25("t", "faq", "refunds", top_k=2)] == ["a", "b"]
+
+
+@pytest.mark.asyncio
+async def test_a_deleted_tenant_leaves_nothing_in_memory_and_takes_nothing_of_another_s():
+    store = VectorStore(_UnreachableDatabase())
+    await store.upsert("t", "faq", [doc("a")])
+    await store.upsert("t-2", "faq", [doc("a")])
+    for tenant in ("t", "t-2"):
+        await store.recheck_unpersisted(tenant, "faq")
+    assert store.forget_tenant("t") == 1 and store.forget_tenant("t") == 0
+    assert list(store._store) == list(store._bm25_index) == list(store._rechecked_at) == ["t-2:faq"]
+    assert list(store._remembered) == ["t-2"]
+    assert store._total_bytes == store._remembered_bytes.total() == sum(store._remembered["t-2"].values()) > 0

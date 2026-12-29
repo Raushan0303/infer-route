@@ -1,4 +1,4 @@
-from prometheus_client import Counter, Histogram, Gauge
+from prometheus_client import Counter, Histogram, Gauge, disable_created_metrics
 
 from app.core.constants import (
     METRIC_REQUEST_TOTAL,
@@ -30,6 +30,10 @@ from app.core.constants import (
     METRIC_COST_USD,
     METRIC_COST_UNKNOWN,
 )
+
+# The time each series began, one more line of /metrics for each: nothing reads them, and Prometheus finds a restart
+# by the count itself. They were a third of the lines that tenants add (RUN-R4-4).
+disable_created_metrics()
 
 # How long a call may take, in seconds: up to request_deadline_s (300) by default, and stream_max_s or
 # request_deadline_max_s (1800) at most. The last bucket was 120, so every slow plan call fell past it and
@@ -364,6 +368,13 @@ feedback_total = Counter(
     METRIC_FEEDBACK_TOTAL,
     "Feedback submissions",
     ["thumbs"],
+)
+
+storage_refused_total = Counter(
+    "inferroute_storage_refused_total",
+    "Requests refused because the tenant holds as much as it may in Postgres, or has written as much as it may "
+    "lately, by store (rag, feedback, usage_metadata)",
+    ["store", "tenant_id"],
 )
 
 # No namespace label on the RAG metrics: the caller names the namespace, and

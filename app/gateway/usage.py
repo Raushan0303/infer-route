@@ -13,7 +13,8 @@
 Tokens count billed calls only; cache hits are counted as cache_hits and
 cost nothing. cost_usd sums the calls whose price was known, and
 unpriced_requests counts the others, so a non-zero count means the cost is
-a lower bound. budget shows the live ledger for this month and day.
+a lower bound. budget shows the live ledger for this month and day, and
+storage what the tenant's RAG documents take now.
 """
 import asyncio
 import logging
@@ -30,10 +31,12 @@ from app.auth.keys import Limits
 from app.auth.store import KeyStoreError
 from app.budget.ledger import BudgetStoreUnavailable, budget_scopes
 from app.core.config import settings
-from app.core.connection_share import NoPlace, held, shared_connection
+from app.core import tenant_storage
+from app.core.connection_share import NoPlace, held, shared_connection, tenant_connection
 from app.core.database import POOL_ACQUIRE_TIMEOUT_S, db
 from app.gateway.access import current_principal, readable_tenant_id
 from app.gateway.errors import GatewayError
+from app.rag.store import RAG_STORE
 
 logger = logging.getLogger("inferroute")
 usage_router = APIRouter()
@@ -294,6 +297,18 @@ async def _budget_view(request: Request, tenant_id: str, limits) -> dict | None:
     }
 
 
+async def _storage_view(tenant_id: str, limits: Limits, *, postgres_answers: bool) -> dict:
+    """What the tenant's RAG documents take of Postgres, as they are counted against its limit; null when not known."""
+    limit, used = limits.rag_storage_bytes or settings.rag_storage_max_bytes_per_tenant, None
+    if postgres_answers:
+        try:
+            async with tenant_connection(db, tenant_id) as conn:
+                used = (await tenant_storage.read(conn, tenant_id, RAG_STORE, limit)).bytes
+        except Exception as e:  # no RAG table here, or no connection came free
+            logger.debug("The tenant's storage could not be read: %s", e)
+    return {"rag": {"used_bytes": used, "limit_bytes": limit}}
+
+
 async def _quota_view(request: Request, tenant_id: str, limits) -> dict:
     """Today's and this month's token counters (Redis), as the endpoint always reported them."""
     daily_used = monthly_used = 0
@@ -338,6 +353,7 @@ async def get_usage(request: Request):
         "totals": totals,
         "groups": groups,
         "has_more": has_more,
+        "storage": await _storage_view(tenant_id, limits, postgres_answers=usage_store == "ok"),
         "budget": await _budget_view(request, tenant_id, limits),
         **await _quota_view(request, tenant_id, limits),
     }

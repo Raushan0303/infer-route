@@ -26,7 +26,7 @@ class NoRagTable(_Connection):
     """
 
     async def fetchval(self, sql, *args):
-        return False  # it has no embedding_model column: asked of the catalogue, which answers
+        return False  # the table has none of the later columns: asked of the catalogue, which answers
 
     async def _no_table(self, *args):
         raise UndefinedTableError('relation "rag_documents" does not exist')
@@ -59,13 +59,13 @@ class DocumentTable(_Connection):
         return newest()
 
     async def fetchval(self, sql, *args):
-        return True  # it has the embedding_model column
+        return args == ("embedding_model",)  # not stored_bytes: what a tenant may store is tested on a real Postgres
 
     def _write(self, tenant, namespace, ids, contents, metadata):
         for doc_id, content, of_it in zip(ids, contents, metadata, strict=True):
             self.rows[tenant, namespace, doc_id] = (content, json.loads(of_it))
 
-    async def execute(self, sql, tenant, namespace, ids, contents, embeddings, metadata, *model):
+    async def execute(self, sql, tenant, namespace, ids, contents, embeddings, metadata, sizes, *model):
         assert sql.startswith("UPDATE")
         self._write(tenant, namespace, ids, contents, metadata)
 
@@ -81,6 +81,12 @@ class DocumentTable(_Connection):
                 self._write(tenant, namespace, *zip(*(row for row in zip(ids, contents, metadata, strict=True)
                                                       if row[0] in new), strict=True))
             return [{"id": i} for i in new]
+        if sql.startswith("DELETE"):
+            tenant, namespace, ids = args
+            gone = [i for t, n, i in self.rows if (t, n) == (tenant, namespace) and (ids is None or i in ids)]
+            for i in gone:
+                del self.rows[tenant, namespace, i]
+            return [{"id": i} for i in gone]
         if sql.endswith("FOR UPDATE"):
             tenant, namespace, ids = args
             return [{"id": i} for i in ids if (tenant, namespace, i) in self.rows]

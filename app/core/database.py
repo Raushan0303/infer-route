@@ -27,6 +27,8 @@ POOL_ACQUIRE_TIMEOUT_S = 5.0
 # stores that only catch these need not import asyncpg, which ships no types.
 UndefinedTableError = asyncpg.UndefinedTableError
 UndefinedColumnError = asyncpg.UndefinedColumnError
+# What a wait for a lock that outlasted its lock_timeout raises (app/core/tenant_storage.py).
+LockNotAvailableError = asyncpg.LockNotAvailableError
 # What a statement that outlasted its statement_timeout raises (app/budget/rebuild.py).
 QueryCanceledError = asyncpg.QueryCanceledError
 
@@ -364,6 +366,8 @@ ONLINE_INDEXES = {
     "idx_usage_log_request_id": OnlineIndex("usage_log(request_id)"),
     # The admin export reads one tenant's period (app/gateway/usage_export.py).
     "idx_usage_log_tenant_period": OnlineIndex("usage_log(tenant_id, billing_period)"),
+    # A tenant's feedback is counted (app/evals/feedback.py), and deleted with the tenant.
+    "idx_feedback_tenant_id": OnlineIndex("feedback(tenant_id)"),
 }
 _INDEX_LOCK = 7349002  # a session advisory lock: one instance builds indexes at a time
 _INDEX_BUILD_TIMEOUT_S = 6 * 3600  # a concurrent build of a large table's index takes minutes, not 30 s
@@ -449,6 +453,32 @@ ALTER TABLE tenant_limits ADD COLUMN IF NOT EXISTS semantic_cache BOOLEAN;
 """)
 
 
+# Migration 9: what each tenant has stored, and a plan's limit on its documents (SEC-T1).
+TENANT_STORAGE_SQL = _when_missing("""
+-- Beside "limits", as the two before it. NULL = the gateway's default.
+ALTER TABLE tenant_limits ADD COLUMN IF NOT EXISTS rag_storage_bytes BIGINT;
+-- A row per tenant and store ('rag', 'feedback'), made at its first write
+-- (app/core/tenant_storage.py). bytes: what it holds, NULL until counted.
+-- written: what it has written lately, as of written_at.
+CREATE TABLE IF NOT EXISTS tenant_storage (
+    tenant_id VARCHAR(128) NOT NULL,
+    store VARCHAR(16) NOT NULL,
+    bytes BIGINT,
+    counted_at TIMESTAMPTZ,
+    written BIGINT NOT NULL DEFAULT 0,
+    written_at TIMESTAMPTZ,
+    PRIMARY KEY (tenant_id, store)
+);
+""")
+
+
+# Migration 10 (needs pgvector): the bytes a RAG document counts for, so that replacing or deleting it gives back
+# what it took. No default: instant. NULL (a row an earlier release wrote) is worked out when read (app/rag/store.py).
+RAG_STORED_BYTES_SQL = _when_missing("""
+ALTER TABLE rag_documents ADD COLUMN IF NOT EXISTS stored_bytes INTEGER;
+""")
+
+
 @dataclass(frozen=True)
 class Migration:
     version: int
@@ -470,6 +500,8 @@ MIGRATIONS: tuple[Migration, ...] = (
     Migration(6, "MCP grants", MCP_GRANTS_SQL),
     Migration(7, "charged amount", CHARGED_USD_SQL),
     Migration(8, "plan semantic cache", PLAN_SEMANTIC_CACHE_SQL),
+    Migration(9, "tenant storage", TENANT_STORAGE_SQL),
+    Migration(10, "RAG document sizes", RAG_STORED_BYTES_SQL, needs_pgvector=True),
 )
 
 # Each migration's transaction takes this lock first: instances starting
@@ -802,7 +834,7 @@ class Database:
             found = await conn.fetchrow(_USAGE_ID_SQL)
             if found is None or found["type"] != "integer":
                 return
-            left = _INT4_MAX - (found["last_id"] or 0)
+            left = _INT4_MAX - found["last_id"]
         except Exception as e:  # a sequence named otherwise: nothing to say, and nothing to fail
             logger.debug("Could not read usage_log's id type: %s", e)
             return

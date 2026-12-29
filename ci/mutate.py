@@ -97,7 +97,8 @@ _ROUTES = _gateway("routes_money", "routes", "charged_amount", "caller_chosen_na
                    "chat_contract", "billed_signal", "attribution", "retry_hints_and_attempts", "operator_surfaces",
                    "trace_correlation", "admin_api", "tenant_walls", "mcp_registrations_kept", "health_ready",
                    "openai_embeddings", "unusable_embeddings", "streaming", "fair_share", "see_failures",
-                   "cancelled_attempts", "embedding_attempts", "body_cost", "llm_span", "trace_content") + [
+                   "cancelled_attempts", "embedding_attempts", "body_cost", "llm_span", "trace_content",
+                   "storage_limit_postgres") + [
                        "tests/ratelimit/test_outage_modes.py", "tests/experiments/test_ab_routing_e2e.py",
                        "tests/chaos/test_error_table.py"]
 # Each target module, and the tests that pin it, the closest first (a run stops at its first failure).
@@ -199,6 +200,21 @@ TARGETS: dict[str, list[str]] = {
     "app/core/loop_lateness.py": ["tests/core/test_late_loop.py"],
     # Who may hold Postgres's few connections: a tenant that takes them all stops everyone's writes.
     "app/core/connection_share.py": ["tests/core/test_connection_share.py", *_gateway("rag_share_postgres")],
+    # What a tenant may store of the disk that every tenant's bill is on, and its documents themselves.
+    "app/core/tenant_storage.py": ["tests/core/test_tenant_storage.py", "tests/rag/test_storage_limit_postgres.py",
+                                   *_gateway("storage_limit_postgres")],
+    "app/rag/store.py": ["tests/rag/test_stored_bytes.py", "tests/rag/test_store.py", "tests/rag/test_store_memory_cap.py",
+                         "tests/rag/test_document_versions.py",
+                         "tests/rag/test_degraded_search.py", "tests/rag/test_rag_service.py", "tests/rag/test_retriever.py",
+                         *_gateway("rag_inputs", "tenant_deletion"), "tests/rag/test_store_state_postgres.py",
+                         "tests/rag/test_storage_limit_postgres.py", "tests/rag/test_store_postgres.py"],
+    "app/gateway/attribution.py": _gateway("attribution", "usage_log"),
+    # The schema, how it changes under a gateway that runs, and the pool.
+    "app/core/database.py": ["tests/core/test_schema.py", "tests/core/test_database_backoff.py",
+                             "tests/core/test_schema_versions_postgres.py", "tests/core/test_migration_postgres.py",
+                             "tests/core/test_usage_id_postgres.py", "tests/core/test_connection_share.py",
+                             "tests/rag/test_store_postgres.py", "tests/rag/test_storage_limit_postgres.py",
+                             *_gateway("usage_log", "usage_log_postgres", "health_ready")],
     # The request path. What an attempt that failed cost is read from how far its exchange got.
     "app/adapters/exchange.py": ["tests/adapters/test_exchange.py", "tests/adapters/test_kept_connection_partial_head.py",
                                  "tests/adapters/test_status_decides.py", "tests/adapters/test_kept_connections.py",
@@ -230,7 +246,7 @@ TARGETS: dict[str, list[str]] = {
     "app/gateway/errors.py": [*_gateway("error_replies", "normalized_errors", "provider_error_text",
                                         "errors_repeat_little", "strict_bodies", "openai_fields", "chat_contract", "billed_signal",
                                         "retry_hints_and_attempts", "budget_routes", "held_back_calls", "routes",
-                                        "tenant_routing_configs", "see_failures"),
+                                        "tenant_routing_configs", "see_failures", "storage_limit_postgres"),
                               "tests/chaos/test_error_table.py"],
     # What a log line may say of a request or a provider's answer: a mistake here shows one tenant's text to all.
     "app/observability/log_words.py": ["tests/observability/test_foreign_text_is_told.py",

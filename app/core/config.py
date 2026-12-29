@@ -583,11 +583,13 @@ class Settings(BaseSettings):
     drift_threshold: float = Field(default=0.1, gt=0)
 
     eval_sample_rate: float = 0.1  # retired (RETIRED_SETTINGS)
-    # Feedback (POST /v1/feedback): Postgres keeps every entry; this process
+    # Feedback (POST /v1/feedback): Postgres keeps every entry, up to so many
+    # bytes for one tenant (nothing deletes old ones); this process
     # keeps only the newest ones in memory, for stats while Postgres is away.
     # A comment is a sentence or two, not a document.
     feedback_memory_max_entries: int = Field(default=1000, gt=0)
     feedback_max_comment_chars: int = Field(default=2000, gt=0)
+    feedback_max_bytes_per_tenant: int = Field(default=256 * 1024 * 1024, gt=0)
 
     rag_enabled: bool = True
     # Each stored document records the model its vector was made with, and
@@ -613,6 +615,10 @@ class Settings(BaseSettings):
     # and 8192 tokens per input; 32 KiB is about that many tokens.
     embedding_max_inputs: int = Field(default=2048, gt=0)
     embedding_max_input_bytes: int = Field(default=32 * 1024, gt=0)
+    # What one tenant's documents may take of Postgres, whose disk every tenant shares, and what it may write of them
+    # in an hour, for a plan that sets no rag_storage_bytes (app/core/tenant_storage.py). 1 GiB is some 110,000 short
+    # documents with their vectors.
+    rag_storage_max_bytes_per_tenant: int = Field(default=1024 ** 3, gt=0)
     # What all tenants' documents together may hold of this process's memory
     # (the keyword index). Past it the oldest leave, of the tenants that used
     # theirs longest ago first; a keyword search loads its tenant's back.

@@ -217,7 +217,7 @@ async def test_a_query_whose_store_failed_after_its_embedding_was_billed_pays_fo
 async def test_an_upsert_whose_store_failed_says_its_embeddings_were_billed(harness, monkeypatch):
     _embeddings_from(harness, _answers)
 
-    async def is_down(*args):
+    async def is_down(*args, **limit):
         raise DocumentIdTaken("d1")
 
     monkeypatch.setattr(app.state.rag_service, "upsert", is_down)

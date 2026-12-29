@@ -36,6 +36,14 @@ def run(store_path, *argv, token=ADMIN_TOKEN, admin_token=ADMIN_TOKEN):
     return code, out.getvalue(), err.getvalue()
 
 
+def test_a_plan_s_document_storage_is_set_and_unset_with_the_rest_of_it(store_path):
+    code, out, err = run(store_path, "tenants", "set", "acme", "--rpm", "120", "--rag-storage-bytes", "5000")
+    assert code == 0, err
+    assert json.loads(out)["limits"] == {"requests_per_minute": 120, "rag_storage_bytes": 5000}
+    code, out, _ = run(store_path, "tenants", "set", "acme", "--rpm", "120")
+    assert code == 0 and json.loads(out)["limits"] == {"requests_per_minute": 120}
+
+
 def test_create_prints_the_key_once_and_stores_only_its_hash(store_path):
     code, out, err = run(store_path, "keys", "create", "--tenant", "acme", "--name", "video-studio prod",
                          "--monthly-usd", "50", "--rpm", "120", "--models", "claude-*, gpt-4o")

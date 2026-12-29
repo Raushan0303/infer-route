@@ -24,11 +24,15 @@ from app.auth.registry import KeyRegistry
 from app.budget.ledger import BudgetLedger
 from app.core.config import settings
 from app.core.redis_store import redis_client
+from app.core.tenant_storage import Held
 from app.evals.feedback import FeedbackStore
+from app.gateway import routes
+from app.gateway.attribution import MetadataAllowance
 from app.gateway.tenancy import tenant_id_for_name
 from app.main import app
 from app.mcp.gateway import MCPNoAnswer, MCPNoRoom, MCPUnavailable
 from app.mcp.registry import MCPRegistry
+from app.rag.store import RAG_STORE
 from tests.adapters.anthropic_fake import FakeAnthropic, error_response, message, text
 from tests.adapters.loopback_server import Abrupt
 from tests.chaos.faults import (
@@ -254,6 +258,36 @@ async def test_403_the_keys_scopes_leave_the_route_out(harness):
     key, _ = await harness.keys.issue("acme", "embedder", scopes=["embeddings"])
     expect(await harness.chat(key), 403, "insufficient_scope")
     assert not adapter.requests
+
+
+class HeldDocuments:
+    """A RAG service whose tenant has stored and written this much. The count itself is held to a real Postgres
+    in tests/gateway/test_storage_limit_postgres.py."""
+
+    def __init__(self, stored: int, written: float):
+        self.stored, self.written, self.upserts = stored, written, 0
+
+    async def refuse_past_limit(self, tenant_id, namespace, documents, *, with_vectors, max_stored_bytes):
+        Held(RAG_STORE, max_stored_bytes, self.stored, self.written).refuse(2000, 2000)
+
+    async def upsert(self, *args, **kwargs):
+        self.upserts += 1
+
+
+async def _upsert_past_a_limit(harness, rag: HeldDocuments):
+    harness.set_state(rag_service=rag, rag_embedding=None)
+    key = await tenant(harness, Limits(rag_storage_bytes=20_000))
+    r = await harness.request("POST", "/v1/rag/upsert", key=key,
+                              json={"namespace": "faq", "documents": [{"id": "1", "content": "refunds"}]})
+    assert rag.upserts == 0 and r.headers["x-inferroute-billed"] == "no"
+    return r
+
+
+@pytest.mark.asyncio
+@proves(403, "storage_full")
+async def test_403_the_tenant_has_stored_as_much_as_it_may(harness):
+    error = expect(await _upsert_past_a_limit(harness, HeldDocuments(19_000, 0.0)), 403, "storage_full")
+    assert (error["limit_bytes"], error["used_bytes"], error["needed_bytes"]) == (20_000, 19_000, 2000)
 
 
 @pytest.mark.asyncio
@@ -514,6 +548,27 @@ async def test_429_the_tenant_used_its_share_of_the_provider_account(harness, mo
     assert statuses[:4] == [200] * 4
     expect(await harness.chat(key), 429, "upstream_share_exhausted", "seconds")
     assert len(adapter.requests) == statuses.count(200)
+
+
+@pytest.mark.asyncio
+@proves(429, "storage_write_limit")
+async def test_429_the_tenant_wrote_as_much_in_an_hour_as_it_may_hold(harness):
+    # A tenth of an hour's 20,000 bytes: six minutes.
+    expect(await _upsert_past_a_limit(harness, HeldDocuments(5000, 20_000.0)), 429, "storage_write_limit", 360)
+
+
+@pytest.mark.asyncio
+@proves(429, "metadata_limit")
+async def test_429_the_tenants_calls_carried_too_much_metadata(harness, monkeypatch):
+    allowance = MetadataAllowance(clock=lambda: 0.0)
+    monkeypatch.setattr(routes, "metadata_allowance", allowance)
+    adapter = harness.sonnet()
+    key = await tenant(harness, Limits(requests_per_minute=1))
+    allowance.take(tenant_id_for_name("acme"), {"k": "v" * 1024 * (24 * 60 + 1)}, 1)  # the day's, at once
+    metadata = {f"k{i}": "v" * 512 for i in range(4)}
+    expect(await harness.chat(key, metadata=metadata), 429, "metadata_limit", 61)  # 1,032 bytes at 1,024 a minute
+    assert not adapter.requests
+    assert (await harness.chat(key, metadata={"k": "v"})).status_code == 200
 
 
 # --- 5xx --------------------------------------------------------------------------------------------
