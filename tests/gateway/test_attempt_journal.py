@@ -606,8 +606,8 @@ async def test_a_journal_the_disk_cannot_read_stays_and_holds_up_no_other(monkey
 
 @pytest.mark.asyncio
 @pytest.mark.skipif(os.geteuid() == 0, reason="root may open every file")
-@pytest.mark.parametrize("mode", [0o000, 0o400, 0o200])
-async def test_a_journal_this_process_may_not_open_is_reported_and_holds_up_no_other(monkeypatch, outbox, caplog, mode):
+@pytest.mark.parametrize("mode", [0o000, 0o200])  # one it may only read is billed: test_outbox_not_writable.py
+async def test_a_journal_this_process_may_not_read_is_reported_and_holds_up_no_other(monkeypatch, outbox, caplog, mode):
     """Left by a process of another user, say. It was passed over in silence: its calls were never billed or seen."""
     db = UniqueRowsDB()
     monkeypatch.setattr(usage_writer, "db", db)

@@ -146,7 +146,7 @@ TARGETS: dict[str, list[str]] = {
     "app/cache/embedding.py": [*_CACHES, "tests/gateway/test_gateway_internal_usage.py"],
     "app/rag/versions.py": ["tests/rag/test_document_versions.py", *_CACHES],
     # The write-ahead lines that bill a call whose process died during it.
-    "app/gateway/attempt_journal.py": ["tests/gateway/test_attempt_journal_sync.py",
+    "app/gateway/attempt_journal.py": ["tests/gateway/test_attempt_journal_sync.py", "tests/gateway/test_outbox_not_writable.py",
                                        "tests/gateway/test_attempt_journal_files.py",
                                        "tests/gateway/test_attempt_journal.py", "tests/gateway/test_group_commit.py"],
     "app/gateway/group_commit.py": ["tests/gateway/test_group_commit_flush.py", "tests/gateway/test_group_commit.py",
@@ -158,6 +158,7 @@ TARGETS: dict[str, list[str]] = {
     "app/gateway/usage_outbox.py": [*_gateway("outbox_depth", "outbox_not_writable", "usage_writer_failures"), *_USAGE_ROWS, "tests/budget/test_waiting_rows.py",
                                     "tests/budget/test_rebuild_postgres.py",
                                     "tests/observability/test_operator_signals.py"],
+    "app/observability/outbox_gauge.py": [*_gateway("outbox_not_writable"), "tests/observability/test_operator_signals.py"],
     "app/gateway/usage_writer.py": [*_gateway("usage_writer_failures", "outbox_not_writable", "usage_writer"), *_USAGE_ROWS, *_gateway("spend_reconciles"),
                                     "tests/budget/test_rebuild_postgres.py",
                                     "tests/observability/test_operator_signals.py", "tests/test_lifespan.py"],

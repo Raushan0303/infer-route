@@ -80,9 +80,11 @@ owner from the image, so `ops/deploy/compose.yml` needs nothing. The others belo
   group the volume at each mount. A few kinds of volume ignore `fsGroup` (`hostPath`, NFS): there, `chown` it once;
 - another user (`docker run --user`, OpenShift): it must own the volume in the same way.
 
-The start writes, syncs and removes one small file there, and opens the files an earlier process left. A full disk does not
-stop it: the rows go to Postgres meanwhile, and [OutboxDiskLow](#outboxdisklow) pages. Open mode, for development, starts
-with a warning. A volume that turns unwritable later is [OutboxNotWritable](#outboxnotwritable).
+The start writes, syncs and removes one small file there, opens the outbox as a row's append does, and lists the folder. A
+full disk does not stop it: the rows go to Postgres meanwhile, and [OutboxDiskLow](#outboxdisklow) pages. Nor does a file
+that an earlier process left and this one cannot read (a `chown` without `-R`, a bad block): new rows go past it, the log
+names it, and [OutboxNotWritable](#outboxnotwritable) pages, as for a volume that turns unwritable later. Open mode, for
+development, starts with a warning.
 
 **Startup refuses**, and exits, when: keys mode has the development tenant secret, or one under 32
 characters ([if yours is](#the-tenant-secret-never-rotate-it)), or cannot write its usage outbox; the admin token
@@ -1031,24 +1033,34 @@ fall, look for the writer's errors in the log. Do not delete the outbox files (t
 those beside it, `.v2` and later: one per line format): they are the only copy of those rows.
 The same goes for the `.attempts.` files: a call that a process died in waits there, counts in
 this age and in the pending bytes, and is billed once Postgres answers. An attempt journal the disk
-cannot read, or the gateway's user may not open, is in neither: look for `cannot be read` in the
-log, and make the file readable and writable for that user. The next pass bills it, and on an
+cannot read, or the gateway's user may not, is in neither, and [OutboxNotWritable](#outboxnotwritable) pages for it:
+make the file readable for that user (on NFS, writable too). The next pass bills it, and on an
 instance with nothing else to write no pass runs by itself: make one call through it, or restart it.
 Before replacing the instance, make sure the new one mounts the same volume.
 
 ### OutboxNotWritable
 
-This instance can no longer write its usage outbox: the folder or a file in it changed hands or rights, the disk
-turned read-only, or it refused the last row (`inferroute_usage_outbox_writable` is 0). Calls are served, and their rows
-go straight to Postgres. But a call the process is killed during is billed to nobody, and when Postgres goes away the
-instance is unready, and what it still serves is lost ([UsageRowsDropped](#usagerowsdropped)). So do not restart it first:
-that ends calls whose rows have nowhere to wait, and in keys mode the new process does not start.
+This instance cannot write its usage outbox, or cannot read all of it (`inferroute_usage_outbox_writable` is 0). The log
+says which:
 
-1. The log says which file and why (`could not keep the row`, `Could not write the attempt line`).
-2. `Permission denied`: give the volume back to user 10001 ([Volumes](#deploy-and-sizing)). `Read-only file system`: the disk
-   had errors (`dmesg` on the host); move the instance to another volume, and keep the old one: rows may wait on it.
-3. It ends at the next scrape after the repair, without a restart. The full disk is [OutboxDiskLow](#outboxdisklow), which
-   comes before this one.
+- **No new row can be kept** (`could not keep the row`, `Could not write the attempt line`, `Usage outbox pass failed`): the
+  folder or the outbox changed hands or rights, the disk turned read-only, or it refused the last row. Calls are served, and
+  their rows go straight to Postgres. But a call the process is killed during is billed to nobody, and when Postgres goes away
+  the instance is unready, and what it still serves is lost ([UsageRowsDropped](#usagerowsdropped)). So do not restart it
+  first: that ends calls whose rows have nowhere to wait, and in keys mode the new process does not start.
+- **A file an earlier process left cannot be read** (`was passed over`, `cannot be read`). All other rows are written. Those in
+  the file are billed once it can be read, and nothing is lost while it lies there. While it is a `.replaying.` file or an older
+  build's outbox, calls that dead processes left open wait too (their true rows may be in it), and a budget that has to be
+  rebuilt is refused (503 `limits_unavailable`: a tenant with a cap that this Redis has never seen, or all of them after
+  Redis lost its data), so do not leave it for the morning.
+
+1. `ls -la` the folder, and look at the file the log names.
+2. `Permission denied`: give the volume back to user 10001, with `-R` ([Volumes](#deploy-and-sizing)). `Read-only file
+   system`: the disk had errors (`dmesg` on the host); move the instance to another volume, and keep the old one: rows may
+   wait on it. `Input/output error` for one file: copy what can be read of it to another name, then `mv` the copy over the
+   file (a pass must never find half a copy). A damaged line in it is dropped and logged; the other rows go in.
+3. It ends without a restart: at the next scrape, or for a file that was passed over, once a pass has written it
+   (`INFERROUTE_USAGE_WRITER_RETRY_S`, 5 s). The full disk is [OutboxDiskLow](#outboxdisklow), which comes before this one.
 
 ### OutboxDiskLow
 

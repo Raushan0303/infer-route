@@ -846,13 +846,14 @@ groups:
 
       - alert: OutboxNotWritable
         # At once, and by itself: such a volume has room, so OutboxDiskLow says nothing, and the rows go straight to
-        # Postgres, so nothing is lost until Postgres goes away or the process is killed. Then nothing says so.
+        # Postgres, so nothing is lost until Postgres goes away or the process is killed. Then nothing says so. The
+        # same for a file there that cannot be read: the rows of all others go past it, so no other alert has it.
         expr: inferroute_usage_outbox_writable == 0
         labels:
           severity: page
         annotations:
-          summary: "{{ $labels.instance }} cannot write its usage outbox"
-          description: "While this lasts, each call it is killed during, and each call served with Postgres away, is billed to nobody."
+          summary: "{{ $labels.instance }} cannot write or read its usage outbox"
+          description: "Either no new usage row can be kept: each call it is killed during, and each call served with Postgres away, is billed to nobody. Or a file that an earlier process left there cannot be read, and what is in it is not billed. The log names the file."
           runbook: "OPERATIONS.md#outboxnotwritable"
 
       - alert: OutboxDiskLow

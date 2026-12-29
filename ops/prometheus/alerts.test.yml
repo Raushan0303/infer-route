@@ -1686,8 +1686,8 @@ tests:
         exp_alerts:
           - exp_labels: {severity: page, job: inferroute, instance: "gw-1:8070"}
             exp_annotations:
-              summary: "gw-1:8070 cannot write its usage outbox"
-              description: "While this lasts, each call it is killed during, and each call served with Postgres away, is billed to nobody."
+              summary: "gw-1:8070 cannot write or read its usage outbox"
+              description: "Either no new usage row can be kept: each call it is killed during, and each call served with Postgres away, is billed to nobody. Or a file that an earlier process left there cannot be read, and what is in it is not billed. The log names the file."
               runbook: "OPERATIONS.md#outboxnotwritable"
       - eval_time: 9m
         alertname: OutboxDiskLow

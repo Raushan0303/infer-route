@@ -313,7 +313,7 @@ def dead_journals(outbox_path: Path) -> list[Path]:
 def take_orphans(outbox_path: Path, own: Path | None) -> list[OrphanJournal]:
     """The journals beside `outbox_path` whose process is gone, each locked by this process now.
 
-    One this process may not open (another user's, say) is reported each
+    One this process may not read (another user's, say) is reported each
     time: its calls are neither billed nor in the gauges until it can be.
     """
     orphans = []
@@ -325,13 +325,14 @@ def take_orphans(outbox_path: Path, own: Path | None) -> list[OrphanJournal]:
         except FileNotFoundError:
             continue  # a pass billed it since it was listed
         except OSError as e:
-            logger.error("The attempt journal %s cannot be read, tried again at the next pass. If its process died, "
-                         "the calls it left open are not billed until it can be: %s", path, e)
+            _report_unread(path, e)
             continue
         try:
             fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except BlockingIOError:
-            handle.close()  # its process is alive (or another replay has it)
+        except OSError as e:
+            handle.close()
+            if not isinstance(e, BlockingIOError):  # that one says its process is alive (or another replay has it)
+                _report_unread(path, e)
             continue
         if not _names(path, handle):
             handle.close()  # a living process compacted it under us: the file we locked is its old one
@@ -340,10 +341,19 @@ def take_orphans(outbox_path: Path, own: Path | None) -> list[OrphanJournal]:
     return orphans
 
 
+def _report_unread(path: Path, error: OSError) -> None:
+    logger.error("The attempt journal %s cannot be read, tried again at the next pass. If its process died, "
+                 "the calls it left open are not billed until it can be: %s", path, error)
+
+
 def _opened(path: Path) -> IO[bytes]:
     """`path`, to lock and read. Writable, which an exclusive flock needs on NFS, but never made: "a" would put an
-    empty journal back in place of one that a pass has just removed."""
-    return open(path, "r+b")
+    empty journal back in place of one that a pass has just removed. One this process may only read (a run as root
+    left it, and its folder alone was given away) is locked and billed all the same, except on NFS."""
+    try:
+        return open(path, "r+b")
+    except PermissionError:
+        return open(path, "rb")
 
 
 def _names(path: Path, handle: IO) -> bool:

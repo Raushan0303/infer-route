@@ -380,7 +380,10 @@ def check_usage_outbox(auth_mode: str) -> None:
     served and not billed all the same, while a start that fails stops a
     roll-out with the old instances still up. A full disk is not refused:
     it passes by itself, Postgres takes the rows meanwhile, and its alert is
-    OutboxDiskLow. Blocking file writes: call it off the event loop.
+    OutboxDiskLow. Nor is a file an earlier process left that this one cannot
+    read: no new row waits for it, and a restart must not turn one bad file
+    into an outage. It is logged, and OutboxNotWritable pages. Blocking file
+    writes: call it off the event loop.
     """
     try:
         _outbox.check_writable()
@@ -390,13 +393,18 @@ def check_usage_outbox(auth_mode: str) -> None:
             logger.warning("The disk of the usage outbox %s is full (%s): until it has room, a call this process dies "
                            "during is not billed, and with Postgres away none is", _outbox.path, why)
             return
-        message = (f"The usage outbox {_outbox.path} cannot be written ({e.filename or _outbox.path.parent}: {why}): "
+        message = (f"The usage outbox {_outbox.path} cannot be written or read ({e.filename or _outbox.path.parent}: {why}): "
                    "billed calls would be lost whenever Postgres is away or this process is killed. This process "
                    f"runs as user {os.getuid()}, group {os.getgid()}: give it the folder of "
                    "INFERROUTE_USAGE_OUTBOX_PATH and the files in it (OPERATIONS.md, \"Volumes\")")
         if auth_mode == "keys":
             raise UsageOutboxNotWritable(message) from e
         logger.warning(message)
+        return
+    for file, error in _outbox.unread().items():
+        logger.error("%s, which an earlier process left, cannot be read (%s: %s): what is in it is not billed until this "
+                     "process (user %d, group %d) can read it. New rows do not wait for it (OPERATIONS.md, "
+                     "\"OutboxNotWritable\")", file, type(error).__name__, error.strerror, os.getuid(), os.getgid())
 
 
 def usage_outbox_waiting() -> tuple[Path, Waiting]:
@@ -672,7 +680,8 @@ async def _bill_interrupted(orphans: list[OrphanJournal]) -> int:
 
     Postgres going away stops it: the journals stay, for the next pass, and
     an attempt billed already is refused then by its row id. A journal the
-    disk cannot read stays too, and holds up none of the others.
+    disk cannot read, or that cannot be removed, stays too, and holds up none
+    of the others.
     """
     added = 0
     for orphan in orphans:
@@ -689,7 +698,10 @@ async def _bill_interrupted(orphans: list[OrphanJournal]) -> int:
             logger.warning("Billing the calls of a process that died (%s) stopped, retried later: %s",
                            orphan.path.name, e)
             break
-        orphan.remove()
+        try:
+            orphan.remove()
+        except OSError as e:
+            logger.error("The attempt journal %s is billed and cannot be removed: %s", orphan.path, e)
     return added
 
 

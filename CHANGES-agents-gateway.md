@@ -4119,11 +4119,20 @@ A deploy, and the small faults around it. Measured with real processes, a slow f
 **An outbox volume the process may not write was taken in silence** (RUN5-1, RUN5-1a)
 
 - A bind mount or a cluster volume belongs to root, and the image runs as user 10001. The gateway started, was ready, and its disk gauge said how much was free. Killed with 3 calls at a provider, it billed 0 of them after the restart, and `inferroute_usage_attempts_interrupted_total` stayed 0. On a volume it could write: 3 of 3.
-- The start now writes, syncs and removes one small file there, and opens the files an earlier process left. In keys mode it ends (exit 3) and names the folder, the reason and its own user. Open mode, for development, starts with a warning.
+- The start now writes, syncs and removes one small file there, opens the outbox as a row's append does, and lists the folder. In keys mode it ends (exit 3) and names the folder, the reason and its own user. Open mode, for development, starts with a warning.
 - Refused, and not "not ready": on one host nobody asks for readiness, so the calls would be served and not billed all the same. A start that fails also stops a roll-out while the old instances are up.
 - What works today still starts: a new named volume (it takes its owner from the image), a full disk (a warning: Postgres takes the rows, and OutboxDiskLow pages), an empty file of an older build that nobody can write.
 - Later, while it runs: `inferroute_usage_outbox_writable` is 0 at the next scrape, and OutboxNotWritable pages at once. Seen with a real process: 0 while the disk had 38.9 GB free and calls were answered 200, and 1 again after the repair, without a call or a restart. A folder it could not enter used to fail the whole `/metrics` scrape, too.
 - OPERATIONS.md says that user 10001 must own the volume: `chown` for a bind mount, `fsGroup: 10001` for Kubernetes.
+
+**One file that could not be read held back every row, and no alert saw it** (found by the independent check of the above)
+
+- A `.replaying.` file an earlier process left and this one may not read ended each pass: 20 calls answered 200, 0 rows in Postgres, ready, and all gauges as in good health. The change above had made it silent: before it, the scrape failed and InferRouteDown paged.
+- A pass now goes past such a file, writes all others and says so once. The other way, to stop there and page, would leave every tenant unbilled for one file. `inferroute_usage_outbox_writable` is 0 meanwhile, and OutboxNotWritable pages.
+- Two things wait for such a file on purpose. The calls that dead processes left open: it may hold the true row of one, and their bound, billed first, would stand for good. And a budget that has to be rebuilt from `usage_log`, as with Postgres away.
+- The start logs it and goes on. No new row waits for the file any more, so refusing would only turn one bad file into an outage at the next restart.
+- A journal the process may only read (a `chown` without `-R`) was passed by in silence, and its open calls stayed unbilled. Reading is enough to lock it and bill them, so they are billed.
+- A folder that cannot be listed: 0 of 5 rows reached Postgres, since a pass moved them to a file it could not find. It leaves them where they are now. That folder, an outbox that is a link to nowhere, and one that can be written and not read, stop the start in keys mode, and set the gauge to 0 later.
 
 **A broken alert receiver was seen by nobody** (RUN5-2, RUN-P5b)
 
@@ -4156,12 +4165,15 @@ A deploy, and the small faults around it. Measured with real processes, a slow f
 
 - CI has still never run on GitHub. Only that shows whether the pinned actions, the downloads and the times are right. The job `previous-release` fetches commit 720cead, which is on no remote branch until this one is pushed.
 - Readiness asks only for the folder's rights: one file in it that cannot be written, or a quota, shows on the metric and not in readiness.
+- A claim with a bad block in the middle is read up to there at each pass, and `usage_log` refuses the rows it has. That costs time for as long as nobody moves the file away.
+- On NFS, a journal the process may read and not write cannot be locked: it is logged at each pass, and not on the metric.
 - The dashboard has no panel for the new gauge. `.env.example` does not have the new setting.
 - All four alert receivers are placeholders.
 
 **Tests**
 
 - `tests/gateway/test_outbox_not_writable.py`, and one with a real process in `tests/test_entrypoint.py`. New cases in `tests/auth/test_setup.py`, `test_deploy_compose.py`, `test_failure_table.py`, `test_smoke_deploy.py`, `test_supply_chain.py`, `test_alert_rules.py`, `alerts.test.yml` and `alerts.limits.test.yml`. On the code before, 38 tests fail, and so do the new cases of the rules.
+- What an earlier process left: 22 more cases in `test_outbox_not_writable.py`; 21 tests of that file fail without that change. The gate has `app/observability/outbox_gauge.py` now.
 
 **What an operator will notice after the upgrade**
 
@@ -4170,6 +4182,7 @@ A deploy, and the small faults around it. Measured with real processes, a slow f
 **Defaults taken**
 
 - Default taken 2026-12-29, owner to confirm: an outbox that cannot be written stops the start in keys mode; a full disk does not.
+- Default taken 2026-12-29, owner to confirm: a file of an earlier process that cannot be read does not stop the start, nor the other rows; it pages.
 - Default taken 2026-12-29, owner to confirm: OutboxNotWritable is a page, without a wait.
 - Default taken 2026-12-29, owner to confirm: 32 characters for the tenant secret, and `INFERROUTE_TENANT_ID_SECRET_ALLOW_SHORT` as the way out.
 - Default taken 2026-12-29, owner to confirm: AlertsNotDelivered is a page to `second-way`, over 15 minutes.
