@@ -17,7 +17,7 @@ from app.adapters.errors import FailureKind, ProviderError
 from app.adapters.openai import OpenAIAdapter
 from app.adapters.schema_check import SchemaChecker
 from app.adapters.silence import SILENCE_PER_READ_TIMEOUT, UNSEEN_WORK_S, silence_limit_s
-from app.adapters.stream_events import StreamEnd
+from app.adapters.stream_events import StillWriting, StreamEnd, TextDelta
 from app.gateway.models import InferRouteRequest
 from app.resilience.breakers import TENANT_HEADER
 from app.resilience.circuit_breaker import CircuitBreaker, CircuitBreakerState
@@ -286,3 +286,59 @@ def test_an_openai_model_with_a_longer_read_timeout_may_be_silent_for_longer():
     for stream, life in ((True, COMMENT), (False, b"\n")):
         adapter = _openai(OpenAIBody(life, STALLS), read_timeouts=timeouts)
         assert _ended(adapter, _ask(stream, model="slow-1"))[0] == 1200.0
+
+
+# -- what the breakers hear of it ------------------------------------------------------------------------------------
+def _claude_that(block: dict, *deltas: dict) -> AnthropicAdapter:
+    """It opens `block`, and then sends a delta a second, and only pings once those are out."""
+    opened, *written = _block(0, block, *deltas)[:-1]
+    return _claude(ClaudeBody([_start(), opened], *(part for delta in written for part in (1.0, [delta])), STALLS))
+
+
+def _openai_that(piece: bytes) -> OpenAIAdapter:
+    return _openai(OpenAIBody(COMMENT, FIRST, *([1.0, piece] * 6), STALLS))
+
+
+@pytest.mark.parametrize("adapter, model, at_work", [
+    (lambda: _claude_that(THINKING, *[{"delta": {"type": "thinking_delta", "thinking": ""}}] * 6), "claude-sonnet-5-5", True),
+    (lambda: _claude_that(TOOL, _json_delta('{"a": "'), *[_json_delta("x")] * 5), "claude-sonnet-5-5", True),
+    (lambda: _claude_that(THINKING), "claude-sonnet-5-5", False),
+    (lambda: _openai_that(_body(_chunk({"reasoning_content": "hm"}), done=False)), "m", True),
+    (lambda: _openai_that(EMPTY_CHUNK), "m", False),
+    (lambda: _openai_that(COMMENT), "m", False),
+], ids=["thinks", "writes a tool's input", "only pings", "reasons", "empty chunks", "only comments"])
+def test_a_provider_that_works_out_of_sight_passes_its_test_and_one_that_only_pings_does_not(adapter, model, at_work):
+    """What it writes has no event of its own. The breakers hear that it wrote, and the client gets nothing."""
+    async def call():
+        registry = ProviderRegistry(strategy_name="round_robin")
+        registry.register("p", adapter(), "http://p", default_model=model, model_patterns=("*",))
+        service = RoutingService(registry)
+        breaker = CircuitBreaker("p", failure_threshold=5, cooldown_seconds=15, half_open_max_calls=1,
+                                 clock=asyncio.get_running_loop().time)
+        service.register_circuit_breaker("p", breaker)
+        failed = [(source, await breaker.admit(source)) for source in "abcde"]
+        for _, admission in failed:
+            await breaker.record_start(admission)
+        await asyncio.sleep(120)  # replies that began and stalled
+        for source, admission in failed:
+            await breaker.record_failure(admission, source)
+        await asyncio.sleep(15)
+        assert breaker.state is CircuitBreakerState.HALF_OPEN
+        opened = await service.open_stream(_ask(True, model="auto"), {TENANT_HEADER: "x"})
+        passed_on = []
+
+        async def read():
+            async for event in opened:
+                passed_on.append(event)
+
+        reading = asyncio.create_task(read())
+        await asyncio.sleep(20)
+        state = breaker.state
+        reading.cancel()
+        await asyncio.wait([reading])
+        await opened.aclose()
+        assert not any(isinstance(event, StillWriting) for event in passed_on)
+        assert all(event == TextDelta("hi") for event in passed_on)
+        return state
+
+    assert run_in_virtual_time(call()) is (CircuitBreakerState.CLOSED if at_work else CircuitBreakerState.HALF_OPEN)

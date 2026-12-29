@@ -434,7 +434,9 @@ class VLLMReplicaAdapter:
                     if isinstance(event, StreamEnd):
                         event.reply.provider = self._provider_id
                         await gate.succeeded()
+                    gate.goes_on(waiting=False)
                     yield event
+                    gate.goes_on(waiting=True)
                 replica.served += 1
                 return
             except BaseException as error:

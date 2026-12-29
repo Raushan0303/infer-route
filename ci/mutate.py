@@ -177,10 +177,12 @@ TARGETS: dict[str, list[str]] = {
                                    "tests/resilience/test_failover_kinds.py", *_FAILOVER],
     "app/resilience/breakers.py": ["tests/resilience/test_breaker_slots_and_waits.py",
                                    "tests/resilience/test_streams_on_the_breaker.py",
+                                   "tests/resilience/test_stalled_streams.py",
                                    "tests/resilience/test_fair_breakers.py", *_FAILOVER],
     "app/resilience/circuit_breaker.py": ["tests/resilience/test_circuit_breaker.py",
                                           "tests/resilience/test_breaker_slots_and_waits.py",
                                           "tests/resilience/test_streams_on_the_breaker.py",
+                                          "tests/resilience/test_stalled_streams.py",
                                           "tests/resilience/test_one_tenants_tests.py",
                                           "tests/resilience/test_shared_breakers.py", *_FAILOVER],
     # The wire: what a provider is asked, and the tokens, finish and error its answer is read as.

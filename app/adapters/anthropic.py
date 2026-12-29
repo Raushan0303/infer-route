@@ -64,6 +64,7 @@ from app.resilience.timeouts import ReadTimeouts
 from app.adapters.stream_events import (
     ReasoningDelta,
     RefusalDelta,
+    StillWriting,
     StreamEnd,
     StreamEvent,
     StreamStart,
@@ -1091,8 +1092,11 @@ class AnthropicAdapter:
             try:
                 async for event in self._heard(stream, params):
                     begun = True
-                    for translated in translator.feed(event):
+                    passed_on = translator.feed(event)
+                    for translated in passed_on:
                         yield translated
+                    if not passed_on and translator.started and event.type == "content_block_delta":
+                        yield StillWriting()
                 reply = self._translated(await self._finished_message(stream, params["model"]),
                                          request, params, dropped, start)
             except Exception as exc:

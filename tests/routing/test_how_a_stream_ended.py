@@ -7,7 +7,7 @@ import asyncio
 import pytest
 
 from app.adapters.errors import FailureKind, ProviderError
-from app.adapters.stream_events import StreamEnd, StreamStart, TextDelta
+from app.adapters.stream_events import StillWriting, StreamEnd, StreamStart, TextDelta
 from app.gateway.models import InferRouteRequest
 from app.resilience.breakers import TENANT_HEADER, note_others_left
 from app.resilience.circuit_breaker import PROVEN_AFTER_S, CircuitBreaker, CircuitBreakerState
@@ -164,6 +164,66 @@ async def test_a_stream_that_broke_off_at_one_replica_of_several_did_not_go_well
     assert _counted(breaker) == (0, 0) and breaker._running == {}
 
 
+# -- a reply that begins and says nothing more (ROUTE-N1) ------------------------------------------------------------
+STALLED = ProviderError.no_answer("openai", "said nothing for 240 s", model="gpt-4o-mini")
+
+
+async def _until_it_waits() -> None:
+    for _ in range(5):
+        await asyncio.sleep(0)
+
+
+@pytest.mark.asyncio
+async def test_a_test_stream_that_stalls_does_not_let_everybody_in_and_one_that_goes_on_does():
+    first, second = asyncio.Event(), asyncio.Event()
+    adapter = FakeAdapter(*[[START, STALLED]] * 5, [START, first, StillWriting(), second, TextDelta("hi"), END])
+    service, breaker = _service(adapter, clock := FakeClock())
+    for tenant in "abcde":
+        opened = await _open(service, tenant)
+        clock.advance(24)
+        with pytest.raises(ProviderError):
+            async for _ in opened:
+                pass
+        await opened.aclose(STALLED)
+    clock.advance(15)
+    test = await _open(service, "x")
+    reading = asyncio.create_task(anext(test))
+    await _until_it_waits()
+    clock.advance(100)
+    assert breaker.state is HALF_OPEN
+    with pytest.raises(NoProviderAvailable):
+        await _open(service, "y")
+    assert len(adapter.requests) == 6
+    first.set()  # it writes something that is not passed on
+    await _until_it_waits()
+    assert breaker.state is CLOSED and not reading.done()
+    second.set()
+    assert await reading == TextDelta("hi")
+    await test.aclose()
+
+
+@pytest.mark.parametrize("words_read", [0, 1])
+@pytest.mark.asyncio
+async def test_a_test_stream_whose_client_reads_no_further_has_not_stalled(words_read):
+    """The provider has answered all it was asked for."""
+    service, breaker = _service(FakeAdapter(*[[START, STALLED]] * 5, WHOLE), clock := FakeClock())
+    for tenant in "abcde":
+        opened = await _open(service, tenant)
+        clock.advance(24)
+        with pytest.raises(ProviderError):
+            await anext(opened)
+        await opened.aclose(STALLED)
+    clock.advance(15)
+    test = await _open(service, "x")
+    for _ in range(words_read):
+        assert await anext(test) == TextDelta("hi")
+    clock.advance(PROVEN_AFTER_S - 0.5)
+    assert breaker.state is HALF_OPEN
+    clock.advance(0.5)
+    assert breaker.state is CLOSED
+    await test.aclose()
+
+
 # -- a replica's own breaker -----------------------------------------------------------------------------------------
 @pytest.mark.asyncio
 async def test_a_replicas_test_stream_brings_it_back_within_seconds_and_not_at_its_end():
@@ -183,6 +243,31 @@ async def test_a_replicas_test_stream_brings_it_back_within_seconds_and_not_at_i
     await anext(test)
     assert breaker.state is HALF_OPEN
     clock.advance(PROVEN_AFTER_S)
+    assert breaker.state is CLOSED
+    await test.aclose()
+
+
+@pytest.mark.asyncio
+async def test_a_replicas_test_stream_that_stalls_does_not_bring_it_back():
+    clock, goes_on = FakeClock(), asyncio.Event()
+    adapter = FakeAdapter(*[[START, STALLED]] * 5, [START, goes_on, TextDelta("hi"), END])
+    replicas = VLLMReplicaAdapter(ReplicaPool([Replica("r0", adapter)], clock=clock))
+    request = InferRouteRequest(model="auto", messages=[{"role": "user", "content": "hi"}])
+    breaker = replicas.pool.gate(replicas.pool.replicas[0], None)._shared
+    breaker._clock = clock
+    for tenant in "abcde":
+        with pytest.raises(ProviderError):
+            async for _ in replicas.stream(request, {TENANT_HEADER: tenant}):
+                clock.advance(24)
+    clock.advance(breaker.cooldown_s)
+    test = replicas.stream(request, {TENANT_HEADER: "x"})
+    await anext(test)
+    reading = asyncio.create_task(anext(test))
+    await _until_it_waits()
+    clock.advance(100)
+    assert breaker.state is HALF_OPEN
+    goes_on.set()
+    await reading
     assert breaker.state is CLOSED
     await test.aclose()
 

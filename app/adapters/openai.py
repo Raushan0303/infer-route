@@ -52,6 +52,7 @@ from app.resilience.timeouts import ReadTimeouts
 from app.adapters.stream_events import (
     AnnotationsDelta,
     RefusalDelta,
+    StillWriting,
     StreamEnd,
     StreamEvent,
     StreamStart,
@@ -565,9 +566,12 @@ class OpenAIAdapter:
             silence = Silence(silence_limit_s(self._read_timeouts, model))
             async for line in lines:
                 said = reader.said
-                for event in reader.feed(line):
+                events = reader.feed(line)
+                for event in events:
                     yield event
                 silence.heard(reader.said > said)
+                if reader.said > said and not events:
+                    yield StillWriting()  # reasoning, say, which has no place in the reply
                 if reader.done or reader.whole:
                     break
             if not reader.done:
