@@ -32,6 +32,10 @@ Several worker processes may share the file:
   with it, so the next replay picks the claim up.
 - The outbox is claimed only once no claim waits: while Postgres is away the
   rows gather in the one outbox file, not in a new claim each pass.
+- A claim this process cannot read (another user's, a bad block) does not hold
+  up the others: a pass goes past it, says so, and tries it again next time.
+  unread() has it, for the alert. The calls dead processes left open wait for
+  it, since it may hold the true row of one of them.
 - `earlier`: outbox files an older build keeps, in a line format it can read
   and this build can too. Each replay drains them first, under their own
   replay locks, which the older build's replays take as well. A build whose
@@ -132,6 +136,7 @@ class UsageOutbox:
         self._lines = _LineCounter()
         self._commits: GroupCommit[list[str]] = GroupCommit(self._append_groups, "usage-outbox")
         self._refused = False  # the disk refused the last append
+        self._passed_over: dict[Path, OSError] = {}  # what a pass could not work through, and why
 
     @property
     def path(self) -> Path:
@@ -142,11 +147,13 @@ class UsageOutbox:
         return [path for older in self._earlier for path in older.paths()] + [self._path]
 
     def check_writable(self) -> None:
-        """Raises OSError unless a row can be kept here: writes and syncs a small file in the folder, then removes it.
+        """Raises OSError unless a row can be kept here and a pass can find it.
 
-        A file already there that this process may not write counts too
-        (another user's, from an earlier deployment): its rows, or every new
-        one, would stay out of usage_log. Blocking: call it off the event loop.
+        Writes and syncs a small file in the folder, then removes it (a full
+        disk still makes an empty one), and appends no rows to the outbox,
+        which may be another user's, or a link to nowhere. What else an
+        earlier process left stops no new row: unread(). Blocking: call it
+        off the event loop.
         """
         folder = self._path.parent
         folder.mkdir(parents=True, exist_ok=True)
@@ -155,10 +162,11 @@ class UsageOutbox:
             file.write(b"written at the start, to see that it can be\n")
             file.flush()
             os.fsync(file.fileno())
+        self._append_lines([])
         self._open_what_is_there()
 
     def writable(self) -> bool:
-        """Whether a row can be kept here now, for a scrape: it asks for the right to write, and writes nothing.
+        """Whether a row can be kept here now and every one left here can be read, for a scrape. It writes nothing.
 
         Unless the disk refused the last append, which the rights may not
         show (a quota, a bad block): then check_writable() says whether it
@@ -168,24 +176,47 @@ class UsageOutbox:
             if self._refused:
                 self.check_writable()
             self._open_what_is_there()
-            return os.access(_folder_of(self._path), os.W_OK)
+            return os.access(_folder_of(self._path), os.W_OK) and not self.unread()
         except OSError:
             return False
 
     def _open_what_is_there(self) -> None:
-        """Open the outbox file and its replay lock, as an append and a pass do. Raises OSError if one refuses.
-
-        An earlier build's too, when a pass would: one it refuses ends the
-        pass, and this build's rows wait with it.
-        """
-        for file in (self._path, _lock_of(self._path)):
+        """Open the outbox file and its replay lock, and list their folder, as a pass does. Raises OSError if one refuses."""
+        for ask in (lambda: os.close(os.open(self._path, os.O_RDWR | os.O_APPEND)),
+                    lambda: os.close(os.open(_lock_of(self._path), os.O_WRONLY)),
+                    lambda: os.listdir(self._path.parent)):
             try:
-                os.close(os.open(file, os.O_WRONLY | os.O_APPEND))
+                ask()
             except FileNotFoundError:  # not made yet, or moved by a replay just now
                 pass
+
+    def unread(self) -> dict[Path, OSError]:
+        """The files earlier processes left that this one cannot read, each with why: what is in them is not billed.
+
+        Claims, attempt journals, and an earlier build's outbox when rows
+        wait in it. Of a claim it reads one byte; a bad block further on
+        shows once a pass has met it. Blocking file reads: call it off the
+        event loop.
+        """
+        claims = self._claims()
+        met = self._passed_over.copy()  # a pass may be under way
+        found = {claim: met[claim] for claim in claims if claim in met}
+        journals = self._path.parent.glob(journal_glob(self._path))
+        for path, size in (*((claim, 1) for claim in claims), *((journal, -1) for journal in journals)):
+            try:
+                with open(path, "rb") as f:
+                    f.read(size)
+            except OSError as e:
+                if os.path.lexists(path):  # else a pass wrote and removed it since it was listed
+                    found[path] = e
         for older in self._earlier:
             if older.pending() or older.has_journals():
-                older._open_what_is_there()
+                try:
+                    older._open_what_is_there()
+                except OSError as e:
+                    found[older.path] = e
+                found |= older.unread()
+        return found
 
     def has_journals(self) -> bool:
         """Whether an attempt journal lies beside this file or an earlier one (a living process's, or a dead one's)."""
@@ -312,14 +343,23 @@ class UsageOutbox:
         for older in (o for o in self._earlier if o.pending() or (settle_orphans is not None and o.has_journals())):
             # Their dead processes' open attempts too: a build of an older
             # format may have died mid-call, and none of its kind may be left.
-            theirs = await older.replay_batches(write_batch, batch_rows, settle_orphans=settle_orphans)
+            try:
+                theirs = await older.replay_batches(write_batch, batch_rows, settle_orphans=settle_orphans)
+            except OSError as e:
+                self._pass_over(older.path, e)
+                theirs = ReplayResult(0, False)
+            else:
+                self._passed_over.pop(older.path, None)
             written, finished, busy = written + theirs.written, finished and theirs.finished, busy or theirs.busy
             stopped = stopped or not (theirs.finished or theirs.busy)
         lock = self._replay_lock()
         if lock is None:
             return ReplayResult(written, False, busy=not stopped)
-        orphans = take_orphans(self._path, self.attempts.path) if settle_orphans is not None else []
+        orphans: list[OrphanJournal] = []
         try:
+            os.listdir(self._path.parent)  # raises where _claims() finds nothing: a claim made there would never be written
+            if settle_orphans is not None:
+                orphans = take_orphans(self._path, self.attempts.path)
             taken, mine_finished = await self._write_claims(write_batch, batch_rows)
             written += taken
             # Only once this file's rows are all in: a dead process's rows are here, not in an earlier build's file.
@@ -336,21 +376,38 @@ class UsageOutbox:
         """The claims an earlier pass left, oldest first, then the outbox, claimed once none waits.
 
         The outbox is claimed once a pass at most: rows appended while it is
-        written are the next pass's. Returns (rows written, whether every
-        claim is done).
+        written are the next pass's. A claim this process cannot read is
+        passed over: it would hold up every tenant's rows for as long as
+        nobody mends it. Returns (rows written, whether every claim is done).
         """
         written, claimed = 0, False
+        passed_over: set[Path] = set()  # in this pass
         while True:
-            if not self._claims():
+            claims = [claim for claim in self._claims() if claim not in passed_over]
+            if not claims:
                 if claimed or not await _in_thread(self._claim):  # it waits for the lock an append syncs under
                     break
                 claimed = True
-            for claim in self._claims():
-                taken, finished = await self._replay_claim(claim, write_batch, batch_rows)
+            for claim in claims:
+                try:
+                    taken, finished = await self._replay_claim(claim, write_batch, batch_rows)
+                except OSError as e:
+                    self._pass_over(claim, e)
+                    passed_over.add(claim)
+                    continue
+                self._passed_over.pop(claim, None)
                 written += taken
                 if not finished:
                     return written, False
-        return written, True
+        return written, not passed_over
+
+    def _pass_over(self, file: Path, error: OSError) -> None:
+        """Note, and log the first time, that a pass goes on without `file`."""
+        if file not in self._passed_over:
+            logger.error("The usage outbox file %s was passed over: its rows are not billed until this process (user "
+                         "%d, group %d) can read and remove it. The others are written, and each pass tries it "
+                         "again: %s", file, os.getuid(), os.getgid(), error)
+        self._passed_over[file] = error
 
     async def _replay_claim(self, claim: Path, write_batch: Callable[[list[dict]], Awaitable[None]],
                             batch_rows: int) -> tuple[int, bool]:
@@ -487,7 +544,7 @@ class _LineCounter:
         for path in paths:
             try:
                 seen[path] = self._count_one(path)
-            except FileNotFoundError:
+            except OSError:  # gone since, or not readable (UsageOutbox.unread)
                 continue
         self._seen = seen  # files gone since are forgotten
         return sum(lines for *_, lines in seen.values())
@@ -538,7 +595,7 @@ def _first_made_at(path: Path) -> datetime | None:
         with open(path, encoding="utf-8") as f:
             first = f.readline()
         return _made_at(json.loads(first)) if first.strip() else None
-    except (FileNotFoundError, ValueError, RecursionError):
+    except (OSError, ValueError, RecursionError):
         return None
 
 
@@ -556,6 +613,8 @@ def _has_rows(path: Path) -> bool:
         return path.stat().st_size > 0
     except FileNotFoundError:
         return False
+    except OSError:
+        return True  # nobody can tell: the writer looks again, as with Postgres away
 
 
 def _keep_from(claim: Path, offset: int) -> None:

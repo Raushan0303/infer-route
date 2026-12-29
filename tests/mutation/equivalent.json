@@ -356,6 +356,10 @@
   "why": "True makes _write_claims look for claims once more, then `claimed` ends the loop. This process holds the replay lock, so no other replay's claim can be there."
  },
  {
+  "id": "app/gateway/usage_outbox.py::UsageOutbox.unread::constant::'1'->'2'#1",
+  "why": "How much of a claim is read to see that it can be: two bytes of a file fail or pass as one does (a disk reads whole blocks)."
+ },
+ {
   "id": "app/gateway/usage_outbox.py::_LineCounter::constant::'1024'->'1025'#1",
   "why": "How much of a file's start tells it from another one with the same inode. The first line's request id, which no two files share, ends before byte 1,000 with every text before it as long as it may be (tests/gateway/test_outbox_passes.py), so one byte more tells no two apart."
  },
