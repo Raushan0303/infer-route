@@ -599,8 +599,8 @@ def _build_rag_transform(rag_service, tenant_id: str, namespace: str, top_k: int
         # so every turn sends it with the same context, byte for byte. When
         # it does not (the documents changed, the cache expired), or an
         # earlier question now goes bare, the Claude adapter leaves out the
-        # thinking written for the question as it was sent before
-        # (anthropic._still_bound): Claude would refuse it.
+        # thinking written after the question as it was sent before
+        # (_leave_out_stale_thinking): Claude would refuse it.
         question = _last_user_message(original_request.messages)
         if question is None:
             return original_request
@@ -655,7 +655,9 @@ def _priced_parts(request: Request, response: InferRouteResponse) -> list[Priced
                            embedding_cost(response.model, response.usage.input_tokens).usd,
                            embedding_unit_prices(response.model))]
     provider = _provider(request, response.provider)
-    return priced_parts(response.model or "", response.usage, provider, billed_usage=response.billed_usage)
+    sent = getattr(request.state, "internal_request", None)
+    return priced_parts(response.model or "", response.usage, provider, billed_usage=response.billed_usage,
+                        web_search=isinstance(sent, InferRouteRequest) and sent.searches_the_web)
 
 
 def _call_cost(request: Request, response: InferRouteResponse) -> CallCost:
@@ -706,8 +708,8 @@ _STREAM_HEADERS = {"Cache-Control": "no-cache", "X-Accel-Buffering": "no"}
 
 # On a reply whose cost the gateway cannot know: a client that reads headers
 # only, or a proxy, sees it without parsing the body, whose cost_usd is null.
-# Either the model has no price, which only an uncapped tenant is served (a
-# capped one is refused it: 400 model_price_unknown), or the provider sent no
+# Either the model, or a web search, has no price, which only an uncapped tenant is served
+# (a capped one is refused it: 400 model_price_unknown), or the provider sent no
 # usage that can be read: there a capped tenant is charged its whole hold.
 COST_STATUS_HEADER = "X-InferRoute-Cost-Status"
 
@@ -716,9 +718,9 @@ def _cost_unknown_headers(unknown: bool) -> dict[str, str]:
     return {COST_STATUS_HEADER: "unknown"} if unknown else {}
 
 
-def _stream_cost_unknown(request: Request, opened) -> bool:
-    """Whether the model a stream started on has no price, known before its first byte goes out."""
-    return price_for(opened.start.model or "", _provider(request, opened.provider_id)) is None
+def _stream_cost_unknown(request: Request, opened, *, web_search: bool) -> bool:
+    """Whether a stream has no price, known before its first byte goes out: its model has none, or it searches."""
+    return web_search or price_for(opened.start.model or "", _provider(request, opened.provider_id)) is None
 
 
 # Sizes the text a broken-off stream already sent, for its estimated cost. An
@@ -853,7 +855,8 @@ class _StreamAccounting:
                 # its input and for what was written before it left.
                 provider = _provider(self._request, result.provider_id)
                 usage = self._usage(result)
-                self._parts = priced_parts(self._model(result), usage, provider)
+                self._parts = priced_parts(self._model(result), usage, provider,
+                                           web_search=self._sent.searches_the_web)
                 estimate = total_cost(self._parts)
                 self._cost = CallCost(usd=estimate.usd, status="estimated" if estimate.usd is not None else "unknown")
         return self._cost
@@ -1074,7 +1077,8 @@ async def _stream_chat(request: Request, principal: Principal, internal_request:
     stream = ChatCompletionStream(opened, accounting, include_usage=include_usage, started_at=started_at,
                                   place=getattr(request.state, PLACE_STATE_KEY, None))
     request.state.stream_ends_trace_span = True  # the accounting ends it, once the usage is known
-    headers = {**_STREAM_HEADERS, **_cost_unknown_headers(_stream_cost_unknown(request, opened))}
+    headers = {**_STREAM_HEADERS, **_cost_unknown_headers(_stream_cost_unknown(
+        request, opened, web_search=internal_request.searches_the_web))}
     return EventStreamResponse(stream, headers=headers)
 
 

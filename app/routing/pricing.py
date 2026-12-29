@@ -51,6 +51,10 @@ Sources (USD per 1M tokens):
     served (OpenAI's flex, priority or scale, Claude's priority: the reply's
     service_tier says) has an unknown cost, never the standard one; a request
     may ask only for a tier priced here (models.PRICED_SERVICE_TIERS).
+  Web searches: OpenAI charges for each search besides the tokens, and no
+    price for one is here, so a call that sent web_search_options has an
+    unknown cost (only OpenAI is sent that field, and only its search models
+    take it).
   Inference geography: US-only inference (usage.inference_geo "us") bills
     1.1x every rate on the Claude API (shared/google-cloud-anthropic-managed.md
     line 72: "the same 1.1x multiplier as on the Claude API"); "global" is the
@@ -348,18 +352,20 @@ class PricedPart:
 
 
 def priced_parts(model: str, usage: InferRouteUsage, provider=None,
-                 billed_usage: list[ModelUsage] | None = None) -> list[PricedPart]:
+                 billed_usage: list[ModelUsage] | None = None, *, web_search: bool = False) -> list[PricedPart]:
     """Every model that billed for one call, each priced at its own rates.
 
     `billed_usage` lists per-model usage when more than one model billed for
     the reply (a server-side fallback); otherwise `usage` is billed at `model`.
+    `web_search`: the call asked for a search, whose fee is not known, so
+    neither is its cost.
     """
     parts: list[tuple[str, InferRouteUsage]] = (
         [(entry.model, entry) for entry in billed_usage] if billed_usage else [(model, usage)]
     )
     priced = []
     for part_model, part_usage in parts:
-        price = price_for(part_model, provider)
+        price = None if web_search else price_for(part_model, provider)
         priced.append(PricedPart(part_model, part_usage,
                                  None if price is None else _usage_cost_usd(price, part_usage),
                                  None if price is None else unit_prices_of(price, part_usage)))

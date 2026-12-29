@@ -34,7 +34,7 @@ class ShadowTrafficManager:
             try:
                 response = await adapter.complete(request)
                 latency = (time.monotonic() - start) * 1000
-                await report_gateway_reply("shadow", response)  # a paid call: its row (MON-08)
+                await report_gateway_reply("shadow", response, web_search=request.searches_the_web)  # a paid call (MON-08)
                 self._results.append({
                     "provider": self._target_provider,
                     "content": response.content,

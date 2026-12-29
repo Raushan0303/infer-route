@@ -18,6 +18,7 @@ import asyncio
 import contextlib
 import copy
 import hashlib
+import hmac
 import json
 import logging
 import re
@@ -199,9 +200,22 @@ _NO_FORCED_TOOL_MODELS = (
     "claude-fable-5-1", "claude-fable-5-2", "claude-mythos-5-1", "claude-mythos-5-2",
 )
 
+# Preserved thinking's history-editing check (shared/model-migration.md,
+# "thinking blocks are preserved only in the conversation that produced them"):
+# these, and every Claude 4.x and older, do not run it, and their own blocks
+# hold no record of the conversation. Each later model does (Claude Opus 5.6,
+# Sonnet 5.6, Fable 5.2 and Mythos 5.2 for every account), so one nobody has
+# listed yet counts as one that does.
+_UNCHECKED_HISTORY_MODELS = ("claude-opus-5", "claude-sonnet-5", "claude-fable-5", "claude-mythos-5")
+
 
 def accepts_mid_conversation_system(model: str) -> bool:
     return _is_one_of(model, _MID_CONVERSATION_SYSTEM_MODELS)
+
+
+def checks_history(model: str) -> bool:
+    """Whether `model` records the conversation in its thinking blocks, and may refuse one whose conversation changed."""
+    return not (model.startswith(_THINKS_WHEN_ASKED_FAMILIES) or _is_one_of(model, _UNCHECKED_HISTORY_MODELS))
 
 
 def accepts_prefill(model: str) -> bool:
@@ -486,6 +500,9 @@ class AnthropicAdapter:
         self._model = model
         self._model_mapping = model_mapping or {}
         self._api_key = api_key
+        # Signs what a reply's thinking was written after (_Conversation). From the API key: it is long and random,
+        # every process that calls this account has it, and Claude ties thinking to the account as well.
+        self._thinking_key = hmac.new(api_key.encode(), b"inferroute thinking v1", hashlib.sha256).digest()
         self._prompt_caching = prompt_caching
         self._cache_per_tenant = cache_per_tenant
         self._refusal_fallbacks = refusal_fallbacks
@@ -567,7 +584,8 @@ class AnthropicAdapter:
         the answer but has no Claude equivalent.
         """
         model = self.resolve_model(request.model)
-        system, messages = self._translate_messages(request.messages, model)
+        thoughts: _Thoughts = {}
+        system, messages = self._translate_messages(request.messages, model, thoughts)
         params: dict = {
             "model": model,
             "max_tokens": request.output_cap or self._default_max_tokens,
@@ -594,13 +612,74 @@ class AnthropicAdapter:
             dropped.append("messages.name")
         dropped += [field for field in _OPENAI_NEUTRAL_FIELDS if getattr(request, field) is not None]
         self._add_cache_breakpoints(params, system, request)
+        if thoughts and checks_history(model) and self._leave_out_stale_thinking(params, thoughts):
+            dropped.append("messages.reasoning_details")
         if self._refusal_fallbacks and offers_server_fallback(model):
             params["fallbacks"] = server_fallbacks(model, messages)
             params["betas"] = [FALLBACK_BETA]
         return params, dropped
 
-    def _translate_messages(self, messages: list[InferRouteMessage], model: str) -> tuple[list[dict], list[dict]]:
-        """Claude's system blocks and turns for `messages`."""
+    def _leave_out_stale_thinking(self, params: dict, thoughts: "_Thoughts") -> bool:
+        """Take out of `params` the thinking whose conversation has changed since; whether there was any.
+
+        Claude binds a thinking block to everything before it (the system
+        prompt, the tools, the messages), and its newest models refuse the
+        whole request when that has changed: a clock in the system prompt, a
+        tool added, old turns cut off, other RAG context on the question.
+        Leaving the block out is allowed, also in a turn whose tool call still
+        waits for its result (the reference's own "drop_block" does that). The
+        decision depends on this request alone, so a block left out once is
+        left out on every later turn too, as the check requires, and the
+        thinking written since was written without it.
+        """
+        conversation = _Conversation(self._thinking_key, params)
+        left_out = False
+        for turn in params["messages"]:
+            conversation.begin(turn["role"])
+            blocks = _content_blocks(turn["content"])
+            kept = []
+            for block in blocks:
+                _, note, question = thoughts.get(id(block), (block, None, None))
+                if id(block) not in thoughts or conversation.fits(note, question):
+                    conversation.add(block, note)
+                    kept.append(block)
+            if len(kept) < len(blocks):
+                turn["content"], left_out = kept, True
+        return left_out
+
+    def _sign_thinking(self, reply: InferRouteResponse, params: dict) -> None:
+        """Note on each piece of `reply`'s thinking what it was written after, for _leave_out_stale_thinking().
+
+        A call to a model that does not check gets no note: what it wrote may go anywhere, also to a newer model
+        that is sent the same conversation in another shape (_place_system_messages).
+        """
+        if not reply.reasoning_details or not checks_history(params["model"]):
+            return
+        thoughts: _Thoughts = {}
+        try:
+            turn = InferRouteMessage(role="assistant", content=reply.content, tool_calls=reply.tool_calls,
+                                     reasoning_details=reply.reasoning_details)
+            blocks = self._assistant_blocks(turn, 0, None, thoughts)  # as the client will send it back
+            conversation = _Conversation(self._thinking_key, params)
+            for sent in params["messages"]:
+                conversation.begin(sent["role"])
+                for block in _content_blocks(sent["content"]):
+                    conversation.add(block)
+            conversation.begin("assistant")
+            notes = []
+            for block in blocks:
+                if id(block) in thoughts:
+                    notes.append(conversation.note())
+                conversation.add(block)
+        except (ProviderError, *UNWRITABLE_JSON):
+            return  # a turn that cannot be sent back needs no note, and the reply is good and paid for
+        thinking = [detail for detail in _claude_details(reply.reasoning_details) if detail.type != "fallback"]
+        for detail, note in zip(thinking, notes, strict=True):
+            detail.question_digest = note
+
+    def _translate_messages(self, messages: list[InferRouteMessage], model: str,
+                            thoughts: "_Thoughts") -> tuple[list[dict], list[dict]]:
+        """Claude's system blocks and turns for `messages`, with each thinking block among them noted in `thoughts`."""
         system_messages: list[tuple[int, InferRouteMessage]] = []
         translated: list[dict] = []
         leading = True  # system/developer messages before the first turn become `system`
@@ -643,7 +722,7 @@ class AnthropicAdapter:
             if message.role == "assistant":
                 self._refuse_breakpoints(message, index, "on an assistant turn; place it on the user or tool turn "
                                          "after it")
-                blocks = self._assistant_blocks(message, index, question)
+                blocks = self._assistant_blocks(message, index, question, thoughts)
                 # A turn that says nothing and calls nothing is a 400 upstream, and is left out. So is one of
                 # thinking alone: it belongs to a reply that never came. Claude reads the user turns around it as one.
                 if any(block["type"] in ("text", "tool_use") for block in blocks):
@@ -816,7 +895,8 @@ class AnthropicAdapter:
         raise ProviderError.unsupported(self._provider_id, "image_url must be an http(s) URL or a base64 data URL",
                                    param=param)
 
-    def _assistant_blocks(self, message: InferRouteMessage, index: int, question: str | None) -> list[dict]:
+    def _assistant_blocks(self, message: InferRouteMessage, index: int, question: str | None,
+                          thoughts: "_Thoughts") -> list[dict]:
         """The turn's text and tool calls, with Claude's own blocks put back where they were.
 
         Text that is only blank space is left out (a model often writes a
@@ -826,18 +906,20 @@ class AnthropicAdapter:
         Each of Claude's blocks the client carried (reasoning_details) says how
         much of the text and how many tool calls came before it. Between two of
         them the text goes first, then the tool calls, as Claude writes them.
-        `question` is the digest of the question the turn answers, as it is
-        sent now: thinking written for it as it was sent before goes back only
-        if it is sent the same way (_still_bound).
+        Each thinking block goes into `thoughts` with the note it carries and
+        `question`, the digest of the question the turn answers as it is sent
+        now: _leave_out_stale_thinking() decides whether it still fits.
         """
         text, calls = message.text, message.tool_calls or []
         blocks: list[dict] = []
         text_at = call_at = 0
-        for detail in _still_bound(_claude_details(message.reasoning_details), question):
+        for detail in _claude_details(message.reasoning_details):
             text_to = min(max(detail.text_offset or 0, text_at), len(text))
             call_to = min(max(detail.tool_call_offset or 0, call_at), len(calls))
             blocks += self._text_and_tool_use(text[text_at:text_to], calls, call_at, call_to, index)
             blocks.append(_claude_block(detail))
+            if detail.type != "fallback":  # which is not thinking, and stays in place
+                thoughts[id(blocks[-1])] = (blocks[-1], detail.question_digest, question)
             text_at, call_at = text_to, call_to
         blocks += self._text_and_tool_use(text[text_at:], calls, call_at, len(calls), index)
         return blocks
@@ -1132,9 +1214,11 @@ class AnthropicAdapter:
 
     def _translated(self, message, request: InferRouteRequest, params: dict, dropped: list[str],
                     start: float) -> InferRouteResponse:
-        return translate_reply(message, self._provider_id, (time.monotonic() - start) * 1000,
-                               requested_model=params["model"], dropped_params=dropped,
-                               adjusted_params=_adjusted_params(request, params), question=_last_question(request))
+        reply = translate_reply(message, self._provider_id, (time.monotonic() - start) * 1000,
+                                requested_model=params["model"], dropped_params=dropped,
+                                adjusted_params=_adjusted_params(request, params))
+        self._sign_thinking(reply, params)
+        return reply
 
     def _reading_failed(self, exc: Exception, model: str, *, begun: bool) -> ProviderError:
         """Whatever went wrong while a 200's reply was read, with the right billing on it (WIRE-P7).
@@ -1340,33 +1424,97 @@ def _adjusted_params(request: InferRouteRequest, params: dict) -> dict[str, str]
 # Reasoning details <-> Claude's own content blocks. Every value goes back
 # exactly as it came: Claude checks a thinking block's text and signature.
 
+# The thinking blocks of a request being built, by id(): the block itself (held, so that no other gets its id), the
+# note it carries (ReasoningDetail.question_digest), and the digest of the question it answers, as that is sent now.
+_Thoughts = dict[int, tuple[dict, str | None, str | None]]
+
+
 def question_digest(message: InferRouteMessage) -> str:
-    """A fingerprint of a user message's content, exactly as it goes to Claude."""
+    """A fingerprint of a user message's content, exactly as it goes to Claude.
+
+    The note on thinking before 2026-12-29. Clients still hold such notes, so they are still read.
+    """
     return hashlib.sha256(message.model_dump_json(include={"content"}).encode()).hexdigest()[:32]
 
 
-def _last_question(request: InferRouteRequest) -> str | None:
-    """The digest of the question a reply answers: the request's last user message."""
-    question = next((m for m in reversed(request.messages) if m.role == "user"), None)
-    return question_digest(question) if question is not None else None
+def _content_blocks(content: str | list[dict]) -> list[dict]:
+    """A turn's content as blocks: a string is one text block to Claude."""
+    return [{"type": "text", "text": content}] if isinstance(content, str) else content
 
 
-def _still_bound(details: list[ReasoningDetail], question: str | None) -> list[ReasoningDetail]:
-    """`details` less the thinking written for the question as it was sent before, if it is sent differently now.
+def _as_compared(block: dict) -> bytes:
+    """A block or a tool as Claude compares it: whatever the order of its keys, and without a cache breakpoint.
 
-    Claude binds a thinking block to the conversation before it, and the
-    gateway may send a question differently from one turn to the next: RAG
-    context goes on the last question only, and what is retrieved for it can
-    change (a document added, the cache expired). Such a block would be
-    refused with a 400 that ends an agent's run; leaving it out is allowed.
-    The decision depends only on this request, so a block left out once is
-    left out on every later turn too, as the check requires, and the thinking
-    written since was written without it. A detail with no digest (one the
-    gateway did not stamp) is sent as it came. Fallback blocks are not
-    thinking, and stay in place.
+    Claude compares the bytes behind an image's address, not the address, so
+    one that was signed again (its query) is the same image.
     """
-    return [detail for detail in details
-            if detail.type == "fallback" or detail.question_digest in (None, question)]
+    block = {key: value for key, value in block.items() if key != "cache_control"}
+    if block.get("type") == "image" and block["source"]["type"] == "url":
+        block["source"] = block["source"]["url"].partition("?")[0]
+    return json.dumps(block, sort_keys=True).encode()
+
+
+class _Conversation:
+    """A request to Claude read block by block, for the note on each thinking block: what came before it.
+
+    The note goes out with the reply and comes back with the next request:
+    the gateway stores nothing. It is `<key>.<conversation>.<thought before>`:
+    which key signed it, then two keyed digests (HMAC-SHA256), of the
+    conversation up to the block and of the thinking block before it.
+    Without the key nobody can test a guess at the prompt, or at what the
+    gateway added to it, against a note; and each tenant (the user_id Claude
+    is told) has a key of its own, so another tenant cannot either, by asking
+    the gateway the same. A caller who sends another note than it got decides
+    only about its own thinking: whether it is sent, or not.
+    """
+
+    def __init__(self, key: bytes, params: dict) -> None:
+        self._key = hmac.new(key, params.get("metadata", {}).get("user_id", "").encode(), hashlib.sha256).digest()
+        self._key_id = self._digest(b"key", 8)
+        self._read = hmac.new(self._key, digestmod=hashlib.sha256)
+        self._thought = ""  # the last thinking block so far: its signature, or its data
+        self._thought_note: str | None = None  # and the note it carries
+        for tool in sorted(params.get("tools") or (), key=lambda tool: tool["name"]):  # their order does not count
+            self.add(tool)
+        for block in _content_blocks(params.get("system") or []):
+            self.add(block)
+
+    def _digest(self, value: bytes, length: int) -> str:
+        return hmac.new(self._key, value, hashlib.sha256).hexdigest()[:length]
+
+    def begin(self, role: str) -> None:
+        self._read.update(f"\n{role}\n".encode())
+
+    def add(self, block: dict, note: str | None = None) -> None:
+        if block.get("type") in ("thinking", "redacted_thinking"):  # checked, and not part of what is compared
+            self._thought, self._thought_note = block.get("signature") or block.get("data") or "", note
+        else:
+            self._read.update(_as_compared(block) + b"\n")
+
+    def note(self) -> str:
+        """The note for a thinking block that comes next."""
+        return f"{self._key_id}.{self._read.hexdigest()[:32]}.{self._digest(self._thought.encode(), 16)}"
+
+    def fits(self, note: str | None, question: str | None) -> bool:
+        """Whether a thinking block that carries `note`, and answers `question`, may come next.
+
+        One without a note, or signed with another key (the provider's API
+        key was changed, or the thinking is another tenant's), says nothing
+        that can be checked: it is sent as it came. Claude also ties each
+        block to the thinking block before it, but takes a history whose
+        first blocks are gone: only a block with one before it is held to
+        that.
+        """
+        if note is None:
+            return True
+        if "." not in note:
+            # An earlier release's: the digest of the question alone. That release leaves out thinking with a note
+            # of this one, so what it wrote after such thinking (a deploy taken back) was written without it.
+            return note == question and "." not in (self._thought_note or "")
+        now = self.note()
+        if note == now or not note.startswith(self._key_id + "."):
+            return True
+        return not self._thought and note.rpartition(".")[0] == now.rpartition(".")[0]
 
 
 def _claude_details(details: list[ReasoningDetail] | None) -> list[ReasoningDetail]:
@@ -1398,14 +1546,13 @@ def _detail(block) -> ReasoningDetail | None:
     return None
 
 
-def _reasoning_details(blocks: list, last_fallback: int, question: str | None) -> list[ReasoningDetail] | None:
+def _reasoning_details(blocks: list, last_fallback: int) -> list[ReasoningDetail] | None:
     """The blocks the client must send back with the turn, each with where it sat among the text and tool calls.
 
     After a fallback, the API asks for the thinking blocks before the last
     fallback block to be left out (as the tool calls there are), and for each
     fallback block to stay where it appeared (shared/model-migration.md,
-    "Echoing fallback turns back"). Each detail names the question it
-    answered (question_digest; see _still_bound).
+    "Echoing fallback turns back").
     """
     details: list[ReasoningDetail] = []
     text_offset = tool_call_offset = 0
@@ -1419,8 +1566,7 @@ def _reasoning_details(blocks: list, last_fallback: int, question: str | None) -
             detail = _detail(block)
             if detail is not None:
                 details.append(detail.model_copy(update={
-                    "index": len(details), "text_offset": text_offset, "tool_call_offset": tool_call_offset,
-                    "question_digest": question}))
+                    "index": len(details), "text_offset": text_offset, "tool_call_offset": tool_call_offset}))
     return details or None
 
 
@@ -1517,9 +1663,8 @@ def _without_cut_off_tool_call(blocks: list, finish_reason: str) -> list:
 
 def translate_reply(message, provider_id: str, latency_ms: float, *, requested_model: str,
                     dropped_params: list[str] | None = None,
-                    adjusted_params: dict[str, str] | None = None,
-                    question: str | None = None) -> InferRouteResponse:
-    """The InferRoute reply for Claude's final message; `question` is the digest of the question it answers."""
+                    adjusted_params: dict[str, str] | None = None) -> InferRouteResponse:
+    """The InferRoute reply for Claude's final message."""
     stop_reason = message.stop_reason
     usage, billed = _reported_usage(message, requested_model)
     if stop_reason == "schema_enforcement_failed":
@@ -1542,7 +1687,7 @@ def translate_reply(message, provider_id: str, latency_ms: float, *, requested_m
         ToolCall(id=b.id, function=FunctionCall(name=b.name, arguments=json.dumps(b.input)))
         for i, b in enumerate(blocks) if b.type == "tool_use" and i > last_fallback
     ]
-    reasoning = _reasoning_details(blocks, last_fallback, question)
+    reasoning = _reasoning_details(blocks, last_fallback)
 
     refusal = refusal_category = None
     if finish_reason == "content_filter":

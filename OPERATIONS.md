@@ -441,7 +441,7 @@ are floors, not a restore time objective: time the drill on a copy of production
 | Prometheus, Alertmanager or their host down | Nothing | The dead man's switch, when the [Watchdog](#watchdog) stops arriving | Bring them back; until then no alert reaches anyone |
 | The nightly backup not running | Nothing | [BackupStale](#backupstale); [BackupShrunk](#backupshrunk) when it runs and saves next to nothing | Run it by hand, then fix the job |
 | The nightly reconcile not running | Nothing at once; ledger drift goes unnoticed | [BudgetReconcileStale](#budgetreconcilestale) | Check the logs at `INFERROUTE_BUDGET_RECONCILE_HOUR_UTC` |
-| A model with no known price | `cost_usd` null on its replies; a capped tenant is refused it (400 `model_price_unknown`) | [CostUnknown](#costunknown) | Add its price to `app/routing/pricing.py` |
+| A model with no known price, or a web search (`web_search_options`), whose fee has none | `cost_usd` null on its replies; a capped tenant is refused it (400 `model_price_unknown`) | [CostUnknown](#costunknown) | Add the model's price to `app/routing/pricing.py`; the fee of a search has no place there yet |
 | Spend far above normal | Nothing (caps hold where set) | [SpendPerHourHigh](#spendperhourhigh) | Find the tenant on the dashboard's spend panel; cap it or revoke its key. The gateway's own calls are on the panel beside it |
 
 ## What one tenant can take
@@ -987,7 +987,8 @@ each deploy is a grace period that is too short.
 Calls to a model were billed at a price nobody knows: `cost_usd` was null on their replies, spend
 metrics under-count them, and a capped tenant is refused that model. Add the model's price to
 `app/routing/pricing.py` and release; until then the usage rows carry the tokens, so the cost can
-be worked out later.
+be worked out later. If the model has a price, the calls asked for a web search (`web_search_options`):
+OpenAI charges for each search beside the tokens, and that fee is only on its bill.
 
 ### SpendPerHourHigh
 

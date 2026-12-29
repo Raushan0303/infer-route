@@ -10,11 +10,12 @@ calls, and rebuilds the turn from them when the client sends them back.
 Everything runs through the real SDK against tests/adapters/anthropic_fake.py.
 """
 import json
+import re
 
 import pytest
 from pydantic import ValidationError
 
-from app.adapters.anthropic import AnthropicAdapter, question_digest
+from app.adapters.anthropic import AnthropicAdapter
 from app.adapters.openai import build_payload
 from app.adapters.stream_events import ReasoningDelta, StreamEnd, ToolCallDelta
 from app.gateway.models import InferRouteMessage, InferRouteRequest
@@ -122,6 +123,7 @@ async def test_a_fallback_turn_comes_back_as_the_api_asks():
 # The question the thinking answered (RAG context changes between turns)
 # ----------------------------------------------------------------------
 #
+# The rest of what thinking is tied to: test_thinking_after_an_edit.py.
 # Claude binds a thinking block to the conversation before it. The gateway
 # puts RAG context on the last question only, and what it retrieves can
 # change between turns, so a question can go out differently from how it
@@ -217,12 +219,15 @@ def test_reasoning_the_gateway_did_not_stamp_goes_back_as_it_came():
 async def test_a_reply_with_reasoning_reaches_the_client_as_reasoning_details():
     fake = FakeAnthropic(message(_thinking(THOUGHT, SIGNATURE), text("Yes."), _redacted(REDACTED)))
     reply = await _adapter(fake).complete(_request(QUESTION))
-    asked = question_digest(InferRouteMessage.model_validate(QUESTION))
-    assert _as_the_client_sends_it_back(reply)["reasoning_details"] == [
+    sent_back = _as_the_client_sends_it_back(reply)["reasoning_details"]
+    notes = [detail.pop("question_digest") for detail in sent_back]
+    assert all(re.fullmatch(r"[0-9a-f]{8}\.[0-9a-f]{32}\.[0-9a-f]{16}", note) for note in notes)
+    assert notes[0] != notes[1]  # the second was written after the text, and after the first
+    assert sent_back == [
         {"type": "reasoning.text", "text": THOUGHT, "signature": SIGNATURE, "format": "anthropic-claude-v1",
-         "index": 0, "text_offset": 0, "tool_call_offset": 0, "question_digest": asked},
+         "index": 0, "text_offset": 0, "tool_call_offset": 0},
         {"type": "reasoning.encrypted", "data": REDACTED, "format": "anthropic-claude-v1",
-         "index": 1, "text_offset": 4, "tool_call_offset": 0, "question_digest": asked},
+         "index": 1, "text_offset": 4, "tool_call_offset": 0},
     ]
     assert reply.content == "Yes."  # thinking never reaches content
 
@@ -245,7 +250,9 @@ async def test_a_stream_sends_the_reasoning_before_the_tool_calls_and_ends_with_
     reasoning = next(event for event in events if isinstance(event, ReasoningDelta))
     assert reasoning.details == events[-1].reply.reasoning_details and isinstance(events[-1], StreamEnd)
     assert reasoning.details[0].signature == SIGNATURE
-    assert reasoning.details[0].question_digest == question_digest(InferRouteMessage.model_validate(QUESTION))
+    plain = await _adapter(FakeAnthropic(message(_thinking(THOUGHT, SIGNATURE), tool_use("toolu_1", "lookup", {"id": 7}),
+                                                 stop_reason="tool_use"))).complete(_request(QUESTION))
+    assert reasoning.details == plain.reasoning_details and reasoning.details[0].question_digest
 
 
 def test_reasoning_from_another_provider_is_not_sent_to_claude():

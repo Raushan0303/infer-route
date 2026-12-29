@@ -217,7 +217,7 @@ def _bound(context: BillingContext, request: Any, provider: Any, model: str | No
         return None
 
 
-async def report_gateway_reply(kind: str, response: Any) -> None:
+async def report_gateway_reply(kind: str, response: Any, *, web_search: bool = False) -> None:
     """A chat call the gateway made for itself (`kind`: classifier, shadow), priced by the model that answered.
 
     Never raises: the bookkeeping must not change what the call it follows decides.
@@ -226,7 +226,8 @@ async def report_gateway_reply(kind: str, response: Any) -> None:
         usage = getattr(response, "usage", None)
         if usage is None:
             return
-        parts = priced_parts(response.model or "", usage, None, billed_usage=getattr(response, "billed_usage", None))
+        parts = priced_parts(response.model or "", usage, None, billed_usage=getattr(response, "billed_usage", None),
+                             web_search=web_search)
         await _report(GatewayCall(kind, response.provider or "unknown", response.model or "", usage,
                                   total_cost(parts), parts))
     except Exception:

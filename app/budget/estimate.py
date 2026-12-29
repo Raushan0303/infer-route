@@ -86,6 +86,14 @@ class UnpricedModel(LookupError):
         self.provider_id = provider_id
 
 
+class UnpricedSearch(UnpricedModel):
+    """The call asks for a web search, whose fee is not known, so a USD cap cannot be enforced either."""
+
+    def __init__(self, model: str, provider_id: str):
+        super().__init__(model, provider_id)
+        self.args = (f"no price is known for the web search of {model!r} (provider {provider_id})",)
+
+
 @dataclass(frozen=True)
 class CallBound:
     usd: float
@@ -249,10 +257,13 @@ def _fallback_models(provider: ProviderHealth, model: str) -> tuple[str, ...]:
     return tuple(models) if isinstance(models, (tuple, list)) else ()
 
 
-def _candidate_usd(provider: ProviderHealth, model: str, measured: InputBound, output_tokens: int) -> float:
+def _candidate_usd(request: InferRouteRequest, provider: ProviderHealth, model: str, measured: InputBound,
+                   output_tokens: int) -> float:
     one_hour = measured.one_hour_cache_writes
     usd = attempt_usd(_priced(model, provider), measured.for_model(model), output_tokens,
                       one_hour_cache_writes=one_hour)
+    if request.searches_the_web and _class_hint(provider.adapter, "searches_the_web") is True:
+        raise UnpricedSearch(model, provider.provider_id)
     fallbacks = _fallback_models(provider, model)
     if fallbacks:
         # A declined attempt can bill, and then the fallback model bills too.
@@ -270,18 +281,18 @@ def attempt_bound_usd(request: InferRouteRequest, provider: ProviderHealth, mode
                       tokens_per_image: int, assumed_output_tokens: int) -> float:
     """What one attempt at `provider` serving `model` can cost: call_bound() for that candidate alone.
 
-    Raises UnpricedModel when its price, or its fallback's, is unknown.
+    Raises UnpricedModel when its price, its fallback's or its web search's is unknown.
     """
     measured = measure_input(request, bytes_per_token=bytes_per_token, tokens_per_image=tokens_per_image)
     output_tokens = output_token_bound(request, provider.adapter, assumed_output_tokens)
-    return _candidate_usd(provider, model, measured, output_tokens)
+    return _candidate_usd(request, provider, model, measured, output_tokens)
 
 
 def call_bound(request: InferRouteRequest, providers: list[ProviderHealth], *, bytes_per_token: float,
                tokens_per_image: int, assumed_output_tokens: int) -> CallBound | None:
     """The bound, or None when no provider serves the model (the router answers 404 and nothing is spent).
 
-    Raises UnpricedModel when any candidate's price, or its fallback's, is unknown.
+    Raises UnpricedModel when any candidate's price, its fallback's or its web search's is unknown.
     """
     target = parse_model(request.model, providers)
     candidates = serving_providers(target, providers)
@@ -292,7 +303,7 @@ def call_bound(request: InferRouteRequest, providers: list[ProviderHealth], *, b
     for provider in candidates:
         model = _candidate_model(target, provider, request)
         output_tokens = output_token_bound(request, provider.adapter, assumed_output_tokens)
-        usd = _candidate_usd(provider, model, measured, output_tokens)
+        usd = _candidate_usd(request, provider, model, measured, output_tokens)
         if best is None or usd > best.usd:
             best = CallBound(usd=usd, input_tokens=measured.for_model(model), output_tokens=output_tokens,
                              model=model, provider_id=provider.provider_id)

@@ -52,7 +52,7 @@ EQUIVALENT = ROOT / "tests" / "mutation" / "equivalent.json"
 BAR = 0.90
 
 _MONEY_GATEWAY = [
-    "tests/gateway/test_budget_routes.py", "tests/gateway/test_true_charges.py",
+    "tests/gateway/test_budget_routes.py", "tests/gateway/test_true_charges.py", "tests/gateway/test_web_search_cost.py",
     "tests/gateway/test_tenant_limits.py", "tests/gateway/test_unanswered_attempts.py",
     "tests/gateway/test_unusable_replies.py", "tests/gateway/test_usage_counters.py",
     "tests/gateway/test_fair_share.py", "tests/gateway/test_stream_lifecycle.py",
@@ -88,7 +88,7 @@ _FAILOVER = ["tests/resilience",
              "tests/routing/test_how_a_stream_ended.py", "tests/routing/test_busy_wave.py",
              "tests/routing/test_replicas.py", "tests/chaos/test_error_table.py"]
 # What a call holds, settles and writes down, and who is refused before anything is spent.
-_ROUTES = _gateway("routes_money", "routes", "charged_amount", "caller_chosen_names", "budget_routes", "embedding_metering",
+_ROUTES = _gateway("routes_money", "routes", "charged_amount", "caller_chosen_names", "budget_routes", "web_search_cost", "embedding_metering",
                    "feedback_bounds", "rag_inputs", "rag_tool_loop", "true_charges", "openai_stream_billing",
                    "unanswered_attempts", "unusable_replies", "tenant_limits", "unreported_usage_quota",
                    "quota_hold_on_cancel", "gateway_internal_usage", "snapshot_pricing", "cost_reporting",
@@ -187,13 +187,14 @@ TARGETS: dict[str, list[str]] = {
     "app/adapters/openai.py": ["tests/adapters/test_openai_wire.py", "tests/adapters/test_openai_adapter.py",
                                "tests/adapters/test_openai_stream.py",
                                "tests/adapters/test_openai_unusable_replies.py",
-                               *_gateway("openai_stream_billing", "openai_embeddings", "cancelled_attempts", "citations"),
+                               *_gateway("openai_stream_billing", "openai_embeddings", "cancelled_attempts", "citations", "web_search_cost"),
                                "tests/adapters",
                                *_gateway("openai_fields", "normalized_errors", "unusable_embeddings")],
     "app/adapters/anthropic.py": ["tests/adapters/test_anthropic_wire.py", "tests/adapters/test_anthropic_adapter.py",
                                   "tests/adapters/test_anthropic_stream.py",
                                   "tests/adapters/test_claude_model_rules.py",
                                   "tests/adapters/test_translation.py", "tests/adapters/test_anthropic_thinking.py",
+                                  "tests/adapters/test_thinking_after_an_edit.py",
                                   "tests/adapters/test_anthropic_cache_breakpoints.py",
                                   "tests/adapters/test_anthropic_cache_scope.py", "tests/adapters",
                                   *_gateway("thinking_round_trip", "cancelled_attempts", "cost_reporting", "true_charges")],
@@ -261,7 +262,7 @@ TARGETS: dict[str, list[str]] = {
                                           "unusable_embeddings", "routes_money", "gateway_internal_usage", "loop_held", "vectors_held",
                                           "backend_share", "busy_is_not_hung"),
     "app/gateway/errors.py": [*_gateway("error_replies", "normalized_errors", "provider_error_text",
-                                        "errors_repeat_little", "strict_bodies", "openai_fields", "chat_contract", "billed_signal",
+                                        "errors_repeat_little", "strict_bodies", "openai_fields", "web_search_cost", "chat_contract", "billed_signal",
                                         "retry_hints_and_attempts", "budget_routes", "held_back_calls", "routes",
                                         "tenant_routing_configs", "see_failures", "stop_ends_calls", "storage_limit_postgres"),
                               "tests/chaos/test_error_table.py"],

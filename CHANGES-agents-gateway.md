@@ -4046,3 +4046,59 @@ A deploy, and the small faults around it. Measured with real processes, a slow f
 **Default taken**
 
 - Default taken 2026-12-29, owner to confirm: a new deployment has its first backup up to 15 minutes after the start (`BACKUP_RETRY_S`), not at once, and its log says that the first try failed.
+
+## Lane wire (2026-12-29): what changed and why
+
+**WIRE-N1: an agent whose system prompt changed got a 400 it could not fix**
+
+- What was wrong. Claude ties each thinking block to the system prompt, the tools and the messages before it, and to the thinking block before it. Its newest models (Opus 5.5-5.6, Sonnet 5.5-5.6, Haiku 5.5, Fable and Mythos 5.1-5.2) check that, and refuse the whole request when it has changed. The gateway hands thinking out as `reasoning_details` and the OpenAI SDK sends it back by itself, so an agent with the time in its system prompt got a 400 on turn 2 ("the provider refused the request as invalid"). The gateway covered one edit only: a question whose RAG context had changed.
+- What changed. The note on each piece of thinking (`question_digest`) is now a keyed digest of all that Claude had read when it wrote it, and of the thinking before it. When the thinking comes back and the note no longer fits, the gateway leaves it out, and `x_routing.dropped_params` names `messages.reasoning_details`. This also covers the RAG edits.
+- What does not count as an edit, as at Claude: cache breakpoints, the order of the tools and of a schema's keys, an image's address signed again, another model, effort or `max_tokens`. Cutting old turns off in front is an edit: the thinking of the turns that stay goes, and what is written after the cut is kept for as long as the history only grows.
+- A tool call that still waits for its result goes back without its thinking when that no longer fits. The reference says so of its own `drop_block`: it drops "blocks in an assistant turn whose `tool_use` is still waiting", and the request proceeds.
+- Models that do not check (Opus 5, Sonnet 5, Fable 5, Mythos 5, Claude 4.x and older) get all their thinking back, also after an edit. The old rule took thinking from them for nothing.
+- The note tells nothing about the prompt. Its key is made from the provider's API key and the tenant, so nobody can test a guess against it, another tenant neither. A forged note decides only whether the forger's own thinking is sent.
+- The numbers, against a simulated Claude that keeps the documented check (400 conversations of 8 turns a row):
+
+| | Before | After |
+|---|---|---|
+| Edited histories, models that check: turns refused with a 400 | 1,308 of 3,200 | 0 of 3,200 |
+| The same: thinking blocks sent of those carried | 11,394 of 11,871 | 6,667 of 11,871, as many as `drop_block` would keep |
+| Append-only histories: blocks sent of those carried | 14,534 of 14,534 | 14,534 of 14,534 |
+| Edited histories, models that do not check: blocks sent | 8,485 of 8,944 | 8,944 of 8,944 |
+
+- The check of the review, 4,800 pairs of append-only turns, still keeps every block. The cache breakpoints are placed as before, and thinking is left out only where the prefix before it has changed, which has already ended the cache there.
+- The price is time on the event loop, only for a history with thinking: 4 ms more for 1 MB and 13 ms more for 5 MB, and about that again when the reply holds thinking.
+
+**MONEY-R5-1: a web search was billed without its fee, and said "priced"**
+
+- What was wrong. OpenAI charges for each search beside the tokens. A `gpt-4o` call with `web_search_options` came back `priced` at $0.000125, its tokens alone, and a cap counted that.
+- What changed. Its cost is unknown, as for a model with no price: `cost_usd` null, `cost_status` `unknown`, the header `X-InferRoute-Cost-Status`, plain, streamed, broken off, and in the shadow traffic's rows. A tenant with a USD cap is refused before anything is sent: 400 `model_price_unknown`, `param` `web_search_options`.
+- No price is taken from a call that does not search. Groq, vLLM and Claude refuse the field, so no such call is ever billed there, and OpenAI's models that cannot search refuse it themselves.
+
+**What an existing caller will notice**
+
+- `x_routing.dropped_params` may name `messages.reasoning_details`. The value of `question_digest` is longer (58 characters, it was 32).
+- A capped tenant's call with `web_search_options` is a 400. An uncapped tenant's has a null `cost_usd`, and counts for the alert CostUnknown.
+
+**Left**
+
+- Thinking an earlier release handed out carries the digest of its question alone. It goes back as before, so an edit elsewhere is still a 400 for it, until that conversation ends. After a deploy is taken back, the older release leaves out the thinking this one handed out.
+- Thinking without a note (the client removed it), or with a note from another key (the provider's API key was changed), is sent as it came: right for an agent that only adds messages, a 400 for one that edits.
+- An image whose address stays the same and serves other bytes is an edit to Claude, and the gateway cannot see it.
+- The rule is read from the reference, and the simulated Claude is written from it too. No live call has confirmed either.
+- The fee of a search is not in the price table: the reply does not say how many ran, and nobody has read the price from OpenAI's page here. That only OpenAI's search models take `web_search_options` is not confirmed live either.
+- WIRE-C3 is open: it needs a live call.
+
+**Tests**
+
+- `tests/adapters/test_thinking_after_an_edit.py`: whole conversations against the simulated Claude, append-only and edited at random; what is an edit and what is not; older, foreign and forged notes; what a note tells. 13 of its 21 cases fail on the code before; the other eight hold on both.
+- `tests/gateway/test_thinking_round_trip.py`: the agent with the time in its system prompt, plain and streamed, through the app. `tests/adapters/test_claude_model_rules.py` has a column for which model checks.
+- `tests/gateway/test_web_search_cost.py`, and a case for shadow traffic in `test_gateway_internal_usage.py`.
+
+**Defaults taken**
+
+- Default taken 2026-12-29, owner to confirm: the gateway's own digest, not the API's `prefix_mismatch_behavior: "drop_block"`. Why: that needs a beta header and an explicit `thinking` setting on every agent call, does not work with thinking `disabled` or `between_tools` (`reasoning_effort` `none`), and cannot be tried here without a paid call. The digest touches only histories that were edited, and kept the same blocks in the simulation.
+- Default taken 2026-12-29, owner to confirm: thinking left out is named in `dropped_params` as `messages.reasoning_details`; the call is served, not refused.
+- Default taken 2026-12-29, owner to confirm: the key of the notes is made from the provider's API key, with no setting of its own. After a change of that key the old notes say nothing.
+- Default taken 2026-12-29, owner to confirm: a Claude model nobody has listed yet counts as one that checks.
+- Default taken 2026-12-29, owner to confirm: a capped tenant's web search is refused, not charged a guess.
