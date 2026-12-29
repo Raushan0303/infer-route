@@ -4239,30 +4239,34 @@ One gap that held Routing back (ROUTE-N1), what it did to capped tenants' budget
 
 - A test call that is a stream closed the half-open breaker once it had been open for 5 s. A provider that starts a reply and then says nothing passes that every time. Everybody was then sent to it until five of those streams had run into the read timeout, two to four minutes later, and so on for as long as it was sick.
 - Now a test stream is judged by how old it was when the provider last said something. One that is only open closes nothing, and keeps its place until it speaks, ends or fails.
-- **Streams that all break off after 30 s** passed a test of 5 s too. So the 5 s double with each opening in a row, as the cooldown does, up to the age at which the failed streams fell silent. After stalls, 5 s of words stay enough however often it opened.
+- **Streams that all break off after 30 s** passed a test of 5 s too. So the 5 s double with each opening in a row, as the cooldown does, up to the age at which the failed streams fell silent. After streams that stall within their first seconds, 5 s of words stay enough however often it opened.
 - **What counts as saying something** is what the silence limit counts: also thinking, a tool's input, and an OpenAI-compatible server's reasoning. The adapters say so with a new event, `StillWriting`, which goes no further than routing. Pings, comments and empty chunks make none. Time in which a slow client does not read is no silence, since the gateway asks for no more meanwhile.
-- **Clients that leave:** ten test streams left with no failed one among them close the breaker, as before, but one left after 5 s of silence is not counted.
+- **Only streams begun since the trouble did say that age.** In the first version every failed one did: streams that had run well for ten minutes when the provider fell silent then had up to 100 s of words asked of it once it was well, where 5 s are enough. A second check found it, with streams already running when the trouble began; the first simulations all began in the middle of it. The trouble begins after the last word that any of the calls that opened the breaker heard, or when the last of them was let through, if they heard none.
+- **Clients that leave** (with `INFERROUTE_FINISH_AFTER_CLIENT_LEAVES=false`; otherwise the gateway reads on): ten test streams left with no failed one among them close the breaker, as before. Those left after 5 s of silence look like a stall, so ten of them are not enough. They close it once five minutes have gone by (twice `INFERROUTE_CIRCUIT_BREAKER_HALF_OPEN_TIMEOUT_S`) in which no test call failed and none is out that is older. In the first version they never did: a healthy model that thinks for 20 s, all of whose clients left after 6 to 18 s, was still shut 20 minutes later.
 - **A breaker that had been closed for less than a minute** when the calls that opened it again were made now stays open for twice as long. It measured up to when they failed, so two minutes of waiting in vain counted as two good minutes. For a stream that had begun it was right already.
 
-Calls sent in the second half hour of a sick hour, of about 7,200 (20 tenants, 4 calls a second, by a clock, three runs each):
+Calls sent in the second half hour of a sick hour, of about 7,200 (20 tenants, 4 calls a second, by a clock, three runs each). "From the start": the simulation begins with a sick provider. "After 15 good minutes": its streams of 5 to 10 minutes are running when the trouble begins, and are cut short by it.
 
-| The provider | Before | Now |
-|---|---|---|
-| Plain calls all hang 120 s | 17, 17, 14 | 17, 17, 14 |
-| Streams all stall, given up after 120 s | 1,560, 1,384, 1,709 | 17, 17, 14 |
-| Streams all stall, given up after 240 s | 3,122, 3,273, 2,686 | 15, 15, 15 |
-| 40% plain 500s, the other calls stall 120 s | 743, 716, 890 | 20, 18, 14 |
-| Streams all break off at 30 s | 625, 564, 603 | 20, 18, 21 |
-| Streams all break off at 10 to 60 s | 875, 790, 734 | 20, 20, 20 |
-| 60% break at once | 79, 55, 96 | 77, 53, 61 |
-| 60% break after 1 to 20 s | 511, 419, 455 | 367, 270, 259 |
-| 80% break at once | 44, 46, 51 | 12, 18, 30 |
-| 80% break after 1 to 20 s | 314, 246, 332 | 192, 187, 124 |
+| The provider | Before, from the start | Now | Before, after 15 good minutes | Now |
+|---|---|---|---|---|
+| Plain calls all hang 120 s | 17, 17, 14 | the same | 16, 18, 15 | the same |
+| Streams all stall after 0 to 3 s, 120 s | 1,658, 1,680, 1,722 | 17, 15, 16 | 1,615, 1,507, 1,547 | 17, 16, 16 |
+| Streams all stall after 0 to 3 s, 240 s | 2,948, 2,837, 2,976 | 15, 15, 15 | 2,970, 3,141, 2,844 | 15, 15, 15 |
+| Streams all stall after 0 to 20 s, 120 s | 2,000, 1,702, 1,808 | 16, 16, 18 | 1,602, 2,008, 2,003 | 17, 16, 18 |
+| 40% plain 500s, the other calls stall 120 s | 743, 716, 890 | 18, 18, 14 | 803, 801, 1,054 | 19, 18, 19 |
+| Streams all break off at 30 s | 625, 564, 603 | 20, 18, 21 | 575, 590, 599 | 19, 20, 23 |
+| Streams all break off at 10 to 60 s | 875, 790, 734 | 20, 20, 20 | 748, 761, 670 | 20, 25, 19 |
+| 60% break at once | 79, 55, 96 | 77, 53, 61 | 86, 66, 95 | 60, 52, 66 |
+| 60% break after 1 to 20 s | 511, 419, 455 | 367, 410, 282 | 453, 501, 473 | 343, 362, 400 |
+| 80% break at once | 44, 46, 51 | 12, 18, 30 | 49, 42, 47 | 22, 33, 21 |
+| 80% break after 1 to 20 s | 314, 246, 332 | 193, 188, 213 | 293, 260, 298 | 126, 53, 209 |
+| More and more stall, all of them after half an hour | | | 1,886, 1,957, 2,043 | 16, 16, 19 |
+| More and more break at 30 s, all of them after half an hour | | | 615, 585, 673 | 17, 17, 23 |
 
 - **Healthy traffic pays nothing.** The reviewer's 48 runs of a provider that breaks 3% of its streams (0.2 to 40 calls a second, with nobody or 90% of the clients leaving) open no breaker, before and now. Nor do models that say something only every 45 s, or nothing at all until they end, with one stream in twenty broken or stalled.
 - **While the breaker is closed a running stream still counts by its age, silent or not.** Counting only those that had spoken was tried and dropped: it shut a healthy provider with quiet streams that breaks one in twenty, and gave a sick one no fewer calls. A stalled stream does count as going well there until the first of them fails; none outlives that one.
 
-Seconds from the end of the cooldown until everybody is served, the provider being well again (mean of four runs):
+Seconds from the end of the cooldown until everybody is served, the provider being well again just then (mean of four runs):
 
 | It was sick with | Its traffic now | Before | Now |
 |---|---|---|---|
@@ -4277,12 +4281,34 @@ From the moment it is well until the last refusal, which is mostly the cooldown 
 
 | It was sick with | Its traffic now | Before | Now |
 |---|---|---|---|
-| Stalls of 120 s, 240 s | streams of 5 to 10 minutes | 193 s, 294 s | 124 s, 106 s |
-| Stalls of 120 s, 240 s | streams of 1 to 3 s | 186 s, 253 s | 117 s, 96 s |
+| Stalls of 120 s, 240 s | streams of 5 to 10 minutes | 193 s, 294 s | 114 s, 103 s |
+| Stalls of 120 s, 240 s | streams of 1 to 3 s | 186 s, 253 s | 110 s, 96 s |
 | Breaks at 30 s | streams of 5 to 10 minutes | 189 s | 207 s |
 | Breaks at 30 s | streams of 1 to 3 s | 181 s | 154 s |
-| Stalls of 120 s, 240 s | a model that is silent for its first 60 s | 193 s, 288 s | 236 s, 224 s |
+| Stalls of 120 s, 240 s | a model that is silent for its first 60 s | 193 s, 288 s | 168 s, 217 s |
 | Breaks at 30 s | a model that is silent for its first 60 s | 189 s | 282 s |
+| Breaks within 3 s | streams of 5 to 10 minutes | 147 s | 159 s |
+| Breaks within 3 s | a model that is silent for its first 60 s | 147 s | 244 s |
+
+The same after 15 good minutes, then a sick time, then a well provider (mean of eight runs, streams of 5 to 10 minutes):
+
+| It was sick with | Half-open to closed, before | Now | Refused once it was well, before | Now |
+|---|---|---|---|---|
+| Stalls for 10 minutes | 5 s | 7 s | 378 | 543 |
+| Stalls for 30 minutes | 5 s | 21 s | 756 | 256 |
+| 500s for 30 minutes | 12 s | 12 s | 504 | 504 |
+| Hanging calls for 30 minutes | 6 s | 7 s | 434 | 438 |
+| Breaks at 30 s for 30 minutes | 5 s | 31 s | 401 | 452 |
+| Stalls for 30 minutes, and then a model silent for its first 60 s | 5 s | 76 s | 756 | 507 |
+
+- The 21 s are one run of 120 s and seven of about 6: three stalled test calls were out when it got well, and hold the test places until the first is given up, as plain calls that hang do.
+- The 543: before, a sick provider had been let back in several times by then, so less of its cooldown was left.
+
+Tried with the real routing service and the real replica adapter, on an event loop whose clock jumps (two runs each, 2 calls a second, after some good minutes):
+
+- Of about 2,400 calls in the last 20 of 40 sick minutes, a provider whose streams stall gets 11 (636 and 675 before), and 13 to 15 when they break at 30 s (241 to 277). One tenant alone: 9 and 12 (696 to 755, and 224 to 244). Two replicas: 19 to 20 and 30 (773 to 950, and 293 to 469). With half the clients taking 1 to 30 s over each piece it is the same as without.
+- Nothing piles up: after 5,500 calls, half of them cancelled at a random moment and four in ten of the rest left early, no breaker has a stream on record and none is open at the provider. A closed breaker still names its last test calls, three at most, until it opens again, as before.
+- What a breaker is told of each event costs 0.7 to 0.8 microseconds of CPU an event: measured twice on a busy laptop, reading one cost routing 1.1 and 1.5, where it was 0.4 and 0.8.
 
 **A stalled provider emptied capped tenants' budgets**
 
@@ -4296,21 +4322,24 @@ From the moment it is well until the last refusal, which is mostly the cooldown 
 
 **Left**
 
-- Streams that all break off after 120 s or later still get about 15% (1,141, 1,188 and 1,020 of 7,200; it was 1,560, 1,384 and 1,709). They pass any test shorter than that.
-- When 60% of the streams stall and the rest are whole, 899 to 1,566 are sent (it was 2,039 to 2,125); at 80%, 269 to 841 (1,769 to 1,939). A whole test stream closes the breaker, and the stalls count two minutes later.
+- Streams that all break off after 120 s or later still get 15 to 20% (1,108 to 1,448 of 7,200; it was 1,384 to 1,709). They pass any test shorter than that.
+- When 60% of the streams stall and the rest are whole, 826 to 1,598 are sent (it was 1,880 to 2,251); at 80%, 269 to 1,162 (1,756 to 1,939). A whole test stream closes the breaker, and the stalls count two minutes later.
 - When 90% of the clients leave a stalled provider within 6 s, 1,516 to 2,056 are sent (it was 2,347 to 2,390): a stream left that soon looks like one of a slow model. A stricter rule for these was tried and dropped, as a slow model that was well again took two to three times as long to come back.
 - A tenant calling alone is stopped by its own breaker, which is made at its first failure and does not know how long the streams before it ran. It lets one more round of about 50 streams through, once.
 - A stream that stalls inside a thinking or tool block counts 15 minutes later, so at the start of such an outage more are sent.
+- With `INFERROUTE_FINISH_AFTER_CLIENT_LEAVES=false` and a model whose first word takes longer than all its clients wait, everybody is refused for five minutes after the cooldown, 1,533 calls in the simulation (410 before this lane). One client that waits for the first word ends it: with 5% who do, about 100 s and 777 calls (411 before).
+- A client that reads nothing for 5 s while a test stream is out counts for the provider, stalled or not. It has to leave more unread than the network's buffers hold, which a stalled provider's few words do not fill.
 
 **Tests**
 
 - `tests/resilience/test_stalled_streams.py`: the rows of the first table, healthy and quiet providers, how soon one is back, slow clients and leavers, by a clock moved by hand. In `tests/routing/test_how_a_stream_ended.py` a test stream that stalls through the routing service and through a replica. In `tests/adapters/test_silence.py` what counts as saying something, up to the breaker. In `tests/gateway/test_streaming.py` the two capped tenants.
+- In the same file, a provider that is well for 15 minutes first (the rows of the first table, and how soon it is back), and clients that leave in silence. With the age asked of every failed stream again 4 of them fail, and with silent leavers never counted 5.
 - With the test stream judged by its age again, 26 of them fail; without the doubling 12; with silent leavers counted, or the closed minute measured as before, one each.
 - Changed because they did not know the new event or held the old rule: `test_streams_on_the_breaker.py`, `test_replicas.py`, `test_anthropic_stream.py`, `test_openai_wire.py`, `test_unfinished_replies.py`.
-- Planted bugs: 449 of 470 killed in `circuit_breaker.py` and `breakers.py`, and the other 21 are listed in `equivalent.json`. In `routing_service.py`, `replicas.py`, `openai.py` and `anthropic.py` only this lane's lines were run: 23 of 23. The 470 were run without a real Redis, the 23 with one.
+- Planted bugs: 449 of 470 killed in `circuit_breaker.py` and `breakers.py`, and the other 21 are listed in `equivalent.json`. In `routing_service.py`, `replicas.py`, `openai.py` and `anthropic.py` only this lane's lines were run: 23 of 23. The 470 were run without a real Redis, the 23 with one. Of the 34 on the lines changed after the second check 32 are killed, with a real Redis, and the other two are listed.
 
 **Defaults taken**
 
 - Default taken 2026-12-29, owner to confirm: the 5 s of words asked of a test stream double with each opening in a row (5, 10, 20 s and so on), up to the age at which the failed streams fell silent. Why: without it a provider that breaks every reply off after 30 s keeps getting 8% of the calls. The cost: one that was sick in that way and is well again, with only long streams, is back up to 25 s later, at most a third of the cooldown just waited.
 - Default taken 2026-12-29, owner to confirm: a model that is quiet at first is back at its first word or at the end of a reply, not after 5 s. Until then it cannot be told from one that stalls.
-- Default taken 2026-12-29, owner to confirm: a test stream whose client left after 5 s of silence or more is not among the ten that close the breaker.
+- Default taken 2026-12-29, owner to confirm: ten test streams left after 5 s of silence or more close the breaker only after five minutes (twice the half-open timeout) without a failed test call. Why: after once that time, a stalled provider nine in ten of whose clients leave was let back in every fifteenth time. Reading such a stream on would tell sooner, but costs what the operator has switched off.

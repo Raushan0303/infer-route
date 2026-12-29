@@ -8,6 +8,7 @@ test moves.
 """
 import heapq
 import itertools
+import math
 import random
 from collections.abc import Callable, Iterable, Iterator
 from dataclasses import dataclass
@@ -36,6 +37,7 @@ class Call:
     lasts_s: float
     well: bool
     says_at_s: Iterable[float] | None = None  # None: a plain call
+    left: bool = False  # its client left it then
 
 
 def _spoken(until_s: float, every_s: float = 1.0) -> Iterator[float]:
@@ -57,6 +59,12 @@ def stalls(after_s: float, given_up_after_s: float) -> Call:
 
 def hangs(given_up_after_s: float) -> Call:
     return Call(given_up_after_s, False)
+
+
+def left_after(lasts_s: float, call: Call) -> Call:
+    if lasts_s >= call.lasts_s:
+        return call
+    return Call(lasts_s, True, itertools.takewhile(lambda at_s: at_s < lasts_s, call.says_at_s), left=True)
 
 
 async def _traffic(provider: Callable[[float, random.Random], Call], *, seed: int, seconds: float = 3600,
@@ -89,12 +97,14 @@ async def _traffic(provider: Callable[[float, random.Random], Call], *, seed: in
                     await gate.started()
                     for said_s in call.says_at_s:
                         at(now + said_s, "says", gate)
-                at(now + call.lasts_s, "ends" if call.well else "fails", gate)
+                at(now + call.lasts_s, "is left" if call.left else "ends" if call.well else "fails", gate)
         elif what == "says":
             gate.goes_on(waiting=False)
             gate.goes_on(waiting=True)
         elif what == "ends":
             await gate.succeeded()
+        elif what == "is left":
+            await gate.left()
         else:
             await gate.failed()
         if what != "says":
@@ -130,6 +140,26 @@ async def test_a_provider_whose_streams_all_fail_late_gets_as_few_calls_as_one_w
     plain, _ = await _traffic(lambda t, dice: hangs(120), seed=seed)
     assert _sent_after(plain, 1800)[0] <= 20
     assert _sent_after(streams, 1800)[0] <= 25
+
+
+WELL_FOR_S = 900
+
+
+def _well_at_first(sick: Callable[[float, random.Random], Call], *, until_s: float = math.inf):
+    """`sick` from WELL_FOR_S on: the streams that run then, of 5 to 10 minutes, fall silent and are given up."""
+    def provider(t: float, dice: random.Random) -> Call:
+        if WELL_FOR_S <= t < until_s:
+            return sick(t, dice)
+        lasts_s = dice.uniform(300, 600)
+        return stalls(WELL_FOR_S - t, 120) if t < WELL_FOR_S < t + lasts_s else whole(lasts_s, 15)
+    return provider
+
+
+@pytest.mark.parametrize("sick", SICK)
+@pytest.mark.asyncio
+async def test_so_it_does_when_it_was_well_until_the_trouble_began(sick):
+    calls, _ = await _traffic(_well_at_first(SICK[sick]), seed=1, seconds=WELL_FOR_S + 3600)
+    assert _sent_after(calls, WELL_FOR_S + 1800)[0] <= 25
 
 
 @pytest.mark.parametrize("broken, breaks_after_s, at_most", [
@@ -268,6 +298,46 @@ async def test_a_row_of_openings_that_is_over_asks_for_no_more_words():
     assert breaker.state is CLOSED
 
 
+@pytest.mark.parametrize("sick", [lambda t, dice: stalls(1, 120), lambda t, dice: hangs(1)])
+@pytest.mark.asyncio
+async def test_one_that_was_well_before_the_trouble_and_is_again_is_back_with_the_first_tests(sick):
+    """A word every 15 s, so some 30 calls after the cooldown. It was 200: its streams were minutes old when it began."""
+    for sick_s in (900, 1500):
+        well_again_s = WELL_FOR_S + sick_s
+        calls, _ = await _traffic(_well_at_first(sick, until_s=well_again_s), seed=1, rate=2, seconds=well_again_s + 700)
+        after = [(at, sent) for at, sent in calls if at >= well_again_s]
+        first_test = min(at for at, sent in after if sent)
+        assert len([at for at, sent in after if at > first_test and not sent]) <= 50
+
+
+@pytest.mark.parametrize("ran_s", [30, 0])
+@pytest.mark.asyncio
+async def test_a_stream_begun_before_the_trouble_asks_for_no_more_words(ran_s):
+    """Up to the last word of those that brought the opening. Its age says nothing of a provider that stalls at once."""
+    breaker = _breaker(clock := FakeClock())
+    old = await _started(breaker, "u") if ran_s else None
+    clock.advance(ran_s)
+    begun = [await _started(breaker, source) for source in "abcde"]
+    clock.advance(1)
+    old = old or await _started(breaker, "u")
+    for admission in begun:
+        breaker.record_going_on(admission, waiting=True)
+    clock.advance(10)
+    breaker.record_going_on(old, waiting=True)
+    clock.advance(110)
+    for source, admission in [*zip("abcde", begun, strict=True), ("u", old)]:
+        await breaker.record_failure(admission, source)
+    clock.advance(breaker.cooldown_s)
+    await _fail(breaker, clock, "xy", spoke_s=1, silent_s=120)
+    assert breaker.state is OPEN
+    clock.advance(breaker.cooldown_s)
+    test = await _started(breaker, "z")
+    await _speaks(breaker, clock, test, PROVEN_AFTER_S - 0.5)
+    assert breaker.state is HALF_OPEN
+    await _speaks(breaker, clock, test, 0.5)
+    assert breaker.state is CLOSED
+
+
 @pytest.mark.asyncio
 async def test_the_longest_of_the_failed_streams_says_how_long_a_test_must_go_on_not_the_last():
     breaker = _breaker(clock := FakeClock())
@@ -287,10 +357,12 @@ async def test_the_longest_of_the_failed_streams_says_how_long_a_test_must_go_on
 async def test_streams_that_fail_once_it_is_open_say_how_long_a_test_must_go_on_too():
     """Plain calls opened it, without a reply. The streams that hung beside them are given up a moment later."""
     breaker = _breaker(clock := FakeClock())
+    hung = [(source, await breaker.admit(source)) for source in "abcde"]
+    clock.advance(1)
     stalled = [await _started(breaker, source) for source in "xy"]
     clock.advance(119)
-    for source in "abcde":
-        await breaker.record_failure(await breaker.admit(source), source)
+    for source, admission in hung:
+        await breaker.record_failure(admission, source)
     assert breaker.state is OPEN
     clock.advance(1)
     for admission in stalled:
@@ -345,6 +417,57 @@ async def test_ten_test_streams_left_close_it_unless_they_were_left_in_a_long_si
         assert breaker.state is HALF_OPEN
         await breaker.record_left(test)
     assert (breaker.state is CLOSED) is closes and breaker._running == {}
+
+
+async def _left_in_silence(breaker: CircuitBreaker, clock: FakeClock, after_s: float, tests: int) -> None:
+    for number in range(tests):
+        test = await _started(breaker, f"x{number}")
+        clock.advance(after_s)
+        assert breaker.state is HALF_OPEN
+        await breaker.record_left(test)
+
+
+@pytest.mark.parametrize("after_s, tests", [(12, 25), (30, 10), (40, 10)])  # ten of them, and 300 s
+@pytest.mark.asyncio
+async def test_a_model_whose_clients_never_wait_for_its_first_word_is_not_shut_for_good(after_s, tests):
+    breaker = _breaker(clock := FakeClock())
+    await _fail(breaker, clock, "abcde", spoke_s=1, silent_s=120)
+    clock.advance(COOLDOWN_S)
+    await _left_in_silence(breaker, clock, after_s, tests)
+    assert breaker.state is CLOSED
+
+
+@pytest.mark.asyncio
+async def test_one_whose_client_stays_decides_while_it_is_out_and_when_it_fails_the_rest_count_anew():
+    breaker = _breaker(clock := FakeClock())
+    await _fail(breaker, clock, "abcde", spoke_s=1, silent_s=120)
+    clock.advance(COOLDOWN_S)
+    await _left_in_silence(breaker, clock, 12, 20)
+    stays = await _started(breaker, "s")
+    await _left_in_silence(breaker, clock, 12, 6)  # 312 s
+    assert breaker.state is HALF_OPEN
+    await breaker.record_failure(stays, "s")
+    await _left_in_silence(breaker, clock, 12, 24)
+    assert breaker.state is HALF_OPEN
+    await _left_in_silence(breaker, clock, 12, 1)
+    assert breaker.state is CLOSED
+
+
+@pytest.mark.asyncio
+async def test_a_stalled_provider_most_of_whose_clients_leave_stays_shut_and_a_quiet_one_that_works_does_not():
+    """The one was sent a third of the calls, the other was still shut twenty minutes after it was well."""
+    def leaves(t: float, dice: random.Random) -> Call:
+        call = stalls(dice.uniform(0, 3), 120)
+        return left_after(dice.uniform(5, 30), call) if dice.random() < 0.9 else call
+
+    def quiet(t: float, dice: random.Random) -> Call:
+        lasts_s = dice.uniform(100, 200)
+        return left_after(dice.uniform(6, 18), Call(lasts_s, True, [20 + 2 * i for i in range(40)]))
+
+    calls, _ = await _traffic(leaves, seed=1)
+    assert _sent_after(calls, 1800)[0] <= 400
+    calls, _ = await _traffic(lambda t, dice: stalls(1, 120) if t < 600 else quiet(t, dice), seed=1, seconds=1800)
+    assert _sent_after(calls, 1200) == (len([at for at, _ in calls if at >= 1200]),) * 2
 
 
 @pytest.mark.asyncio

@@ -935,7 +935,8 @@ fell silent. A stream that is only open closes nothing. If the breaker stays ope
 (ProviderErrorRatioHigh says how), or the provider's key no longer works.
 
 A provider that is well again and whose model is quiet for its first minute is back a minute after the cooldown, not
-5 s after it: until its first word such a stream looks like one that stalls.
+5 s after it: until its first word such a stream looks like one that stalls. With
+`INFERROUTE_FINISH_AFTER_CLIENT_LEAVES=false` and clients that all leave before that word, it is five minutes.
 
 The state is worked out at each scrape, so a breaker nobody calls stops showing "open" when its
 cooldown ends. A stream counts as one call, by how it ends: a break counts when it comes, so a provider that breaks
