@@ -14,6 +14,7 @@ from prometheus_client import REGISTRY
 
 from app.adapters.errors import FailureKind, ProviderError
 from app.adapters.stream_events import StreamEnd, StreamStart, TextDelta
+from app.auth.keys import Limits
 from app.budget.estimate import call_bound
 from app.budget.ledger import to_nanos
 from app.core.config import settings
@@ -24,7 +25,9 @@ from app.observability.tracing import TracingContext
 from app.observability.tracing_backend import NoopBackend
 from app.rag.fencing import PREAMBLE
 from app.rag.rag_service import RetrievedDocuments
-from tests.gateway.app_harness import OPENAI_SHAPE, SONNET, STREAM_SHAPES, FakeAdapter, reply
+from app.resilience.circuit_breaker import CircuitBreaker
+from tests.fake_clock import FakeClock
+from tests.gateway.app_harness import OPENAI_SHAPE, SONNET, STREAM_SHAPES, FakeAdapter, reply, until
 from tests.gateway.test_budget_routes import capped_tenant, month_ledger
 
 
@@ -312,6 +315,49 @@ async def test_a_capped_tenant_whose_stream_broke_off_is_charged_its_reservation
     # The output (thinking included) is never reported for a broken stream, so
     # the cap holds only if the whole reservation is charged.
     assert await month_ledger(harness) == (to_nanos(bound.usd, round_up=True), 0)
+
+
+@pytest.mark.asyncio
+async def test_a_stalled_provider_takes_the_bound_of_a_few_streams_and_nothing_from_the_calls_after_them(harness):
+    """One word, and then silence: what it bills is not known, so the cap is charged the most it may be. A silent
+    test stream let everybody back in after 5 s, and each paid that again (ROUTE-N1)."""
+    clock, given_up, silent = FakeClock(), asyncio.Event(), asyncio.Event()
+    start = StreamStart("msg_x", "claude-sonnet-5-5", usage=InferRouteUsage(input_tokens=10, output_tokens=0))
+    stalled = ProviderError.no_answer("anthropic", "said nothing for 240 s", model="claude-sonnet-5-5")
+    adapter = harness.sonnet(*[[start, TextDelta("The"), given_up, stalled]] * 5, [start, TextDelta("The"), silent, stalled])
+    breaker = CircuitBreaker("anthropic", failure_threshold=5, cooldown_seconds=15, half_open_max_calls=1, clock=clock)
+    app.state.routing_service.register_circuit_breaker("anthropic", breaker)
+    harness.keys_mode()
+    harness.budgets()
+    keys = []
+    for tenant in ("acme", "beta"):
+        await harness.keys.set_tenant_limits(tenant, Limits(monthly_usd=5.0))
+        keys.append(await harness.issue(tenant))
+    body = {"model": "claude-sonnet-5-5", "messages": [{"role": "user", "content": "hi"}], "stream": True,
+            "max_tokens": 1000}
+    bound = to_nanos(call_bound(InferRouteRequest.model_validate(body), app.state.registry.get_all(),
+                                bytes_per_token=settings.budget_bytes_per_token,
+                                tokens_per_image=settings.budget_tokens_per_image,
+                                assumed_output_tokens=settings.budget_assumed_output_tokens).usd, round_up=True)
+
+    async def call(number: int) -> int:
+        return (await harness.request("POST", "/v1/chat/completions", key=keys[number % 2], json=body)).status_code
+
+    first = [asyncio.create_task(call(number)) for number in range(5)]
+    await until(lambda: len(given_up._waiters) == 5)
+    clock.advance(240)
+    given_up.set()
+    assert await asyncio.gather(*first) == [200] * 5
+    clock.advance(15)
+    test = asyncio.create_task(call(5))
+    await until(lambda: silent._waiters)  # it has said its word, and the gateway waits for more
+    for number in range(40):
+        clock.advance(3)
+        assert await call(number) == 503
+    silent.set()
+    await test
+    assert len(adapter.requests) == 6
+    assert await month_ledger(harness) == (3 * bound, 0)  # its three of the five, and none of the 20 refused
 
 
 @pytest.mark.asyncio

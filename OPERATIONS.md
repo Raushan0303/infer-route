@@ -929,9 +929,13 @@ behind it (`inferroute_provider_caller_errors_total` by `tenant_id`), tell that 
 
 A provider's breaker has been open for 2 minutes: no traffic goes to it, and its calls fail over.
 It closes by itself after a successful test call once the cooldown ends. A test call that is a stream need not end
-for that: it closes the breaker once it has run for longer than the calls that failed had, 5 s at most. If it stays
-open, the provider is down for this gateway (ProviderErrorRatioHigh says how), or the provider's key no
-longer works.
+for that: it closes the breaker once the provider still says something past the age at which the failed ones ended, 5 s
+at most. That most doubles with each opening in a row, as the cooldown does, up to the age at which the failed streams
+fell silent. A stream that is only open closes nothing. If the breaker stays open, the provider is down for this gateway
+(ProviderErrorRatioHigh says how), or the provider's key no longer works.
+
+A provider that is well again and whose model is quiet for its first minute is back a minute after the cooldown, not
+5 s after it: until its first word such a stream looks like one that stalls.
 
 The state is worked out at each scrape, so a breaker nobody calls stops showing "open" when its
 cooldown ends. A stream counts as one call, by how it ends: a break counts when it comes, so a provider that breaks
@@ -940,6 +944,22 @@ as gone well if it had run for longer than the ones that broke, and hardly or no
 label is the provider, or `provider/model family` for a named model. One tenant's failures do not open the
 breaker the others use. They do show here when no tenant's calls are answered, so with a single tenant
 calling, check that tenant's requests as well as the provider.
+
+**When the provider's streams stalled** (they begin, say a word and then nothing), look at the capped tenants. Each such
+stream holds its whole bound for as long as it waits, and is then charged it, since the provider never says what it
+cost. Most of them were sent in the two to four minutes before the first was given up (15 when they stall inside a
+thinking block). After that it is 15 to 20 in half an hour, for all tenants together (simulated, at 4 calls a second).
+What they took beyond the estimate of what came:
+
+```sql
+SELECT tenant_id, count(*), round(sum(charged_usd - COALESCE(cost_usd_exact, 0)), 2) AS beyond_estimate_usd
+FROM usage_log WHERE created_at > now() - interval '1 hour' AND charged_usd > COALESCE(cost_usd_exact, 0)
+GROUP BY tenant_id ORDER BY 3 DESC LIMIT 20;
+```
+
+A tenant that gets a 402 for it needs a higher cap until the period ends (`PUT /v1/admin/tenants/{tenant}` replaces the
+whole plan, so send all of it). `ledger reset` gives nothing back: usage_log has the same charge. Compare with the
+provider's bill before you do more.
 
 ### ProviderOutOfRouting
 

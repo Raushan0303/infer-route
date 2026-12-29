@@ -472,6 +472,10 @@
   "why": "The two are set together: a gate has an admission of a breaker only when it has the breaker, and started() comes only after admit() let the call through both."
  },
  {
+  "id": "app/resilience/breakers.py::Gate.goes_on::boolean::'and'->'or'#1",
+  "why": "The two are set together: a gate has an admission of a breaker only when it has the breaker, and goes_on() comes only after admit() let the call through both."
+ },
+ {
   "id": "app/resilience/breakers.py::Gate.left::boolean::'and'->'or'#1",
   "why": "The two are set together: a gate has an admission of a breaker only when it has the breaker, and left() comes only after admit() let the call through both."
  },
@@ -488,8 +492,8 @@
   "why": "Never read: only _with_running() makes a tally whose young streams are looked at, and it gives their number."
  },
  {
-  "id": "app/resilience/circuit_breaker.py::Admission::constant::'0.0'->'1.0'#1",
-  "why": "Read only of a test call, and admit(), which makes those, always gives the time."
+  "id": "app/resilience/circuit_breaker.py::_Reply.silent_s::constant::'0.0'->'1.0'#1",
+  "why": "Read only against PROVEN_AFTER_S, by record_left: no silence and a second of it are both below 5 s."
  },
  {
   "id": "app/resilience/circuit_breaker.py::FailureWindow.add::arithmetic::'//'->'/'#1",
@@ -505,7 +509,7 @@
  },
  {
   "id": "app/resilience/circuit_breaker.py::CircuitBreaker.__init__::constant::'0.0'->'1.0'#1",
-  "why": "Read only while the breaker is open or half-open, and every opening sets it first."
+  "why": "Read only while the breaker is open or half-open, and the first opening sets it (_trip)."
  },
  {
   "id": "app/resilience/circuit_breaker.py::CircuitBreaker.__init__::constant::'0.0'->'1.0'#2",

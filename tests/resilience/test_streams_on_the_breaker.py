@@ -50,6 +50,12 @@ async def _started(breaker: CircuitBreaker, source: str) -> Admission:
     return admission
 
 
+def _says_more(breaker: CircuitBreaker, *admissions: Admission) -> None:
+    for admission in admissions:
+        breaker.record_going_on(admission, waiting=False)
+        breaker.record_going_on(admission, waiting=True)
+
+
 async def _broken_by(breaker: CircuitBreaker, clock: FakeClock, sources: str = "abcde", ran_s: float = 0.0) -> None:
     """Streams of `sources`, begun together and broken off together after `ran_s`."""
     begun = [(source, await _started(breaker, source)) for source in sources]
@@ -575,8 +581,10 @@ async def test_a_test_stream_closes_it_once_it_has_run_for_longer_than_the_broke
     test = await _started(breaker, "a")
     if proven_after_s:
         clock.advance(proven_after_s - 0.1)
+        _says_more(breaker, test)
         assert breaker.state is HALF_OPEN and breaker.state_now is HALF_OPEN
         clock.advance(0.1)
+        _says_more(breaker, test)
     assert breaker.state_now is CLOSED  # what the metrics read, with no call to notice
     assert await breaker.admit("b") is not None and breaker.state is CLOSED
     clock.advance(600)
@@ -620,6 +628,7 @@ async def test_a_test_stream_that_had_proven_itself_has_closed_it_when_its_clien
     breaker = await _half_open(clock := FakeClock(), 90.0)
     test = await _started(breaker, "a")
     clock.advance(PROVEN_AFTER_S)
+    _says_more(breaker, test)
     await getattr(breaker, ends)(test)
     assert breaker.state is CLOSED
 
@@ -678,10 +687,11 @@ async def test_test_streams_that_break_off_open_it_again_for_twice_as_long():
 @pytest.mark.asyncio
 async def test_the_first_of_two_test_streams_closes_it_though_the_second_began_later():
     breaker = await _half_open(clock := FakeClock(), 2.0)
-    await _started(breaker, "a")
+    first = await _started(breaker, "a")
     clock.advance(1)
-    await _started(breaker, "b")
+    second = await _started(breaker, "b")
     clock.advance(1)
+    _says_more(breaker, first, second)
     assert breaker.state is CLOSED
 
 
@@ -690,6 +700,7 @@ async def test_a_test_stream_that_breaks_off_after_it_was_proven_has_closed_it_w
     breaker = await _half_open(clock := FakeClock(), 2.0)
     first, second = await _started(breaker, "a"), await _started(breaker, "b")
     clock.advance(30)
+    _says_more(breaker, first, second)
     await breaker.record_failure(first, "a")
     await breaker.record_failure(second, "b")
     assert breaker.state is CLOSED and breaker._failure_count == 2
@@ -710,14 +721,16 @@ async def test_a_stream_let_in_before_the_outage_closes_nothing_however_long_it_
 async def test_late_breaks_after_a_closing_lengthen_the_next_cooldown():
     """Streams that break off after two minutes: a whole window closed, in which those that then broke ran."""
     breaker = await _half_open(clock := FakeClock(), 120.0)
-    await _started(breaker, "a")
+    test = await _started(breaker, "a")
     clock.advance(PROVEN_AFTER_S)
+    _says_more(breaker, test)
     assert breaker.state is CLOSED
     await _broken_by(breaker, clock, ran_s=120)
     assert (breaker.state, breaker.cooldown_s) == (OPEN, 2 * COOLDOWN_S)
     clock.advance(2 * COOLDOWN_S)
-    await _started(breaker, "a")
-    clock.advance(PROVEN_AFTER_S)
+    test = await _started(breaker, "a")
+    clock.advance(2 * PROVEN_AFTER_S)
+    _says_more(breaker, test)
     assert breaker.state is CLOSED
     clock.advance(61)
     await _broken_by(breaker, clock, ran_s=1)
@@ -789,14 +802,17 @@ async def test_only_a_failure_of_a_known_tenant_makes_an_own_breaker():
 async def test_a_tenants_own_breaker_closes_when_its_test_stream_ends_or_runs_on():
     board, _ = _board(clock := FakeClock())
     for ends in (True, False):
-        for _ in range(5):
-            await (await _open_stream(board, "a")).failed()
+        await (await _open_stream(board, "a")).failed()  # makes its breaker, which hears of the streams begun from now on
+        broken = [await _open_stream(board, "a") for _ in range(4)]
+        clock.advance(3)
+        for gate in broken:
+            await gate.failed()
         own = board.tenant("p", None, "a", create=False)
         assert own is not None and own.state is OPEN
         clock.advance(own.cooldown_s)
-        own._proven_after_s = 3.0  # as if those had broken off after 3 s
         gate = await _open_stream(board, "a")
-        clock.advance(1 if ends else 3)
+        clock.advance(1 if ends else 3.5)
+        gate.goes_on(waiting=True)
         if ends:
             assert own.state is HALF_OPEN
             await gate.succeeded()

@@ -208,6 +208,12 @@ class Gate:
             if breaker is not None and admission is not None:
                 await breaker.record_start(admission)
 
+    def goes_on(self, *, waiting: bool) -> None:
+        """The gateway begins to wait for more of the reply, or (False) more has come: for each event of a stream."""
+        for breaker, admission in ((self._shared, self._shared_admission), (self._own, self._own_admission)):
+            if breaker is not None and admission is not None:
+                breaker.record_going_on(admission, waiting=waiting)
+
     async def succeeded(self) -> None:
         """The provider answered: a plain call, or a stream to its end."""
         if self._is_judged():

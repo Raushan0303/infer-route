@@ -108,9 +108,10 @@ async def test_tool_calls_are_held_to_the_end_and_keep_the_models_own_pieces():
     kinds = [type(e).__name__ for e in events]
     # Nothing about the tool call goes out before the message ends: a later
     # fallback or refusal could still void it, and a sent call cannot be taken back.
-    assert kinds == ["StreamStart", "TextDelta", "ToolCallDelta", "ToolCallDelta", "ToolCallDelta", "StreamEnd"]
-    assert events[2] == ToolCallDelta(index=0, id="toolu_1", name="get_weather")
-    assert [e.arguments for e in events[3:5]] == ['{"ci', 'ty": "Paris"}']
+    assert kinds == ["StreamStart", "TextDelta", "StillWriting", "StillWriting",
+                     "ToolCallDelta", "ToolCallDelta", "ToolCallDelta", "StreamEnd"]
+    assert events[4] == ToolCallDelta(index=0, id="toolu_1", name="get_weather")
+    assert [e.arguments for e in events[5:7]] == ['{"ci', 'ty": "Paris"}']
     assert json.loads(events[-1].reply.tool_calls[0].function.arguments) == {"city": "Paris"}
     assert events[-1].reply.finish_reason == "tool_calls"
 

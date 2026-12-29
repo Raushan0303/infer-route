@@ -7,7 +7,7 @@ import anyio
 
 from app.adapters.errors import FailureKind, ProviderError, ProviderUnreachable
 from app.adapters.pool import parse_max_connections
-from app.adapters.stream_events import StreamEnd, StreamEvent, StreamStart
+from app.adapters.stream_events import StillWriting, StreamEnd, StreamEvent, StreamStart
 from app.budget.estimate import InputBound, measure_input, output_token_bound
 from app.gateway.billing_context import journaled
 from app.gateway.models import InferRouteRequest, InferRouteResponse, InferRouteUsage
@@ -222,17 +222,25 @@ class OpenedStream:
         return self
 
     async def __anext__(self) -> StreamEvent:
-        try:
-            event = await self._events.__anext__()
-        except ProviderError as error:
-            await self._judge(error)
-            raise
-        self._on_event()
+        event: StreamEvent = StillWriting()
+        while isinstance(event, StillWriting):
+            self._note_wait(True)
+            try:
+                event = await self._events.__anext__()
+            except ProviderError as error:
+                await self._judge(error)
+                raise
+            self._note_wait(False)
+            self._on_event()
         if isinstance(event, StreamEnd):
             self._on_usage(event.reply.usage)
             if self.gate is not None:
                 await self.gate.succeeded()
         return event
+
+    def _note_wait(self, waiting: bool) -> None:
+        if self.gate is not None:
+            self.gate.goes_on(waiting=waiting)
 
     async def _judge(self, error: ProviderError) -> None:
         """What the provider's stream breaking off says of the provider, as FailoverChain reads a plain call's failure."""
@@ -632,6 +640,7 @@ class RoutingService:
 
         def judged_by(opened: OpenedStream, gate: Gate) -> None:
             opened.gate = gate
+            gate.goes_on(waiting=False)  # nobody reads it yet
 
         return await self._execute(plan, start, extra_headers, goes_on=judged_by)
 

@@ -3,6 +3,8 @@
     StreamStart     exactly once, first. The provider accepted the call and the
                     reply has begun. Nothing has reached the client before it,
                     so up to this event the gateway may still fail over.
+    StillWriting    the provider wrote something that is not passed on, or not
+                    yet: thinking, a tool's input. Goes no further than routing
     TextDelta       answer text, as it arrives
     ToolCallDelta   a tool call: its id and name first, then its arguments in pieces
     RefusalDelta    the provider declined; the text says why
@@ -28,6 +30,11 @@ class StreamStart:
     # What the provider has counted so far (Anthropic reports the input when
     # the reply starts). The usage of a stream that never finishes.
     usage: InferRouteUsage | None = None
+
+
+@dataclass(frozen=True)
+class StillWriting:
+    """Tells the breakers a provider at work from one that has stalled. A ping or a comment makes none (silence.py)."""
 
 
 @dataclass(frozen=True)
@@ -68,4 +75,4 @@ class StreamEnd:
     usage_reported: bool = True
 
 
-StreamEvent = StreamStart | TextDelta | ToolCallDelta | AnnotationsDelta | RefusalDelta | ReasoningDelta | StreamEnd
+StreamEvent = StreamStart | StillWriting | TextDelta | ToolCallDelta | AnnotationsDelta | RefusalDelta | ReasoningDelta | StreamEnd

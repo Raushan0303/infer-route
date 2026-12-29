@@ -15,7 +15,7 @@ import pytest
 from app.adapters import openai as openai_module
 from app.adapters.errors import FailureKind, ProviderError
 from app.adapters.openai import OpenAIAdapter
-from app.adapters.stream_events import RefusalDelta, StreamStart, TextDelta, ToolCallDelta
+from app.adapters.stream_events import RefusalDelta, StillWriting, StreamStart, TextDelta, ToolCallDelta
 from app.resilience.timeouts import ReadTimeouts
 from tests.adapters.test_openai_adapter import KEY, Upstream, _adapter, _ok, _req
 from tests.adapters.test_openai_stream import _chunk, _sse
@@ -320,7 +320,7 @@ async def test_pieces_with_nothing_in_them_are_no_events():
                             _chunk({"content": 7, "refusal": 7}), {**_chunk(), "choices": None}, _chunk({"content": "hi"}),
                             {**_chunk(), "choices": [{"index": 1, "delta": {"content": "another choice"}}, "odd"]},
                             {**_chunk(), "choices": [{"delta": {"refusal": "no"}}]}, _chunk({}, "stop"))
-    assert events[1:-1] == [TextDelta("hi"), RefusalDelta("no")]
+    assert [event for event in events[1:-1] if event != StillWriting()] == [TextDelta("hi"), RefusalDelta("no")]
     assert (events[-1].reply.content, events[-1].reply.refusal) == ("hi", "no")
 
 

@@ -11,7 +11,7 @@ import httpx2
 import pytest
 
 from app.adapters.errors import ProviderError
-from app.adapters.stream_events import StreamStart, ToolCallDelta
+from app.adapters.stream_events import StillWriting, StreamStart, ToolCallDelta
 from app.cache.coalescer import RequestCoalescer
 from app.cache.exact_cache import ExactMatchCache
 from app.cache.pipeline import CachePipeline
@@ -168,7 +168,7 @@ async def test_a_stream_never_hands_out_a_half_written_tool_call(reply):
     with pytest.raises(ProviderError):
         async for event in _adapter(FakeAnthropic(reply())).stream(_req(tools=TOOLS)):
             seen.append(event)
-    assert all(isinstance(event, StreamStart) for event in seen)
+    assert all(isinstance(event, StreamStart | StillWriting) for event in seen)
     assert not any(isinstance(event, ToolCallDelta) for event in seen)
 
 

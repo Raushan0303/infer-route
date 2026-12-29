@@ -916,7 +916,7 @@ async def test_a_call_held_back_is_told_when_the_first_replica_may_take_it_not_o
         clock.advance(adapter.pool.cooldown_s)  # r1 no longer comes last: it is asked again
     for _ in range(3):
         for tenant in ("a", "b"):
-            await breaker.record_failure(tenant)
+            await breaker.record_failure(await breaker.admit(tenant), tenant)
     left_s = breaker.seconds_until_admitted()
     assert 0 < left_s < 60
     for tenant in ("a", "b", "c"):
