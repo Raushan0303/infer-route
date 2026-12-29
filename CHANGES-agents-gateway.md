@@ -3944,7 +3944,7 @@ Four reviews in a row found one more place that one tenant could fill for all th
 
 ## Found and left for later
 
-- **CI's meshloop pin**: `.github/workflows/ci.yml` installs agent-mesh `4d34411`, a commit on its `m0/integration` branch on GitHub. From this commit meshloop ends a run at once when a `Retry-After` is longer than it will wait, so the exhausted-quota contract test is an ordinary test now. Move the pin when meshloop moves, and when that branch merges into agent-mesh's master.
+- **CI's meshloop pin**: `.github/workflows/ci.yml` installs agent-mesh `f1b73af` (29 December), a commit on its `m0/integration` branch on GitHub. Since `4d34411` meshloop ends a run at once when a `Retry-After` is longer than it will wait, so the exhausted-quota contract test is an ordinary test now. Move the pin when meshloop moves, and when that branch merges into agent-mesh's master.
 - **The classifier's own cost** is a `gateway_internal` usage row for the tenant since package 11, not charged to its caps unless `INFERROUTE_GATEWAY_INTERNAL_COUNTS_AGAINST_CAPS` is on. Whether tenants pay for routing overhead is still the owner's call.
 - **Tenant ids are derived from the secret**: keys mode refuses the default, but changing a real secret still starts every tenant afresh. Section 15 (RO-3-rest) lists what a stable stored id takes.
 - **OpenAI's patch-based image models** are not in the catalog, so their images are bounded by the largest catalog figure, which their own cap (patches times a per-model multiplier, in OpenAI's vision guide) can exceed. They have no price either, so a capped tenant cannot reach them; a token quota's hold for them can be low, and the quota still counts the tokens billed.
