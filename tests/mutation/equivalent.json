@@ -524,6 +524,10 @@
   "why": "Read only while the breaker is half-open, and each half-open round sets it to 0 first (_catch_up)."
  },
  {
+  "id": "app/resilience/circuit_breaker.py::CircuitBreaker.__init__::constant::'0'->'1'#4",
+  "why": "Read only while the breaker is half-open, and each half-open round sets it to 0 first (_catch_up)."
+ },
+ {
   "id": "app/resilience/circuit_breaker.py::CircuitBreaker.__init__::constant::'1'->'2'#1",
   "why": "Read only for the result of a test call, and there is none before the first opening, which sets it (_trip)."
  },

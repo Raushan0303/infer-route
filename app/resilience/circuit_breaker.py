@@ -88,6 +88,7 @@ class _Failure:
     source: str | None
     at: float
     ran_s: float  # how long its reply had been arriving: 0 when none had begun
+    well_until: float  # when the provider last said something in it; when it was let through, if it never did
 
 
 @dataclass
@@ -247,7 +248,10 @@ class CircuitBreaker:
       all streams for as long as it was sick (ROUTE-N1).
     - each opening in a row doubles that most, as it does the cooldown, up to
       the age at which the failed streams fell silent: a provider that breaks
-      every reply off after 30 s passes a test of 5 s.
+      every reply off after 30 s passes a test of 5 s. Only streams
+      begun since the trouble did say that age (_sick_since): those that had
+      run well for ten minutes by then had minutes of words asked of a
+      provider that worked again.
 
     A stream whose client left says what it had shown by then (record_left).
     Dropped without a word, those of an autocomplete, where 99 in 100 leave
@@ -260,7 +264,10 @@ class CircuitBreaker:
 
     - half-open: once `minimum_calls` test streams have been left, and none
       has failed, it closes. Clients that never stay for PROVEN_AFTER_S kept
-      it half-open for good. One left in a silence that long is not counted.
+      it half-open for good. Those left in a silence that long show no more
+      than a stall does, so they close it only once a test call that its
+      client stays for would have failed (_left_for_as_long_as_it_takes): a
+      model that thinks for longer than its clients wait stayed shut for good.
     """
 
     def __init__(
@@ -296,8 +303,10 @@ class CircuitBreaker:
         self._running: dict[Admission, _Reply] = {}  # the calls whose streams have begun and not ended
         self._test_streams: list[Admission] = []  # those of them that are test calls'; all a refused call looks through
         self._left: deque[tuple[float, str | None]] = deque(maxlen=_LEFT_KEPT)  # of young ones: when begun, and whose
-        # Of the streams that failed since the first of these openings in a row: how long the longest ran, and up to
-        # which age the provider said something in any.
+        # When the trouble of these openings in a row began: none of the calls that brought the first of them heard
+        # anything later. Of the streams begun since then that failed: how long the longest ran, and up to which
+        # age the provider said something in any.
+        self._sick_since = math.inf
         self._failed_after_s = 0.0
         self._fell_silent_after_s = -math.inf
         self._last_failure_time = 0.0  # the one that opened it, which its cooldown runs from
@@ -306,7 +315,10 @@ class CircuitBreaker:
         # failure verdict (each opening sets it), so their success no longer closes.
         self._first_live_round = 1
         self._tests: list[Admission] = []  # while half-open: this round's test calls that are out, oldest first
-        self._tests_left = 0  # test calls' streams whose clients left, since a test call last failed
+        # Test calls' streams whose clients left, since a test call last failed: those that were saying something, and
+        # those that had long been silent.
+        self._tests_left = 0
+        self._left_in_silence = 0
         self._failed_tests: dict[str | None, float] = {}  # since it last closed: each tenant's last failed test call
         self._state = CircuitBreakerState.CLOSED
         # False for a breaker whose name must not become a metric label (a tenant, a model name a caller typed).
@@ -356,7 +368,7 @@ class CircuitBreaker:
         if self._state == CircuitBreakerState.OPEN and now == CircuitBreakerState.HALF_OPEN:
             self._state = now
             self._test_round += 1
-            self._tests_left = 0
+            self._tests_left = self._left_in_silence = 0
             logger.info("Circuit breaker %s: OPEN → HALF_OPEN", self.provider_id)
         elif self._state == CircuitBreakerState.HALF_OPEN and now == CircuitBreakerState.OPEN:
             # Its test call never reported (lost to a path that records
@@ -459,13 +471,27 @@ class CircuitBreaker:
                 await self.record_success(admission, admission.source)
             elif ran_s * every.failures > every.failed_after_s:
                 self._left.append((reply.began, admission.source))
-        elif reply is not None and admission in self._tests and reply.silent_s(self._clock()) < PROVEN_AFTER_S:
-            self._tests_left += 1
-            if self._tests_left >= self._minimum_calls:
+        elif reply is not None and admission in self._tests:
+            if reply.silent_s(self._clock()) < PROVEN_AFTER_S:
+                self._tests_left += 1
+            else:
+                self._left_in_silence += 1
+            if self._tests_left >= self._minimum_calls or self._left_for_as_long_as_it_takes(admission):
                 logger.info("Circuit breaker %s: HALF_OPEN → CLOSED (%d test streams were left, and none failed)",
-                            self.provider_id, self._tests_left)
+                            self.provider_id, self._tests_left + self._left_in_silence)
                 self._close()
         await self.record_no_verdict(admission)
+
+    def _left_for_as_long_as_it_takes(self, admission: Admission) -> bool:
+        """Whether test streams were left in silence for so long that one whose client stays would have shown a stall.
+
+        None failed for twice the time a test call may take, and none that is out is older than the one left now: one
+        that somebody waits out is the oldest until it fails. After once that time, a provider that stalled, nine in
+        ten of whose clients left, was let back in every fifteenth time.
+        """
+        since = max([self._half_open_since, *self._failed_tests.values()])
+        return (self._left_in_silence >= self._minimum_calls and self._tests[0] is admission
+                and self._clock() - since >= 2 * self._half_open_timeout)
 
     async def record_start(self, admission: Admission) -> None:
         """The reply to the call `admission` let through has begun, as a stream: how it goes on, and ends, says more."""
@@ -583,13 +609,13 @@ class CircuitBreaker:
         reply = self._running.pop(admission, None) if admission is not None else None
         ran_s = now - reply.began if reply is not None else 0.0
         took_s = max(ran_s, now - admission.at) if admission is not None else 0.0
-        if reply is not None:
+        if reply is not None and reply.began > self._sick_since:
             self._failed_after_s = max(self._failed_after_s, ran_s)
             self._fell_silent_after_s = max(self._fell_silent_after_s, reply.lasted_s(now))
         if self._state == CircuitBreakerState.HALF_OPEN and self._is_the_verdict(admission):
             self._tests = [test for test in self._tests if test is not admission]
             self._failed_tests[source] = now
-            self._tests_left = 0
+            self._tests_left = self._left_in_silence = 0
             failed = [tenant for tenant, at in self._failed_tests.items() if at >= self._half_open_since]
             if source is not None and len(failed) < 2:
                 logger.info("Circuit breaker %s: a test call failed; the others' decide", self.provider_id)
@@ -601,7 +627,8 @@ class CircuitBreaker:
             return
         longest_s = max(ran_s, self._streak_longest_s())
         self._end_streak(max(self._proven_since(longest_s), default=-math.inf))
-        self._streak.append(_Failure(source, now, ran_s))
+        well_until = now - (reply.silent_s(now) if reply is not None else took_s)
+        self._streak.append(_Failure(source, now, ran_s, well_until))
         self._window.add(failed=True, source=source, ran_s=ran_s)
         why = self._reason_to_open()
         if why is not None:
@@ -675,7 +702,7 @@ class CircuitBreaker:
         every = self._window.total()
         return every.calls > every.failures or bool(self._proven_since(every.longest_s))
 
-    def _trip(self, took_s: float = 0.0) -> None:
+    def _trip(self, took_s: float) -> None:
         """Open, for twice as long as last time unless it stayed closed for a whole window since.
 
         Up to when the call that opens it was let through, `took_s` ago: a provider that breaks its
@@ -688,6 +715,7 @@ class CircuitBreaker:
         if self._state == CircuitBreakerState.CLOSED and now - took_s - self._closed_at >= self._window_s:
             self._trips = 0
         if self._trips == 0:
+            self._sick_since = max((failure.well_until for failure in self._streak), default=now)
             self._failed_after_s = self._window.total().longest_s
             self._fell_silent_after_s = -math.inf
         self._trips += 1
