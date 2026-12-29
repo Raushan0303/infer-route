@@ -8,6 +8,7 @@
   replay writes it: rows at least once (usage_log's row_id index makes it
   exactly once), never lost.
 """
+import asyncio
 import fcntl
 import json
 import os
@@ -86,6 +87,29 @@ def test_an_append_that_waited_out_a_claim_goes_to_the_new_outbox(tmp_path):
     assert child.wait(timeout=30) == 0, child.communicate()[1][-2000:]
     assert [json.loads(line)["n"] for line in claim.read_text().splitlines()] == ["early"]
     assert [json.loads(line)["n"] for line in outbox.path.read_text().splitlines()] == ["late"]
+
+
+@pytest.mark.asyncio
+async def test_a_replay_waits_for_an_append_that_is_half_way_and_then_writes_its_row(tmp_path):
+    """A claim made meanwhile held half a row: the replay dropped it as torn and removed the file, and the append
+    went on into a file without a name. That bill was gone."""
+    outbox = UsageOutbox(tmp_path / "usage_outbox.jsonl")
+    outbox.append({"n": "early"})
+    written: list[str] = []
+
+    async def write(row: dict) -> None:
+        written.append(row["n"])
+
+    with open(outbox.path, "ab", buffering=0) as appending:  # noqa: ASYNC230 - the other process
+        fcntl.flock(appending, fcntl.LOCK_EX)  # as an append in another process holds it
+        appending.write(b'{"n": ')
+        replay = asyncio.create_task(outbox.replay(write))
+        await asyncio.sleep(0.3)
+        assert not replay.done() and written == []
+        appending.write(b'"late"}\n')
+        fcntl.flock(appending, fcntl.LOCK_UN)
+    assert await asyncio.wait_for(replay, 30) == 2
+    assert written == ["early", "late"]
 
 
 _APPENDS_MANY = '''
