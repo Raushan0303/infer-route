@@ -279,6 +279,18 @@ async def test_metadata_counts_as_postgres_packed_it_however_often_it_is_replace
 
 
 @pytest.mark.asyncio
+async def test_the_hour_s_writes_count_as_postgres_packed_them(db, conn):
+    """They counted unpacked: a tenant far below its limit got a 429 when it sent its documents again."""
+    documents = [Document(id=str(i), content="a", metadata={"x": "packs well " * 2500}) for i in range(5)]
+    limit = int(1.5 * sum(_size(doc) for doc in documents))
+    for _ in range(3):
+        await VectorStore(db).upsert(TENANT, "kb", documents, max_stored_bytes=limit)
+    count, _ = await _held(conn)
+    written = await conn.fetchval("SELECT written FROM tenant_storage WHERE tenant_id = $1", TENANT)
+    assert 2 * count < written <= 3 * count + 3 < limit / 2  # less what the time between them made good
+
+
+@pytest.mark.asyncio
 async def test_a_write_that_fails_or_waits_too_long_changes_no_count_and_is_not_kept_in_memory(db, conn, monkeypatch):
     store = VectorStore(db)
     await store.upsert(TENANT, "kb", _documents("1"))
