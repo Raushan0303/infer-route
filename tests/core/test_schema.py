@@ -113,8 +113,8 @@ def test_a_start_with_nothing_to_add_asks_for_no_lock_on_a_table():
     statements = [line for script in (SCHEMA_SQL, RAG_MIGRATIONS_SQL) for line in script.splitlines()
                   if ("ADD COLUMN" in line or "INDEX IF NOT EXISTS" in line) and not line.startswith("--")]
     # 9 indexes (the audit log's is the ninth), api_keys' expires_at and scopes, the MCP grant beside
-    # api_keys' and tenant_limits' limits, the plan's semantic cache and storage limit, and rag_documents'
-    # embedding_model and stored_bytes.
+    # api_keys' and tenant_limits' limits, the plan's semantic cache and storage limit, tenant_storage's
+    # deletions, and rag_documents' embedding_model.
     assert len(statements) == len(NEW_USAGE_COLUMNS) + len(NEW_FEEDBACK_COLUMNS) + 9 + 6 + 2
     for line in statements:
         assert line.startswith("DO $$ BEGIN IF ") and line.endswith(" END IF; END $$;"), line

@@ -6,6 +6,8 @@ Skipped without INFERROUTE_TEST_POSTGRES_DSN (tests/postgres_server.py).
 """
 import asyncio
 import base64
+import json
+import math
 import os
 import random
 
@@ -16,7 +18,7 @@ import pytest_asyncio
 from app.auth.tenant_data import delete_tenant_rows
 from app.core import tenant_storage
 from app.core.connection_share import PoolBusy
-from app.core.database import MIGRATIONS, RAG_STORED_BYTES_SQL, Database
+from app.core.database import TENANT_DELETIONS_SQL, Database
 from app.core.tenant_storage import StorageFull, WrittenTooMuch
 from app.rag import store as store_module
 from app.rag.store import RAG_STORE, Document, VectorStore
@@ -91,9 +93,6 @@ async def test_a_document_counts_for_no_less_than_the_table_grows_by(db, conn, s
     assert counted == summed >= grown
     if shape in ("vector", "metadata"):  # where the bytes are, it is no guess
         assert counted < 1.15 * grown
-    # A row an earlier release wrote has no size of its own; what the row says of itself is as good.
-    await conn.execute("UPDATE rag_documents SET stored_bytes = NULL")
-    assert (await _held(conn))[1] >= grown
 
 
 @pytest.mark.asyncio
@@ -249,6 +248,34 @@ async def test_rows_no_count_heard_of_are_counted_again_after_a_day(db, conn):
     await conn.execute("UPDATE tenant_storage SET counted_at = counted_at - interval '1 day'")
     await store.upsert(TENANT, "kb", _documents("4"))
     assert await _held(conn) == (3 * SMALL, 3 * SMALL)
+    await conn.execute("DELETE FROM rag_documents WHERE id = '3'")
+    await conn.execute("UPDATE tenant_storage SET bytes = NULL")  # as OPERATIONS.md has the operator do it
+    await store.upsert(TENANT, "kb", _documents("5"))
+    assert await _held(conn) == (3 * SMALL, 3 * SMALL)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("size, replaced_by", [(20, 60_000), (60_000, 20)])
+async def test_a_document_the_release_before_replaced_counts_for_what_it_is_now(db, conn, size, replaced_by):
+    """That release leaves what it does not know of. 1 MB counted for 64 MB, and the other way for too much."""
+    store = VectorStore(db)
+    await store.upsert(TENANT, "kb", _documents("1", "2", text=_random_text(size)))
+    text = _random_text(replaced_by)
+    await conn.execute("UPDATE rag_documents SET content = $1, embedding = NULL, metadata = '{}'", text)
+    await conn.execute("UPDATE tenant_storage SET counted_at = counted_at - interval '1 day'")
+    await store.upsert(TENANT, "kb", _documents("3"))
+    counted = 2 * _size(Document(id="1", content=text)) + SMALL
+    assert await _held(conn) == (counted, counted)
+
+
+@pytest.mark.asyncio
+async def test_metadata_counts_as_postgres_packed_it_however_often_it_is_replaced(db, conn):
+    store, document = VectorStore(db), Document(id="1", content="a", metadata={"x": "packs well " * 2000})
+    for _ in range(3):
+        await store.upsert(TENANT, "kb", [document])
+        counted, summed = await _held(conn)
+        assert counted == summed < _size(document) / 5
+    assert await store.delete(TENANT, "kb") == 1 and await _held(conn) == (0, 0)
 
 
 @pytest.mark.asyncio
@@ -283,29 +310,14 @@ async def test_a_refused_upsert_leaves_nothing_in_memory(db):
 
 @pytest.mark.asyncio
 async def test_a_table_the_migration_has_not_reached_stores_as_before(db, conn):
-    await conn.execute("ALTER TABLE rag_documents DROP COLUMN stored_bytes")
+    await conn.execute("ALTER TABLE tenant_storage DROP COLUMN deletions")
     store = VectorStore(db)
     await store.refuse_past_limit(TENANT, "kb", _documents("1", "2"), with_vectors=False, max_stored_bytes=1)
     assert (await store.upsert(TENANT, "kb", _documents("1", "2"), max_stored_bytes=1)).persisted
     assert await store.delete(TENANT, "kb", ["1"]) == 1 and set(await _texts(conn)) == {"2"}
-    await conn.execute(RAG_STORED_BYTES_SQL)  # and once it has, the limit holds, in the same process
+    await conn.execute(TENANT_DELETIONS_SQL)  # and once it has, the limit holds, in the same process
     with pytest.raises(StorageFull):
         await store.upsert(TENANT, "kb", _documents("3"), max_stored_bytes=1)
-
-
-@pytest.mark.asyncio
-async def test_the_migration_adds_the_size_to_a_table_in_use_without_rewriting_it(db, conn, fresh_dsn):
-    await conn.execute("ALTER TABLE rag_documents DROP COLUMN stored_bytes")
-    await conn.execute("DELETE FROM schema_migrations WHERE version = 10")
-    await conn.execute("INSERT INTO rag_documents (id, tenant_id, namespace, content) "
-                       "SELECT n, 't_old', 'kb', 'text' FROM generate_series(1, 1000) n")
-    file = await conn.fetchval("SELECT pg_relation_filenode('rag_documents')")
-    later = await migrated(fresh_dsn)
-    await later.close()
-    assert later.migration == {"schema": "ok", "rag": "ok", "indexes": "ok"}
-    assert await conn.fetchval("SELECT pg_relation_filenode('rag_documents')") == file
-    assert await conn.fetchval("SELECT count(*) FROM rag_documents WHERE stored_bytes IS NULL") == 1000
-    assert [m.needs_pgvector for m in MIGRATIONS if m.version in (9, 10)] == [False, True]
 
 
 # --- Deleting --------------------------------------------------------------
@@ -341,6 +353,84 @@ async def test_another_instance_does_not_find_a_deleted_document_in_its_memory(d
     assert await there.get_document(TENANT, "kb", "1") is None
     assert set(there._store[f"{TENANT}:kb"]) == {"2"}
     assert (await there.get_document(TENANT, "kb", "2")).content == "a"
+
+
+async def _only_in_memory(store: VectorStore, *ids: str, namespace: str = "kb") -> None:
+    """An upsert while Postgres is away for this instance."""
+    async def away(*args):
+        return False
+
+    persist, store._persist = store._persist, away
+    try:
+        assert not (await store.upsert(TENANT, namespace, _documents(*ids))).persisted
+    finally:
+        store._persist = persist
+
+
+@pytest.mark.asyncio
+async def test_a_deletion_reaches_a_document_only_another_instance_has(db, conn):
+    """It was served again and again: no row was missing, since Postgres never had one."""
+    here, there = VectorStore(db), VectorStore(db)
+    await _only_in_memory(there, "1")
+    await _only_in_memory(there, "1", namespace="other")
+    assert (await there.get_document(TENANT, "kb", "1")).content == "a"  # nothing was ever deleted
+    assert await here.delete(TENANT, "other", ["2"]) == 0
+    assert (await there.get_document(TENANT, "kb", "1")).content == "a"  # only in another namespace
+
+    assert await here.delete(TENANT, "kb", ["1"]) == 0  # none Postgres knew of
+    assert await there.get_document(TENANT, "kb", "1") is None
+    assert set(there._store) == {f"{TENANT}:other"}
+    assert await there.get_document(TENANT, "other", "1") is None
+
+    await _only_in_memory(there, "1")  # stored again since
+    assert (await there.get_document(TENANT, "kb", "1")).content == "a"
+    await conn.execute("UPDATE tenant_storage SET deletions = NULL")
+    await here.delete(TENANT, "kb")
+    assert await there.get_document(TENANT, "kb", "1") is None
+
+
+@pytest.mark.asyncio
+async def test_the_look_for_documents_postgres_took_after_all_forgets_the_deleted_ones(db):
+    here, there = VectorStore(db), VectorStore(db)
+    await _only_in_memory(there, "1", "2", "3")
+    await here.delete(TENANT, "kb", ["1"])
+    await here.upsert(TENANT, "kb", _documents("2"))
+    await here.upsert(TENANT, "kb", _documents("3", text="another text"))
+    await _only_in_memory(there, "4")
+    await there.recheck_unpersisted(TENANT, "kb")
+    assert {doc.id: doc.persisted for doc in there._store[f"{TENANT}:kb"].values()} == {"2": True, "4": False}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("postgres_ahead_s", [-7200, 7200])
+async def test_a_deletion_s_time_needs_no_clocks_that_agree(db, monkeypatch, postgres_ahead_s):
+    monkeypatch.setattr(tenant_storage, "_DELETIONS", tenant_storage._DELETIONS.replace(
+        "clock_timestamp()", f"clock_timestamp() + interval '{postgres_ahead_s} seconds'"))
+    here, there = VectorStore(db), VectorStore(db)
+    await _only_in_memory(there, "1")
+    await here.delete(TENANT, "kb")
+    await _only_in_memory(there, "2")
+    assert await there.get_document(TENANT, "kb", "1") is None
+    assert (await there.get_document(TENANT, "kb", "2")).content == "a"
+
+
+@pytest.mark.asyncio
+async def test_deletions_in_many_namespaces_keep_a_few_times_and_the_latest_of_the_rest(db, conn):
+    store, since = VectorStore(db), {}
+
+    async def kept() -> dict[str, float]:
+        return json.loads(await conn.fetchval("SELECT deletions FROM tenant_storage WHERE tenant_id = $1", TENANT))
+
+    for n in range(23):
+        await store.delete(TENANT, f"kb{n}")
+        since |= await kept()
+        assert len(await kept()) == min(n + 1, 21)
+    assert await kept() == {"": since["kb2"], **{f"kb{n}": since[f"kb{n}"] for n in range(3, 23)}}
+    await store.delete(TENANT, "kb5")  # known: nothing leaves
+    assert set(await kept()) == {"", *(f"kb{n}" for n in range(3, 23))} and (await kept())["kb5"] > since["kb22"]
+    ago = {name: await tenant_storage.since_deletion(conn, TENANT, RAG_STORE, name) for name in ("kb0", "new", "kb22")}
+    assert ago["kb0"] >= since["kb22"] - since["kb2"] and ago["new"] > ago["kb22"] >= 0
+    assert await tenant_storage.since_deletion(conn, "t_none", RAG_STORE, "kb") == math.inf
 
 
 @pytest.mark.asyncio

@@ -166,6 +166,21 @@ async def test_feedback_stops_at_its_limit_and_is_not_kept_in_memory_past_it(rag
 
 
 @pytest.mark.asyncio
+async def test_feedback_without_a_comment_is_counted_again_too(rag, monkeypatch):
+    """The sum left such rows out, so the daily count began at nothing and the limit with it."""
+    monkeypatch.setattr(feedback_module, "db", rag.db)
+    rag.set_state(feedback_store=FeedbackStore())
+    monkeypatch.setattr(settings, "feedback_max_bytes_per_tenant", 3 * (350 + 2 * 32))
+    key, statuses = await rag.issue("acme"), []
+    for n in range(5):
+        r = await rag.request("POST", "/v1/feedback", key=key, json={"trace_id": f"{n:032}", "thumbs": "up", "comment": None})
+        statuses.append(r.status_code)
+        async with (await rag.db.get_pool()).acquire() as conn:
+            await conn.execute("UPDATE tenant_storage SET counted_at = counted_at - interval '1 day'")
+    assert statuses == [200, 200, 200, 403, 403]
+
+
+@pytest.mark.asyncio
 async def test_an_entry_of_feedback_counts_for_no_less_than_the_table_grows_by(rag, monkeypatch):
     monkeypatch.setattr(feedback_module, "db", rag.db)
     store = FeedbackStore()

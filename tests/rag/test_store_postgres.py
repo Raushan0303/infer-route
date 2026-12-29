@@ -259,22 +259,22 @@ async def test_two_batches_of_the_same_ids_in_opposite_orders_both_reach_postgre
     # held a row the other then waited for, and Postgres refused one batch as a
     # deadlock: it lived in one process's memory only. A statement for each
     # document, and a pause after a batch's first, make that interleaving certain.
-    # On a table migration 10 has not reached: on one it has, the tenant's count lets one batch in at a time.
+    # In a database migration 10 has not reached: on one it has, the tenant's count lets one batch in at a time.
     db, other_instance = await migrated(fresh_dsn), Database()
     await other_instance.connect(fresh_dsn, 1, 4)
     async with (await db.get_pool()).acquire() as conn:
-        await conn.execute("ALTER TABLE rag_documents DROP COLUMN stored_bytes")
+        await conn.execute("ALTER TABLE tenant_storage DROP COLUMN deletions")
     ids = ["d-a", "d-b", "d-c"]
     await VectorStore(db).upsert("t_a", "kb", [Document(id=i, content="earlier") for i in existing])
     columns = store_module._columns
     statements: Counter[asyncio.Task] = Counter()
 
-    async def pause_before_the_second_statement(documents, sizes, pauses):
+    async def pause_before_the_second_statement(documents, pauses):
         task = asyncio.current_task()
         statements[task] += 1
         if statements[task] == 2:
             await asyncio.sleep(0.3)  # the other batch sends its first meanwhile
-        return await columns(documents, sizes, pauses)
+        return await columns(documents, pauses)
 
     monkeypatch.setattr(store_module, "_columns", pause_before_the_second_statement)
     monkeypatch.setattr(store_module, "_DOCUMENTS_PER_STATEMENT", 1)
