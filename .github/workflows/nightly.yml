@@ -1,8 +1,9 @@
 name: Nightly
 
 # What is too slow or too heavy for every push: mutation testing on the code that bills, refuses and
-# serves (ci/mutate.py, a few thousand test runs, in six parallel jobs), two gateway processes sharing
-# one Redis and one Postgres, and the previous release against today's schema (tests/smoke).
+# serves (ci/mutate.py, a few thousand test runs, in six parallel jobs), the whole one-host deployment
+# started once (ops/smoke_deploy.py), two gateway processes sharing one Redis and one Postgres, and the
+# previous release against today's schema (tests/smoke).
 # `make test-nightly` and `make mutate` run the same steps on a developer's machine.
 on:
   schedule:
@@ -89,6 +90,20 @@ jobs:
           name: cpu-per-call
           path: benchmarks/results/cpu_per_call.json
           if-no-files-found: ignore
+
+  # All of ops/deploy/compose.yml: the CI job `image` starts only the gateway and its stores. Prometheus,
+  # Alertmanager, Grafana and the backup are asked here, and one alert is seen to arrive and to end, with the
+  # shipped waits: 12 minutes. No secret is used: the script makes its own.
+  deployment:
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.14"
+      - name: Start the whole deployment, fill the dashboard, make an alert arrive
+        run: make smoke-deploy PYTHON=python
 
   # Each job takes whole modules, about a sixth of the mutants, and is held to the bar by itself. `--shard`
   # deals out every module in TARGETS, so one added there is in one of the jobs without a change here.

@@ -44,7 +44,11 @@ and in `/v1/health` for the admin token. During a roll-out, split any rate by bu
 **One host.** `ops/deploy/compose.yml` is a whole deployment on one machine: the gateway, two Redis
 servers, Postgres, the nightly backup, Prometheus, Alertmanager and Grafana with the dashboard (on
 `127.0.0.1:3000`: use an SSH tunnel). Its header says which settings it
-takes. It is the file the smoke test starts. One host is one point of failure, and a deploy there has a
+takes. `make smoke-image` starts the gateway of it and its stores; `make smoke-deploy` (`ops/smoke_deploy.py`,
+nightly in CI, about 12 minutes) starts all of it beside a fake provider and an alert receiver, on ports of its own,
+and checks that both targets are scraped, each rule evaluates, the backup holds `usage_log` and its time reaches
+Prometheus, the dashboard's panels have data, and InferRouteDown arrives and is resolved. It says nothing of your
+own receiver: send yourself one alert after filling it in. One host is one point of failure, and a deploy there has a
 gap of a drain and a start; two or more instances run the same image under an orchestrator, each with
 an outbox volume of its own. The volumes there share the host's disk, and its rules watch that disk and
 the host's memory ([OutboxDiskLow](#outboxdisklow), [InferRouteMemoryHigh](#inferroutememoryhigh)).
@@ -364,7 +368,8 @@ Default taken 2026-12-26, owner to confirm: a nightly `pg_dump` kept 30 days, pl
 `inferroute-<UTC time>.dump` (custom format) to `BACKUP_DIR`, renames it into place only once `pg_restore` has read all of it (every table's data, into `/dev/null`; `--list` reads only the table of contents and passes a dump cut off in its data), and then removes dumps
 older than `BACKUP_KEEP_DAYS` (30). A run that is killed leaves `.inferroute-<UTC time>.dump.partial`, up to a whole dump's size; the next run a day later removes it. `ops/deploy/compose.yml` runs it every night
 (`ops/backup/nightly.sh`, at `BACKUP_HOUR_UTC`, 2, and at once when it starts and the last such hour
-has no backup);
+has no backup). A dump without `usage_log` is refused as a failure, so the first try of a new deployment, made before
+the gateway has its tables, may fail; the next, 15 minutes later, does not;
 elsewhere run it from cron or a Kubernetes CronJob, with `BACKUP_METRICS_FILE` in the folder
 node_exporter's textfile collector reads, or [BackupStale](#backupstale) fires ([BackupShrunk](#backupshrunk) reads it too). Run it as a role that
 can read every table, with the password in `PGPASSWORD` or `~/.pgpass`, never in the DSN (`PG_BIN` names
@@ -743,7 +748,8 @@ stats` says who has it.
 Prometheus has not scraped an instance for 2 minutes. The process is gone, is not listening, or
 refuses the scrape's token (a 401 shows as `up` 0 too). Check the instance is running and its
 liveness answers; check Prometheus's target page for the error. A 401 means the metrics token in
-Prometheus's credentials file is not the gateway's `INFERROUTE_METRICS_TOKEN`. Alertmanager holds
+Prometheus's credentials file is not the gateway's `INFERROUTE_METRICS_TOKEN`; "permission denied" means Prometheus's
+user (65534) cannot read that file, as with mode 600 under your own name. Alertmanager holds
 back every other alert from that instance while this one fires.
 
 ### InferRouteRestarting
@@ -1071,7 +1077,8 @@ in time, so lower `INFERROUTE_TRACE_SAMPLE_RATIO`.
 No Postgres backup has succeeded for over 26 hours, or Prometheus sees no backup metric at all.
 Everything the gateway cannot lose is in Postgres, so this is the one ticket to clear the same day.
 Look at the backup job's log (`docker compose ... logs backup`, or your cron's): "the backup failed"
-is followed by pg_dump's reason (a password, a full disk, a pg_dump older than the server). Run
+is followed by pg_dump's reason (a password, a full disk, a pg_dump older than the server), or by "the dump holds no
+usage_log": `BACKUP_DSN` names another database, or the gateway never made its tables. Run
 `ops/backup/pg_backup.sh` by hand once it is fixed; the alert ends when its metric is scraped. When
 dumps are there and the alert still fires, the way to Prometheus is broken: `BACKUP_METRICS_FILE`,
 node_exporter's textfile collector, the scrape (a "warning: the backup is good, but ..." line in the
