@@ -339,6 +339,30 @@ async def test_a_stream_begun_before_the_trouble_asks_for_no_more_words(ran_s):
 
 
 @pytest.mark.asyncio
+async def test_the_trouble_begins_with_the_last_word_of_any_failed_stream_not_the_first_to_fall_silent():
+    """A stream begun between the two ran well for ten seconds of a provider that still worked: no test need do so."""
+    breaker = _breaker(clock := FakeClock())
+    begun = [await _started(breaker, source) for source in "abcde"]
+    clock.advance(1)
+    for admission in begun[:4]:
+        breaker.record_going_on(admission, waiting=True)
+    clock.advance(1)
+    between = await _started(breaker, "u")
+    await _speaks(breaker, clock, begun[4], 1)
+    await _speaks(breaker, clock, between, 9)
+    clock.advance(110)
+    for source, admission in [*zip("abcde", begun, strict=True), ("u", between)]:
+        await breaker.record_failure(admission, source)
+    clock.advance(breaker.cooldown_s)
+    await _fail(breaker, clock, "xy", spoke_s=1, silent_s=120)
+    assert breaker.state is OPEN
+    clock.advance(breaker.cooldown_s)
+    test = await _started(breaker, "z")
+    await _speaks(breaker, clock, test, PROVEN_AFTER_S)
+    assert breaker.state is CLOSED
+
+
+@pytest.mark.asyncio
 async def test_the_longest_of_the_failed_streams_says_how_long_a_test_must_go_on_not_the_last():
     breaker = _breaker(clock := FakeClock())
     await _fail(breaker, clock, "abcde", spoke_s=4, silent_s=0)
