@@ -180,7 +180,7 @@ def test_the_metadata_size_walk_stops_at_its_cap(monkeypatch, metadata):
     sized = []
     dumps = json.dumps
     monkeypatch.setattr(routes.json, "dumps", lambda value, **kw: sized.append(value) or dumps(value, **kw))
-    assert routes._compact_json_bytes(metadata, max_depth=32, max_bytes=40 * 1024) is None
+    assert routes._compact_json_bytes(metadata, max_depth=32, max_bytes=40 * 1024, where="metadata") is None
     assert len(sized) < 500  # about 400 strings of 100 bytes fill 40 KiB; the zeros are never reached
 
 

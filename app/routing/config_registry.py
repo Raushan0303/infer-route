@@ -14,6 +14,7 @@ from typing import Any
 from app.auth.tenant_data import delete_keys_matching
 from app.core.connection_share import PoolBusy, tenant_connection
 from app.core.database import db
+from app.core.foreign_text import is_storable
 
 logger = logging.getLogger("inferroute")
 
@@ -124,6 +125,8 @@ def _text(value: Any, param: str, limit: int, *, required: bool = True) -> str:
     if not isinstance(value, str) or (required and not value) or len(value) > limit:
         raise InvalidRoutingConfig(f"{param} must be a{' non-empty' if required else ''} string of at most "
                                    f"{limit} characters", param)
+    if not is_storable(value):  # it was a 500 that told the operator nothing
+        raise InvalidRoutingConfig(f"{param} holds a NUL character or a lone surrogate, which Postgres cannot store", param)
     return value
 
 

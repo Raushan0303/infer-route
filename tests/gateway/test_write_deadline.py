@@ -314,8 +314,10 @@ async def test_each_write_within_the_deadline_still_succeeds_and_waits_for_a_con
     assert (await harness.request("POST", "/v1/routing/configs", key=ADMIN_TOKEN, json={
         "tenant": "acme", "config_id": "cfg", "targets": []})).status_code == 200
     assert acme_documents(store) == 2 and len(feedback.get_entries()) == 1
-    documents, feedback, config = ["INSERT", "SELECT", "UPDATE"], ["SET", "INSERT", "SELECT", "UPDATE", "INSERT"], ["INSERT"]
-    assert database.committed == documents + feedback + config
+    # Feedback is counted in a transaction before its own, in its tenant's turn.
+    documents, config = ["INSERT", "SELECT", "UPDATE"], ["INSERT"]
+    counted, feedback = ["SET", "SELECT", "SELECT", "UPDATE"], ["SET", "SELECT", "UPDATE", "INSERT"]
+    assert database.committed == documents + counted + feedback + config
     assert database.acquire_timeouts == [POOL_ACQUIRE_TIMEOUT_S] * 4  # the upsert asks before its embeddings too
 
 

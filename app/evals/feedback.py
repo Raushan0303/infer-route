@@ -5,8 +5,8 @@ from app.observability.metrics import feedback_total
 from app.core.config import settings
 from app.core import tenant_storage
 from app.core.connection_share import EVERY_TENANT, PoolBusy, tenant_connection
-from app.core.database import db
-from app.core.tenant_storage import StorageFull, Store
+from app.core.database import DataError, db
+from app.core.tenant_storage import DataRefused, StorageFull, Store, WrittenTooMuch
 
 logger = logging.getLogger("inferroute")
 
@@ -67,19 +67,21 @@ class FeedbackStore:
         # complete on the server. Memory is written after Postgres, so a
         # cancelled write leaves no entry here either.
         try:
-            async with tenant_connection(self._db, tenant_id) as conn, conn.transaction():
-                # It is stored for free, 10 a second and 8 KB each at most: 6 GB a day of the disk all tenants share.
-                held = await tenant_storage.hold(conn, tenant_id, FEEDBACK_STORE, settings.feedback_max_bytes_per_tenant)
-                size = _ENTRY_BYTES + 2 * len(trace_id.encode()) + len((comment or "").encode())
-                held.refuse(size, 0)
-                await tenant_storage.add(conn, tenant_id, held, size)
+            # It is stored for free, 10 a second and 8 KB each at most: 6 GB a day of the disk all tenants share.
+            size = _ENTRY_BYTES + 2 * len(trace_id.encode()) + len((comment or "").encode())
+            async with tenant_connection(self._db, tenant_id) as conn, tenant_storage.counted(
+                    self._db, conn, tenant_id, FEEDBACK_STORE, settings.feedback_max_bytes_per_tenant, size) as write:
+                await tenant_storage.finish(conn, tenant_id, write, size, size)
+                write.sending(size)
                 await conn.execute(
                     """INSERT INTO feedback (trace_id, thumbs, comment, model, provider, variant, tenant_id)
                     VALUES ($1, $2, $3, $4, $5, $6, $7)""",
                     trace_id, thumbs, comment, model, provider, variant, tenant_id,
                 )
-        except (PoolBusy, StorageFull):  # Postgres is well: an entry only this process has would be missing from every later count
+        except (PoolBusy, StorageFull, WrittenTooMuch):  # Postgres is well: an entry only this process has would be missing from every later count
             raise
+        except DataError as e:
+            raise DataRefused(e.sqlstate) from None
         except Exception as e:
             logger.warning("Failed to persist feedback to Postgres (in-memory only): %s", e)
         self._entries.append(entry)

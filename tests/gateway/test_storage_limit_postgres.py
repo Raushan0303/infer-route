@@ -2,6 +2,7 @@
 
 Skipped without INFERROUTE_TEST_POSTGRES_DSN (tests/postgres_server.py), bar the last tests.
 """
+import asyncpg
 import fakeredis
 import pytest
 import pytest_asyncio
@@ -10,7 +11,7 @@ from app.auth.keys import Limits
 from app.core.config import settings
 from app.evals import feedback as feedback_module
 from app.evals.feedback import FEEDBACK_STORE, FeedbackStore
-from app.gateway import usage
+from app.gateway import routes, usage
 from app.gateway.tenancy import tenant_id_for_name
 from app.observability.metrics import storage_refused_total
 from app.rag.rag_service import RAGService
@@ -192,6 +193,38 @@ async def test_an_entry_of_feedback_counts_for_no_less_than_the_table_grows_by(r
         assert await conn.fetchval("SELECT bytes FROM tenant_storage WHERE store = 'feedback'") >= grown
 
 
+@pytest.mark.asyncio
+async def test_what_postgres_refuses_as_data_is_a_400_and_nothing_is_kept_of_it(rag, monkeypatch):
+    """Should the gateway's own checks let something through: a 200 hid it, and a 503 asked for a retry without end."""
+    monkeypatch.setattr(feedback_module, "db", rag.db)
+    monkeypatch.setattr(routes, "refuse_unstorable", lambda *args: None)
+    feedback = FeedbackStore()
+    rag.set_state(feedback_store=feedback)
+    key = await rag.issue("acme")
+    assert (await _upsert(rag, key, "1")).status_code == 200
+    for path, body, billed in (
+            ("/v1/rag/upsert", {"documents": _documents("2", "3", text="a\0b"), "namespace": "faq"}, "yes"),
+            ("/v1/rag/upsert", {"documents": [{**_documents("2")[0], "metadata": {"a": "\0"}}], "namespace": "faq"}, "yes"),
+            ("/v1/rag/delete", {"ids": ["1", "a\0"], "namespace": "faq"}, "no"),
+            ("/v1/feedback", {"trace_id": "t1", "thumbs": "up", "comment": "a\0b"}, "no")):
+        r = await rag.request("POST", path, key=key, json=body)
+        assert (r.status_code, r.json()["error"]["code"], r.headers["x-inferroute-billed"]) == (400, "invalid_value", billed)
+        assert "SQLSTATE 22" in r.json()["error"]["message"] and "retry-after" not in r.headers
+    assert await _found(rag, key) == ["1"] and [set(held) for held in rag.store._store.values()] == [{"1"}]
+    assert feedback.get_entries() == []
+
+
+@pytest.mark.asyncio
+async def test_a_vector_of_the_wrong_size_is_not_the_caller_s_mistake(rag, monkeypatch):
+    """The embeddings model's: the documents are kept in memory, as when Postgres is away."""
+    async def short(texts, **_):
+        return [[0.1] * 3 for _ in texts], len(texts)
+
+    monkeypatch.setattr(rag.embedder, "embed_with_usage", short)
+    r = await _upsert(rag, await rag.issue("acme"), "1")
+    assert (r.status_code, r.json()["persisted"]) == (200, False)
+
+
 # --- No Postgres needed ------------------------------------------------------
 
 
@@ -223,6 +256,19 @@ async def test_a_deletion_postgres_does_not_answer_is_a_503_and_not_a_deletion(h
     r = await harness.request("POST", "/v1/rag/delete", json={"all": True})
     assert (r.status_code, r.json()["error"]["code"], r.headers["retry-after"]) == (503, "rag_store_unavailable", "5")
     assert [len(held) for held in store._store.values()] == [1]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("path, body", [("/v1/rag/upsert", {"documents": _documents("1")}), ("/v1/rag/delete", {"all": True})])
+async def test_data_postgres_refuses_is_a_400_that_no_client_repeats(harness, path, body):
+    from tests.rag.test_store import _RefusingTable
+
+    store = VectorStore(_RefusingTable(asyncpg.CharacterNotInRepertoireError("invalid byte sequence")))
+    harness.set_state(rag_service=RAGService(store, HybridRetriever(store, None)), rag_embedding=None)
+    harness.open_mode()
+    r = await harness.request("POST", path, json=body)
+    assert (r.status_code, r.json()["error"]["code"], r.json()["error"]["message"]) == (400, "invalid_value", (
+        "Postgres cannot store the text of this request (SQLSTATE 22021). Nothing was stored, and it would be refused again"))
 
 
 @pytest.mark.asyncio

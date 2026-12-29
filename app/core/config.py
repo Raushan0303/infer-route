@@ -595,6 +595,7 @@ class Settings(BaseSettings):
     # A comment is a sentence or two, not a document.
     feedback_memory_max_entries: int = Field(default=1000, gt=0)
     feedback_max_comment_chars: int = Field(default=2000, gt=0)
+    # What one tenant's may take of Postgres, and what it may write of it in an hour (app/core/tenant_storage.py).
     feedback_max_bytes_per_tenant: int = Field(default=256 * 1024 * 1024, gt=0)
 
     rag_enabled: bool = True

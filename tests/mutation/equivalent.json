@@ -737,11 +737,11 @@
  },
  {
   "id": "app/gateway/routes.py::_compact_json_bytes::arithmetic::'+'->'-'#4",
-  "why": "It only stops early at a text that cannot fit. One let through here is encoded and counted, and the check on the total below refuses it."
+  "why": "It only stops early at a text that cannot fit. One let through here is encoded and counted, and the check on the total below refuses it. (One that also holds a NUL gets the 400 for that: the same status, code and param.)"
  },
  {
   "id": "app/gateway/routes.py::_compact_json_bytes::arithmetic::'-'->'+'#2",
-  "why": "It only stops early at a text that cannot fit. One let through here is encoded and counted, and the check on the total below refuses it."
+  "why": "It only stops early at a text that cannot fit. One let through here is encoded and counted, and the check on the total below refuses it. (One that also holds a NUL gets the 400 for that: the same status, code and param.)"
  },
  {
   "id": "app/gateway/routes.py::_charged_embedding::constant::'True'->'False'#2",
