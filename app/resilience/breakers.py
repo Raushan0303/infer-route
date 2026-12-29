@@ -194,6 +194,14 @@ class Gate:
         await self._give_back(self._shared, self._shared_admission)
         await self._give_back(self._own, self._own_admission)
 
+    async def left(self) -> None:
+        """Nobody reads the reply on, and the provider had not failed: a stream counts for what it had shown."""
+        if self._is_judged():
+            return
+        for breaker, admission in ((self._shared, self._shared_admission), (self._own, self._own_admission)):
+            if breaker is not None and admission is not None:
+                await breaker.record_left(admission)
+
     async def started(self) -> None:
         """The provider's reply has begun, as a stream. How it ends is the verdict, on this gate, once (ROUTE-C1)."""
         for breaker, admission in ((self._shared, self._shared_admission), (self._own, self._own_admission)):

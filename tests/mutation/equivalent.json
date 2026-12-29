@@ -472,6 +472,10 @@
   "why": "The two are set together: a gate has an admission of a breaker only when it has the breaker, and started() comes only after admit() let the call through both."
  },
  {
+  "id": "app/resilience/breakers.py::Gate.left::boolean::'and'->'or'#1",
+  "why": "The two are set together: a gate has an admission of a breaker only when it has the breaker, and left() comes only after admit() let the call through both."
+ },
+ {
   "id": "app/resilience/circuit_breaker.py::<module>::constant::'1024'->'1025'#1",
   "why": "Tuning: how many tenants one slice tells apart. The bound itself is tested; one more tenant past a thousand changes no verdict."
  },
@@ -512,6 +516,10 @@
   "why": "Rounds are only compared with one another, and _first_live_round is set from this one at every opening, before any test call: starting the count one later moves them all."
  },
  {
+  "id": "app/resilience/circuit_breaker.py::CircuitBreaker.__init__::constant::'0'->'1'#3",
+  "why": "Read only while the breaker is half-open, and each half-open round sets it to 0 first (_catch_up)."
+ },
+ {
   "id": "app/resilience/circuit_breaker.py::CircuitBreaker.__init__::constant::'1'->'2'#1",
   "why": "Read only for the result of a test call, and there is none before the first opening, which sets it (_trip)."
  },
@@ -530,6 +538,14 @@
  {
   "id": "app/adapters/openai.py::build_payload::constant::'True'->'False'#4",
   "why": "Only the list fields are written this way (tools, stop, modalities, ...), and none of them has a field whose name on the wire is another one."
+ },
+ {
+  "id": "app/adapters/openai.py::ChunkReader.__init__::constant::'0'->'1'#1",
+  "why": "`said` is only compared with what it was one chunk before (OpenAIAdapter.stream): where the count starts changes nothing."
+ },
+ {
+  "id": "app/adapters/openai.py::ChunkReader._read_chunk::constant::'1'->'2'#1",
+  "why": "`said` is only asked whether it grew (OpenAIAdapter.stream), not by how much."
  },
  {
   "id": "app/adapters/anthropic.py::AnthropicAdapter._message_stream::drop-call::'_EXCHANGE.reset(token)'->'pass'#1",
