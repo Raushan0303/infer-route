@@ -661,9 +661,9 @@ class VectorStore:
                 taken = await _write_documents(conn, tenant_id, namespace, documents, model=model)
                 if taken is not None:
                     raise DocumentIdTaken(taken)  # rolls the whole batch back
-                if held is not None:  # by the rows, as the next count and a deletion have it
+                if held is not None:  # both by the rows, as the next count and a deletion have it
                     after = int(await conn.fetchval(_BYTES_OF_THESE, tenant_id, namespace, list(sizes)))
-                    await tenant_storage.add(conn, tenant_id, held, after - before, written)
+                    await tenant_storage.add(conn, tenant_id, held, after - before, after)
         except (DocumentIdTaken, PoolBusy, StorageFull, WrittenTooMuch):
             raise
         except Exception as e:
