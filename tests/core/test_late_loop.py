@@ -98,6 +98,28 @@ def test_a_command_that_waits_only_for_a_late_loop_gets_its_answer(new_loop, hea
 
 
 @LOOPS
+def test_lateness_is_watched_before_a_command_is_sent_on_an_open_connection(new_loop, healthy_redis):
+    """The send has a timeout too, and after a quiet while nobody watched the loop yet: a send that ran out of time
+    on a late loop counted against Redis."""
+    async def main():
+        client = redis_client(healthy_redis, name="late-send")
+        pool = client.connection_pool
+        try:
+            await client.get("x")  # opens the connection that the next one uses
+            pool.breaker.lateness = LoopLateness()  # as after a quiet while: the watch has ended
+            connection = await pool.get_connection()
+            began = time.monotonic()
+            asyncio.get_running_loop().call_soon(time.sleep, 0.3)
+            await asyncio.sleep(0)
+            assert pool.breaker.lateness.late_since(began) > 0.15
+            await pool.release(connection)
+        finally:
+            await client.aclose()
+
+    run(new_loop, main())
+
+
+@LOOPS
 def test_timeouts_of_a_late_loop_do_not_open_the_breaker_and_a_cap_still_refuses(new_loop, healthy_redis, monkeypatch):
     # What opened it under load: more commands at once than connections, so new ones, each a few rounds of the loop.
     monkeypatch.setattr("app.core.loop_lateness.FORGIVEN_S", 0.0)  # past it, that is: 3 s of holding the loop

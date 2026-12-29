@@ -40,6 +40,10 @@
   "why": "A reservation's member is only ever in the :pending and :expired sets of the scopes it was held in, so the ZREMs for any other scope (or for the empty member) remove nothing."
  },
  {
+  "id": "app/budget/ledger.py::<module>::lua::' + '->' - '#16",
+  "why": "The flag is then read outside ARGV, so the ZREMs run for a scope the hold was not taken in too, and its member is in neither set there: they remove nothing."
+ },
+ {
   "id": "app/budget/ledger.py::<module>::lua::' < '->' <= '#2",
   "why": "When the give-back leaves reserved at exactly 0, setting it to 0 again changes nothing."
  },
