@@ -17,7 +17,7 @@ from app.cache.embedding import EmbeddingService
 from app.core.config import settings
 from app.experiments.shadow_traffic import ShadowTrafficManager
 from app.gateway.billing_context import GATEWAY_INTERNAL, BillingContext, billing_scope
-from app.gateway.models import InferRouteUsage
+from app.gateway.models import InferRouteRequest, InferRouteUsage
 from app.gateway.tenancy import tenant_id_for_name
 from app.routing.complexity_classifier import ComplexityClassifier
 from app.routing.pricing import embedding_cost
@@ -133,23 +133,26 @@ async def test_an_embedding_whose_tokens_the_provider_did_not_say_is_billed_at_t
 
 
 @pytest.mark.asyncio
-async def test_a_shadow_call_is_priced_in_the_request_that_started_it(monkeypatch):
+@pytest.mark.parametrize("search", [None, {}])  # a web search has a fee the gateway knows no price for
+async def test_a_shadow_call_is_priced_in_the_request_that_started_it(monkeypatch, search):
     calls = []
 
     async def record(call):
         calls.append(call)
 
+    asked = InferRouteRequest.model_validate(
+        {"model": "auto", "messages": [{"role": "user", "content": "hi"}], "web_search_options": search})
     manager = ShadowTrafficManager()
     monkeypatch.setattr(manager, "_should_shadow", lambda: True)
     adapter = FakeAdapter(reply(model="claude-sonnet-5-5", usage=InferRouteUsage(input_tokens=100, output_tokens=10)))
     with billing_scope(_context(record)):
-        await manager.maybe_shadow(object(), adapter)
+        await manager.maybe_shadow(asked, adapter)
     for _ in range(50):  # the shadow call runs in its own task
         if calls:
             break
         await asyncio.sleep(0.01)
     assert [(c.kind, c.model, c.usage.output_tokens) for c in calls] == [("shadow", "claude-sonnet-5-5", 10)]
-    assert calls[0].cost.usd > 0
+    assert calls[0].cost.usd > 0 if search is None else calls[0].cost.usd is None
 
 
 @pytest.mark.asyncio

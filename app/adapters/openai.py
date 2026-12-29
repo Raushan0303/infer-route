@@ -372,6 +372,11 @@ class OpenAIAdapter:
         """Whether a request's `prediction` goes out, and can bill (app/budget/estimate.py)."""
         return self._openai_fields
 
+    @property
+    def searches_the_web(self) -> bool:
+        """Whether `web_search_options` goes out, and each search bills a fee of its own (app/budget/estimate.py)."""
+        return self._openai_fields
+
     def payload_for(self, request: InferRouteRequest) -> dict:
         """The body sent for `request`: its model resolved, its output cap under this provider's name.
 

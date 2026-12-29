@@ -39,7 +39,7 @@ from pydantic.fields import FieldInfo
 from starlette.exceptions import HTTPException as StarletteHTTPException
 
 from app.adapters.errors import CONTEXT_LENGTH_EXCEEDED, FailureKind, ProviderError, redact
-from app.budget.estimate import UnpricedModel
+from app.budget.estimate import UnpricedModel, UnpricedSearch
 from app.budget.ledger import BudgetExceeded, BudgetStoreUnavailable
 from app.core.config import settings
 from app.core.connection_share import PoolBusy
@@ -545,6 +545,10 @@ def _from_budget_failure(exc: Exception) -> GatewayError | None:
     if isinstance(exc, BudgetStoreUnavailable):
         # Only capped tenants reach this: an uncapped one never waits on the store.
         return limits_unavailable(LimitsUnavailable("USD budget", exc.retry_after_s))
+    if isinstance(exc, UnpricedSearch):
+        return GatewayError(400, f"This tenant has a USD budget, and {exc}, so the budget cannot be enforced. "
+                                 "Leave out web_search_options.", code="model_price_unknown",
+                            param="web_search_options")
     if isinstance(exc, UnpricedModel):
         return GatewayError(400, f"This tenant has a USD budget, and {exc}, so the budget cannot be enforced. "
                                  "Request a model with a known price.", code="model_price_unknown", param="model")

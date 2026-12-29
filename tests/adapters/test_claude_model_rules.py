@@ -19,6 +19,7 @@ from app.adapters.anthropic import (
     accepts_mid_conversation_system,
     accepts_prefill,
     accepts_sampling,
+    checks_history,
     offers_server_fallback,
     server_fallback_targets,
     thinking_off,
@@ -42,22 +43,26 @@ class Accepts(NamedTuple):
     efforts: tuple[str, ...] = EFFORTS
     prefill: bool = False  # a last message from the assistant
     sampling: bool = False  # temperature and top_p, on API version 2023-06-01
+    checks_history: bool = False  # preserved thinking: a block may be refused once the conversation before it changed
 
 
 # Read in the claude-api reference (its model table is dated 10 Dec 2026) on 29 Dec 2026.
 OPUS_LINE = ("claude-opus-4-8", "claude-opus-5")
 OLD = {"prefill": True, "sampling": True}
+# "Claude Haiku 4.5 doesn't run this check"; "Claude Fable 5, Claude Opus 5 and earlier models, which don't run the check".
+CHECKS = {"checks_history": True}
 REVIEWED = {
     # Migrating to Claude Opus 5.6 / Sonnet 5.6; error-codes.md lines 133, 136 and 199.
-    "claude-opus-5-6": Accepts(False, True, CANNOT_STOP, ("claude-opus-5-5", "claude-opus-5", "claude-opus-4-8")),
-    "claude-sonnet-5-6": Accepts(False, True, CANNOT_STOP, ("claude-sonnet-5-5", "claude-sonnet-5")),
-    "claude-opus-5-5": Accepts(False, True, CANNOT_STOP, OPUS_LINE),
-    "claude-sonnet-5-5": Accepts(False, True, BETWEEN_TOOLS, ("claude-sonnet-5",)),
-    "claude-haiku-5-5": Accepts(True, True, DISABLED, ()),  # "no server-side fallback for this model"
-    "claude-fable-5-2": Accepts(False, True, CANNOT_STOP, ("claude-fable-5-1", *OPUS_LINE)),
-    "claude-mythos-5-2": Accepts(False, True, CANNOT_STOP, ("claude-fable-5-1", *OPUS_LINE)),
-    "claude-fable-5-1": Accepts(False, True, CANNOT_STOP, OPUS_LINE),
-    "claude-mythos-5-1": Accepts(False, True, CANNOT_STOP, OPUS_LINE),
+    "claude-opus-5-6": Accepts(False, True, CANNOT_STOP, ("claude-opus-5-5", "claude-opus-5", "claude-opus-4-8"),
+                               **CHECKS),
+    "claude-sonnet-5-6": Accepts(False, True, CANNOT_STOP, ("claude-sonnet-5-5", "claude-sonnet-5"), **CHECKS),
+    "claude-opus-5-5": Accepts(False, True, CANNOT_STOP, OPUS_LINE, **CHECKS),
+    "claude-sonnet-5-5": Accepts(False, True, BETWEEN_TOOLS, ("claude-sonnet-5",), **CHECKS),
+    "claude-haiku-5-5": Accepts(True, True, DISABLED, (), **CHECKS),  # "no server-side fallback for this model"
+    "claude-fable-5-2": Accepts(False, True, CANNOT_STOP, ("claude-fable-5-1", *OPUS_LINE), **CHECKS),
+    "claude-mythos-5-2": Accepts(False, True, CANNOT_STOP, ("claude-fable-5-1", *OPUS_LINE), **CHECKS),
+    "claude-fable-5-1": Accepts(False, True, CANNOT_STOP, OPUS_LINE, **CHECKS),
+    "claude-mythos-5-1": Accepts(False, True, CANNOT_STOP, OPUS_LINE, **CHECKS),
     "claude-fable-5": Accepts(True, True, CANNOT_STOP, ()),  # takes fallbacks; not among those told to send them
     "claude-mythos-5": Accepts(True, True, CANNOT_STOP, ()),  # runs no classifiers
     "claude-opus-5": Accepts(True, True, DISABLED, OPUS_LINE),
@@ -79,7 +84,7 @@ def rules(model: str) -> Accepts:
     assert offers_server_fallback(model) == bool(server_fallback_targets(model))
     return Accepts(accepts_forced_tool_choice(model), accepts_mid_conversation_system(model), thinking_off(model),
                    server_fallback_targets(model), tuple(e for e in EFFORTS if accepts_effort(model, e)),
-                   accepts_prefill(model), accepts_sampling(model, api_version="2023-06-01"))
+                   accepts_prefill(model), accepts_sampling(model, api_version="2023-06-01"), checks_history(model))
 
 
 def test_every_claude_model_in_the_catalog_has_a_reviewed_row():
@@ -97,7 +102,7 @@ def test_a_later_version_takes_none_of_an_earlier_ones_rules(model):
     # What claude-opus-5-6 was to claude-opus-5. An unread model gets no table's rule, and "do not think" is
     # asked outright: a model that cannot stop thinking says so, where sending nothing would think in silence.
     # (The 3.x and 4.x lines take no new models.)
-    assert rules(f"{model}-9") == Accepts(True, False, DISABLED, ())
+    assert rules(f"{model}-9") == Accepts(True, False, DISABLED, (), **CHECKS)
 
 
 @pytest.mark.parametrize("model", [m for m in REVIEWED if "-20" not in m])

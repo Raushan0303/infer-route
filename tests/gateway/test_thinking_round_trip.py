@@ -69,6 +69,31 @@ async def test_a_tool_loop_sends_claude_its_own_thinking_back_unchanged(harness,
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("stream", [False, True])
+async def test_an_agent_with_the_time_in_its_system_prompt_gets_an_answer_and_is_told_its_thinking_was_left_out(
+        harness, stream):
+    # Claude ties thinking to everything before it and refuses the whole request once that changed: turn 2 was a
+    # 400 the client could neither read nor fix, for its SDK sends reasoning_details back by itself.
+    fake = _claude(harness, message(*TURN_1, stop_reason="tool_use"), message(text("Yes, within 30 days.")))
+
+    def asked(clock: str, *turns: dict) -> list[dict]:
+        return [{"role": "system", "content": f"It is {clock}."}, QUESTION, *turns]
+
+    first = await harness.chat(messages=asked("10:00"), tools=TOOLS)
+    turn = first.json()["choices"][0]["message"]
+    result = {"role": "tool", "tool_call_id": "toolu_1", "content": "delivered on 2 Dec"}
+    said = []
+    for clock in ("10:00", "10:01"):
+        r = await harness.chat(messages=asked(clock, turn, result), tools=TOOLS, stream=stream,
+                               **({"stream_options": {"include_usage": True}} if stream else {}))
+        assert r.status_code == 200, r.text
+        last = json.loads([x for x in r.text.splitlines() if x.startswith("data: {")][-1][6:]) if stream else r.json()
+        said.append(([block["type"] for block in fake.last_body["messages"][1]["content"]],
+                     last["x_routing"]["dropped_params"]))
+    assert said == [(["thinking", "text", "tool_use"], []), (["text", "tool_use"], ["messages.reasoning_details"])]
+
+
+@pytest.mark.asyncio
 async def test_reasoning_effort_none_on_a_model_that_always_thinks_says_what_was_sent(harness):
     fake = _claude(harness, message(text("4"), model="claude-opus-5-5"))
     r = await harness.chat(model="claude-opus-5-5", reasoning_effort="none")

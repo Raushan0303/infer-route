@@ -153,10 +153,13 @@ class ReasoningDetail(_Strict):
       fallback             where a server-side fallback model took over
       reasoning.summary    another provider's summary: accepted, never sent to Claude
 
-    question_digest names the question the reasoning answered, as Claude saw
-    it (with any RAG context the gateway put on it). Claude binds thinking to
-    the conversation before it, so once that question is sent differently
-    (new context, or none) the block would be refused, and is left out.
+    question_digest is a keyed digest of all that Claude had read when it
+    wrote the block: the system prompt, the tools and the conversation, with
+    any RAG context the gateway put on it. Claude binds thinking to that, so
+    once any of it is sent differently the block would be refused, and is
+    left out (app/adapters/anthropic.py, _Conversation). The name is from
+    when it covered the question alone: under a new one, a release before
+    this would refuse the whole request for a field it does not know.
     """
 
     type: Literal["reasoning.text", "reasoning.encrypted", "reasoning.summary", "fallback"]
@@ -566,6 +569,11 @@ class InferRouteRequest(_Strict):
         for field in ("prediction", "web_search_options"):
             if getattr(self, field):
                 yield field, getattr(self, field)
+
+    @property
+    def searches_the_web(self) -> bool:
+        """Whether the call asks for a web search. A provider that does not search refuses the field, and is skipped."""
+        return self.web_search_options is not None
 
     def _enforced_schemas(self) -> Iterator[tuple[str, dict[str, Any]]]:
         """Each schema a provider or the gateway holds the reply to, after the field it came in.
