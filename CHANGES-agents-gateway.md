@@ -3715,6 +3715,7 @@ Three gaps from the reviewers: the circuit breaker did not work for streams (ROU
 | 80% | 5-20 s | 100% | 46% | 57% |
 | 100% | 5-20 s | 100% | 36% | 37% |
 
+- With 99% leaving after 0.5 to 5 s it is more: 98% of the calls still sent at a provider that breaks half its replies after 1 to 20 s, and 57% at one that breaks them all (100% before this lane for both, 37% and 14% with the leavers dropped). Most of those callers had got what they waited for.
 - When clients leave sooner still (0.5 to 2 s, and breaks after 1 to 3 s) it is 31% at 50% broken (17% with the leavers dropped) and 8% at 100% (5%), since ten leavers may close the breaker before a test call has failed. With nobody leaving, nothing changed: the simulations above give the same numbers to the last digit.
 
 **A provider that sends signs of life and nothing else (ROUTE-C2)**
