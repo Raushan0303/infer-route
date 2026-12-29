@@ -16,6 +16,7 @@ the pool's connects ran out of time at once, and a hundred holds were refused
 and a hundred checks let through that Redis had not counted.
 """
 import asyncio
+import contextlib
 import os
 import time
 from collections.abc import Coroutine, Iterable
@@ -37,6 +38,15 @@ async def _at_once(calls: Iterable[Coroutine], held_s: float) -> list:
     burst = asyncio.gather(*calls, return_exceptions=True)
     asyncio.get_running_loop().call_soon(time.sleep, held_s)
     return await burst
+
+
+async def _close(client: aioredis.Redis) -> None:
+    """Close `client`; a crowded machine may take longer over a hundred closes than redis-py allows one.
+
+    By then the test has checked every answer, and the server drops what is left.
+    """
+    with contextlib.suppress(aioredis.TimeoutError):
+        await client.aclose()
 
 
 @pytest.mark.asyncio
@@ -69,7 +79,7 @@ async def test_1000_unthrottled_checks_through_the_gateway_s_client_let_exactly_
         assert sum(r.failed_open or r.counted_locally for r in results) == 0
         assert sum(r.allowed for r in results) == 100
     finally:
-        await client.aclose()
+        await _close(client)
         await delete_money_keys(probe)
         await probe.aclose()
 
@@ -107,6 +117,6 @@ async def test_1000_budget_and_quota_holds_at_once_through_the_ledger_client_kee
                                  for _ in range(1000)), held_s)
         assert sum(hold is not None for _, hold in quotas) == sum(result.allowed for result, _ in quotas) == 100
     finally:
-        await client.aclose()
+        await _close(client)
         await delete_money_keys(probe)
         await probe.aclose()
