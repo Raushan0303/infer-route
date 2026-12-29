@@ -831,8 +831,8 @@ async def test_a_busy_answer_that_names_no_time_refuses_no_call_when_there_is_no
     """The cooldown is a guess: with the others down or busy too, the replica is asked and answers for itself."""
     busy = [Server(error=ProviderError.from_status("vllm", 429, "busy")) for _ in range(2)]
     service, adapter = _provider(*busy, Server())
+    _on_a_fake_clock(service, adapter)  # first: marked down by the machine's own clock, it was back for a young machine
     adapter.pool.mark_down(adapter.pool.replicas[2])
-    _on_a_fake_clock(service, adapter)
     for _ in range(6):
         assert await _status(service, req("s"), "a") == (429, "1")
     assert sum(r.calls for r in busy) == 6 and adapter.pool.replicas[2].adapter.calls == 0

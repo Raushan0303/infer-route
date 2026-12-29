@@ -12,12 +12,14 @@ as long as the process runs, for the operator (RUN-R1).
 import asyncio
 import time
 from collections import deque
-from collections.abc import Callable
+from collections.abc import AsyncIterator, Callable
+from contextlib import asynccontextmanager
 
 TICK_S = 0.05
 _NOISE_S = 0.005  # a timer is a little late on an idle loop too
 _REMEMBERED_S = 60.0
 _STOPS_AFTER_S = 5.0  # nobody has asked for this long: an idle process wakes up for nothing
+FORGIVEN_S = 3.0  # of the loop's lateness in one wait: with no end to it, a request waited as long as an overload lasts
 DELAY_EVERY_S = 0.5  # often enough for a rate over a minute, and nothing to an idle process
 A_CALLS_TURNS = 50  # about how often a call that is not streamed goes through the loop
 
@@ -46,6 +48,31 @@ class LoopLateness:
         if self._due is not None:  # the tick may be due now, and run after whoever asks
             late += max(0.0, now - max(self._due, began))
         return late
+
+    @asynccontextmanager
+    async def timeout(self, seconds: float) -> AsyncIterator[None]:
+        """asyncio.timeout(seconds), and on top the time the loop was late meanwhile, up to FORGIVEN_S of it.
+
+        asyncio's own ends a wait whose answer has come, or was never asked for, because the loop had no time.
+        """
+        loop, began = asyncio.get_running_loop(), time.monotonic()
+        timer: asyncio.TimerHandle
+
+        def look() -> None:
+            nonlocal timer
+            left = began + seconds + min(self.late_since(began), FORGIVEN_S) - time.monotonic()
+            if left > 0.001:
+                timer = loop.call_later(left, look)
+            else:
+                limit.reschedule(loop.time())
+
+        self.watch()
+        async with asyncio.timeout(None) as limit:
+            timer = loop.call_later(seconds, look)
+            try:
+                yield
+            finally:
+                timer.cancel()
 
     def _schedule(self, now: float) -> None:
         assert self._loop is not None

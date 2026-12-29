@@ -4360,3 +4360,54 @@ Tried with the real routing service and the real replica adapter, on an event lo
 - Default taken 2026-12-29, owner to confirm: the 5 s of words asked of a test stream double with each opening in a row (5, 10, 20 s and so on), up to the age at which the failed streams fell silent. Why: without it a provider that breaks every reply off after 30 s keeps getting 8% of the calls. The cost: one that was sick in that way and is well again, with only long streams, is back up to 25 s later, at most a third of the cooldown just waited.
 - Default taken 2026-12-29, owner to confirm: a model that is quiet at first is back at its first word or at the end of a reply, not after 5 s. Until then it cannot be told from one that stalls.
 - Default taken 2026-12-29, owner to confirm: ten test streams left after 5 s of silence or more close the breaker only after five minutes (twice the half-open timeout) without a failed test call. Why: after once that time, a stalled provider nine in ten of whose clients leave was let back in every fifteenth time. Reading such a stream on would tell sooner, but costs what the operator has switched off.
+
+## The first run on GitHub (2026-12-29): what changed and why
+
+The suite passed on the laptop and failed in all four test jobs and in lint. One cause was a fault of the gateway, the others were tests that depended on the machine or on the Python version.
+
+**On a slow machine a burst was refused, or counted twice, with Redis well (the gateway's fault)**
+
+- 1,000 checks or holds at once open the pool's 100 connections together. On GitHub's runner the event loop was 0.5 to 0.8 s late just then, and a connect may take 0.5 s: all 100 were given up. A hundred USD holds got 503 `limits_unavailable`. A hundred rate checks were counted in the process alone, in a bucket of its own: 200 calls got in where 100 may. No USD cap was passed.
+- The time the loop was late is no time Redis took. A connect, a reply and the ledger's whole step (`INFERROUTE_BUDGET_STORE_TIMEOUT_S`) now get it on top of their timeout, up to 3 s (`LoopLateness.timeout`, `app/core/loop_lateness.py`). The reply too, since with the connects mended it was next: the answer lay in the socket, and its hold was refused. On a loop that is on time nothing changes. The new timer costs 3 to 4 µs more than asyncio's for each command.
+- The two cooldowns after which a silent Redis counts as hung, whatever the loop does, now begin when the first command began to wait, or with Redis's last answer after that. They began at its timeout, which can come 3 s later now.
+
+Bursts that were exact (100 in, 900 refused), of 1,000 calls each, in a Linux container with part of one processor:
+
+| Processor | Python | Before: checks, holds | Now: checks, holds |
+|---|---|---|---|
+| 0.3 | 3.14 | 14 of 15, 14 of 15 | 20 of 20, 20 of 20 |
+| 0.3, the laptop at ten times its load | 3.11 | 8 of 10, 2 of 10 | 10 of 10, 8 of 10 |
+| 0.1 | 3.14 | 2 of 5, 0 of 5 | 11 of 12, 10 of 12 |
+
+A Redis that takes connections and never answers, with the loop held again and again. Seconds until the breaker opens, for one caller and for 20 at once, and the longest one command waited:
+
+| The loop | Before | Now |
+|---|---|---|
+| on time | 3.0, 2.0; 1.0 | 3.1, 2.0; 1.0 |
+| held 20 ms of every 60 | 3.0, 2.0; 1.0 | 3.9, 2.6; 1.3 |
+| held 150 ms at a time | 12.5, 12.6; 1.4 | 10.7, 7.2; 3.5 |
+| held 600 ms at a time | 12.1, 12.1; 0.6 | 18.7, 12.7; 6.0 |
+
+**Tests that depended on the machine or on Python**
+
+- The unit test of LatencyP95High expected `3m 29s` for a value of 210 s to the last digit. An ARM processor gives 209.99…, GitHub's x86 gives 210 and shows `3m 30s`. The input is off that edge now (205.3 s). All 34 different values that the three files show were printed in full: no other comes to lie on an edge by arithmetic.
+- 37 tests that run on a simulated clock stopped on Python 3.11. Claude's client asks for its platform in a thread. With nothing else to run, the clock had no timer to skip to while the loop, at its end, waited for that thread. Later versions wait with a limit of 300 s, which the clock skipped at once, so they passed with a warning. Work for a thread is now done on the simulated loop itself.
+- A provider's counts nested 2,000 deep: Python 3.11 cannot read past about 1,000 levels, so the reply was a 502 there. The test has 500 now, which every version reads and no reply can carry (254).
+- A replica was marked down by the machine's own clock, then the test's clock was put in, which starts at 1,000 s. On a machine that was started less than about 16 minutes before, the replica was back.
+- An upsert that gets no connection: the test locked the table against reads too, so all three upserts waited 30 s in the check before the write and then raced for the two places. It locks out writes only: 0.6 s instead of 30, and no race.
+- Three more that failed in a Linux container here, not on GitHub: chunks that must not be written together were a real millisecond apart (they are on the simulated clock now), a large command that Redis does not take had to open the breaker at the third try, also when the loop was late, and an embedding cut off by its deadline had 0.4 s to get as far as the provider (1.5 now).
+
+**Left**
+
+- With a tenth of a processor some bursts still lose checks: the loop was up to 8.7 s late, and the wait for a free connection (`INFERROUTE_REDIS_POOL_TIMEOUT_S`, 5 s) counts every second. Such a hold is refused (503, `Retry-After: 1`) and such a rate check counted in the process, as before.
+- On Python 3.11 a reply nested deeper than about 1,000 levels is still a 502 that says it may be billed. The image runs 3.14.
+- A command to Redis that cannot be sent in time (the socket takes no more) has its plain timeout.
+
+**Tests**
+
+- `tests/core/test_late_loop.py`: a connect and a reply that wait only for the loop get their answer; how much is given back, by a simulated clock; when the two cooldowns begin. `tests/budget/test_how_long_a_call_waits.py`: a hold waits 2 s and what the loop was late. `tests/ratelimit/test_gateway_redis_pool.py`: both bursts run a second time with the loop held for 0.6 s while they connect, which fails on the code before on any machine.
+- Planted bugs: 178 of 189 killed in `redis_store.py` and `loop_lateness.py`, and the other 11 are listed in `equivalent.json` (2 of them new). None can be planted in the ledger's changed lines.
+
+**Defaults taken**
+
+- Default taken 2026-12-29, owner to confirm: 3 s of the loop's lateness at most are given back to one wait. Why: the bursts above needed up to 2, and without an end a request would wait at each Redis step for as long as the overload lasts.

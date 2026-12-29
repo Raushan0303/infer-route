@@ -346,13 +346,13 @@ async def _written(monkeypatch, *, behind: bool, last=None) -> tuple[list[str], 
     return writes, stream.result
 
 
-@pytest.mark.asyncio
 @pytest.mark.parametrize("last", [None, ProviderError.unavailable("p", "the provider's stream broke off")],
                          ids=["finished", "broke-off"])
-async def test_a_stream_that_fell_behind_sends_the_same_bytes_in_fewer_writes(monkeypatch, last):
+def test_a_stream_that_fell_behind_sends_the_same_bytes_in_fewer_writes(monkeypatch, last):
     """PERF-R3-STREAMS: a write for every chunk kept a process that was behind behind."""
-    on_time, told = await _written(monkeypatch, behind=False, last=last)
-    behind, told_behind = await _written(monkeypatch, behind=True, last=last)
+    # In virtual time the next event comes once the body waits: a real millisecond can be over before it does.
+    on_time, told = run_in_virtual_time(_written(monkeypatch, behind=False, last=last))
+    behind, told_behind = run_in_virtual_time(_written(monkeypatch, behind=True, last=last))
     assert "".join(behind) == "".join(on_time)
     assert len(on_time) > len(LONG) and len(behind) < 10
     assert told.usage == told_behind.usage and told.relayed_bytes == told_behind.relayed_bytes > 0

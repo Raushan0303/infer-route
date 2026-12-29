@@ -113,7 +113,7 @@ DETAILS = [
     (b'{"reasoning_tokens": 1e999}', None),
     (b'{"x\\ud800": 1}', {"x\ufffd": 1}),
     (b'{"text": "\\ud800", "list": [1], "yes": true, "less": -1}', None),
-    (b'{"a":' * 2000 + b"1" + b"}" * 2000, None),
+    (b'{"a":' * 500 + b"1" + b"}" * 500, None),  # a reply can be 254 deep; Python 3.11 reads less than 1,000
     (b"[1]", None),
 ]
 

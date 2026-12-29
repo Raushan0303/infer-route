@@ -1033,7 +1033,7 @@ tests:
       - series: 'inferroute_http_request_duration_seconds_bucket{route="/v1/chat/completions", cause="none", le="60.0"}'
         values: '0+18x60'
       - series: 'inferroute_http_request_duration_seconds_bucket{route="/v1/chat/completions", cause="none", le="120.0"}'
-        values: '0+18x60'
+        values: '0+18.1x60'  # not 18: the answer would be 210 s to the last digit, and processors round that differently
       - series: 'inferroute_http_request_duration_seconds_bucket{route="/v1/chat/completions", cause="none", le="300.0"}'
         values: '0+19x60'
       - series: 'inferroute_http_request_duration_seconds_bucket{route="/v1/chat/completions", cause="none", le="+Inf"}'
@@ -1068,7 +1068,7 @@ tests:
         exp_alerts:
           - exp_labels: {severity: ticket, route: "/v1/chat/completions"}
             exp_annotations:
-              summary: "One /v1/chat/completions call in 20 takes 3m 29s or longer"
+              summary: "One /v1/chat/completions call in 20 takes 3m 25s or longer"
               description: "The 95th percentile of calls that did not fail has been above 2 minutes for 15 minutes."
               runbook: "OPERATIONS.md#latencyp95high"
 

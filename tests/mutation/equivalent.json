@@ -624,6 +624,14 @@
   "why": "Never read: watch() sets it before it starts the timer, and only the timer reads it."
  },
  {
+  "id": "app/core/loop_lateness.py::LoopLateness.timeout.look::compare::'>'->'>='#1",
+  "why": "Differs only when exactly 1 ms of the wait is left: it ends now or 1 ms later."
+ },
+ {
+  "id": "app/core/loop_lateness.py::LoopLateness.timeout.look::constant::'0.001'->'0.002'#1",
+  "why": "A wait of half a second or more ends up to 2 ms early instead of 1 ms: it only keeps rounding from setting timers of no length."
+ },
+ {
   "id": "app/core/loop_lateness.py::LoopLateness._tick::compare::'>'->'>='#1",
   "why": "Differs only for a tick exactly 5 ms late: of a timeout, it is judged whether half was lost."
  },

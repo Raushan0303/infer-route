@@ -40,18 +40,22 @@ that does not answer.
 Nor does a timeout on an event loop that was late itself (PERF-N1). At about
 100 calls a second the loop did not get round to finishing its connects in
 time, each counted as a failure, and the breaker shut every capped tenant
-out of a Redis that was well. So a timeout counts only when the loop
-was on time for at least ON_TIME_SHARE of it (app/core/loop_lateness.py): a
-Redis that is slow or hung does not make the loop late, and still opens the
-breaker. The command fails either way, and a limit it was checking answers
-as it does for any check Redis did not answer: a USD cap and a token quota
-refuse (503 limits_unavailable), and nothing is let past a cap.
+out of a Redis that was well. So a connect and a reply get the time the loop
+was late on top of their timeout, up to loop_lateness.FORGIVEN_S: what waits
+only for this process still comes, and a burst on a slow machine is checked
+like any other. A timeout past that counts only when the loop was on time for
+at least ON_TIME_SHARE of it: a Redis that is slow or hung does not make the
+loop late, and still opens the breaker. The command fails either way, and a
+limit it was checking answers as it does for any check Redis did not answer:
+a USD cap and a token quota refuse (503 limits_unavailable), and nothing is
+let past a cap.
 """
 import asyncio
 import logging
 import math
 import time
-from collections.abc import Callable
+from collections.abc import AsyncIterator, Callable
+from contextlib import asynccontextmanager
 
 import redis.asyncio as aioredis
 from redis.asyncio.connection import BlockingConnectionPool, parse_url
@@ -103,7 +107,8 @@ class RedisBreaker:
         self._open_until: float | None = None  # None: closed
         self._test_started_at: float | None = None  # a test command is out (half-open)
         self._late_timeouts = 0  # since Redis last answered, not counted against it
-        self._late_since = 0.0  # the first of them
+        self._late_since = 0.0  # when the first of them began to wait, or Redis's last answer after that
+        self._answered_at = -math.inf
         self.lateness = LoopLateness()  # of the loop its clients' commands run on
         self._late_loop_logged_at: float | None = None
 
@@ -139,6 +144,7 @@ class RedisBreaker:
 
     def record_success(self) -> None:
         self._failures = self._late_timeouts = 0
+        self._answered_at = self._clock()
         if self._open_until is not None:
             logger.info("Redis (%s) answers again: breaker closed", self.name)
             self._show(False)
@@ -167,7 +173,7 @@ class RedisBreaker:
         redis_late_loop_timeouts_total.inc()
         now = self._clock()
         if self._late_timeouts == 0:
-            self._late_since = now
+            self._late_since = max(began, self._answered_at)
         self._late_timeouts += 1
         if (self._late_timeouts >= self._threshold
                 and now - self._late_since >= LATE_LOOP_COOLDOWNS * self._cooldown_s):
@@ -229,6 +235,28 @@ class _BreakerConnection:
                 return
         self.breaker.record_failure(error)
 
+    @asynccontextmanager
+    async def _limit(self, name: str) -> AsyncIterator[None]:
+        """redis-py's timeout of that name, and the time this process's event loop was late (LoopLateness.timeout).
+
+        A burst opens the pool's connections all at once, and a slow machine finished none of them in time: a hundred
+        holds were refused, and a hundred checks counted in the process alone, with Redis well.
+        """
+        allowed_s = getattr(self, name)
+        if not allowed_s:
+            yield
+            return
+        setattr(self, name, None)  # no timer of redis-py's own meanwhile: one task at a time has the connection
+        try:
+            async with self.breaker.lateness.timeout(allowed_s):
+                yield
+        finally:
+            setattr(self, name, allowed_s)
+
+    async def _connect(self):
+        async with self._limit("socket_connect_timeout"):
+            await super()._connect()  # type: ignore[misc]
+
     async def connect_check_health(self, *args, **kwargs):
         self._in_handshake = True
         began = time.monotonic()
@@ -255,10 +283,19 @@ class _BreakerConnection:
         self._count_bytes_in()
         self._bytes_in_at_send = self._bytes_in
 
+    async def _reply(self, *args, **kwargs):
+        if kwargs.get("timeout") is not None:  # a wait the caller set itself (a subscription's has no end)
+            return await super().read_response(*args, **kwargs)  # type: ignore[misc]
+        try:
+            async with self._limit("socket_timeout"):
+                return await super().read_response(*args, **kwargs)  # type: ignore[misc]
+        except TimeoutError:
+            raise RedisTimeoutError(f"Timeout reading from {self._host_error()}") from None  # type: ignore[attr-defined]
+
     async def read_response(self, *args, **kwargs):
         began = time.monotonic()
         try:
-            response = await super().read_response(*args, **kwargs)  # type: ignore[misc]
+            response = await self._reply(*args, **kwargs)
         except _NO_ANSWER as e:
             if isinstance(e, RedisTimeoutError) and self._bytes_in > self._bytes_in_at_send:
                 e._breaker_counted = True  # type: ignore[attr-defined]

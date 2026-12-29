@@ -391,11 +391,12 @@ async def test_a_deadline_that_cuts_an_embedding_off_charges_it_unless_it_was_re
         harness, monkeypatch, path, then, booked):  # noqa: F811
     chat = path == "chat"
     model = harness.sonnet(reply())
-    monkeypatch.setattr(settings, "tenant_write_deadline_s", 0.4)
+    # Under the 2 s that an error's body is waited for, and long enough for a slow machine to have read the status.
+    monkeypatch.setattr(settings, "tenant_write_deadline_s", 1.5)
     async with loopback(lambda served, body: then) as server:
         _embeddings_from(harness, None, base_url=server.url)
         key = await _capped_key(harness)
-        r = await (harness.chat(key, namespace="kb", max_tokens=5, headers={"X-Request-Timeout": "0.4"},
+        r = await (harness.chat(key, namespace="kb", max_tokens=5, headers={"X-Request-Timeout": "1.5"},
                                 messages=[{"role": "user", "content": TEXT}]) if chat
                    else harness.request("POST", path, key=key, json=ROUTES[path]))
         assert (r.status_code, len(server.received), model.requests) == (504, 1, [])
