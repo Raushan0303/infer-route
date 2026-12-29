@@ -4,6 +4,7 @@ The provider end is the real AnthropicAdapter on the official SDK, over
 tests/adapters/anthropic_fake.py. A client here is plain JSON: what it read
 from one reply is what it sends with the next request.
 """
+import hashlib
 import json
 from unittest.mock import AsyncMock, MagicMock
 
@@ -24,9 +25,9 @@ TURN_1 = [{"type": "thinking", "thinking": THOUGHT, "signature": SIGNATURE},
           tool_use("toolu_1", "lookup", {"id": 7})]
 
 
-def _claude(harness, *replies) -> FakeAnthropic:
+def _claude(harness, *replies, api_key: str = "sk-ant-test") -> FakeAnthropic:
     fake = FakeAnthropic(*replies)
-    adapter = AnthropicAdapter(base_url="https://api.anthropic.test/v1", api_key="sk-ant-test",
+    adapter = AnthropicAdapter(base_url="https://api.anthropic.test/v1", api_key=api_key,
                                http_client=fake.http_client())
     harness.providers(anthropic=("claude-sonnet-5-5", ("claude-*",), adapter))
     harness.open_mode()
@@ -92,6 +93,105 @@ async def test_an_agent_with_the_time_in_its_system_prompt_gets_an_answer_and_is
                      last["x_routing"]["dropped_params"]))
     assert said == [(["thinking", "text", "tool_use"], []), (["text", "tool_use"], ["messages.reasoning_details"])]
 
+
+# ----------------------------------------------------------------------
+# The note that says what a piece of thinking was written after
+# ----------------------------------------------------------------------
+
+SYSTEM = {"role": "system", "content": "It is 10:00."}
+LATER = {"role": "system", "content": "It is 10:01."}
+NEXT = {"role": "user", "content": "and order 8?"}
+# What became of a turn's thinking on the next call: the signatures Claude got, and what the caller was told.
+KEPT, LEFT_OUT = ([SIGNATURE], []), ([], ["messages.reasoning_details"])
+
+
+def _answered() -> dict:
+    return message({"type": "thinking", "thinking": "", "signature": SIGNATURE}, text("Yes."))
+
+
+async def _asked(harness, key=None, **fields) -> dict:
+    """The assistant message that answers the question, as the client keeps it."""
+    r = await harness.chat(key, messages=[SYSTEM, QUESTION], **fields)
+    assert r.status_code == 200, r.text
+    return r.json()["choices"][0]["message"]
+
+
+async def _sent_back(harness, fake: FakeAnthropic, turn: dict, *, system: dict = SYSTEM, key=None) -> tuple:
+    r = await harness.chat(key, messages=[system, QUESTION, turn, NEXT])
+    assert r.status_code == 200, r.text
+    turns = fake.last_body["messages"]
+    assert [t["role"] for t in turns] == ["user", "assistant", "user"]
+    said = turns[1]["content"]
+    assert [b["text"] for b in said if b["type"] != "thinking"] == ["Yes."]
+    return [b["signature"] for b in said if b["type"] == "thinking"], r.json()["x_routing"]["dropped_params"]
+
+
+@pytest.mark.asyncio
+async def test_a_conversation_goes_on_with_its_thinking_after_the_provider_key_was_changed(harness):
+    _claude(harness, _answered())
+    turn = await _asked(harness)
+    fake = _claude(harness, _answered(), api_key="sk-ant-the-next-one")
+    assert await _sent_back(harness, fake, turn) == KEPT
+    # The old key's note says nothing under the new one, so an edit is not seen: the one thing that is lost.
+    assert await _sent_back(harness, fake, turn, system=LATER) == KEPT
+    turn = await _asked(harness)  # what is written under the new key is covered again
+    assert await _sent_back(harness, fake, turn) == KEPT
+    assert await _sent_back(harness, fake, turn, system=LATER) == LEFT_OUT
+
+
+@pytest.mark.asyncio
+async def test_two_tenants_that_say_the_same_get_notes_that_have_nothing_in_common(harness):
+    fake = _claude(harness, _answered())
+    harness.keys_mode()
+    ours, theirs = await harness.issue("ours"), await harness.issue("theirs")
+    turns = [await _asked(harness, ours), await _asked(harness, ours), await _asked(harness, theirs),
+             await _asked(harness, theirs, user="ours")]  # `user` is the caller's to choose, and does not choose the key
+    note, same, foreign, named = (turn["reasoning_details"][0]["question_digest"] for turn in turns)
+    assert note == same and foreign == named
+    assert len(note.split(".")) == 3 and not set(note.split(".")) & set(foreign.split("."))
+    # Nor can a tenant ask the gateway whether a guess at another's prompt is right: it hears the same either way.
+    assert await _sent_back(harness, fake, turns[0], key=theirs) == KEPT
+    assert await _sent_back(harness, fake, turns[0], key=theirs, system=LATER) == KEPT
+    assert await _sent_back(harness, fake, turns[0], key=ours, system=LATER) == LEFT_OUT
+
+
+@pytest.mark.asyncio
+async def test_a_forged_note_is_no_error_and_decides_about_its_own_thinking_alone(harness):
+    fake = _claude(harness, _answered())
+    turn = await _asked(harness)
+    honest = turn["reasoning_details"][0]["question_digest"]
+    key, conversation, thought = honest.split(".")
+    wrong = f"{key}.{'0' * 32}.{thought}"
+    for forged in ("", ".", "..", "...", "x", "\u00e9.\U0001f600.\u2028", honest + ".", honest[:-1], "9" * 100_000,
+                   wrong, f"{key}.{conversation}.{'0' * 16}", f"{key}.", honest.upper()):
+        turn["reasoning_details"][0]["question_digest"] = forged
+        assert await _sent_back(harness, fake, turn) in (KEPT, LEFT_OUT), forged
+    # The next turn's thinking is judged by its own note, whatever came of the one before.
+    turn["reasoning_details"][0]["question_digest"] = wrong
+    fake.replies = [message({"type": "thinking", "thinking": "", "signature": "second"}, text("No."))]
+    history = [SYSTEM, QUESTION, turn, NEXT]
+    second = (await harness.chat(messages=history)).json()["choices"][0]["message"]
+    assert (await harness.chat(messages=[*history, second, QUESTION])).status_code == 200
+    answers = [t["content"] for t in fake.last_body["messages"] if t["role"] == "assistant"]
+    assert [[b.get("signature") for b in blocks] for blocks in answers] == [[None], ["second", None]]
+
+
+@pytest.mark.asyncio
+async def test_thinking_the_release_before_handed_out_goes_back_as_it_did(harness):
+    fake = _claude(harness, _answered())
+    turn = await _asked(harness)
+    # What that release put there: the start of the SHA-256 of the question alone.
+    old = hashlib.sha256(json.dumps({"content": QUESTION["content"]}, separators=(",", ":")).encode()).hexdigest()[:32]
+    turn["reasoning_details"][0]["question_digest"] = old
+    assert await _sent_back(harness, fake, turn) == KEPT
+    assert await _sent_back(harness, fake, turn, system=LATER) == KEPT  # it covers the question alone
+    turn["reasoning_details"][0]["question_digest"] = "0" * 32  # another question, or other RAG context on it
+    assert await _sent_back(harness, fake, turn) == LEFT_OUT
+
+
+# ----------------------------------------------------------------------
+# Efforts
+# ----------------------------------------------------------------------
 
 @pytest.mark.asyncio
 async def test_reasoning_effort_none_on_a_model_that_always_thinks_says_what_was_sent(harness):
