@@ -58,6 +58,7 @@ _THE_REST = ""
 _STREAK_KEPT = 1024  # failures in a row remembered: more than any threshold asks for
 # The longest a test call's stream must run on before it closes the breaker (CircuitBreaker).
 PROVEN_AFTER_S = 5.0
+_LEFT_KEPT = 1024  # streams whose clients left, remembered for a window at most: the newest ones
 
 
 @dataclass
@@ -65,16 +66,19 @@ class _Tally:
     calls: int = 0
     failures: int = 0
     longest_s: float = 0.0  # how long the longest-lived of its failures had been replying; 0 when none had begun to
-    young: int = 0  # streams running that began in the window and are not older than that yet (not in `calls`)
+    failed_after_s: float = 0.0  # how long its failures had been replying, together
+    young: int = 0  # streams begun in the window that ran, or run, and are not older than that (not in `calls`)
 
     def count(self, failed: bool, ran_s: float = 0.0) -> None:
         self.calls += 1
         self.failures += int(failed)
+        self.failed_after_s += ran_s
         self.longest_s = max(self.longest_s, ran_s)
 
     def include(self, other: "_Tally") -> None:
         self.calls += other.calls
         self.failures += other.failures
+        self.failed_after_s += other.failed_after_s
         self.longest_s = max(self.longest_s, other.longest_s)
 
 
@@ -221,6 +225,19 @@ class CircuitBreaker:
       or when it ends before that; until then it keeps its slot. So its
       length never holds back a provider that is well again, and when no
       reply had begun its start is enough.
+
+    A stream whose client left says what it had shown by then (record_left).
+    Dropped without a word, those of an autocomplete, where 99 in 100 leave
+    within seconds, took the good calls out of the count and left the breaks:
+    one in twenty shut a provider that worked. So one that had outlived the
+    broken ones counts as gone well. One that had outlived the average of
+    them, but not all, weighs as a young running one does. A younger one is
+    nothing: a provider that breaks every reply off after ten seconds would
+    never be shut if those who left after one spoke for it.
+
+    - half-open: once `minimum_calls` test streams have been left, and none
+      has failed, it closes. Clients that never stay for PROVEN_AFTER_S kept
+      it half-open for good.
     """
 
     def __init__(
@@ -255,6 +272,7 @@ class CircuitBreaker:
         self._streak: deque[_Failure] = deque(maxlen=_STREAK_KEPT)  # failures in a row, oldest first
         self._running: dict[Admission, float] = {}  # the calls whose streams have begun and not ended, and when
         self._test_streams: list[Admission] = []  # those of them that are test calls'; all a refused call looks through
+        self._left: deque[tuple[float, str | None]] = deque(maxlen=_LEFT_KEPT)  # of young ones: when begun, and whose
         self._proven_after_s = 0.0  # how long a test call's stream runs on before it closes the breaker
         self._last_failure_time = 0.0  # the one that opened it, which its cooldown runs from
         self._test_round = 0  # counts the half-open rounds, so a slot is handed back only to its own round
@@ -262,6 +280,7 @@ class CircuitBreaker:
         # failure verdict (each opening sets it), so their success no longer closes.
         self._first_live_round = 1
         self._tests: list[Admission] = []  # while half-open: this round's test calls that are out, oldest first
+        self._tests_left = 0  # test calls' streams whose clients left, since a test call last failed
         self._failed_tests: dict[str | None, float] = {}  # since it last closed: each tenant's last failed test call
         self._state = CircuitBreakerState.CLOSED
         # False for a breaker whose name must not become a metric label (a tenant, a model name a caller typed).
@@ -311,6 +330,7 @@ class CircuitBreaker:
         if self._state == CircuitBreakerState.OPEN and now == CircuitBreakerState.HALF_OPEN:
             self._state = now
             self._test_round += 1
+            self._tests_left = 0
             logger.info("Circuit breaker %s: OPEN → HALF_OPEN", self.provider_id)
         elif self._state == CircuitBreakerState.HALF_OPEN and now == CircuitBreakerState.OPEN:
             # Its test call never reported (lost to a path that records
@@ -395,8 +415,31 @@ class CircuitBreaker:
         no slot of the current round, and hands nothing back: else every such
         call ending at once (a shutdown) would let one more test call out.
         """
+        self._close_if_a_test_runs_on()  # this one's may have, before it stopped
         self._running.pop(admission, None)
         self._tests = [test for test in self._tests if test is not admission]
+
+    async def record_left(self, admission: Admission) -> None:
+        """Nobody reads the call on: its client left, or a limit of the gateway's or a shutdown ended it.
+
+        A stream had run well until then, and that counts for as much as it shows (the class says how much).
+        Any other call has shown nothing.
+        """
+        began = self._running.get(admission)
+        if began is not None and self._state == CircuitBreakerState.CLOSED:
+            ran_s = self._clock() - began
+            every = self._window.total()
+            if ran_s > max(every.longest_s, self._streak_longest_s()):
+                await self.record_success(admission, admission.source)
+            elif ran_s * every.failures > every.failed_after_s:
+                self._left.append((began, admission.source))
+        elif began is not None and admission in self._tests:
+            self._tests_left += 1
+            if self._tests_left >= self._minimum_calls:
+                logger.info("Circuit breaker %s: HALF_OPEN → CLOSED (%d test streams were left, and none failed)",
+                            self.provider_id, self._tests_left)
+                self._close()
+        await self.record_no_verdict(admission)
 
     async def record_start(self, admission: Admission) -> None:
         """The reply to the call `admission` let through has begun, as a stream: its end, or its running on, says more."""
@@ -474,7 +517,8 @@ class CircuitBreaker:
                 proven += age_s - ended.longest_s < self._window_s
             else:
                 young += age_s < self._window_s
-        return _Tally(ended.calls + proven, ended.failures, ended.longest_s, young)
+        young += sum(now - began < self._window_s and (but is None or source != but) for began, source in self._left)
+        return _Tally(ended.calls + proven, ended.failures, ended.longest_s, young=young)
 
     def _is_the_verdict(self, admission: Admission | None) -> bool:
         """Whether a result decides this opening: a test call's, from a round no verdict has overtaken."""
@@ -495,6 +539,7 @@ class CircuitBreaker:
         if self._state == CircuitBreakerState.HALF_OPEN and self._is_the_verdict(admission):
             self._tests = [test for test in self._tests if test is not admission]
             self._failed_tests[source] = now
+            self._tests_left = 0
             failed = [tenant for tenant, at in self._failed_tests.items() if at >= self._half_open_since]
             if source is not None and len(failed) < 2:
                 logger.info("Circuit breaker %s: a test call failed; the others' decide", self.provider_id)
@@ -554,8 +599,9 @@ class CircuitBreaker:
         if not began:
             return False
         first, last = min(began), max(began)
-        running = sum(first <= since <= last for since in list(self._running.values()))
-        return self._are_few(self._failure_count, self._failure_count + running)
+        with_them = sum(first <= since <= last
+                        for since in [*self._running.values(), *(since for since, _ in self._left)])
+        return self._are_few(self._failure_count, self._failure_count + with_them)
 
     def _failing(self, tally: _Tally) -> bool:
         return (tally.failures >= self._failure_rate * tally.calls
@@ -602,6 +648,7 @@ class CircuitBreaker:
         self._closed_at = self._clock()
         self._window.clear()  # what failed before the opening has been judged already
         self._streak.clear()
+        self._left.clear()
         self._failed_tests.clear()
         self._test_streams = []
         self._state = CircuitBreakerState.CLOSED

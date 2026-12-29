@@ -805,7 +805,8 @@ longer works.
 
 The state is worked out at each scrape, so a breaker nobody calls stops showing "open" when its
 cooldown ends. A stream counts as one call, by how it ends: a break counts when it comes, so a provider that breaks
-its streams off after minutes opens the breaker minutes later. A client that hung up counts neither way. The
+its streams off after minutes opens the breaker minutes later. A client that hung up is no failure: its stream counts
+as gone well if it had run for longer than the ones that broke, and hardly or not at all if it was younger. The
 label is the provider, or `provider/model family` for a named model. One tenant's failures do not open the
 breaker the others use. They do show here when no tenant's calls are answered, so with a single tenant
 calling, check that tenant's requests as well as the provider.

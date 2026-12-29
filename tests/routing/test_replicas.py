@@ -581,7 +581,8 @@ async def test_a_replica_whose_stream_breaks_off_is_charged_and_the_provider_is_
             await opened.aclose()
     assert broken.calls == 5  # each counted once, by how it ended: then its prompts go to the healthy one
     provider = service._circuit_breakers["vllm"]
-    assert provider._failure_count == 0 and provider._window.total().calls == 0  # nor is it a success of the provider's
+    every = provider._window.total()
+    assert every.failures == 0 and every.calls <= 7  # nor a success of the provider's: only the healthy one's are
     assert service._breakers.tenant("vllm", None, "a", create=False) is None
 
 

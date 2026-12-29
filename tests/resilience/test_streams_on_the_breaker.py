@@ -93,8 +93,11 @@ async def test_streams_that_break_off_open_it_as_plain_calls_that_fail_do(broken
 
 # -- the same with replies that take time: by events, in order -------------------------------------------------------
 async def _traffic(seed: int, *, broken: Callable[[float], float], whole_s: tuple[float, float],
-                   breaks_s: tuple[float, float], rate: float = 4, seconds: float = 720) -> tuple[list, list]:
-    """Streams of 20 tenants at `rate` a second. When each was sent or refused, and when the shared breaker opened."""
+                   breaks_s: tuple[float, float], rate: float = 4, seconds: float = 720, leave: float = 0.0,
+                   leaves_s: tuple[float, float] = (0.0, 0.0)) -> tuple[list, list]:
+    """Streams of 20 tenants at `rate` a second, `leave` of which their clients leave after `leaves_s`.
+
+    When each was sent or refused, and when the shared breaker opened."""
     clock, dice = FakeClock(), random.Random(seed)
     board, shared = _board(clock)
     events: list = []
@@ -118,12 +121,16 @@ async def _traffic(seed: int, *, broken: Callable[[float], float], whole_s: tupl
             calls.append((elapsed, admitted))
             if admitted:
                 await gate.started()
-                if dice.random() < broken(elapsed):
-                    later(dice.uniform(*breaks_s), "breaks", gate)
+                breaks = dice.random() < broken(elapsed)
+                lasts_s = dice.uniform(*(breaks_s if breaks else whole_s))
+                if leave and dice.random() < leave and (left_after_s := dice.uniform(*leaves_s)) < lasts_s:
+                    later(left_after_s, "left", gate)
                 else:
-                    later(dice.uniform(*whole_s), "ends", gate)
+                    later(lasts_s, "breaks" if breaks else "ends", gate)
         elif what == "ends":
             await gate.succeeded()
+        elif what == "left":
+            await gate.left()
         else:
             await gate.failed()
         if shared.state is OPEN and was is not OPEN:
@@ -394,13 +401,159 @@ async def test_a_stream_that_ends_with_nothing_failed_around_it_counts_now():
 
 
 @pytest.mark.asyncio
-async def test_a_stream_nobody_read_to_its_end_leaves_no_trace():
+async def test_a_stream_that_ended_with_no_verdict_leaves_no_trace():
     breaker = _breaker(clock := FakeClock())
-    left = await _started(breaker, "a")
+    stopped = await _started(breaker, "a")
     clock.advance(60)
-    await breaker.record_no_verdict(left)
+    await breaker.record_no_verdict(stopped)
     assert breaker._running == {} and breaker._window.total().calls == 0
     assert not breaker.answering
+
+
+# -- streams whose clients leave: an autocomplete, with INFERROUTE_FINISH_AFTER_CLIENT_LEAVES off --------------------
+@pytest.mark.parametrize("leave", [0.95, 0.99, 1.0])
+@pytest.mark.parametrize("leaves_s", [(0.5, 2), (0.5, 5)])
+@pytest.mark.parametrize("rate, seconds", [(4, 900), (30, 120)])
+@pytest.mark.asyncio
+async def test_a_healthy_provider_whose_clients_mostly_leave_is_never_shut(leave, leaves_s, rate, seconds):
+    """Those who left were dropped from the count and the breaks were not: one in twenty was half of what was left."""
+    for seed in range(3):
+        calls, openings = await _traffic(seed, broken=lambda t: 0.05, whole_s=(10, 60), breaks_s=(0.2, 3),
+                                         rate=rate, seconds=seconds, leave=leave, leaves_s=leaves_s)
+        assert openings == []
+        assert sum(admitted for _, admitted in calls) >= 0.99 * len(calls)
+
+
+@pytest.mark.parametrize("broken, breaks_s, at_most", [(0.8, (1, 3), 0.1), (1.0, (1, 3), 0.05), (1.0, (5, 20), 0.5)])
+@pytest.mark.asyncio
+async def test_a_broken_provider_is_found_though_most_clients_leave(broken, breaks_s, at_most):
+    """The last: the one in twenty who stays sees every reply break, and those gone before that prove nothing."""
+    calls, openings = await _traffic(1, broken=lambda t: broken if t > 120 else 0.01, whole_s=(5, 60),
+                                     breaks_s=breaks_s, leave=0.95, leaves_s=(0.5, 5))
+    sick = [admitted for at, admitted in calls if at > 120]
+    assert openings and sum(sick) / len(sick) <= at_most
+
+
+async def _left_after(breaker: CircuitBreaker, clock: FakeClock, source: str, ran_s: float, number: int = 1) -> None:
+    begun = [await _started(breaker, source) for _ in range(number)]
+    clock.advance(ran_s)
+    for admission in begun:
+        await breaker.record_left(admission)
+
+
+@pytest.mark.parametrize("ran_s, calls, young", [
+    (1.9, 2, 0),
+    (2.0, 2, 0),  # the average of the two that broke, after 1 s and 3 s
+    (2.1, 2, 1),  # past it: weighed as a running stream too young to tell
+    (3.0, 2, 1),
+    (3.1, 3, 0),  # past them all: it went well
+])
+@pytest.mark.asyncio
+async def test_a_stream_whose_client_left_counts_for_what_it_had_shown(ran_s, calls, young):
+    breaker = _breaker(clock := FakeClock())
+    for source, broke_after_s in (("a", 1), ("b", 3)):
+        await _broken_by(breaker, clock, source, ran_s=broke_after_s)
+    await _left_after(breaker, clock, "c", ran_s)
+    every = breaker._with_running(breaker._window.total())
+    assert (every.calls, every.failures, every.young) == (calls, 2, young) and breaker._running == {}
+    assert breaker._failure_count == (0 if calls == 3 else 2)
+    assert breaker._with_running(breaker._window.total(), but="c").young == 0
+    assert breaker._with_running(breaker._window.total(), but="a").young == young
+    clock.advance(60 - ran_s - 0.1)
+    assert breaker._with_running(breaker._window.total()).young == young
+    clock.advance(0.1)  # begun a window ago
+    assert breaker._with_running(breaker._window.total()).young == 0
+
+
+@pytest.mark.asyncio
+async def test_a_stream_left_while_nothing_fails_shows_that_the_provider_answers():
+    breaker = _breaker(clock := FakeClock())
+    await _left_after(breaker, clock, "a", 0.5)
+    assert breaker.answering and breaker._window.total().calls == 1
+
+
+@pytest.mark.asyncio
+async def test_a_stream_left_must_have_outlived_the_row_too_though_that_is_older_than_the_window():
+    breaker = _breaker(clock := FakeClock())
+    await _broken_by(breaker, clock, "a", ran_s=8)
+    clock.advance(70)
+    await _left_after(breaker, clock, "b", 7)
+    assert breaker._failure_count == 1 and breaker._window.total().calls == 0 and not breaker._left
+    await _left_after(breaker, clock, "b", 9)
+    assert breaker._failure_count == 0
+
+
+@pytest.mark.parametrize("left, opens", [(15, True), (16, False)])
+@pytest.mark.asyncio
+async def test_five_breaks_in_a_row_are_few_among_the_streams_left_that_began_with_them(left, opens):
+    """One broke after 4 s and three after 1: those left after 3 had outlived most of the four, and not all."""
+    breaker = _breaker(clock := FakeClock())
+    first = await _started(breaker, "a")
+    clock.advance(1)
+    begun = [(source, await _started(breaker, source)) for source in "bcde"]
+    theirs = [await _started(breaker, f"t{number}") for number in range(left)]
+    clock.advance(1)
+    theirs.append(await _started(breaker, "late"))  # of no burst with them
+    for source, admission in begun[:3]:
+        await breaker.record_failure(admission, source)
+    clock.advance(2)
+    await breaker.record_failure(first, "a")
+    for admission in theirs:
+        await breaker.record_left(admission)
+    assert len(breaker._left) == left + 1 and breaker._failure_count == 4
+    await breaker.record_failure(begun[3][1], "e")
+    assert (breaker.state is OPEN) is opens
+
+
+@pytest.mark.asyncio
+async def test_only_the_newest_streams_left_are_remembered_and_none_once_it_has_closed():
+    breaker = _breaker(clock := FakeClock())
+    await _broken_by(breaker, clock, "a", ran_s=1)
+    await _broken_by(breaker, clock, "b", ran_s=5)
+    await _left_after(breaker, clock, "c", 4, number=1100)
+    assert len(breaker._left) == 1024
+    breaker.reset()
+    assert not breaker._left
+
+
+@pytest.mark.asyncio
+async def test_a_tenant_whose_clients_always_leave_keeps_its_own_breaker_closed_and_speaks_for_no_other():
+    board, shared = _board(clock := FakeClock())
+    for number in range(400):
+        gate = await _open_stream(board, "auto")
+        clock.advance(0.5)
+        if number % 20 == 0:
+            await gate.failed()
+            continue
+        clock.advance(1)
+        await gate.left()
+    assert shared.state is CLOSED
+    refused = 0
+    for source in "abcdefghij":  # the provider now breaks everyone else's off, and later than those clients stay
+        gate = board.gate("p", None, source)
+        if not await gate.admit():
+            refused += 1
+            continue
+        await gate.started()
+        clock.advance(4)
+        await gate.failed()
+    assert shared.state is OPEN and refused == 5
+
+
+@pytest.mark.asyncio
+async def test_a_gate_whose_client_left_has_had_its_verdict_on_both_breakers():
+    board, shared = _board(clock := FakeClock())
+    await (await _open_stream(board, "a")).failed()
+    own = board.tenant("p", None, "a", create=False)
+    assert own is not None
+    gate = await _open_stream(board, "a")
+    clock.advance(1)
+    await gate.left()
+    await gate.failed()
+    await gate.left()
+    for breaker in (shared, own):
+        assert (breaker._window.total().calls, breaker._window.total().failures) == (2, 1)
+        assert breaker._running == {}
 
 
 # -- half-open: a long stream as the test call -----------------------------------------------------------------------
@@ -459,6 +612,60 @@ async def test_a_test_streams_caller_who_hangs_up_gives_the_slot_back_and_closes
         await breaker.record_no_verdict(test)
     clock.advance(PROVEN_AFTER_S)
     assert breaker.state is HALF_OPEN  # the streams are gone: what they might have shown they did not
+
+
+@pytest.mark.parametrize("ends", ["record_left", "record_no_verdict"])
+@pytest.mark.asyncio
+async def test_a_test_stream_that_had_proven_itself_has_closed_it_when_its_client_leaves_though_nobody_looked(ends):
+    breaker = await _half_open(clock := FakeClock(), 90.0)
+    test = await _started(breaker, "a")
+    clock.advance(PROVEN_AFTER_S)
+    await getattr(breaker, ends)(test)
+    assert breaker.state is CLOSED
+
+
+@pytest.mark.asyncio
+async def test_ten_test_streams_left_and_none_failed_close_it():
+    """Clients that never stay for five seconds: it stayed half-open for as long as they were the only ones."""
+    breaker = await _half_open(clock := FakeClock(), 90.0)
+    await _left_after(breaker, clock, "a", 1, number=2)
+    await _left_after(breaker, clock, "b", 1, number=2)
+    await breaker.record_left(await breaker.admit("c"))  # no reply had begun: it shows nothing
+    for number in range(5):
+        await _left_after(breaker, clock, f"c{number}", 1)
+    assert breaker.state is HALF_OPEN
+    await _left_after(breaker, clock, "d", 1)
+    assert breaker.state is CLOSED and breaker._tests == [] and breaker._running == {}
+
+
+@pytest.mark.asyncio
+async def test_a_failed_test_call_and_a_new_round_each_begin_that_count_again():
+    breaker = await _half_open(clock := FakeClock(), 90.0)
+    for number in range(9):
+        await _left_after(breaker, clock, f"c{number}", 1)
+    await _broken_by(breaker, clock, "a", ran_s=1)  # one tenant's: it stays half-open
+    assert breaker.state is HALF_OPEN
+    for number in range(9):
+        await _left_after(breaker, clock, f"c{number}", 1)
+    assert breaker.state is HALF_OPEN
+    lost = await breaker.admit("lost")
+    clock.advance(150)  # it never reports
+    assert breaker.state is OPEN and lost is not None
+    clock.advance(breaker.cooldown_s)
+    await _left_after(breaker, clock, "c", 1)
+    assert breaker.state is HALF_OPEN
+
+
+@pytest.mark.asyncio
+async def test_a_stream_from_before_the_outage_is_no_test_when_its_client_leaves():
+    breaker = _breaker(clock := FakeClock())
+    before = [await _started(breaker, "old") for _ in range(10)]
+    await _broken_by(breaker, clock, ran_s=90)
+    clock.advance(COOLDOWN_S)
+    assert breaker.state is HALF_OPEN
+    for admission in before:
+        await breaker.record_left(admission)
+    assert breaker.state is HALF_OPEN
 
 
 @pytest.mark.asyncio

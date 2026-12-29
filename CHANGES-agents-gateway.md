@@ -3696,8 +3696,26 @@ Three gaps from the reviewers: the circuit breaker did not work for streams (ROU
 - At 95% it is 32 and 30 now. Those streams break at once. When they break after 1 to 20 s, and whole ones take 5 to 40 s, about 690 to 840 of 2,400 are sent at 50% broken, 250 to 380 at 80%, and the breaker opens 14 to 139 s after the trouble began.
 - Counting the ends alone would have shut healthy providers. Broken streams end first: from a cold start, a provider whose replies take minutes and that breaks one in twenty after seconds shows nothing but breaks. So a stream that still runs counts as gone well once it has run for longer than the ones that broke. And no breaker opens on breaks that are few beside the streams too young to tell. Simulated at 0, 2 and 5% broken, 0.2 to 100 calls a second, whole streams of 5 s to 10 minutes, with a few plain calls of which 30% fail, and with one tenant whose every stream breaks: the shared breaker opened in none of 189 runs, nor in 800 cold starts.
 - **A test call that is a long stream.** It keeps its place, but closes the breaker once it has run for longer than the calls that failed had, 5 s at most, or when it ends. After an outage in which calls got no reply at all, its start is enough, as before.
-- **A caller who hangs up, the gateway's own limits, a cancel:** no verdict, and a test place is given back at once. **A stream that never ends** is no failure by itself; the silence limit below or `INFERROUTE_STREAM_MAX_S` ends it.
+- **A caller who hangs up, the gateway's own limits, a cancel:** no failure, and a test place is given back at once; what else it says is under "Clients that leave". **A stream that never ends** is no failure by itself; the silence limit below or `INFERROUTE_STREAM_MAX_S` ends it.
 - A stream is judged when the provider ends it, not when a slow client has read it.
+
+**Clients that leave (found by a second check of the above)**
+
+- With `INFERROUTE_FINISH_AFTER_CLIENT_LEAVES=false` and clients that mostly hang up (an autocomplete), a healthy provider was shut. A stream whose client had left was dropped from the count, and the breaks were not, so one in twenty became half of what was left: 344 of 700 calls refused through a real gateway (99% leave, 5% broken), where the old counting refused none. Now none of the 700 is.
+- A stream whose client left counts for what it had shown. Longer than all that broke: gone well. Longer than the average of them only: weighed as a running stream too young to tell. Younger: nothing. Weighing every young one was tried and dropped: with 95% leaving after 0.5 to 5 s, a provider that breaks every reply after 5 to 20 s was then sent 95% of its calls, not 36%.
+- After an outage, clients that never stay for 5 seconds kept the breaker half-open for good (81% of the calls of the next 15 minutes refused, simulated; now 4%, before this lane 8%). Ten test streams left, with no failed test call among them, close it. So does one that had proven itself just before its client left.
+- Simulated, 5% broken after 0.2 to 3 s, 4 calls a second, 12 runs of 15 minutes each: 95% leaving after 0.5 to 5 s opened the breaker in 12 of 12 runs, 99% in 12 of 12, and now both in none. At 30 a second none either.
+- **What it costs** is at a provider that breaks half its replies, where the leavers' good calls now count. Share of the calls still sent in ten bad minutes, with 95% leaving after 0.5 to 5 s:
+
+| Broken | Replies break after | Before this lane | Leavers dropped | Now |
+|---|---|---|---|---|
+| 50% | 0-1 s | 96% | 5% | 16% |
+| 50% | 1-3 s | 95% | 9% | 13% |
+| 50% | 5-20 s | 100% | 84% | 91% |
+| 80% | 5-20 s | 100% | 46% | 57% |
+| 100% | 5-20 s | 100% | 36% | 37% |
+
+- When clients leave sooner still (0.5 to 2 s, and breaks after 1 to 3 s) it is 31% at 50% broken (17% with the leavers dropped) and 8% at 100% (5%), since ten leavers may close the breaker before a test call has failed. With nobody leaving, nothing changed: the simulations above give the same numbers to the last digit.
 
 **A provider that sends signs of life and nothing else (ROUTE-C2)**
 
@@ -3728,10 +3746,11 @@ Three gaps from the reviewers: the circuit breaker did not work for streams (ROU
 
 - `tests/resilience/test_streams_on_the_breaker.py` (the table, healthy providers from a cold start, test calls, one tenant), `tests/routing/test_how_a_stream_ended.py` (each way a stream can end, and replicas), `tests/adapters/test_silence.py` (pings, comments, thinking, slow readers), and cases in the three promtool files. With the old code, 65 of the tests in these and the files below fail.
 - Changed because they held the old counting: `test_replicas.py` and `test_fair_share.py` (5 broken streams shut a breaker, not 6), `test_shared_breakers.py`. `test_exchange.py` and `test_translation.py` stood in for a client method the adapter no longer calls.
-- Planted bugs: 97% killed in `routing_service.py`, 95% in `circuit_breaker.py`, 96% in `breakers.py`, 99% in `failover.py`, 94% in `replicas.py`, and all 19 in `silence.py`, a new target. Every other one is listed in `equivalent.json`. Each number in the FirstTokenSlow rule, moved up or down, fails a promtool case.
+- Planted bugs: 97% killed in `routing_service.py`, 95% in `circuit_breaker.py`, 96% in `breakers.py`, 99% in `failover.py`, 94% in `replicas.py`, and all 19 in `silence.py`, a new target. Every other one is listed in `equivalent.json`. In `anthropic.py` and `openai.py` only this lane's lines were run: 24 of 26 killed, and the other two are listed too. Each number in the FirstTokenSlow rule, moved up or down, fails a promtool case.
 
 **Defaults taken**
 
+- Default taken 2026-12-29, owner to confirm: while half-open, ten test streams whose clients left, with no failed test call among them, close the breaker (its existing `minimum_calls`; no new setting).
 - Default taken 2026-12-29, owner to confirm: a test call's stream closes the breaker after 5 s at most (`PROVEN_AFTER_S`). Why: longer keeps everybody refused by a provider that is well again; shorter lets one that breaks its replies off after a few seconds back in.
 - Default taken 2026-12-29, owner to confirm: signs of life alone are waited for twice the read timeout (240 s), and 15 minutes inside a thinking or tool block, or a reply checked against a schema. Why: 240 s is below the deadline, so the breakers hear of it, and nothing the reference describes takes that long outside those blocks.
 - Default taken 2026-12-29, owner to confirm: FirstTokenSlow's numbers (three times the last day's median, 5 s, 20 streams in 15 minutes, 100 over the day, for 15 minutes), and that it is a ticket.

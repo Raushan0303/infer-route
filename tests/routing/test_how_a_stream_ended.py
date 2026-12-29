@@ -9,7 +9,7 @@ import pytest
 from app.adapters.errors import FailureKind, ProviderError
 from app.adapters.stream_events import StreamEnd, StreamStart, TextDelta
 from app.gateway.models import InferRouteRequest
-from app.resilience.breakers import TENANT_HEADER
+from app.resilience.breakers import TENANT_HEADER, note_others_left
 from app.resilience.circuit_breaker import PROVEN_AFTER_S, CircuitBreaker, CircuitBreakerState
 from app.resilience.failover import NoProviderAvailable
 from app.routing.provider_registry import ProviderRegistry
@@ -22,6 +22,7 @@ CLOSED, OPEN, HALF_OPEN = CircuitBreakerState.CLOSED, CircuitBreakerState.OPEN, 
 START = StreamStart("s", "gpt-4o-mini")
 END = StreamEnd(reply(provider="openai"))
 BROKE_OFF = ProviderError.unavailable("openai", "the provider's stream broke off")
+PAST_THE_LIMIT = ProviderError("openai", FailureKind.PROVIDER, 504, "past the gateway's limit", provider_answered=True)
 WHOLE = [START, TextDelta("hi"), END]
 BROKEN = [START, TextDelta("hi"), BROKE_OFF]
 
@@ -104,10 +105,10 @@ async def test_a_stream_is_judged_when_the_provider_ends_it_not_when_its_client_
 @pytest.mark.parametrize("error", [
     None,  # the client hung up
     asyncio.CancelledError(),
-    ProviderError("openai", FailureKind.PROVIDER, 504, "past the gateway's limit", provider_answered=True),
+    PAST_THE_LIMIT,
 ])
 @pytest.mark.asyncio
-async def test_a_stream_given_up_midway_is_no_verdict_and_hands_its_test_slot_back(error):
+async def test_a_stream_given_up_midway_shows_little_and_hands_its_test_slot_back(error):
     adapter = FakeAdapter(*[BROKEN] * 5, [START, TextDelta("hi"), asyncio.Event(), END])
     service, breaker = _service(adapter, clock := FakeClock())
     for tenant in "abcde":
@@ -137,6 +138,29 @@ async def test_a_stream_that_says_nothing_and_never_ends_does_not_shut_the_provi
     assert breaker.state is CLOSED
     for opened in streams:
         await opened.aclose()
+    assert _counted(breaker) == (10, 0) and breaker._running == {}
+
+
+@pytest.mark.parametrize("error", [None, asyncio.CancelledError(), PAST_THE_LIMIT])
+@pytest.mark.asyncio
+async def test_a_stream_given_up_after_it_outlived_the_broken_ones_went_well(error):
+    """A client that left, a shutdown, the gateway's limit. Dropped, they left only the breaks to count."""
+    service, breaker = _service(FakeAdapter(BROKEN, [START, TextDelta("hi"), asyncio.Event()]), clock := FakeClock())
+    await _read(service, "a")
+    opened = await _open(service, "b")
+    clock.advance(1)
+    await opened.aclose(error)
+    assert _counted(breaker) == (2, 1) and breaker._running == {}
+
+
+@pytest.mark.asyncio
+async def test_a_stream_that_broke_off_at_one_replica_of_several_did_not_go_well_however_long_it_ran():
+    broke_off = ProviderError.unavailable("openai", "one replica's stream broke off")
+    note_others_left(broke_off, True)
+    service, breaker = _service(FakeAdapter([START, asyncio.Event()]), clock := FakeClock())
+    opened = await _open(service)
+    clock.advance(60)
+    await opened.aclose(broke_off)
     assert _counted(breaker) == (0, 0) and breaker._running == {}
 
 
@@ -164,13 +188,34 @@ async def test_a_replicas_test_stream_brings_it_back_within_seconds_and_not_at_i
 
 
 @pytest.mark.asyncio
-async def test_a_replicas_whole_streams_count_once_each_and_an_abandoned_one_not_at_all():
+async def test_a_replicas_whole_streams_count_once_each_and_an_abandoned_one_for_what_it_had_shown():
     replicas = VLLMReplicaAdapter(ReplicaPool([Replica("r0", FakeAdapter(WHOLE))], clock=FakeClock()))
     request = InferRouteRequest(model="auto", messages=[{"role": "user", "content": "hi"}])
     assert len([event async for event in replicas.stream(request, {TENANT_HEADER: "a"})]) == 3
     breaker = replicas.pool.gate(replicas.pool.replicas[0], None)._shared
     assert _counted(breaker) == (1, 0)
-    left = replicas.stream(request, {TENANT_HEADER: "a"})
-    await anext(left)
-    await left.aclose()
-    assert _counted(breaker) == (1, 0) and breaker._running == {}
+    breaker._clock = breaker._window._clock = clock = FakeClock(breaker._clock())
+    for ran_s, calls in ((0, 1), (1, 2)):
+        left = replicas.stream(request, {TENANT_HEADER: "a"})
+        await anext(left)
+        clock.advance(ran_s)
+        await left.aclose()
+        assert _counted(breaker) == (calls, 0) and breaker._running == {}
+
+
+@pytest.mark.asyncio
+async def test_a_replicas_test_call_that_was_never_sent_hands_its_place_back():
+    clock = FakeClock()
+    held_back = ProviderError("openai", FailureKind.HELD_BACK, 503, "the gateway is full")
+    replicas = VLLMReplicaAdapter(ReplicaPool([Replica("r0", FakeAdapter(*[BROKEN] * 5, [held_back]))], clock=clock))
+    request = InferRouteRequest(model="auto", messages=[{"role": "user", "content": "hi"}])
+    breaker = replicas.pool.gate(replicas.pool.replicas[0], None)._shared
+    breaker._clock = clock
+    for tenant in "abcde":
+        with pytest.raises(ProviderError):
+            async for _ in replicas.stream(request, {TENANT_HEADER: tenant}):
+                pass
+    clock.advance(breaker.cooldown_s)
+    with pytest.raises(ProviderError, match="full"):
+        await anext(replicas.stream(request, {TENANT_HEADER: "x"}))
+    assert breaker.state is HALF_OPEN and breaker._tests == []

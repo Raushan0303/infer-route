@@ -367,8 +367,10 @@ class VLLMReplicaAdapter:
         if isinstance(error, RETRYABLE_CONNECT_ERRORS):
             self.pool.mark_down(replica)
             await gate.no_verdict()
-        elif not isinstance(error, ProviderError) or error.kind in (FailureKind.UNSUPPORTED, FailureKind.HELD_BACK):
-            await gate.no_verdict()  # cancelled, never sent, or a failure of the gateway's own
+        elif not isinstance(error, ProviderError):
+            await gate.left()  # cancelled, or a failure of the gateway's own
+        elif error.kind in (FailureKind.UNSUPPORTED, FailureKind.HELD_BACK):
+            await gate.no_verdict()  # never sent
         else:
             if error.kind != FailureKind.PROVIDER or error.provider_answered:
                 await gate.succeeded()  # it answered

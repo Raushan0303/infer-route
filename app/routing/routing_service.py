@@ -200,7 +200,8 @@ class OpenedStream:
     The attempt's breakers hear once how the stream ended (`gate`), as soon
     as it has: a client slow to read the rest holds no half-open breaker's
     test slot. One that ended neither whole nor by a failure of the
-    provider's (a client that left, the gateway's own limit) is no verdict.
+    provider's (a client that left, the gateway's own limit) counts for what
+    it had shown until then (Gate.left).
     """
 
     def __init__(self, provider_id: str, start: StreamStart, events: AsyncGenerator[StreamEvent, None],
@@ -253,7 +254,12 @@ class OpenedStream:
             except Exception as e:  # the stream is being abandoned; how its close went changes nothing
                 logger.debug("Closing the %s stream failed: %s", self.provider_id, e)
             if self.gate is not None:  # it has heard already, unless the reading of the stream stopped short
-                await (self.gate.failed() if _charges_breaker(error) else self.gate.no_verdict())
+                if _charges_breaker(error):
+                    await self.gate.failed()
+                elif error is not None and is_one_replicas(error):
+                    await self.gate.no_verdict()
+                else:
+                    await self.gate.left()
             await self._on_close(error)
 
 
