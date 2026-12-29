@@ -1,0 +1,25 @@
+# What ops/smoke_deploy.py adds to ops/deploy/compose.yml and ops/smoke/compose.yml, to start all of the
+# deployment: ports that clash with nothing, and a receiver that keeps the alerts it is sent. The receiver
+# answers at the placeholder address of ops/alertmanager/alertmanager.yml, so that file runs as it is, with
+# its own routes and waits. Never part of a deployment.
+services:
+  # !override: compose adds one file's ports to the other's, and the deployment's own are fixed ones.
+  prometheus:
+    ports: !override ["127.0.0.1::9090"]
+  alertmanager:
+    ports: !override ["127.0.0.1::9093"]
+    depends_on: [alert-receiver]
+  grafana:
+    ports: !override ["127.0.0.1::3000"]
+
+  backup:
+    environment:
+      BACKUP_RETRY_S: "10"  # its first try may come before the gateway has made the tables
+
+  alert-receiver:
+    image: ${GATEWAY_IMAGE:?set by ops/smoke_deploy.py}
+    command: ["python", "/smoke/alert_receiver.py"]
+    volumes: ["${SMOKE_DIR:?set by ops/smoke_deploy.py}:/smoke:ro"]
+    ports: ["127.0.0.1::80"]
+    networks: {default: {aliases: [alert-receiver.invalid]}}
+    healthcheck: {disable: true}

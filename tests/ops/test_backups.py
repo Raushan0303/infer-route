@@ -119,6 +119,8 @@ def _fake_tools(folder: Path, *, pg_dump: str, pg_restore: str) -> str:
 
 # The fake pg_dump writes to the path after --file, as the real one does.
 _WRITE_HALF_A_DUMP = 'while [ "$1" != "--file" ]; do shift; done; printf "PGDMP half" > "$2"'
+# The fake pg_restore finds the table of the bill of record in every dump, in the real one's words.
+_LISTS_THE_BILL = '[ "$1" != "--list" ] || echo "3508; 0 16410 TABLE DATA public usage_log postgres"'
 
 
 def _run_backup(tmp_path: Path, pg_bin: str) -> tuple[subprocess.CompletedProcess, Path]:
@@ -131,7 +133,7 @@ def _run_backup(tmp_path: Path, pg_bin: str) -> tuple[subprocess.CompletedProces
 
 def test_a_dump_cut_short_is_never_kept_as_a_backup(tmp_path):
     """pg_dump writes half a file and fails (a full disk, a dropped connection): nothing is left behind."""
-    pg_bin = _fake_tools(tmp_path / "bin", pg_dump=f"{_WRITE_HALF_A_DUMP}; exit 1", pg_restore="exit 0")
+    pg_bin = _fake_tools(tmp_path / "bin", pg_dump=f"{_WRITE_HALF_A_DUMP}; exit 1", pg_restore=_LISTS_THE_BILL)
     result, folder = _run_backup(tmp_path, pg_bin)
     assert result.returncode != 0
     assert list(folder.iterdir()) == []
@@ -165,6 +167,28 @@ async def test_a_dump_cut_short_in_its_data_is_never_kept_as_a_backup(fresh_dsn,
     assert result.returncode != 0, result.stdout
     assert "could not read" in result.stderr or "end of file" in result.stderr, result.stderr
     assert list(folder.iterdir()) == []
+
+
+@pytest.mark.asyncio
+async def test_a_database_without_the_bill_is_no_backup(fresh_dsn, tmp_path):
+    """A new deployment's first run came before the gateway's tables: an empty dump was that day's backup (RUN-R4-5)."""
+    pg_bin = _pg_bin()
+    target, env = _drill().libpq_args(fresh_dsn)
+    metrics, folder = tmp_path / "backup.prom", tmp_path / "backups"
+
+    async def back_up() -> subprocess.CompletedProcess:
+        return await asyncio.to_thread(
+            subprocess.run, ["bash", str(BACKUP)], capture_output=True, text=True, timeout=120,
+            env={**env, "BACKUP_DSN": target, "BACKUP_DIR": str(folder), "PG_BIN": pg_bin,
+                 "BACKUP_METRICS_FILE": str(metrics)})
+
+    result = await back_up()
+    assert result.returncode == 1 and "holds no usage_log" in result.stderr, result.stderr
+    assert list(folder.iterdir()) == [] and not metrics.exists()
+    db = await migrated(fresh_dsn)
+    await db.close()
+    result = await back_up()
+    assert result.returncode == 0 and metrics.exists(), result.stderr
 
 
 # -- the rollback's carry (OPERATIONS.md, "Upgrade and rollback", step 2) ------------------------------
@@ -387,8 +411,8 @@ def _metric(path: Path, name: str) -> float:
 
 
 def test_a_good_backup_records_its_time_and_size_and_a_failed_one_leaves_them_as_they_were(tmp_path):
-    good = _fake_tools(tmp_path / "good", pg_dump=_WRITE_HALF_A_DUMP, pg_restore="exit 0")
-    bad = _fake_tools(tmp_path / "bad", pg_dump=f"{_WRITE_HALF_A_DUMP}; exit 1", pg_restore="exit 0")
+    good = _fake_tools(tmp_path / "good", pg_dump=_WRITE_HALF_A_DUMP, pg_restore=_LISTS_THE_BILL)
+    bad = _fake_tools(tmp_path / "bad", pg_dump=f"{_WRITE_HALF_A_DUMP}; exit 1", pg_restore=_LISTS_THE_BILL)
     metrics = tmp_path / "metrics" / "backup.prom"
     env = {"PATH": os.environ.get("PATH", ""), "BACKUP_DSN": "postgresql://x@db/x",
            "BACKUP_DIR": str(tmp_path / "backups"), "BACKUP_METRICS_FILE": str(metrics)}
@@ -407,7 +431,7 @@ def test_a_good_backup_records_its_time_and_size_and_a_failed_one_leaves_them_as
 
 def test_what_a_killed_backup_left_goes_with_the_next_run_and_nothing_else_does(tmp_path):
     """SIGKILL, or a lost host: its temporary file, a whole dump's size, stayed for good (RUN-R4-7)."""
-    tools = _fake_tools(tmp_path / "bin", pg_dump=f"kill -9 $PPID; {_WRITE_HALF_A_DUMP}", pg_restore="exit 0")
+    tools = _fake_tools(tmp_path / "bin", pg_dump=f"kill -9 $PPID; {_WRITE_HALF_A_DUMP}", pg_restore=_LISTS_THE_BILL)
     backups = tmp_path / "backups"
     env = {"PATH": os.environ.get("PATH", ""), "BACKUP_DSN": "postgresql://x@db/x", "BACKUP_DIR": str(backups)}
     killed = subprocess.run(["bash", str(BACKUP)], env={**env, "PG_BIN": tools}, capture_output=True, timeout=60)
@@ -423,9 +447,9 @@ def test_what_a_killed_backup_left_goes_with_the_next_run_and_nothing_else_does(
         path.write_text("x")
     for path in others[1:]:  # the first is of a run that goes on now
         os.utime(path, two_days_ago)
-    good = _fake_tools(tmp_path / "good", pg_dump=_WRITE_HALF_A_DUMP, pg_restore="exit 0")
+    good = _fake_tools(tmp_path / "good", pg_dump=_WRITE_HALF_A_DUMP, pg_restore=_LISTS_THE_BILL)
     # It went before the dump was written, which needs the room.
-    bad = _fake_tools(tmp_path / "bad", pg_dump="exit 1", pg_restore="exit 0")
+    bad = _fake_tools(tmp_path / "bad", pg_dump="exit 1", pg_restore=_LISTS_THE_BILL)
     assert subprocess.run(["bash", str(BACKUP)], env={**env, "PG_BIN": bad}, timeout=60).returncode != 0
     assert not left[0].exists() and all(path.exists() for path in others)
     assert subprocess.run(["bash", str(BACKUP)], env={**env, "PG_BIN": good}, timeout=60).returncode == 0
@@ -440,7 +464,7 @@ def _unwritable(tmp_path: Path) -> str:
 
 def test_a_metric_that_cannot_be_written_fails_no_backup_and_old_dumps_still_go(tmp_path):
     """It ended the script before the retention, as a failure: nightly.sh then dumped again every 15 minutes."""
-    tools = _fake_tools(tmp_path / "bin", pg_dump=_WRITE_HALF_A_DUMP, pg_restore="exit 0")
+    tools = _fake_tools(tmp_path / "bin", pg_dump=_WRITE_HALF_A_DUMP, pg_restore=_LISTS_THE_BILL)
     backups = tmp_path / "backups"
     backups.mkdir()
     old = backups / "inferroute-20260101T000000Z.dump"
@@ -455,7 +479,7 @@ def test_a_metric_that_cannot_be_written_fails_no_backup_and_old_dumps_still_go(
 
 
 def test_old_dumps_that_cannot_be_removed_fail_no_backup_either(tmp_path):
-    tools = _fake_tools(tmp_path / "bin", pg_dump=_WRITE_HALF_A_DUMP, pg_restore="exit 0")
+    tools = _fake_tools(tmp_path / "bin", pg_dump=_WRITE_HALF_A_DUMP, pg_restore=_LISTS_THE_BILL)
     (tmp_path / "bin" / "find").write_text("#!/bin/sh\nexit 1\n")
     (tmp_path / "bin" / "find").chmod(0o755)
     metrics = tmp_path / "backup.prom"
@@ -476,7 +500,7 @@ class _Nightly:
     def __init__(self, folder: Path, *, pg_dump: str, sleeps: int, now: str | None = None):
         self.backups, self.log = folder / "backups", folder / "slept"
         self.backups.mkdir()
-        tools = _fake_tools(folder / "bin", pg_dump=pg_dump, pg_restore="exit 0")
+        tools = _fake_tools(folder / "bin", pg_dump=pg_dump, pg_restore=_LISTS_THE_BILL)
         self.log.write_text("")
         sleep = Path(tools) / "sleep"
         sleep.write_text(f'#!/usr/bin/env bash\necho "$1" >> "{self.log}"\n'

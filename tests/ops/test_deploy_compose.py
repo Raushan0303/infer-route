@@ -1,8 +1,8 @@
 """ops/deploy/compose.yml, the deployment the smoke test starts: held to what OPERATIONS.md asks of one.
 
-ops/smoke_image.sh proves the gateway half of it runs. These are the mistakes a run would not show: a
-port open to the network, a grace period shorter than the drain, a ledger that may evict, a password
-with a default, an image that moves under a restart.
+ops/smoke_image.sh proves the gateway half of it runs, and ops/smoke_deploy.py the rest. These are the
+mistakes a run would not show: a port open to the network, a grace period shorter than the drain, a
+ledger that may evict, a password with a default, an image that moves under a restart.
 """
 import re
 from pathlib import Path
@@ -152,6 +152,15 @@ def test_the_dashboard_the_runbook_starts_from_is_there():
     assert targets["../grafana/provisioning"] == "/etc/grafana/provisioning"
     [source] = _config("ops/grafana/provisioning/datasources/prometheus.yml")["datasources"]
     assert source["url"] == "http://prometheus:9090" and "prometheus" in SERVICES
+
+
+def test_grafana_fetches_nothing_when_it_starts():
+    """The image installs a plugin from grafana.com at each start unless it is told not to (RUN-R4-5)."""
+    environment = SERVICES["grafana"]["environment"]
+    assert environment["GF_PLUGINS_PREINSTALL_DISABLED"] == "true"
+    assert {name: value for name, value in environment.items() if name.startswith("GF_ANALYTICS_")} == {
+        "GF_ANALYTICS_REPORTING_ENABLED": "false", "GF_ANALYTICS_CHECK_FOR_UPDATES": "false",
+        "GF_ANALYTICS_CHECK_FOR_PLUGIN_UPDATES": "false"}
 
 
 def test_every_file_it_mounts_from_the_repo_is_there():

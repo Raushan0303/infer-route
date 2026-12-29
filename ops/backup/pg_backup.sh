@@ -14,10 +14,12 @@
 #   every table's data included (into /dev/null), so a dump cut short (a full disk, a lost
 #   connection) never looks like a backup. `pg_restore --list` would not do: it reads only the
 #   table of contents at the front, and passes a dump cut off halfway through its data.
+# - A dump without usage_log fails too. A new deployment's first run used to come before the gateway had
+#   made its tables, and an empty dump counted as that day's backup.
 # - Once the dump is in place, its time and size are written to BACKUP_METRICS_FILE (when set), in
 #   Prometheus's text format, for node_exporter's textfile collector: the alert BackupStale reads
 #   them. A run that fails leaves the last success standing, so its age grows until the alert fires.
-#   BackupShrunk reads the size: a dump of an empty database is whole too.
+#   BackupShrunk reads the size: a dump of a database that lost its rows is whole too.
 # - Dumps older than BACKUP_KEEP_DAYS (30) are removed after a new one is in place, and before it is
 #   written what a killed run left (its temporary file, untouched for a day); nothing else in
 #   BACKUP_DIR is touched.
@@ -56,6 +58,12 @@ find "$BACKUP_DIR" -maxdepth 1 -type f -name '.inferroute-*.dump.partial' -mtime
 
 "$PG_DUMP" --format=custom --no-owner --file "$partial" "$BACKUP_DSN"
 "$PG_RESTORE" --file=/dev/null "$partial"  # readable to its end, or this backup failed
+# No -q: a grep that stops early breaks pg_restore's pipe, which pipefail calls a failure.
+if ! "$PG_RESTORE" --list "$partial" | grep -E ' TABLE DATA [^ ]+ usage_log ' >/dev/null; then
+    echo "the dump holds no usage_log, the bill of record: not a backup of InferRoute's database (is" \
+        "BACKUP_DSN the right one, and has the gateway made its tables yet?)" >&2
+    exit 1
+fi
 mv "$partial" "$final"
 bytes="$(wc -c < "$final" | tr -d ' ')"
 echo "backup written: $final ($bytes bytes)"

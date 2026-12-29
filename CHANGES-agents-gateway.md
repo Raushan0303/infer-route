@@ -4008,3 +4008,33 @@ A deploy, and the small faults around it. Measured with real processes, a slow f
 - Default taken 2026-12-29, owner to confirm: the $50 of SpendPerHourHigh is for the tenants' calls and the gateway's own together.
 - Default taken 2026-12-29, owner to confirm: BackupShrunk is a ticket at half the week's largest; partial dumps go after a day.
 - Default taken 2026-12-29, owner to confirm: 2 GB of gateway log on the shipped host (10 files of 200 MB).
+
+## The shipped deployment, started whole (2026-12-29, RUN-R4-5)
+
+`make smoke-image` starts the gateway of `ops/deploy/compose.yml` and its stores. Prometheus, Alertmanager, Grafana, the backup and node-exporter had never been started from that file. They were on 2026-12-29, on a laptop (Docker Desktop, arm64).
+
+**What was broken**
+
+- The first backup of a new deployment was empty. The backup container starts when Postgres is healthy, before the gateway has made its tables: a dump of 881 bytes without a table, recorded as a good backup, with nothing further until the next night. `pg_backup.sh` now refuses a dump without `usage_log`, and `nightly.sh` tries again 15 minutes later as after any failure. The same check catches a `BACKUP_DSN` that names another database.
+- Grafana is set by default to install a plugin from grafana.com at each start (`preinstall` in its `defaults.ini`) and to ask there for plugin updates. Nothing here uses either: both are off.
+- The token file: mode 600 under one's own name cannot be read by Prometheus's user (65534) on Linux, and Docker Desktop hides it. Shown with a file in a Docker volume. The header of the compose file and InferRouteDown in OPERATIONS.md say what to do. It was never silent: the target is down and InferRouteDown fires.
+
+**What was seen to work, by `ops/smoke_deploy.py`**
+
+- Both targets up, all 55 rules loaded and evaluating without an error, and only Watchdog firing on a new deployment.
+- node-exporter sees the `/metrics` volume as a mount of Docker's disk (`/dev/vda1`, ext4), so HostDiskFilling and HostDiskAlmostFull have their numbers; the host's memory is there too.
+- The backup's time reached Prometheus and moved with a second backup, whose dump held as many rows of `usage_log` (10) as Postgres.
+- Through Grafana, 28 of the dashboard's 33 queries had data after ten calls, some streamed, and a few the provider failed. The other five are named with their reason in the script (`MAY_BE_EMPTY`), for example the drift of a reconcile that has not run.
+- With the gateway stopped, InferRouteDown was at the on-call receiver after 172 s; its end came 300 s after the start was asked for, which is Alertmanager's `group_interval`. The watchdog beat 10 times, at most 60 s apart. The shipped Alertmanager file ran unchanged: the receiver has its placeholder's name.
+
+**Repeatable:** `make smoke-deploy` (about 12 minutes), and the job `deployment` of the nightly workflow. `tests/ops/test_smoke_deploy.py` holds what needs no container.
+
+**Left**
+
+- No real alert channel, and so no phone, has received anything: the receivers are the owner's to fill in.
+- No real host: not a Linux server, not after a reboot, not with a full disk or weeks of data. The nightly job runs it on Linux, and has not run yet.
+- A panel "has data" when its query returns a value. Nobody looked at the drawing.
+
+**Default taken**
+
+- Default taken 2026-12-29, owner to confirm: a new deployment has its first backup up to 15 minutes after the start (`BACKUP_RETRY_S`), not at once, and its log says that the first try failed.

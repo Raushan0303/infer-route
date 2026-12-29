@@ -1,5 +1,5 @@
 .PHONY: help venv meshloop lock check-lock lint check-alerts test test-services test-ci ci dev infra gateway serve stop clean \
-	test-routing test-cache test-resilience test-ratelimit test-rag test-mcp test-chaos test-nightly test-load figures mutate golden smoke-image \
+	test-routing test-cache test-resilience test-ratelimit test-rag test-mcp test-chaos test-nightly test-load figures mutate golden smoke-image smoke-deploy \
 	audit secret-scan
 
 # bash, not /bin/sh (dash on Ubuntu has no `source`), and a recipe stops at its first failing command.
@@ -114,6 +114,9 @@ figures: ## The latency and capacity figures README and OPERATIONS.md publish, o
 
 smoke-image: ## Build the production image and prove it runs, with a fake provider (needs docker; ops/smoke_image.sh)
 	ops/smoke_image.sh
+
+smoke-deploy: ## Start all of ops/deploy/compose.yml and prove its monitoring, backup and alerts work, about 12 minutes (needs docker; ops/smoke_deploy.py)
+	$(PYTHON) ops/smoke_deploy.py
 
 mutate: ## Mutation testing (ci/mutate.py): 90% killed, every survivor listed; SHARD=2/6 runs the second of six parts
 	@$(load_test_env); $(PYTHON) ci/mutate.py $(if $(SHARD),--shard $(SHARD)) --report mutation-report.json
