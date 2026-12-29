@@ -52,6 +52,7 @@ import json
 import logging
 import os
 import shutil
+import tempfile
 import time
 from collections.abc import Awaitable, Callable, Iterable
 from concurrent.futures import Future
@@ -130,6 +131,7 @@ class UsageOutbox:
         self._earlier = [UsageOutbox(older) for older in earlier]
         self._lines = _LineCounter()
         self._commits: GroupCommit[list[str]] = GroupCommit(self._append_groups, "usage-outbox")
+        self._refused = False  # the disk refused the last append
 
     @property
     def path(self) -> Path:
@@ -138,6 +140,52 @@ class UsageOutbox:
     def paths(self) -> list[Path]:
         """This outbox's file and every earlier build's, oldest format first."""
         return [path for older in self._earlier for path in older.paths()] + [self._path]
+
+    def check_writable(self) -> None:
+        """Raises OSError unless a row can be kept here: writes and syncs a small file in the folder, then removes it.
+
+        A file already there that this process may not write counts too
+        (another user's, from an earlier deployment): its rows, or every new
+        one, would stay out of usage_log. Blocking: call it off the event loop.
+        """
+        folder = self._path.parent
+        folder.mkdir(parents=True, exist_ok=True)
+        # Its leading dot keeps it out of what a replay looks for.
+        with tempfile.NamedTemporaryFile(dir=folder, prefix=f".{self._path.name}.check.") as file:
+            file.write(b"written at the start, to see that it can be\n")
+            file.flush()
+            os.fsync(file.fileno())
+        self._open_what_is_there()
+
+    def writable(self) -> bool:
+        """Whether a row can be kept here now, for a scrape: it asks for the right to write, and writes nothing.
+
+        Unless the disk refused the last append, which the rights may not
+        show (a quota, a bad block): then check_writable() says whether it
+        still does, so that this turns true again without a call.
+        """
+        try:
+            if self._refused:
+                self.check_writable()
+            self._open_what_is_there()
+            return os.access(_folder_of(self._path), os.W_OK)
+        except OSError:
+            return False
+
+    def _open_what_is_there(self) -> None:
+        """Open the outbox file and its replay lock, as an append and a pass do. Raises OSError if one refuses.
+
+        An earlier build's too, when a pass would: one it refuses ends the
+        pass, and this build's rows wait with it.
+        """
+        for file in (self._path, _lock_of(self._path)):
+            try:
+                os.close(os.open(file, os.O_WRONLY | os.O_APPEND))
+            except FileNotFoundError:  # not made yet, or moved by a replay just now
+                pass
+        for older in self._earlier:
+            if older.pending() or older.has_journals():
+                older._open_what_is_there()
 
     def has_journals(self) -> bool:
         """Whether an attempt journal lies beside this file or an earlier one (a living process's, or a dead one's)."""
@@ -337,7 +385,12 @@ class UsageOutbox:
         return written, True
 
     def _append_groups(self, groups: list[list[str]]) -> None:
-        self._append_lines([line for lines in groups for line in lines])
+        try:
+            self._append_lines([line for lines in groups for line in lines])
+        except OSError:
+            self._refused = True
+            raise
+        self._refused = False
 
     def _append_lines(self, lines: list[str]) -> None:
         self._path.parent.mkdir(parents=True, exist_ok=True)
@@ -355,7 +408,7 @@ class UsageOutbox:
     def _replay_lock(self) -> IO | None:
         """The replay lock, held; None while another replay, in this process or another, holds it."""
         self._path.parent.mkdir(parents=True, exist_ok=True)
-        lock = open(self._path.with_name(f"{self._path.name}.replay.lock"), "a")
+        lock = open(_lock_of(self._path), "a")
         try:
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:
@@ -388,6 +441,10 @@ class UsageOutbox:
             return os.stat(self._path).st_ino == os.fstat(f.fileno()).st_ino
         except FileNotFoundError:
             return False
+
+
+def _lock_of(outbox_path: Path) -> Path:
+    return outbox_path.with_name(f"{outbox_path.name}.replay.lock")
 
 
 async def _in_thread(work: Callable[..., T], *args) -> T:

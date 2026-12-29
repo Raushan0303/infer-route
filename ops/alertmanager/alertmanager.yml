@@ -11,6 +11,9 @@ route:
   group_interval: 5m
   repeat_interval: 1h
   routes:
+    # Alertmanager could not deliver an alert, perhaps a page: it goes another way than the one that may be broken.
+    - matchers: ['alertname="AlertsNotDelivered"']
+      receiver: second-way
     # The watchdog fires always. It goes to a dead man's switch, never to a person: a service that
     # alarms when the beat stops (Dead Man's Snitch, healthchecks.io, PagerDuty's heartbeat).
     - matchers: ['severity="none"']
@@ -28,7 +31,10 @@ receivers:
   # OWNER: replace each webhook with the real integration, for example
   #   slack_configs: [{api_url_file: /etc/alertmanager/secrets/slack_url, channel: "#inferroute"}]
   #   pagerduty_configs: [{routing_key_file: /etc/alertmanager/secrets/pagerduty_key}]
-  # Keep secrets in files (mounted, gitignored), never in this file.
+  #   webhook_configs: [{url_file: /etc/alertmanager/secrets/watchdog_url, send_resolved: false}]
+  # Keep secrets in files, never in this file: put them in ops/alertmanager/secrets, which the compose files
+  # mount at /etc/alertmanager/secrets and git ignores. A file that is missing or cannot be read stops nothing at the
+  # start: each alert to that receiver then fails, so send one of each kind (OPERATIONS.md, "Alerts").
   - name: on-call
     webhook_configs:
       - url: http://alert-receiver.invalid/inferroute/page
@@ -39,6 +45,12 @@ receivers:
     webhook_configs:
       - url: http://alert-receiver.invalid/inferroute/watchdog
         send_resolved: false
+  # OWNER: another service than on-call's, or the two break together: an e-mail (email_configs, with
+  # auth_password_file) beside Slack or PagerDuty. It hears only that an alert was not delivered.
+  - name: second-way
+    webhook_configs:
+      - url: http://alert-receiver.invalid/inferroute/second-way
+        send_resolved: true
   - name: tickets
     webhook_configs:
       - url: http://alert-receiver.invalid/inferroute/ticket
@@ -59,6 +71,9 @@ inhibit_rules:
   # Nearly gone says all that running low does.
   - source_matchers: ['alertname="InferRouteMemoryAlmostOut"']
     target_matchers: ['alertname="InferRouteMemoryHigh"']
+    equal: [instance]
+  - source_matchers: ['alertname="InferRouteLateLoop"']
+    target_matchers: ['alertname="InferRouteLoopStalls"']
     equal: [instance]
   - source_matchers: ['alertname="HostDiskAlmostFull"']
     target_matchers: ['alertname="HostDiskFilling"']

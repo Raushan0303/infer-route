@@ -17,11 +17,15 @@ env:
   # rolling deploy does (tests/core/check_previous_release.py). Move it to each release as it ships.
   PREVIOUS_RELEASE: "720cead51c6049ea9a744e09b06bc589c6af38fd"
 
+# The runner is named, not ubuntu-latest, which moves: 24.04 has pg_dump and pg_restore 16, the server's version. A
+# later pg_restore sets a parameter that server does not know, and the restore drill stops at its first error.
+#
 # `make ci` runs the steps after the installs, in this order, on a developer's machine:
 # check-lock, lint, check-alerts (PROMTOOL=), test-ci (INFERROUTE_TEST_PROMTOOL, and pg_dump on PATH).
 jobs:
   lint:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20  # without one, a job that hangs holds the runner for 6 hours
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
@@ -45,7 +49,8 @@ jobs:
         run: make check-alerts PROMTOOL="$RUNNER_TEMP/promtool/promtool"
 
   test:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
     strategy:
       fail-fast: false
       matrix:
@@ -112,7 +117,7 @@ jobs:
           ci/install_promtool.sh "$RUNNER_TEMP/promtool"
           echo "INFERROUTE_TEST_PROMTOOL=$RUNNER_TEMP/promtool/promtool" >> "$GITHUB_ENV"
       - name: pg_dump and pg_restore for the backup tests
-        run: pg_dump --version && pg_restore --version
+        run: pg_dump --version | grep -F ' 16.' && pg_restore --version | grep -F ' 16.'
       # make test-ci sets INFERROUTE_TEST_REQUIRE_SERVICES=1 (a test that skips for a missing service
       # fails) and INFERROUTE_REQUIRE_MESHLOOP=1 (tests/contract must run).
       - name: Tests, with every service and meshloop required
@@ -121,7 +126,7 @@ jobs:
   # Known holes in the locked packages, and credentials in the files or in anything a commit ever added.
   # Both run on their own: a new advisory about an old lock must not hide whether the tests pass.
   dependency-audit:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -132,7 +137,7 @@ jobs:
         run: make audit
 
   secret-scan:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -145,7 +150,7 @@ jobs:
   # provider, called once, and stopped with SIGTERM while a call is in flight. The other jobs read the
   # Dockerfile or run the code outside it. No secret is used: the script makes its own.
   image:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -155,7 +160,8 @@ jobs:
   # A migration may only add (expand, then contract: app/core/database.py), so the previous release
   # must keep working on the schema this release migrates to.
   previous-release:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
     services:
       postgres-vector:
         image: pgvector/pgvector:pg16

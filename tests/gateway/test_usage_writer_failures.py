@@ -290,12 +290,14 @@ ATTEMPT = {"row_id": "6f1c2b9e-1d0a-4c55-9a3e-2b7d4e8f0a11", "tenant_id": "t_die
 async def test_a_call_its_process_died_during_is_on_the_metrics_at_its_bound(ledger):
     labels = {"tenant_id": "t_died", "model": "claude-sonnet-5-5"}
     interrupted = counts("inferroute_usage_attempts_interrupted_total")
+    names = ("inferroute_cost_usd_total", "inferroute_input_tokens_total", "inferroute_output_tokens_total")
+    before = [sample(name, **labels) for name in names]
     dead_process(ATTEMPT)
     assert await usage_writer.flush_usage() == 1
     assert interrupted() == [1]
-    assert sample("inferroute_cost_usd_total", **labels) == pytest.approx(0.42)  # the spend graphs agree with the bill
-    # What it used is not known: no token is made up.
-    assert sample("inferroute_input_tokens_total", **labels) == sample("inferroute_output_tokens_total", **labels) == 0
+    cost, tokens_in, tokens_out = [sample(name, **labels) - was for name, was in zip(names, before, strict=True)]
+    assert cost == pytest.approx(0.42)  # the spend graphs agree with the bill
+    assert tokens_in == tokens_out == 0  # what it used is not known: no token is made up
 
 
 @pytest.mark.asyncio

@@ -6,8 +6,10 @@ the calls that a dead process left open. The routes only call _log_usage() and
 _kept_in_one_write(); app/main.py starts and stops the replay.
 """
 import asyncio
+import errno
 import json
 import logging
+import os
 import time
 from collections.abc import AsyncIterator
 from contextvars import ContextVar
@@ -363,6 +365,38 @@ async def _keep_for_newer_build(kept: dict, version: int) -> None:
         return
     logger.warning("An outbox line of format %d, newer than this build's %d, was moved to %s for the build that "
                    "reads it", version, OUTBOX_LINE_VERSION, target)
+
+
+class UsageOutboxNotWritable(RuntimeError):
+    """The usage outbox cannot keep a row, and auth_mode "keys" bills by those rows."""
+
+
+def check_usage_outbox(auth_mode: str) -> None:
+    """At the start: keys mode refuses to serve with an outbox this process cannot write; open mode warns (RUN5-1).
+
+    With one, nothing showed until rows were lost: a call its process died
+    during left no row, and with Postgres away no call did. Refused, not
+    "not ready": on one host nobody asks for readiness, so calls would be
+    served and not billed all the same, while a start that fails stops a
+    roll-out with the old instances still up. A full disk is not refused:
+    it passes by itself, Postgres takes the rows meanwhile, and its alert is
+    OutboxDiskLow. Blocking file writes: call it off the event loop.
+    """
+    try:
+        _outbox.check_writable()
+    except OSError as e:
+        why = f"{type(e).__name__}: {e.strerror}"
+        if e.errno in (errno.ENOSPC, errno.EDQUOT):
+            logger.warning("The disk of the usage outbox %s is full (%s): until it has room, a call this process dies "
+                           "during is not billed, and with Postgres away none is", _outbox.path, why)
+            return
+        message = (f"The usage outbox {_outbox.path} cannot be written ({e.filename or _outbox.path.parent}: {why}): "
+                   "billed calls would be lost whenever Postgres is away or this process is killed. This process "
+                   f"runs as user {os.getuid()}, group {os.getgid()}: give it the folder of "
+                   "INFERROUTE_USAGE_OUTBOX_PATH and the files in it (OPERATIONS.md, \"Volumes\")")
+        if auth_mode == "keys":
+            raise UsageOutboxNotWritable(message) from e
+        logger.warning(message)
 
 
 def usage_outbox_waiting() -> tuple[Path, Waiting]:

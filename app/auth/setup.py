@@ -12,7 +12,7 @@ from app.core.config import check_setting_names, settings as default_settings
 
 logger = logging.getLogger("inferroute")
 
-_SHORT_ADMIN_TOKEN = 32
+_SHORT_SECRET = 32
 _DEFAULT_TENANT_SECRET = "dev-only-change-me"
 
 
@@ -40,6 +40,8 @@ def check_auth_settings(settings=default_settings) -> None:
             "long random value (e.g. `python -c \"import secrets; print(secrets.token_urlsafe(48))\"`) before "
             "issuing keys, and never change it afterwards: budgets, quotas and usage are keyed by the tenant IDs "
             "it derives")
+    elif len(settings.tenant_id_secret) < _SHORT_SECRET:
+        _check_short_tenant_secret(settings)
     if not settings.admin_token:
         logger.info("No INFERROUTE_ADMIN_TOKEN: the admin surfaces (keys, promote, MCP and routing-config "
                     "writes) refuse every request")
@@ -66,10 +68,30 @@ def check_auth_settings(settings=default_settings) -> None:
 
 
 def _refuse_short_token(name: str, value: str) -> None:
-    if len(value) < _SHORT_ADMIN_TOKEN:
+    if len(value) < _SHORT_SECRET:
         raise UnsafeAuthConfig(
-            f"{name} is shorter than {_SHORT_ADMIN_TOKEN} characters, short enough to guess: "
+            f"{name} is shorter than {_SHORT_SECRET} characters, short enough to guess: "
             "set a long random value (e.g. `python -c \"import secrets; print(secrets.token_urlsafe(48))\"`)")
+
+
+def _check_short_tenant_secret(settings) -> None:
+    """Refuse a tenant secret one could guess, unless the operator says that keys were already issued under it (RUN5-5).
+
+    An empty one (a blank line in a settings file) was taken in silence, and
+    setting the real one later starts every tenant afresh. So the way out
+    for a deployment that runs with a short one is not a new secret.
+    """
+    what = "empty" if not settings.tenant_id_secret else f"shorter than {_SHORT_SECRET} characters"
+    if not settings.tenant_id_secret_allow_short:
+        raise UnsafeAuthConfig(
+            f"INFERROUTE_TENANT_ID_SECRET is {what}: whoever guesses it can match tenant names to the IDs in metrics "
+            "and logs. No keys issued yet: set a long random value (e.g. `python -c \"import secrets; "
+            "print(secrets.token_urlsafe(48))\"`). Keys already issued under it: do not change it, which would start "
+            "every tenant's budget and usage afresh; set INFERROUTE_TENANT_ID_SECRET_ALLOW_SHORT=true "
+            "(OPERATIONS.md, \"The tenant secret\")")
+    logger.warning("INFERROUTE_TENANT_ID_SECRET is %s, and INFERROUTE_TENANT_ID_SECRET_ALLOW_SHORT keeps it: tenant IDs "
+                   "can be worked out from tenant names. That opens no account, and changing it would start every "
+                   "tenant afresh", what)
 
 
 def _check_durable_state(settings) -> None:

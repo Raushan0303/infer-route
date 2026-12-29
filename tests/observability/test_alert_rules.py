@@ -41,11 +41,14 @@ BACKUP_SERIES = set(re.findall(r"^(inferroute_backup_\w+) ", (REPO / "ops/backup
 # Series of node_exporter, where ops/deploy/compose.yml turns the collector on (tests/ops/test_deploy_compose.py).
 HOST_SERIES = {"node_filesystem_avail_bytes": {"device"}, "node_filesystem_size_bytes": {"device"},
                "node_memory_MemAvailable_bytes": set(), "node_memory_MemTotal_bytes": set()}
-OTHERS_SERIES = PROMETHEUS_SERIES | BACKUP_SERIES | set(HOST_SERIES)
+# Alertmanager's own, which both prometheus.yml files scrape (tests/ops/test_deploy_compose.py). Seen on v0.28.1, each
+# at 0 from the start.
+ALERTMANAGER_SERIES = {"alertmanager_notifications_failed_total": {"integration", "reason"}}
+OTHERS_SERIES = PROMETHEUS_SERIES | BACKUP_SERIES | set(HOST_SERIES) | set(ALERTMANAGER_SERIES)
 TARGET_LABELS = {"instance", "job", "le"}
 SEVERITIES = {"page", "ticket", "none"}  # none: the watchdog, which always fires
 
-_METRIC = re.compile(r"\b(inferroute_[a-z0-9_]+|process_[a-z0-9_]+|node_[A-Za-z0-9_]+|up|python_info)\b(\{[^}]*\})?")
+_METRIC = re.compile(r"\b(inferroute_[a-z0-9_]+|process_[a-z0-9_]+|node_[A-Za-z0-9_]+|alertmanager_[a-z_]+|up|python_info)\b(\{[^}]*\})?")
 _MATCHER = re.compile(r'(\w+)\s*(=~|!~|!=|=)\s*"([^"]*)"')
 _GROUPING = re.compile(r"\b(?:by|without)\s*\(([^)]*)\)")
 
@@ -126,7 +129,8 @@ def test_every_recorded_series_read_is_one_a_rule_records(where, expr):
 @pytest.mark.parametrize("where, expr", _every_expr(), ids=lambda value: value[:60])
 def test_every_label_matched_or_grouped_by_is_on_the_metric(where, expr):
     series = [(name, matched) for name, matched in _named(expr) if name not in OTHERS_SERIES]
-    labels_of_any = set().union(*(exported()[name] for name, _ in series)) | TARGET_LABELS if series else TARGET_LABELS
+    labels_of_any = TARGET_LABELS.union(*(exported()[name] for name, _ in series),
+                                        *(ALERTMANAGER_SERIES.get(name, set()) for name, _ in _named(expr)))
     for name, matched in series:
         for label in matched:
             assert label in exported()[name] | TARGET_LABELS, f"{where}: {name} has no label {label!r}"
@@ -252,8 +256,23 @@ def test_each_severity_goes_to_a_receiver_of_its_own_and_the_watchdog_never_to_a
     names = {rule["alert"]: _receiver_of({"alertname": rule["alert"], **rule["labels"]})["name"] for rule in _alerts()}
     assert names["Watchdog"] == "watchdog" and names["CallerRequestsFailing"] == "on-call"
     assert names["CallersGivingUp"] == names["CallersGivingUpOnInstance"] == "on-call"
+    assert names["OutboxNotWritable"] == "on-call"
     assert names["LatencyP95High"] == names["CallersMostlyRefused"] == names["SomeCallersGivingUp"] == "tickets"
     assert [alert for alert, name in names.items() if name == "watchdog"] == ["Watchdog"]
+
+
+def test_the_alert_that_alerts_do_not_arrive_goes_a_way_of_its_own():
+    """RUN5-2: sent to on-call it would be lost with the page it is about. No other alert shares that way, or its route."""
+    names = {rule["alert"]: _receiver_of({"alertname": rule["alert"], **rule["labels"]})["name"] for rule in _alerts()}
+    assert [alert for alert, name in names.items() if name == "second-way"] == ["AlertsNotDelivered"]
+
+
+def test_no_receiver_s_secret_is_in_the_file_and_the_examples_read_the_mounted_folder():
+    text = ALERTMANAGER.read_text()
+    paths = re.findall(r"/etc/alertmanager/\S+?/(\w+)\b", text)
+    assert {"slack_url", "pagerduty_key", "watchdog_url"} <= set(paths)
+    readme = (ALERTMANAGER.parent / "secrets" / "README.md").read_text()
+    assert all(f"`{name}`" in readme for name in paths)
 
 
 def test_the_dashboard_shows_the_gateways_own_spend_beside_the_tenants():
@@ -281,6 +300,7 @@ def test_a_hang_of_the_whole_route_pages_once_and_silences_no_other_route():
 
 def test_nearly_gone_silences_running_low_for_the_same_instance_or_disk():
     assert _silenced_by("InferRouteMemoryAlmostOut") == [({"InferRouteMemoryHigh"}, ["instance"])]
+    assert _silenced_by("InferRouteLateLoop") == [({"InferRouteLoopStalls"}, ["instance"])]
     assert _silenced_by("HostDiskAlmostFull") == [({"HostDiskFilling"}, ["instance", "device"])]
 
 

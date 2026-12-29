@@ -70,8 +70,13 @@ class Settings(BaseSettings):
     # issuing keys, and never change it: budgets, quotas and usage rows are
     # keyed by the IDs it derives, so a new secret starts every tenant afresh
     # (a capped tenant's month-to-date spend no longer counts). auth_mode
-    # "keys" refuses to start with this default.
+    # "keys" refuses to start with this default, and with a secret under 32
+    # characters (an empty one above all: anyone could work out the IDs).
     tenant_id_secret: str = "dev-only-change-me"
+    # For a deployment that issued keys under a shorter secret, before it was
+    # refused: a new one would start its tenants afresh, so it keeps the old
+    # one with this, and a warning at each start. Never for a new deployment.
+    tenant_id_secret_allow_short: bool = False
     # HMAC secret for the ID each provider and MCP tool server is told for a
     # tenant (app/gateway/tenancy.py upstream_id_for). Empty = derived from
     # tenant_id_secret under a label of its own. Changing it gives every

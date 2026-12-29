@@ -4,7 +4,7 @@ that a test fails (Q-03).
     python ci/mutate.py                    # every mutant of every target; exit 1 below the bar
     python ci/mutate.py --list             # the mutants, without running them
     python ci/mutate.py --only app/budget/hold.py --workers 4 --report mutation.json
-    python ci/mutate.py --shard 2/6        # the second of six parts of about the same size (the nightly jobs)
+    python ci/mutate.py --shard 2/12       # the second of twelve parts of about the same size (the nightly jobs)
 
 A mutant is one small change to one target module: a comparison flipped (< to <=, == to !=), + to -,
 and to or, a `not` dropped, an if's condition negated, a number moved by one, True to False, min to
@@ -155,10 +155,10 @@ TARGETS: dict[str, list[str]] = {
     "app/gateway/usage_row.py": [*_gateway("usage_row", "usage_row_columns", "outbox_line_versions", "snapshot_pricing",
                                            "true_charges", "cost_reporting", "attribution", "usage_counters", "spend_reconciles"),
                                  *_USAGE_ROWS, *_gateway("usage_endpoint", "usage_export_postgres")],
-    "app/gateway/usage_outbox.py": [*_gateway("outbox_depth", "usage_writer_failures"), *_USAGE_ROWS, "tests/budget/test_waiting_rows.py",
+    "app/gateway/usage_outbox.py": [*_gateway("outbox_depth", "outbox_not_writable", "usage_writer_failures"), *_USAGE_ROWS, "tests/budget/test_waiting_rows.py",
                                     "tests/budget/test_rebuild_postgres.py",
                                     "tests/observability/test_operator_signals.py"],
-    "app/gateway/usage_writer.py": [*_gateway("usage_writer_failures", "usage_writer"), *_USAGE_ROWS, *_gateway("spend_reconciles"),
+    "app/gateway/usage_writer.py": [*_gateway("usage_writer_failures", "outbox_not_writable", "usage_writer"), *_USAGE_ROWS, *_gateway("spend_reconciles"),
                                     "tests/budget/test_rebuild_postgres.py",
                                     "tests/observability/test_operator_signals.py", "tests/test_lifespan.py"],
     # Which attempts are written ahead, and who pays for the calls the gateway makes for itself.

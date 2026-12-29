@@ -153,11 +153,14 @@ services:
     restart: unless-stopped
     logging: *logging
 
-  # Its receivers are placeholders: until the owner fills them in, no alert reaches a person.
+  # Its receivers are placeholders: until the owner fills them in, no alert reaches a person. Their secrets go in
+  # files in ops/alertmanager/secrets (its README says which), which git ignores; it may stay empty.
   alertmanager:
     image: prom/alertmanager:v0.28.1
     ports: ["127.0.0.1:9093:9093"]
-    volumes: ["../alertmanager/alertmanager.yml:/etc/alertmanager/alertmanager.yml:ro"]
+    volumes:
+      - ../alertmanager/alertmanager.yml:/etc/alertmanager/alertmanager.yml:ro
+      - ../alertmanager/secrets:/etc/alertmanager/secrets:ro
     restart: unless-stopped
     logging: *logging
 

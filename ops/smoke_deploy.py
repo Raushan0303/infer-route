@@ -5,7 +5,7 @@
 
 ops/smoke_image.sh proves the gateway half. This one asks what only a run can say of the rest:
 
-1. Prometheus reads both targets (its user can read the token file), and every rule of ops/prometheus/alerts.yml
+1. Prometheus reads its targets, Alertmanager too (its user can read the token file), and every rule of ops/prometheus/alerts.yml
    is loaded and evaluates; the disk and memory of the host are there, and nothing fires but the watchdog.
 2. The first backup, made at the start, holds the tables. Its time reaches Prometheus and moves with the next
    backup, and that dump holds every row of usage_log.
@@ -39,6 +39,7 @@ from pathlib import Path
 
 REPO = Path(__file__).resolve().parents[1]
 RULES = REPO / "ops" / "prometheus" / "alerts.yml"
+PROMETHEUS = REPO / "ops" / "deploy" / "prometheus.yml"
 DASHBOARD = REPO / "ops" / "grafana" / "dashboards" / "inferroute.json"
 FILES = ("ops/deploy/compose.yml", "ops/smoke/compose.yml", "ops/smoke/monitoring.compose.yml")
 MODEL = "llama-3.3-70b-versatile"
@@ -83,6 +84,10 @@ def until(within_s: float, what: str, ask: Callable[[], object]) -> object:
         if time.monotonic() > deadline:
             raise Failed(f"{what}: not within {within_s:.0f} s (last: {last!r})")
         time.sleep(1)
+
+
+def job_names(text: str) -> set[str]:
+    return set(re.findall(r"^ *- job_name: (\S+)$", text, re.M))
 
 
 def rule_names(text: str) -> list[str]:
@@ -173,15 +178,17 @@ class Deployment:
 
 
 def check_prometheus(run: Deployment) -> None:
-    say("Prometheus: both targets, every rule, the host's disk and memory")
+    say("Prometheus: every target, every rule, the host's disk and memory")
+
+    jobs = job_names(PROMETHEUS.read_text())
 
     def targets_up() -> bool:
         targets = {one["labels"]["job"]: one for one in run.prometheus("targets")["activeTargets"]}
-        if all(one["health"] == "up" for one in targets.values()) and set(targets) == {"inferroute", "inferroute-backup"}:
+        if all(one["health"] == "up" for one in targets.values()) and set(targets) == jobs:
             return True
         raise ValueError({job: (one["health"], one["lastError"]) for job, one in targets.items()})
 
-    until(90, "both targets up", targets_up)
+    until(90, f"{len(jobs)} targets up", targets_up)
     expected = rule_names(RULES.read_text())
 
     def rules_evaluated() -> bool:

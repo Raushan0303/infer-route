@@ -196,6 +196,20 @@ def test_shutdown_with_a_request_held_open_ends_it_with_a_reply(start_gateway):
     assert "Application shutdown complete" in output
 
 
+def test_an_outbox_it_may_not_write_ends_the_start_and_is_named(start_gateway, tmp_path):
+    """A volume that belongs to root: it served, was ready, and lost the calls it had when it was killed (RUN5-1)."""
+    if os.geteuid() == 0:
+        pytest.skip("root may write to any folder")
+    volume = tmp_path / "volume"
+    volume.mkdir(0o500)
+    gateway = start_gateway(INFERROUTE_AUTH_MODE="keys", INFERROUTE_TENANT_ID_SECRET="s" * 40,
+                            INFERROUTE_USAGE_OUTBOX_PATH=str(volume / "usage_outbox.jsonl"))
+    assert _wait_for_exit(gateway.process, STARTUP_TIMEOUT_S) is not None, "it serves, and keeps no usage row"
+    assert gateway.process.returncode != 0
+    output = gateway.output()
+    assert f"The usage outbox {volume}/usage_outbox.jsonl" in output and "cannot be written" in output
+
+
 def test_more_than_one_worker_is_refused_before_binding(start_gateway):
     gateway = start_gateway(WEB_CONCURRENCY="4")
     assert _wait_for_exit(gateway.process, STARTUP_TIMEOUT_S) is not None

@@ -51,7 +51,9 @@ PROOFS: dict[str, tuple[str, ...]] = {
     "The outbox disk full": (
         "tests/gateway/test_usage_log.py::"
         "test_a_row_the_outbox_cannot_keep_while_postgres_is_away_counts_as_dropped",
-        "alert:OutboxDiskLow", "alert:UsageRowsDropped",
+        "alert:OutboxDiskLow", "alert:OutboxNotWritable", "alert:UsageRowsDropped",
+        "tests/gateway/test_outbox_not_writable.py::"
+        "test_keys_mode_refuses_a_folder_it_may_not_write_and_says_who_it_is",
         "tests/gateway/test_health_ready.py::"
         "test_rows_that_postgres_does_not_take_and_the_disk_has_no_room_for_are_not_ready"),
     "The host's disk filling": (
@@ -79,6 +81,7 @@ PROOFS: dict[str, tuple[str, ...]] = {
     "A bug in the gateway": (f"{ERRORS}::test_500_a_component_the_gateway_depends_on_failed",),
     "Prometheus cannot scrape": ("alert:InferRouteDown", "alert:InferRouteAbsent"),
     "Prometheus, Alertmanager or their host down": ("alert:Watchdog",),
+    "An alert receiver broken": ("alert:AlertsNotDelivered",),
     "The nightly backup not running": (
         "alert:BackupStale",
         "tests/ops/test_backups.py::"
@@ -99,7 +102,8 @@ SAYS: dict[str, tuple[str, ...]] = {
     "One provider down": ("Failover to the next provider", "at most three quarters of the places the other backends' calls leave"),
     "Every provider for a model down": ("502 or 503 with Retry-After",),
     "The outbox disk full": ("Calls still served", "usage rows are lost while Postgres is also away",
-                             "until the instance is unready", "where nothing reads readiness, for as long as it lasts"),
+                             "until the instance is unready", "where nothing reads readiness, for as long as it lasts",
+                             "In keys mode a volume it cannot write stops the start", "OutboxNotWritable"),
     "The host's disk filling": ("Nothing until it is full", "calls go on and are not billed"),
     "The gateway out of CPU": ("Every call on the instance waits", "InferRouteLateLoop"),
     "The gateway out of memory": ("The kernel kills it", "calls in flight are cut off"),
@@ -112,6 +116,7 @@ SAYS: dict[str, tuple[str, ...]] = {
     "A bug in the gateway": ("500 `internal_error`",),
     "Prometheus cannot scrape": ("InferRouteDown", "InferRouteAbsent"),
     "Prometheus, Alertmanager or their host down": ("dead man's switch",),
+    "An alert receiver broken": ("by the second way", "the watchdog's beats go on"),
     "The nightly backup not running": ("BackupStale",),
     "The nightly reconcile not running": ("ledger drift goes unnoticed",),
     "A model with no known price": ("`cost_usd` null", "a capped tenant is refused it (400 `model_price_unknown`)"),

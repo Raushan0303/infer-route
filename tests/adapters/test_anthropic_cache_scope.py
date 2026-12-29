@@ -78,7 +78,7 @@ def test_a_call_with_no_tenant_is_sent_as_before():
 @pytest.mark.parametrize("mode, chosen", [("keys", None), ("open", True)])
 def test_the_choice_reaches_the_registered_claude_adapters(monkeypatch, tmp_path, mode, chosen):
     for name, value in {"anthropic_api_key": "sk-ant-test-wiring", "anthropic_cache_per_tenant": chosen,
-                        "auth_mode": mode, "tenant_id_secret": "a-secret-of-this-test", "budget_enabled": False, "ledger_redis_skip_config_check": True,
+                        "auth_mode": mode, "tenant_id_secret": "a-secret-of-this-test-0123456789", "budget_enabled": False, "ledger_redis_skip_config_check": True,
                         "key_store_path": str(tmp_path / "keys.json"),
                         "gateway_host": "127.0.0.1", "health_check_interval_s": 3600.0}.items():
         monkeypatch.setattr(settings, name, value)

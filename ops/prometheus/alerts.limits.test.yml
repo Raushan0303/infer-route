@@ -999,3 +999,27 @@ tests:
           - {labels: '{alertname="FirstTokenSlow", provider="80%-think"}', value: 1}
           - {labels: '{alertname="FirstTokenSlow", provider="21-in-15m"}', value: 1}
           - {labels: '{alertname="FirstTokenSlow", provider="103-before"}', value: 1}
+
+  # Named for how often it stood still, all within the first half hour.
+  - name: a loop that stood still three times in an hour, and one that did twice
+    interval: 1m
+    input_series:
+      - series: 'inferroute_event_loop_delay_seconds_count{job="inferroute", instance="stood-3"}'
+        values: '0+110x120'
+      - series: 'inferroute_event_loop_delay_seconds_bucket{le="2.5", job="inferroute", instance="stood-3"}'
+        values: '0+110x9 1099+110x9 2198+110x9 3297+110x90'
+      - series: 'inferroute_event_loop_delay_seconds_count{job="inferroute", instance="stood-2"}'
+        values: '0+110x120'
+      - series: 'inferroute_event_loop_delay_seconds_bucket{le="2.5", job="inferroute", instance="stood-2"}'
+        values: '0+110x9 1099+110x9 2198+110x100'
+    promql_expr_test:
+      - expr: 'count by (alertname, instance) (ALERTS{alertstate="firing", alertname="InferRouteLoopStalls"})'
+        eval_time: 29m
+        exp_samples: []
+      - expr: 'count by (alertname, instance) (ALERTS{alertstate="firing", alertname="InferRouteLoopStalls"})'
+        eval_time: 65m
+        exp_samples:
+          - {labels: '{alertname="InferRouteLoopStalls", instance="stood-3"}', value: 1}
+      - expr: 'count by (alertname, instance) (ALERTS{alertstate="firing", alertname="InferRouteLoopStalls"})'
+        eval_time: 75m
+        exp_samples: []
