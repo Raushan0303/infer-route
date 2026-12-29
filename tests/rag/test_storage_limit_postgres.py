@@ -255,6 +255,25 @@ async def test_rows_no_count_heard_of_are_counted_again_after_a_day(db, conn):
 
 
 @pytest.mark.asyncio
+async def test_a_full_tenant_whose_rows_were_deleted_is_let_in_a_day_later(db, conn):
+    """The look before the embeddings went by the old count, so no upsert ever came to count again."""
+    store, limit = VectorStore(db), 2 * SMALL
+    await store.upsert(TENANT, "kb", _documents("1", "2"), max_stored_bytes=limit)
+    await conn.execute("DELETE FROM rag_documents")
+    await conn.execute("UPDATE tenant_storage SET written = 0")
+
+    async def look() -> None:
+        await store.refuse_past_limit(TENANT, "kb", _documents("3"), with_vectors=False, max_stored_bytes=limit)
+
+    with pytest.raises(StorageFull):
+        await look()
+    await conn.execute("UPDATE tenant_storage SET counted_at = counted_at - interval '1 day'")
+    await look()
+    assert await conn.fetchval("SELECT bytes FROM tenant_storage") == 0
+    assert (await store.upsert(TENANT, "kb", _documents("3"), max_stored_bytes=limit)).persisted
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("size, replaced_by", [(20, 60_000), (60_000, 20)])
 async def test_a_document_the_release_before_replaced_counts_for_what_it_is_now(db, conn, size, replaced_by):
     """That release leaves what it does not know of. 1 MB counted for 64 MB, and the other way for too much."""

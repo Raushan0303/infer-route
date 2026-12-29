@@ -69,6 +69,7 @@ class Count:
 
     def __init__(self, row: dict | None = None):
         self.row, self.turn, self.away, self.steps = row, True, 0, []
+        self.lost_after = None  # the statement whose answer never arrives
 
     async def get_pool(self):
         if self.away:
@@ -109,6 +110,8 @@ class Count:
         else:
             assert sql.startswith("SET LOCAL")
             self.steps.append(sql)
+        if sql == self.lost_after:
+            raise ConnectionResetError
 
     async def fetchrow(self, sql, *args):
         assert sql in (tenant_storage._READ, tenant_storage._READ + " FOR UPDATE") and args == ("t1", "things")
@@ -186,10 +189,24 @@ async def test_what_is_there_is_counted_again_by_the_first_write_after_a_day(clo
 
 
 @pytest.mark.asyncio
-async def test_a_tenant_without_a_row_holds_what_is_there(clock):
+@pytest.mark.parametrize("before_a_write", [False, True])
+async def test_a_tenant_without_a_row_holds_what_is_there(clock, before_a_write):
     count = Count()
-    assert await tenant_storage.read(count, "t1", STORE, LIMIT) == Held(STORE, LIMIT, 1000, 0.0)
+    assert await tenant_storage.read(count, "t1", STORE, LIMIT, before_a_write=before_a_write) == Held(STORE, LIMIT, 1000, 0.0)
     assert count.row is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("of_the_row, held", [
+    ({}, 50), ({"counted_lately": False}, 1000), ({"bytes": None, "counted_lately": None}, 1000),
+    ({"bytes": None}, 1000),  # an operator asked for it
+])
+async def test_a_look_before_a_write_makes_the_count_that_is_due_and_keeps_it(clock, of_the_row, held):
+    """Kept, so that a full tenant which goes on trying is not counted at each try."""
+    count = Count(held_and_written(50, 100) | of_the_row)
+    assert await tenant_storage.read(count, "t1", STORE, LIMIT, before_a_write=True) == Held(STORE, LIMIT, held, 100.0)
+    assert count.row == held_and_written(held, 100)
+    assert count.steps == (["SET LOCAL lock_timeout = '20s'", "commit"] if held == 1000 else [])
 
 
 @pytest.mark.asyncio
@@ -225,6 +242,17 @@ async def test_a_write_past_a_limit_is_refused_before_it_is_counted(clock):
             raise AssertionError("it began")
     await _all_given_back()
     assert count.row == held_and_written(0, 3500)
+
+
+@pytest.mark.asyncio
+async def test_a_count_that_was_due_is_kept_when_the_write_is_refused_by_it(clock):
+    """Else a full tenant that goes on trying has all it holds counted at each try."""
+    count = Count(held_and_written(50, 100) | {"counted_lately": False})
+    with pytest.raises(StorageFull) as full:
+        async with counted(count, 2601):
+            raise AssertionError("it began")
+    assert (full.value.used, count.row) == (1000, held_and_written(1000, 100))
+    assert "rollback" not in count.steps and not tenant_storage._giving_back
 
 
 @pytest.mark.asyncio
@@ -265,6 +293,14 @@ async def test_what_was_not_sent_is_given_back_when_postgres_answers_again(clock
     count.away = away
     await tenant_storage._give_back(count, "t1", STORE, LIMIT, 500)
     assert (clock.slept, count.row["written"]) == (slept, left)
+
+
+@pytest.mark.asyncio
+async def test_what_may_have_been_given_back_is_not_given_back_again(clock):
+    count = Count(held_and_written(1000, 1500))
+    count.lost_after = tenant_storage._GIVE_BACK
+    await tenant_storage._give_back(count, "t1", STORE, LIMIT, 500)
+    assert (clock.slept, count.row["written"]) == ([0], 1000)
 
 
 @pytest.mark.asyncio

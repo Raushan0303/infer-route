@@ -43,6 +43,7 @@ from app.gateway.errors import GatewayError
 from app.gateway.middleware import get_authenticator
 from app.gateway.tenancy import tenant_id_for_name
 from app.gateway.tenant_deletion import CachePurgeFailed, TenantDataUnavailable, delete_tenant
+from app.gateway.text_check import refuse_unstorable
 from app.resilience.in_flight import large_plan_warning
 
 logger = logging.getLogger("inferroute")
@@ -241,6 +242,7 @@ async def list_keys(request: Request, tenant: str | None = None, include_revoked
 async def _managed_key(request: Request, principal: Principal, key_id: str) -> KeyRecord:
     """The key, if it exists and the caller may manage it. A key outside a provisioning token's tenants is
     a 404 like a missing one, so the token learns nothing about other tenants' keys."""
+    refuse_unstorable(key_id, "key_id")  # %00 in the path: it read as an outage of the key store
     try:
         record = await _registry(request).find_key(key_id)
     except KeyStoreError as e:
@@ -425,6 +427,7 @@ async def list_provisioning_tokens(request: Request, include_revoked: bool = Fal
 @admin_router.post("/provisioning-tokens/{token_id}/revoke")
 async def revoke_provisioning_token(token_id: str, request: Request):
     principal = _permit(request, ADMIN_ONLY)
+    refuse_unstorable(token_id, "token_id")
     try:
         record = await _registry(request).revoke_provisioning_token(token_id, actor=_actor(request, principal))
     except KeyStoreError as e:

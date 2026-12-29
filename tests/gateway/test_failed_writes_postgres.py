@@ -76,6 +76,11 @@ async def _written(conn, store=RAG_STORE) -> int:
                                store.name) or 0
 
 
+async def _no_vacuum(conn, table: str) -> None:
+    """Or it may free the undone rows' room in the middle of a test, and give it back to the disk."""
+    await conn.execute(f"ALTER TABLE {table} SET (autovacuum_enabled = false, toast.autovacuum_enabled = false)")
+
+
 async def _refuse_at_commit(conn, table: str) -> None:
     """Every row goes in, and the COMMIT is refused."""
     await conn.execute(f"""CREATE FUNCTION refuse() RETURNS trigger LANGUAGE plpgsql AS
@@ -110,6 +115,7 @@ async def _until_refused(write, tries: int = 40) -> int:
 @pytest.mark.parametrize("ends", ["a value it refuses", "a refused commit", "the deadline", "a lost connection"])
 async def test_upserts_that_fail_half_way_take_no_more_of_the_disk_than_the_limit(db, conn, monkeypatch, ends):
     monkeypatch.setattr(store_module, "_DOCUMENTS_PER_STATEMENT", 10)
+    await _no_vacuum(conn, "rag_documents")
     store, limit, before = VectorStore(db), 4 * MIB, await _size(conn, "rag_documents")
     documents = _documents(40, last="b\0" if ends == "a value it refuses" else "a")
     write_documents = store_module._write_documents
@@ -141,6 +147,7 @@ async def test_feedback_that_fails_half_way_takes_no_more_of_the_disk_than_the_l
     monkeypatch.setattr(feedback_module, "db", db)
     limit = 60 * (16_000 + 350 + 64)
     monkeypatch.setattr(settings, "feedback_max_bytes_per_tenant", limit)
+    await _no_vacuum(conn, "feedback")
     await _refuse_at_commit(conn, "feedback")
     store, comment, before = FeedbackStore(), _random_text(16_000), await _size(conn, "feedback")
 
@@ -157,7 +164,7 @@ async def test_feedback_that_fails_half_way_takes_no_more_of_the_disk_than_the_l
 async def test_a_usage_row_postgres_refuses_costs_its_batch_one_more_time_on_the_disk_at_most(db, conn, monkeypatch):
     """The bill has no limit to be held to: a batch is undone by one bad row, and then goes in row by row, for good."""
     monkeypatch.setattr(usage_writer, "db", db)
-    await conn.execute("ALTER TABLE usage_log SET (autovacuum_enabled = false)")  # or it frees the undone rows between
+    await _no_vacuum(conn, "usage_log")
 
     async def grown_by(**last) -> int:
         await conn.execute("TRUNCATE usage_log")
@@ -227,6 +234,33 @@ async def test_what_a_failed_upsert_never_sent_is_given_back_and_its_retry_goes_
 
     cut = False
     assert (await store.upsert(TENANT, "kb", documents, max_stored_bytes=limit)).persisted
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("method, statement, counts", [
+    ("fetch", "SELECT id FROM rag_documents WHERE", 0),  # the lock before the first UPDATE
+    ("execute", "UPDATE rag_documents", 10),  # one that finds the connection gone may have come in, for all we know
+])
+async def test_a_batch_that_only_replaces_counts_for_the_updates_that_went_out(db, conn, monkeypatch, no_time_passes,
+                                                                               method, statement, counts):
+    """Its INSERTs find every id there and write nothing."""
+    monkeypatch.setattr(store_module, "_DOCUMENTS_PER_STATEMENT", 10)
+    await _no_vacuum(conn, "rag_documents")
+    store, documents, sent = VectorStore(db), _documents(40), getattr(asyncpg.Connection, method)
+    limit, one = 3 * _counts_for(documents), _counts_for(documents[:1])  # small: the hour makes good a few bytes a second
+    assert (await store.upsert(TENANT, "kb", documents, max_stored_bytes=limit)).persisted
+    written, size = await _written(conn), await _size(conn, "rag_documents")
+
+    async def cut_before(self, sql, *args, **kwargs):
+        if sql.startswith(statement):
+            await conn.execute("SELECT pg_terminate_backend($1)", self.get_server_pid())
+        return await sent(self, sql, *args, **kwargs)
+
+    monkeypatch.setattr(asyncpg.Connection, method, cut_before)
+    assert not (await store.upsert(TENANT, "kb", documents, max_stored_bytes=limit)).persisted
+    await _given_back()
+    assert round((await _written(conn) - written) / one) == counts
+    assert await _size(conn, "rag_documents") == size
 
 
 @pytest.mark.asyncio

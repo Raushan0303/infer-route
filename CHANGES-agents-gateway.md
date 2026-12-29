@@ -4172,21 +4172,24 @@ One character that Postgres cannot store let a tenant past every limit on the di
 
 **Writes that failed took the disk and were counted nowhere** (SEC-R5-1)
 
-- An upsert whose last document held a NUL (`\u0000`) had its first rows written, then refused and rolled back. Rows that are rolled back stay on the disk until autovacuum has been there, and neither `storage_full` nor the hourly write limit moved: 194 upserts, each answered 200, took the table to 1,745 MiB in 60 s, for $0.0016, with 0 bytes held. The same tenant now gets 400s, and the table grows by 0 MiB in 20 s.
+- An upsert whose last document held a NUL (`\u0000`) had its first rows written, then refused and rolled back. Rows that are rolled back stay on the disk until autovacuum has been there, and neither `storage_full` nor the hourly write limit moved: 194 upserts, each answered 200, took the table to 1,745 MiB in 60 s, for $0.0016, with 0 bytes held. The same tenant now gets 400s, and the table grows by 0 MiB in 60 s.
 - The NUL was one way of several. A commit that Postgres refuses, a request's deadline in the middle of the batch and a lost connection leave the same rows, so refusing the character was not enough.
 - A write to `rag_documents` or `feedback` is now counted before its first row goes out, in a short transaction of its own (`counted()` in `app/core/tenant_storage.py`). Whatever ends the write after that, this process's death too, it has been counted. What it holds is still counted with the rows. So a tenant writes at most its limit in an hour, whether its writes succeed or fail.
-- An honest tenant does not pay for a failure that sent nothing. The part of a batch that never went out is given back, in a task of its own that tries again for about 12 minutes while Postgres is away, less what the hour has made good meanwhile. So a retry after a lost connection goes in.
+- An honest tenant does not pay for a failure that sent nothing. The part of a batch that never went out is given back, in a task of its own that tries again for about 12 minutes while Postgres is away, less what the hour has made good meanwhile. So a retry after a lost connection goes in. It is asked of Postgres once: when the connection is lost then, it is not asked again, since given back twice it would let the tenant write more than its limit (1,839,048 bytes counted became 1,381,516).
+- A document that is replaced is counted when its UPDATE goes out, not for the INSERT before it, which finds the id there and writes nothing. A batch of 20 that only replaces and lost its connection before its first UPDATE counted 459,668 bytes while the table grew by 0; it counts 0 now.
+- A tenant whose rows an operator had deleted stayed refused until the operator had it counted: the look before the embeddings went by the old count, and no upsert came to make a new one. The look now makes the count that is due after a day, and keeps it. A refused write keeps it too: with 238 MiB of feedback, each refused rating had all of it counted again, 268 ms instead of 34 ms.
 - A tenant's writes to one store take turns (an advisory lock held over both transactions). Without it, several instances would each count their batch before any had finished, and refuse a tenant near its limit that is well within it.
 
 **What Postgres cannot store is refused by name** (SEC-R5-2)
 
 - A NUL in one document made its whole batch non-durable under a 200 (`persisted: false`), a delete with one was a 503 that said "retry", and feedback with one in its comment was answered 200 "recorded" and never reached Postgres.
 - One check (`refuse_unstorable` in `app/gateway/text_check.py`) now looks at every text a tenant sends to Postgres, before anything is embedded or billed: a document's id, content and metadata (keys and values, at any depth), the ids of a delete, the query of `/v1/rag/query`, a feedback's trace id and comment, a routing config's texts and id, `group_by` and `after` of `/v1/usage`. The 400 `invalid_value` names the field, such as `documents[3].metadata`. A lone surrogate gets the same. (A namespace could never hold either.)
+- The operator's routes ask the same: `tenant` and `tenant_id` wherever the admin token names a tenant, the ids of keys, provisioning tokens, routing configs and MCP replicas, and a tool's name. They were a 500 (`POST /v1/routing/configs`), a 503 "unavailable" (keys, tokens, the export), or a 200 for a tenant that cannot exist. A `tenant_id` that is not a string was a 500 as well.
 - When Postgres refuses the values themselves all the same (SQLSTATE class 22), the answer is a 400 and nothing is kept in memory, where it was a 200 `persisted: false`. One exception: a vector of another size than the column is the embedding model's fault, not the caller's, and stays as it was.
 
 **What it costs**
 
-- An upsert makes 6 more round trips to Postgres and a feedback 5, and neither waits for the disk once more (the count's own commit does not: `synchronous_commit` off). On the laptop, which was busy, the medians of 4 runs went from 8 to 12 ms to 10 to 20 ms for an upsert of one document, from 90 to 144 ms to 99 to 215 ms for one of 100 with vectors, and from 5 to 11 ms to 13 to 23 ms for a feedback. For upserts the runs differ more than the change does; a feedback took about 7 ms longer. By the count of round trips it is 2 to 5 ms, and more where Postgres is far away.
+- An upsert makes 6 more round trips to Postgres and a feedback 5, and neither waits for the disk once more (the count's own commit does not: `synchronous_commit` off). With the old and the new code taking turns on a busy laptop, that is 5 ms more for an upsert of one document, 17 ms for one of 100 with vectors and 3.5 ms for a feedback (median of the pairs), and more where Postgres is far away.
 
 **Looked at, and left as it was**
 
@@ -4195,7 +4198,7 @@ One character that Postgres cannot store let a tenant past every limit on the di
 
 **Left**
 
-- When the process dies during a write, or Postgres stays away for longer than the tries, the part that was never sent stays counted until the hour has made it good. A deadline that falls on the count's own commit can leave a write counted that was never sent. Both take from the tenant, for an hour at most, and only matter to one near its limit.
+- When the process dies during a write, or Postgres stays away for longer than the tries, the part that was never sent stays counted until the hour has made it good. A deadline that falls on the count's own commit can leave a write counted that was never sent. So can a connection lost while the giving back is under way, and a statement that found its connection gone: it may have come in, so its documents, at most 100, count. All of these take from the tenant, for an hour at most, and only matter to one near its limit.
 - A crash of Postgres itself can lose the last moment of counts.
 - `tenant_storage` is rewritten twice by each write. The row of a tenant that deletes in many namespaces is 2 KB, and leaves that much behind each time until autovacuum has been there: 2.4 MB a minute at 10 calls a second.
 - While Postgres is too slow to finish a batch of usage rows in time, each try writes it again. That is the gateway's own doing and goes by the number of rows, not by what a tenant sends.
@@ -4204,12 +4207,13 @@ One character that Postgres cannot store let a tenant past every limit on the di
 
 **Tests**
 
-- `tests/gateway/test_failed_writes_postgres.py`: for each store above, writes that fail after their first statement, and the size of the table on the disk, not only the count. Upserts fail in four ways: a value Postgres refuses, a refused commit, the deadline, a lost connection. 12 of the 15 fail on the code before.
-- `tests/core/test_tenant_storage.py`: what is counted, sent and given back, and when, with a clock moved by hand. `tests/gateway/test_rag_inputs.py`: each field with a NUL and a surrogate, that nothing was embedded or written, and that nothing was billed. New cases in `test_store.py`, `test_feedback.py`, `test_storage_limit_postgres.py` and `test_tenant_routing_configs.py`.
+- `tests/gateway/test_failed_writes_postgres.py`: for each store above, writes that fail after their first statement, and the size of the table on the disk, not only the count. Upserts fail in four ways: a value Postgres refuses, a refused commit, the deadline, a lost connection. 12 of the first 15 fail on the code before. Autovacuum is off for the tables whose growth is measured: one that came between the second and the third try cut `rag_documents` from 1.87 MB back to 82 KB, and the test, which had failed so once, saw less than half the limit. Without it the table grows by 98.6% of what is counted.
+- Planted bugs, with a real Postgres: 109 of 109 killed in `tenant_storage.py`, 376 of 391 in `store.py`; the other 15 are in `equivalent.json`.
+- `tests/core/test_tenant_storage.py`: what is counted, sent and given back, and when, with a clock moved by hand. `tests/gateway/test_rag_inputs.py`: each field with a NUL and a surrogate, that nothing was embedded or written, and that nothing was billed. New cases in `test_store.py`, `test_feedback.py`, `test_storage_limit_postgres.py`, `test_tenant_routing_configs.py` and `test_admin_api.py` (the operator's routes).
 
 **What an existing caller will notice**
 
-- A 400 where a document, an id, a query or a comment holds a NUL, instead of a 200 or a 503.
+- A 400 where a document, an id, a query or a comment holds a NUL, instead of a 200 or a 503. For the operator the same, in an id or a tenant's name.
 - An upsert or a deletion whose values Postgres refuses is a 400, not a 200 with `persisted: false` or a 503.
 - Feedback can get a 429 `storage_write_limit`. A tenant whose writes succeed meets `storage_full` first.
 

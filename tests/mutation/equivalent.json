@@ -992,6 +992,10 @@
   "why": "One byte of an estimate that is off by more than that."
  },
  {
+  "id": "app/rag/store.py::VectorStore._persist::constant::'0'->'1'#1",
+  "why": "Where Postgres keeps no count (before migration 10) there is no Write, and only a Write's finish() reads what was there before."
+ },
+ {
   "id": "app/rag/store.py::VectorStore.warm::constant::'0'->'1'#1",
   "why": "A budget of one byte loads nothing either: every document costs more than 640."
  },

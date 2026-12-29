@@ -1,4 +1,5 @@
 """The admin HTTP endpoints for keys and tenant plans."""
+import json
 import logging
 
 import pytest
@@ -133,3 +134,42 @@ async def test_text_no_store_or_reply_can_hold_is_a_400_in_any_field_and_the_lis
     assert await harness.keys.keys() == []
     for path in ("/v1/admin/keys", "/v1/admin/audit"):
         assert (await admin(harness, "GET", path)).status_code == 200
+
+
+_CONFIG = {"config_id": "c", "name": "n", "targets": [{"provider": "groq", "model": "llama-3.3-70b-versatile"}]}
+_REPLICA = {"replica_id": "r", "endpoint": "http://127.0.0.1:1/mcp"}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("method, path, body, param", [
+    ("POST", "/v1/admin/keys/a%00/revoke", None, "key_id"),
+    ("POST", "/v1/admin/keys/a%00/rotate", None, "key_id"),
+    ("POST", "/v1/admin/provisioning-tokens/a%00/revoke", None, "token_id"),
+    ("GET", "/v1/admin/usage/export?period=2026-11&tenant_id=a%00", None, "tenant_id"),
+    ("GET", "/v1/usage?tenant_id=a%00", None, "tenant_id"),
+    ("GET", "/v1/usage?tenant=a%00", None, "tenant"),
+    ("GET", "/v1/feedback/stats?tenant_id=a%00", None, "tenant_id"),
+    ("GET", "/v1/routing/configs?tenant_id=a%00", None, "tenant_id"),
+    ("DELETE", "/v1/routing/configs/c?tenant_id=a%00", None, "tenant_id"),
+    ("DELETE", "/v1/routing/configs/a%00?tenant=acme", None, "config_id"),
+    ("POST", "/v1/routing/configs", {**_CONFIG, "tenant_id": "a\0"}, "tenant_id"),
+    ("POST", "/v1/routing/configs", {**_CONFIG, "tenant_id": "a\ud800"}, "tenant_id"),
+    ("POST", "/v1/routing/configs", {**_CONFIG, "tenant_id": 7}, "tenant_id"),
+    ("POST", "/v1/routing/configs", {**_CONFIG, "tenant": "a\ud800"}, "tenant"),
+    ("POST", "/v1/routing/configs", {**_CONFIG, "tenant": ["acme"]}, "tenant"),
+    ("POST", "/v1/mcp/tools/a%00/register", _REPLICA, "tool_name"),
+    ("DELETE", "/v1/mcp/replicas/a%00", None, "replica_id"),
+    ("DELETE", "/v1/mcp/replicas/r?tool=a%00", None, "tool"),
+])
+async def test_a_name_postgres_cannot_keep_is_the_operator_s_mistake_and_no_outage(harness, method, path, body, param):
+    """It was a 500, a 503 that said "unavailable", or a 200 for no tenant at all."""
+    class Untouched:
+        def __getattr__(self, name):
+            raise AssertionError(f"it asked for {name}")
+
+    harness.keys_mode()
+    harness.set_state(config_registry=Untouched(), mcp_registry=Untouched(), feedback_store=Untouched())
+    r = await harness.request(method, path, key=ADMIN_TOKEN, headers={"Content-Type": "application/json"},
+                              content=json.dumps(body).encode() if body is not None else None)
+    error = r.json()["error"]
+    assert (r.status_code, error["code"], error["param"]) == (400, "invalid_value", param), r.text
