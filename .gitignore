@@ -19,3 +19,7 @@ benchmarks/results/*.incomplete.json
 
 # ci/mutate.py --report (make mutate)
 mutation-report.json
+
+# The alert receivers' secrets, which both compose files mount: only the README is in git
+ops/alertmanager/secrets/*
+!ops/alertmanager/secrets/README.md

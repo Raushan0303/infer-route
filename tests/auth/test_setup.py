@@ -16,7 +16,7 @@ SERVER_PY = Path(__file__).resolve().parents[2] / "server.py"
 
 
 def config(**overrides):
-    values = dict(auth_mode="keys", gateway_host="127.0.0.1", tenant_id_secret="a-real-secret",
+    values = dict(auth_mode="keys", gateway_host="127.0.0.1", tenant_id_secret="s" * 40, tenant_id_secret_allow_short=False,
                   admin_token="x" * 40, metrics_token="", admin_readonly_token="", key_store="json", key_store_path="/nonexistent/keys.json",
                   key_cache_ttl_s=30.0, cors_allow_origins="", auth_failure_limit=20, auth_failure_window_s=60.0,
                   unknown_key_limit=300, key_cache_stale_s=600.0, trusted_proxies="",
@@ -99,6 +99,38 @@ def test_unsafe_secrets_and_origins_are_refused(overrides, message):
 
 def test_open_mode_may_keep_the_development_tenant_secret():
     check_auth_settings(config(auth_mode="open", tenant_id_secret="dev-only-change-me"))
+
+
+# An empty one, a blank line in a settings file, was taken in silence, and tenant IDs could be worked out from names (RUN5-5).
+@pytest.mark.parametrize("secret, what", [("", "is empty"), ("s" * 31, "shorter than 32")])
+def test_an_empty_or_short_tenant_secret_is_refused_and_the_message_says_how_to_keep_one_in_use(secret, what):
+    with pytest.raises(UnsafeAuthConfig, match=what) as refused:
+        check_auth_settings(config(tenant_id_secret=secret))
+    text = str(refused.value)
+    # Told only "set a long one", an operator with tenants would start every budget afresh.
+    assert "INFERROUTE_TENANT_ID_SECRET_ALLOW_SHORT=true" in text and "do not change it" in text
+    assert not secret or secret not in text
+
+
+def test_a_tenant_secret_of_32_characters_is_taken_without_a_word(caplog):
+    check_auth_settings(config(tenant_id_secret="s" * 32))
+    assert "TENANT_ID_SECRET" not in caplog.text
+
+
+@pytest.mark.parametrize("secret", ["", "sk-31"])
+def test_a_deployment_that_issued_keys_under_a_short_one_keeps_its_tenants_ids_and_is_warned(secret, caplog):
+    check_auth_settings(config(tenant_id_secret=secret, tenant_id_secret_allow_short=True))
+    assert "INFERROUTE_TENANT_ID_SECRET_ALLOW_SHORT keeps it" in caplog.text
+    assert not secret or secret not in caplog.text
+
+
+def test_nothing_lets_keys_mode_take_the_development_secret():
+    with pytest.raises(UnsafeAuthConfig, match="development default"):
+        check_auth_settings(config(tenant_id_secret="dev-only-change-me", tenant_id_secret_allow_short=True))
+
+
+def test_the_short_one_is_refused_unless_somebody_asks():
+    assert Settings.model_fields["tenant_id_secret_allow_short"].default is False
 
 
 def test_the_authenticator_follows_the_settings(tmp_path):

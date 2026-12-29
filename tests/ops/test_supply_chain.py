@@ -27,6 +27,14 @@ def test_every_action_is_pinned_by_commit_with_its_version_beside_it():
     assert not loose
 
 
+def test_every_job_names_its_runner_and_ends():
+    """ubuntu-latest moves to a release with other tools, and a job without a limit hangs for 6 hours."""
+    for workflow in WORKFLOWS:
+        for name, job in yaml.safe_load(workflow.read_text())["jobs"].items():
+            assert job["runs-on"] == "ubuntu-24.04", name
+            assert 0 < job["timeout-minutes"] <= 240, name
+
+
 def _commands(workflow: str) -> str:
     jobs = yaml.safe_load((REPO / ".github/workflows" / workflow).read_text())["jobs"]
     return "\n".join(step.get("run", "") for job in jobs.values() for step in job["steps"])

@@ -51,6 +51,8 @@ services:
     volumes:
       # Its receiver is a placeholder: fill it in before relying on a page (OPERATIONS.md, "Alerts").
       - ./ops/alertmanager/alertmanager.yml:/etc/alertmanager/alertmanager.yml:ro
+      # Files for its receivers' secrets (ops/alertmanager/secrets/README.md): git ignores them.
+      - ./ops/alertmanager/secrets:/etc/alertmanager/secrets:ro
 
   grafana:
     image: grafana/grafana:latest

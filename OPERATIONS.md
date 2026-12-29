@@ -46,7 +46,7 @@ servers, Postgres, the nightly backup, Prometheus, Alertmanager and Grafana with
 `127.0.0.1:3000`: use an SSH tunnel). Its header says which settings it
 takes. `make smoke-image` starts the gateway of it and its stores; `make smoke-deploy` (`ops/smoke_deploy.py`,
 nightly in CI, about 12 minutes) starts all of it beside a fake provider and an alert receiver, on ports of its own,
-and checks that both targets are scraped, each rule evaluates, the backup holds `usage_log` and its time reaches
+and checks that its three targets are scraped, each rule evaluates, the backup holds `usage_log` and its time reaches
 Prometheus, the dashboard's panels have data, and InferRouteDown arrives and is resolved. It says nothing of your
 own receiver: send yourself one alert after filling it in. One host is one point of failure, and a deploy there has a
 gap of a drain and a start; two or more instances run the same image under an orchestrator, each with
@@ -55,7 +55,7 @@ the host's memory ([OutboxDiskLow](#outboxdisklow), [InferRouteMemoryHigh](#infe
 Elsewhere, watch the stores' disks where the stores are: nothing here can see them.
 
 **Settings.** Pass them in the environment (README, "Configuration", lists every one). Keys mode
-(the default) needs at least `INFERROUTE_TENANT_ID_SECRET` (long and random, set once, never
+(the default) needs at least `INFERROUTE_TENANT_ID_SECRET` (random, at least 32 characters, set once, never
 changed: see [rotation](#the-tenant-secret-never-rotate-it)), `INFERROUTE_ADMIN_TOKEN` (at least 32
 characters), `INFERROUTE_KEY_STORE=postgres`, `INFERROUTE_POSTGRES_DSN`, `INFERROUTE_REDIS_URL`,
 `INFERROUTE_LEDGER_REDIS_URL`, `INFERROUTE_METRICS_TOKEN` and the provider keys. Keep them in the
@@ -70,7 +70,22 @@ not listed. `*` trusts anyone who can connect, who can then pose as any address.
 **Volumes.** Mount a persistent volume at `/var/lib/inferroute`: the usage outbox lives there. A
 container whose outbox is on its own writable layer loses every row in it when it is replaced.
 
-**Startup refuses**, and exits, when: keys mode has the development tenant secret; the admin token
+**User 10001 must own the volume.** The image runs as user and group 10001, and in keys mode it does not start on an
+outbox it cannot write: with one, a kill loses the calls it had at a provider, an outage of Postgres loses every call,
+and no metric says so before. The log line names the folder and the user. A new named volume of Docker takes the
+owner from the image, so `ops/deploy/compose.yml` needs nothing. The others belong to root until you say otherwise:
+
+- a bind mount: `chown -R 10001:10001 <folder>` on the host;
+- Kubernetes: `securityContext: {runAsUser: 10001, runAsGroup: 10001, fsGroup: 10001}` in the pod's spec, which gives the
+  group the volume at each mount. A few kinds of volume ignore `fsGroup` (`hostPath`, NFS): there, `chown` it once;
+- another user (`docker run --user`, OpenShift): it must own the volume in the same way.
+
+The start writes, syncs and removes one small file there, and opens the files an earlier process left. A full disk does not
+stop it: the rows go to Postgres meanwhile, and [OutboxDiskLow](#outboxdisklow) pages. Open mode, for development, starts
+with a warning. A volume that turns unwritable later is [OutboxNotWritable](#outboxnotwritable).
+
+**Startup refuses**, and exits, when: keys mode has the development tenant secret, or one under 32
+characters ([if yours is](#the-tenant-secret-never-rotate-it)), or cannot write its usage outbox; the admin token
 (or the read-only admin token) is under 32 characters, or the read-only token is set without the
 admin token or equals it; open mode binds anything but loopback, or allows CORS from `*`; keys
 mode's ledger Redis does not answer `CONFIG GET`, or does not have `appendonly yes` and
@@ -428,7 +443,7 @@ are floors, not a restore time objective: time the drill on a copy of production
 | The key store down (keys mode) | As the row on Postgres: known keys keep working for 10 minutes, every other keyed call is a 503 `key_registry_unavailable` | [KeyStoreUnavailable](#keystoreunavailable), InferRouteNotReady (key_store) | With the Postgres store, this is Postgres: as above |
 | One provider down | Failover to the next provider, and a little latency, when it refuses calls or answers with errors. When it takes calls and never answers, each waits for the read timeout (120 s) and is then a 504, not sent elsewhere, since it may be billed. When it sends signs of life and nothing else (a Claude that only pings), that is after twice the read timeout (240 s). A provider that breaks its streams off opens its breaker as one that fails plain calls does: a stream counts by how it ends. No breaker opens before the first of them, unless the health check fails too (three in a row, about 30 s). Until then its calls hold at most three quarters of the places the other backends' calls leave (`INFERROUTE_PROVIDER_IN_FLIGHT_SHARE`: up to 360 of 512 when it is the only one that hangs); more go to their next provider, or get a 503 `gateway_overloaded` when they have none. Tenants of the other providers are served. A model only that provider has (every `claude-*`) fails until it is back | [ProviderErrorRatioHigh](#providererrorratiohigh), [ProviderRateLimiting](#providerratelimiting), [ProviderRefusesCallers](#providerrefusescallers), [CircuitBreakerOpen](#circuitbreakeropen), [ProviderOutOfRouting](#provideroutofrouting); [FirstTokenSlow](#firsttokenslow) when it is only slow | Check the provider's status page. Nothing to do on the gateway unless it is a key problem (401s): rotate the key |
 | Every provider for a model down | 502 or 503 with Retry-After; meshloop retries twice | [CallerRequestsFailing](#callerrequestsfailing), ProviderErrorRatioHigh and CircuitBreakerOpen for each | As above; tell the tenants |
-| The outbox disk full, or not writable | Calls still served while Postgres takes the rows. When it does not, usage rows are lost while Postgres is also away or refuses them, until the instance is unready (about 30 s) and its load balancer stops sending; where nothing reads readiness, for as long as it lasts | [OutboxDiskLow](#outboxdisklow) before it is full, InferRouteNotReady (usage_rows), [UsageRowsDropped](#usagerowsdropped) | Free the volume; find out why Postgres refuses rows |
+| The outbox disk full, or not writable | Calls still served while Postgres takes the rows. When it does not, usage rows are lost while Postgres is also away or refuses them, until the instance is unready (about 30 s) and its load balancer stops sending; where nothing reads readiness, for as long as it lasts. A call the process is killed during is billed to nobody. In keys mode a volume it cannot write stops the start | [OutboxDiskLow](#outboxdisklow) before it is full, [OutboxNotWritable](#outboxnotwritable) at once, InferRouteNotReady (usage_rows), [UsageRowsDropped](#usagerowsdropped) | Free the volume; find out why Postgres refuses rows |
 | The host's disk filling (one host: `ops/deploy/compose.yml`) | Nothing until it is full. Then Postgres takes no rows and the outbox has no room for them, both at once: calls go on and are not billed, until Postgres or the ledger Redis stops and they are refused | [HostDiskFilling and HostDiskAlmostFull](#outboxdisklow), OutboxDiskLow | Free space before it is full: old images, old backups, Prometheus's history |
 | The gateway out of CPU | Every call on the instance waits, for seconds; new connections wait longest, and some fail | [InferRouteCpuHigh](#inferroutecpuhigh), [InferRouteLateLoop](#inferroutelateloop) | Add instances; find a tenant that sends far more than before |
 | The gateway out of memory | The kernel kills it: calls in flight are cut off, and the next ones are refused until it is back | [InferRouteMemoryHigh](#inferroutememoryhigh), then [CallsInterrupted](#callsinterrupted) and, if it goes on, [InferRouteRestarting](#inferrouterestarting) or [InferRouteOftenAway](#inferrouteoftenaway) | Give it more, or lower what it may hold |
@@ -439,6 +454,7 @@ are floors, not a restore time objective: time the drill on a copy of production
 | A bug in the gateway | 500 `internal_error` | CallerRequestsFailing (`cause` `internal`) | Roll back; the log has the traceback |
 | Prometheus cannot scrape | Nothing | [InferRouteDown](#inferroutedown), or [InferRouteAbsent](#inferrouteabsent) when the target is gone from its list | Check the instance, then the metrics token |
 | Prometheus, Alertmanager or their host down | Nothing | The dead man's switch, when the [Watchdog](#watchdog) stops arriving | Bring them back; until then no alert reaches anyone |
+| An alert receiver broken (its token revoked, its secret's file missing) | Nothing | [AlertsNotDelivered](#alertsnotdelivered), by the second way, once the owner has filled that in; the watchdog's beats go on | Mend the receiver; see what fired meanwhile on Alertmanager's page |
 | The nightly backup not running | Nothing | [BackupStale](#backupstale); [BackupShrunk](#backupshrunk) when it runs and saves next to nothing | Run it by hand, then fix the job |
 | The nightly reconcile not running | Nothing at once; ledger drift goes unnoticed | [BudgetReconcileStale](#budgetreconcilestale) | Check the logs at `INFERROUTE_BUDGET_RECONCILE_HOUR_UTC` |
 | A model with no known price | `cost_usd` null on its replies; a capped tenant is refused it (400 `model_price_unknown`) | [CostUnknown](#costunknown) | Add its price to `app/routing/pricing.py` |
@@ -524,9 +540,19 @@ each alert is for), `alerts.limits.test.yml` (each number, just over and just un
 lint job. `tests/observability/test_alert_rules.py` checks that every metric, label and label value a rule
 or a dashboard panel names is one the code exports, and that each alert has a
 section below. `prometheus.yml` loads the rules and sends alerts to Alertmanager
-(`ops/alertmanager/alertmanager.yml`), whose three receivers (`on-call`, `tickets` and `watchdog`, the
-dead man's switch) are placeholders for the owner to fill in: until then, alerts show in Alertmanager
-and Prometheus and reach nobody. The dashboard is `ops/grafana/dashboards/inferroute.json`,
+(`ops/alertmanager/alertmanager.yml`), whose four receivers (`on-call`, `tickets`, `second-way`, for an alert that could
+not be delivered, and `watchdog`, the dead man's switch) are placeholders for the owner to fill in: until then, alerts show
+in Alertmanager and Prometheus and reach nobody, the one that says so included. Put their secrets in files in
+`ops/alertmanager/secrets` (its README says which file is whose): both compose files mount it, and git ignores
+them. Then send one alert to each, and see it arrive:
+
+```bash
+# page: on-call. ticket: tickets. For second-way: alertname=AlertsNotDelivered, severity=page. Each ends by itself after 5 minutes.
+docker compose --env-file <deploy settings> -f ops/deploy/compose.yml exec alertmanager \
+  amtool alert add TestAlert severity=page instance=test --annotation=summary="A test" --alertmanager.url=http://127.0.0.1:9093
+```
+
+The dashboard is `ops/grafana/dashboards/inferroute.json`,
 provisioned with its data source by both compose files (`ops/deploy/compose.yml` and the development one).
 In a Grafana of your own, import that file, with a Prometheus data source whose uid is `prometheus`.
 
@@ -650,12 +676,37 @@ target list is empty, or the deploy is scaled to nothing. No other InferRoute al
 meanwhile. Check Prometheus's service discovery page and `prometheus.yml`'s `inferroute` job. When
 only some instances leave, this stays quiet.
 
+### AlertsNotDelivered
+
+Alertmanager gave up on delivering an alert: a page or a ticket may have reached nobody. It is sent to the receiver
+`second-way`, since the one it is about may be the on-call's. `integration` says by which kind (slack, pagerduty,
+email, webhook), and Alertmanager's log names the receiver and the reason (`docker compose ... logs alertmanager`,
+"Notify for alerts failed").
+
+1. See what fires now, on Alertmanager's page (`http://127.0.0.1:9093`) or Prometheus's `/alerts`, and act on it.
+2. `no such file or directory` or `permission denied`: the secret's file is not in `ops/alertmanager/secrets`, or user 65534
+   may not read it. 401, 403 or 404: the token or the webhook was revoked. Make a new one and write it to the file; it is read
+   at the next try. `connection refused`, a name that is not found, or `context deadline exceeded`: that service, or the
+   network out.
+3. Alertmanager tries again by itself every 5 minutes while the alert lasts. This one ends 15 minutes after the last failure.
+
+A receiver that refuses is seen within about 2 minutes; one that does not answer at all about 5 minutes later, since
+Alertmanager tries that long first. One missed beat of the watchdog fires it too. What it cannot see:
+
+- **`second-way` broken as well.** It is a placeholder until you fill it in, and then nobody hears of this alert, or that it
+  failed. Give it another service than on-call's (e-mail beside Slack, say): with the same token the two break together.
+  Test it when you test the others.
+- a message the service took and showed to nobody: a muted channel, a phone that is off.
+- anything while Alertmanager or Prometheus is down: that is the [Watchdog](#watchdog)'s.
+- an Alertmanager Prometheus does not scrape: outside the two compose files, give it the job `inferroute-alertmanager`.
+
 ### Watchdog
 
 Always firing, on purpose. Alertmanager sends it once a minute to a dead man's switch (the `watchdog`
 receiver, a placeholder until the owner fills it in), which alarms when it stops: then Prometheus,
 Alertmanager or the way out of the host is broken, and no other alert would arrive. If you are paged
-by the switch, check Prometheus's `/alerts`, then Alertmanager's page, then the network out.
+by the switch, check Prometheus's `/alerts`, then Alertmanager's page, then the network out. Its beats say nothing of the
+other receivers: with on-call's broken they go on ([AlertsNotDelivered](#alertsnotdelivered)).
 
 ### GatewayOverloaded
 
@@ -726,6 +777,13 @@ metric of the gateway's sees them, and some cannot connect at all. That is why t
    (`container_cpu_cfs_throttled_seconds_total`, where cAdvisor runs).
 3. One instance of several: the load balancer sends it more than its share, or one tenant's very large requests
    hold it ([Sizing](#deploy-and-sizing)).
+
+It reads an average over 5 minutes, which hides a loop that stops and goes on: 20 s in every 5 minutes is 0.04 s. For that
+there is **InferRouteLoopStalls**, a ticket: three times or more in an hour a measurement took over 2.5 s (default taken
+2026-12-29, owner to confirm). Too much work gives 0.2 to 1.3 s and the largest requests about 0.3 s, so this is something
+else: code that waits without letting the loop go (the last deploy), a host that swaps or stops its guests, or a container
+throttled for seconds. Look at what the log says around the gaps in its own times. It does not see one or two stalls an hour,
+nor any of under 2.5 s; `histogram_quantile(0.999, rate(inferroute_event_loop_delay_seconds_bucket[1h]))` shows those.
 
 ### InferRouteMemoryHigh
 
@@ -952,6 +1010,20 @@ log, and make the file readable and writable for that user. The next pass bills 
 instance with nothing else to write no pass runs by itself: make one call through it, or restart it.
 Before replacing the instance, make sure the new one mounts the same volume.
 
+### OutboxNotWritable
+
+This instance can no longer write its usage outbox: the folder or a file in it changed hands or rights, the disk
+turned read-only, or it refused the last row (`inferroute_usage_outbox_writable` is 0). Calls are served, and their rows
+go straight to Postgres. But a call the process is killed during is billed to nobody, and when Postgres goes away the
+instance is unready, and what it still serves is lost ([UsageRowsDropped](#usagerowsdropped)). So do not restart it first:
+that ends calls whose rows have nowhere to wait, and in keys mode the new process does not start.
+
+1. The log says which file and why (`could not keep the row`, `Could not write the attempt line`).
+2. `Permission denied`: give the volume back to user 10001 ([Volumes](#deploy-and-sizing)). `Read-only file system`: the disk
+   had errors (`dmesg` on the host); move the instance to another volume, and keep the old one: rows may wait on it.
+3. It ends at the next scrape after the repair, without a restart. The full disk is [OutboxDiskLow](#outboxdisklow), which
+   comes before this one.
+
 ### OutboxDiskLow
 
 The disk that keeps usage rows Postgres has not taken has less left than twice
@@ -985,7 +1057,9 @@ each deploy is a grace period that is too short.
 ### CostUnknown
 
 Calls to a model were billed at a price nobody knows: `cost_usd` was null on their replies, spend
-metrics under-count them, and a capped tenant is refused that model. Add the model's price to
+metrics under-count them, and a capped tenant is refused that model. It also fires for the gateway's own calls (the
+summary says "The gateway's own calls" and what for: `classifier`, `semantic_cache`, `shadow`), which no tenant is billed
+for and no reply shows: look for their model in `usage_log`, `purpose = 'gateway_internal'`. Add the model's price to
 `app/routing/pricing.py` and release; until then the usage rows carry the tokens, so the cost can
 be worked out later.
 
@@ -1137,6 +1211,14 @@ Create the new key at the provider, set it (`INFERROUTE_ANTHROPIC_API_KEY`, `...
 runs with the new one.
 
 ### The tenant secret: never rotate it
+
+**It is refused at the start as empty or too short, and you have tenants?** Do not make it longer: that is a new secret, with
+all that follows below. Keep the value as it is and set `INFERROUTE_TENANT_ID_SECRET_ALLOW_SHORT=true`: the ids stay the
+same, and each start logs a warning. (Releases up to 2026-12-29 took any secret but the development default.) What you live
+with: who guesses the secret, or knows that it is empty, can work out a tenant's id from its name, and so find that tenant in
+metrics and logs. It opens no account. The ids providers are told are derived from it too: `INFERROUTE_UPSTREAM_ID_SECRET`,
+long and random, gives those a key of their own, and nothing the gateway counts depends on them. If no key was ever issued, set
+a long secret instead: there is nothing to keep.
 
 `INFERROUTE_TENANT_ID_SECRET` derives every tenant's id. A new secret gives every tenant a new id,
 so their budgets, quotas, usage history, documents and routing configs no longer belong to them,

@@ -1630,3 +1630,138 @@ tests:
               summary: "Replica r1 of the MCP tool search has answered no call for 10 minutes"
               description: "Its calls go to the tool's other replicas. Without one, they fail."
               runbook: "OPERATIONS.md#mcpreplicadown"
+
+  # RUN5-2: the on-call receiver's secret was missing, so each page failed while the watchdog's beats went on.
+  # am-2 fails nothing. Prometheus's own scrape of am-3 began after the failures: a total is no rise.
+  - name: the pages of Alertmanager do not arrive
+    interval: 1m
+    input_series:
+      - series: 'alertmanager_notifications_failed_total{integration="slack", reason="other", job="inferroute-alertmanager", instance="alertmanager:9093"}'
+        values: '0x5 1x5 2x30'
+      - series: 'alertmanager_notifications_failed_total{integration="webhook", reason="other", job="inferroute-alertmanager", instance="alertmanager:9093"}'
+        values: '0x40'
+      - series: 'alertmanager_notifications_failed_total{integration="slack", reason="other", job="inferroute-alertmanager", instance="am-2:9093"}'
+        values: '0x40'
+      - series: 'alertmanager_notifications_failed_total{integration="slack", reason="other", job="inferroute-alertmanager", instance="am-3:9093"}'
+        values: '7x40'
+    alert_rule_test:
+      - eval_time: 5m
+        alertname: AlertsNotDelivered
+        exp_alerts: []
+      - eval_time: 7m
+        alertname: AlertsNotDelivered
+        exp_alerts: &not_delivered
+          - exp_labels: {severity: page, integration: slack, instance: "alertmanager:9093"}
+            exp_annotations:
+              summary: "Alertmanager could not deliver alerts by slack"
+              description: "A page may have reached nobody. Alertmanager's log names the receiver and why, and its page has the alerts that fire now."
+              runbook: "OPERATIONS.md#alertsnotdelivered"
+      - eval_time: 25m
+        alertname: AlertsNotDelivered
+        exp_alerts: *not_delivered
+      - eval_time: 28m
+        alertname: AlertsNotDelivered
+        exp_alerts: []
+
+  # RUN5-1a: a volume that turned read-only, with 37.5 GB free. gw-3 is a release that does not say.
+  - name: the outbox can no longer be written
+    interval: 1m
+    input_series:
+      - series: 'inferroute_usage_outbox_writable{job="inferroute", instance="gw-1:8070"}'
+        values: '1x4 0x5 1x5'
+      - series: 'inferroute_usage_outbox_writable{job="inferroute", instance="gw-2:8070"}'
+        values: '1x15'
+      - series: 'inferroute_usage_outbox_free_bytes{job="inferroute", instance="gw-1:8070"}'
+        values: '37522124800x15'
+      - series: 'inferroute_usage_outbox_min_free_bytes{job="inferroute", instance="gw-1:8070"}'
+        values: '268435456x15'
+      - series: 'python_info{job="inferroute", instance="gw-3:8070"}'
+        values: '1x15'
+    alert_rule_test:
+      - eval_time: 4m
+        alertname: OutboxNotWritable
+        exp_alerts: []
+      - eval_time: 5m  # the first scrape that says so
+        alertname: OutboxNotWritable
+        exp_alerts:
+          - exp_labels: {severity: page, job: inferroute, instance: "gw-1:8070"}
+            exp_annotations:
+              summary: "gw-1:8070 cannot write its usage outbox"
+              description: "While this lasts, each call it is killed during, and each call served with Postgres away, is billed to nobody."
+              runbook: "OPERATIONS.md#outboxnotwritable"
+      - eval_time: 9m
+        alertname: OutboxDiskLow
+        exp_alerts: []
+      - eval_time: 11m
+        alertname: OutboxNotWritable
+        exp_alerts: []
+
+  # RUN5-4: a classifier model nobody priced. No tenant is billed for it, so it was in no alert.
+  - name: the gateway's own calls and a tenant's are at an unknown price
+    interval: 5m
+    input_series:
+      - series: 'python_info{job="inferroute", instance="gw-1:8070"}'
+        values: '1x40'
+      - series: 'inferroute_gateway_cost_unknown_total{purpose="classifier", job="inferroute", instance="gw-1:8070"}'
+        values: '0x14 0+50x25'
+      - series: 'inferroute_gateway_cost_unknown_total{purpose="shadow", job="inferroute", instance="gw-1:8070"}'
+        values: '_x14 3x25'
+      - series: 'inferroute_gateway_cost_unknown_total{purpose="semantic_cache", job="inferroute", instance="gw-1:8070"}'
+        values: '4x40'
+      - series: 'inferroute_cost_unknown_total{tenant_id="t_9", model="gpt-10", job="inferroute", instance="gw-1:8070"}'
+        values: '_x14 2x25'
+    alert_rule_test:
+      - eval_time: 65m
+        alertname: CostUnknown
+        exp_alerts: []
+      - eval_time: 75m
+        alertname: CostUnknown
+        exp_alerts:
+          - exp_labels: {severity: ticket, model: gpt-10}
+            exp_annotations:
+              summary: "Calls to gpt-10 were billed at an unknown price"
+              description: "cost_usd was null for 2 calls in an hour: spend metrics and budgets under-count them."
+              runbook: "OPERATIONS.md#costunknown"
+          - exp_labels: {severity: ticket, purpose: shadow}
+            exp_annotations:
+              summary: "The gateway's own calls (shadow) were billed at an unknown price"
+              description: "cost_usd was null for 3 calls in an hour: spend metrics and budgets under-count them."
+              runbook: "OPERATIONS.md#costunknown"
+    promql_expr_test:
+      - expr: 'count by (alertname, model, purpose) (ALERTS{alertstate="firing", alertname="CostUnknown"})'
+        eval_time: 195m
+        exp_samples:
+          - {labels: '{alertname="CostUnknown", purpose="classifier"}', value: 1}
+
+  # RUN-R4-3: gw-1 stops for 20 s in every 5 minutes, which is 0.04 s on average. gw-2 has more work than it
+  # can do for 5 minutes, every turn over a second, and none over 2.5. gw-3 stopped twice.
+  - name: a loop that stops again and again
+    interval: 1m
+    input_series:
+      - series: 'inferroute_event_loop_delay_seconds_sum{job="inferroute", instance="gw-1:8070"}'
+        values: '0+0.5x4 22+0.5x4 44+0.5x4 66+0.5x4 88+0.5x4 110+0.5x4 132+0.5x4'
+      - series: 'inferroute_event_loop_delay_seconds_count{job="inferroute", instance="gw-1:8070"}'
+        values: '0+112x34'
+      - series: 'inferroute_event_loop_delay_seconds_bucket{le="2.5", job="inferroute", instance="gw-1:8070"}'
+        values: '0+112x4 559+112x4 1118+112x4 1677+112x4 2236+112x4 2795+112x4 3354+112x4'
+      - series: 'inferroute_event_loop_delay_seconds_count{job="inferroute", instance="gw-2:8070"}'
+        values: '0+120x10 1240+40x5 1560+120x20'
+      - series: 'inferroute_event_loop_delay_seconds_bucket{le="1.0", job="inferroute", instance="gw-2:8070"}'
+        values: '0+120x10 1200x5 1320+120x20'
+      - series: 'inferroute_event_loop_delay_seconds_bucket{le="2.5", job="inferroute", instance="gw-2:8070"}'
+        values: '0+120x10 1240+40x5 1560+120x20'
+    alert_rule_test:
+      - eval_time: 14m
+        alertname: InferRouteLoopStalls
+        exp_alerts: []
+      - eval_time: 34m
+        alertname: InferRouteLateLoop
+        exp_alerts: []
+      - eval_time: 34m
+        alertname: InferRouteLoopStalls
+        exp_alerts:
+          - exp_labels: {severity: ticket, job: inferroute, instance: "gw-1:8070"}
+            exp_annotations:
+              summary: "gw-1:8070 stood still 6 times in an hour, for over 2.5 s each"
+              description: "Every call on the instance waited meanwhile. The average delay hides it."
+              runbook: "OPERATIONS.md#inferroutelateloop"

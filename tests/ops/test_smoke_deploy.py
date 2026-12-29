@@ -95,6 +95,11 @@ def test_it_looks_for_every_rule_of_the_file():
     assert smoke.rule_names(text) == sorted(rule.get("alert") or rule["record"] for rule in rules)
 
 
+def test_it_waits_for_every_target_of_the_file():
+    jobs = yaml.safe_load(smoke.PROMETHEUS.read_text())["scrape_configs"]
+    assert smoke.job_names(smoke.PROMETHEUS.read_text()) == {job["job_name"] for job in jobs}
+
+
 def test_an_empty_panel_fails_unless_it_is_excused():
     dashboard = json.loads(smoke.DASHBOARD.read_text())
     queries = {(panel["id"], place) for panel in dashboard["panels"] for place, _ in enumerate(panel.get("targets", []))}

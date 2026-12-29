@@ -25,7 +25,7 @@ from app.gateway.catalog import catalog_router
 from app.gateway import usage_writer
 from app.gateway.readiness import Readiness, postgres_ride_out, standard_checks
 from app.gateway.routes import router as gateway_router
-from app.gateway.usage_writer import start_usage_replay, stop_usage_replay, usage_outbox_waiting
+from app.gateway.usage_writer import check_usage_outbox, start_usage_replay, stop_usage_replay, usage_outbox_waiting
 from app.gateway.usage_export import usage_export_router
 from app.gateway.usage_retention import UsageRetention
 from app.gateway.usage import usage_router
@@ -277,6 +277,8 @@ async def lifespan(app: FastAPI):
     # sees, so open mode also refuses, per request, every request that did
     # not come from this machine (app/gateway/middleware.py open_mode_refusal).
     check_auth_settings(settings)
+    # Then that what a call costs can be kept (app/gateway/usage_writer.py).
+    await asyncio.to_thread(check_usage_outbox, settings.auth_mode)
 
     # Every counter that limits a tenant lives here, on a client of its own:
     # a burst of cache traffic cannot take the connections a cap is checked

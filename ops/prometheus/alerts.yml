@@ -79,6 +79,19 @@ groups:
 
   - name: inferroute-availability
     rules:
+      - alert: AlertsNotDelivered
+        # Alertmanager counts a failure once it gives an alert up: at once for an answer that will not change (a
+        # token revoked, a secret's file missing), after one group_interval of tries when nothing answers. It tries
+        # again each group_interval, 5 minutes, while the alert lasts, so 15 minutes hold no gap. The watchdog's
+        # beats do not show it: they go another way. The one alert with a receiver of its own.
+        expr: sum by (instance, integration) (increase(alertmanager_notifications_failed_total{job="inferroute-alertmanager"}[15m])) > 0
+        labels:
+          severity: page
+        annotations:
+          summary: "Alertmanager could not deliver alerts by {{ $labels.integration }}"
+          description: "A page may have reached nobody. Alertmanager's log names the receiver and why, and its page has the alerts that fire now."
+          runbook: "OPERATIONS.md#alertsnotdelivered"
+
       - alert: Watchdog
         # Always firing, on purpose: it proves that Prometheus evaluates, Alertmanager routes and the
         # receiver delivers. The receiver (a dead man's switch) alarms when it stops arriving.
@@ -575,19 +588,26 @@ groups:
           runbook: "OPERATIONS.md#callsinterrupted"
 
       - alert: CostUnknown
+        # The tenants' calls have a model and the gateway's own a purpose, so `or` drops no series of either.
         expr: |
-          sum by (model) (
+          sum by (model, purpose) (
             (
               inferroute_cost_unknown_total
                 unless inferroute_cost_unknown_total offset 1h
             ) + 0
               and on (instance, job) (python_info{job="inferroute"} offset 1h)
             or increase(inferroute_cost_unknown_total[1h])
+            or (
+              inferroute_gateway_cost_unknown_total
+                unless inferroute_gateway_cost_unknown_total offset 1h
+            ) + 0
+              and on (instance, job) (python_info{job="inferroute"} offset 1h)
+            or increase(inferroute_gateway_cost_unknown_total[1h])
           ) > 0
         labels:
           severity: ticket
         annotations:
-          summary: "Calls to {{ $labels.model }} were billed at an unknown price"
+          summary: "{{ if $labels.model }}Calls to {{ $labels.model }}{{ else }}The gateway's own calls ({{ $labels.purpose }}){{ end }} were billed at an unknown price"
           description: "cost_usd was null for {{ $value | humanize }} calls in an hour: spend metrics and budgets under-count them."
           runbook: "OPERATIONS.md#costunknown"
 
@@ -776,6 +796,23 @@ groups:
           description: "The process has more work than one CPU can do, so all its tenants wait, and new connections wait longer still. Add an instance, or find who sends so much."
           runbook: "OPERATIONS.md#inferroutelateloop"
 
+      - alert: InferRouteLoopStalls
+        # The page above reads an average: a loop that stops for 20 s in every 5 minutes is 0.04 s there. Here each
+        # stop counts, as one measurement over 2.5 s. More work than the CPU can do gives 0.2 to 1.3 s, and the largest
+        # requests 0.3, so neither comes here; a laptop that slept or one bad moment of the host does, once. Three an
+        # hour is something in the process that stops it again and again.
+        expr: |
+          increase(inferroute_event_loop_delay_seconds_count[1h])
+            - ignoring (le)
+          increase(inferroute_event_loop_delay_seconds_bucket{le="2.5"}[1h])
+            > 2.5
+        labels:
+          severity: ticket
+        annotations:
+          summary: "{{ $labels.instance }} stood still {{ $value | printf \"%.0f\" }} times in an hour, for over 2.5 s each"
+          description: "Every call on the instance waited meanwhile. The average delay hides it."
+          runbook: "OPERATIONS.md#inferroutelateloop"
+
       - alert: InferRouteMemoryHigh
         expr: process_resident_memory_bytes{job="inferroute"} / on (instance, job) inferroute_memory_limit_bytes > 0.8
         for: 15m
@@ -806,6 +843,17 @@ groups:
           summary: "The host that {{ $labels.instance }} runs on has {{ $value | humanizePercentage }} of its memory left"
           description: "When it runs out, the kernel kills a process of its choice: the gateway, Postgres or a Redis."
           runbook: "OPERATIONS.md#inferroutememoryhigh"
+
+      - alert: OutboxNotWritable
+        # At once, and by itself: such a volume has room, so OutboxDiskLow says nothing, and the rows go straight to
+        # Postgres, so nothing is lost until Postgres goes away or the process is killed. Then nothing says so.
+        expr: inferroute_usage_outbox_writable == 0
+        labels:
+          severity: page
+        annotations:
+          summary: "{{ $labels.instance }} cannot write its usage outbox"
+          description: "While this lasts, each call it is killed during, and each call served with Postgres away, is billed to nobody."
+          runbook: "OPERATIONS.md#outboxnotwritable"
 
       - alert: OutboxDiskLow
         # Twice INFERROUTE_USAGE_OUTBOX_MIN_FREE_BYTES as the instance has it (256 MiB), below which rows that

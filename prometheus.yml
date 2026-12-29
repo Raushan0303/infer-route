@@ -26,3 +26,8 @@ scrape_configs:
     authorization:
       type: Bearer
       credentials_file: /etc/prometheus/secrets/metrics_token
+
+  # Whether the alerts it sends arrive (AlertsNotDelivered): without this job nobody sees a receiver that is broken.
+  - job_name: inferroute-alertmanager
+    static_configs:
+      - targets: ["alertmanager:9093"]

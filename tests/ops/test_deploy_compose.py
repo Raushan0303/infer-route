@@ -5,6 +5,7 @@ mistakes a run would not show: a port open to the network, a grace period shorte
 ledger that may evict, a password with a default, an image that moves under a restart.
 """
 import re
+import subprocess
 from pathlib import Path
 
 import pytest
@@ -106,6 +107,24 @@ def test_prometheus_scrapes_the_services_by_the_names_and_the_job_the_rules_use(
     mounts = SERVICES["prometheus"]["volumes"]
     assert any(token in mount for mount in mounts)
     assert "../prometheus/alerts.yml:/etc/prometheus/rules/inferroute.yml:ro" in mounts
+
+
+@pytest.mark.parametrize("compose, prometheus", [("ops/deploy/compose.yml", "ops/deploy/prometheus.yml"),
+                                                 ("docker-compose.yml", "prometheus.yml")])
+def test_alertmanager_is_scraped_and_has_a_folder_for_its_receivers_secrets(compose, prometheus):
+    """RUN-P5b: the file told the owner to keep them under a path nothing was mounted at, and each page then failed."""
+    alertmanager = _config(compose)["services"]["alertmanager"]
+    [folder] = [mount.split(":")[0] for mount in alertmanager["volumes"] if mount.endswith(":/etc/alertmanager/secrets:ro")]
+    folder = ((REPO / compose).parent / folder).resolve()
+    assert folder == REPO / "ops/alertmanager/secrets"
+    assert (folder / "README.md").is_file(), "in git, so the folder is there before the owner puts anything in it"
+    asked = subprocess.run(["git", "check-ignore", "--no-index", "--verbose", "--non-matching", folder / "slack_url",
+                            folder / "README.md"], cwd=REPO, capture_output=True, text=True).stdout.splitlines()
+    assert "ops/alertmanager/secrets/*" in asked[0] and "!ops/alertmanager/secrets/README.md" in asked[1]
+    # RUN5-2: nobody read its count of what it could not deliver.
+    [job] = [job for job in _config(prometheus)["scrape_configs"] if job["job_name"] == "inferroute-alertmanager"]
+    [target] = _config(prometheus)["alerting"]["alertmanagers"][0]["static_configs"][0]["targets"]
+    assert job["static_configs"][0]["targets"] == [target]
 
 
 def test_the_backup_runs_every_night_and_its_metric_reaches_prometheus():

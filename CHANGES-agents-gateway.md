@@ -4046,3 +4046,66 @@ A deploy, and the small faults around it. Measured with real processes, a slow f
 **Default taken**
 
 - Default taken 2026-12-29, owner to confirm: a new deployment has its first backup up to 15 minutes after the start (`BACKUP_RETRY_S`), not at once, and its log says that the first try failed.
+
+## Lane ops (2026-12-29): what changed and why
+
+**An outbox volume the process may not write was taken in silence** (RUN5-1, RUN5-1a)
+
+- A bind mount or a cluster volume belongs to root, and the image runs as user 10001. The gateway started, was ready, and its disk gauge said how much was free. Killed with 3 calls at a provider, it billed 0 of them after the restart, and `inferroute_usage_attempts_interrupted_total` stayed 0. On a volume it could write: 3 of 3.
+- The start now writes, syncs and removes one small file there, and opens the files an earlier process left. In keys mode it ends (exit 3) and names the folder, the reason and its own user. Open mode, for development, starts with a warning.
+- Refused, and not "not ready": on one host nobody asks for readiness, so the calls would be served and not billed all the same. A start that fails also stops a roll-out while the old instances are up.
+- What works today still starts: a new named volume (it takes its owner from the image), a full disk (a warning: Postgres takes the rows, and OutboxDiskLow pages), an empty file of an older build that nobody can write.
+- Later, while it runs: `inferroute_usage_outbox_writable` is 0 at the next scrape, and OutboxNotWritable pages at once. Seen with a real process: 0 while the disk had 38.9 GB free and calls were answered 200, and 1 again after the repair, without a call or a restart. A folder it could not enter used to fail the whole `/metrics` scrape, too.
+- OPERATIONS.md says that user 10001 must own the volume: `chown` for a bind mount, `fsGroup: 10001` for Kubernetes.
+
+**A broken alert receiver was seen by nobody** (RUN5-2, RUN-P5b)
+
+- Alertmanager was not scraped, so its count of failed deliveries was read by nobody, and the watchdog's beats went on. Both Prometheus files scrape it now, and the page AlertsNotDelivered goes to a receiver of its own, `second-way`.
+- `second-way` is a placeholder, as the other three are: until the owner fills it in, nobody hears of this alert either.
+- `alertmanager.yml` told the owner to keep secrets under a path that nothing was mounted at. Both compose files now mount `ops/alertmanager/secrets`, read only. Git ignores all in it but its README, and it may stay empty.
+- Seen with the real Prometheus and Alertmanager, the shipped files, and the on-call's secret file missing: the alert was at the second way after 104 s. With the file put there and nothing restarted, the page itself arrived 254 s later. The alert ended at 1,005 s, 15 minutes after the one failure.
+
+**An empty or short tenant secret was taken in silence** (RUN5-5)
+
+- A blank line in a settings file was enough, and tenant ids could be worked out from tenant names. Keys mode refuses under 32 characters now.
+- A deployment that already issued keys under one must not change it: every budget would start afresh. It sets `INFERROUTE_TENANT_ID_SECRET_ALLOW_SHORT=true`, keeps its ids (the same id before and after, seen), and gets a warning at each start. The message says so itself. The development default is never taken.
+
+**Two things the alerts did not see** (RUN5-4, RUN-R4-3)
+
+- CostUnknown counts the gateway's own calls at an unknown price too (`inferroute_gateway_cost_unknown_total`), by purpose.
+- InferRouteLateLoop reads an average, in which a loop that stops for 20 s in every 5 minutes is 0.04 s. The ticket InferRouteLoopStalls counts the stops: three or more in an hour of over 2.5 s. One or two an hour, or shorter ones, it does not see, and OPERATIONS.md says so.
+
+**A test that depended on its order** (QUAL-R5-ORDER-DEPENDENT)
+
+- `test_a_call_its_process_died_during_is_on_the_metrics_at_its_bound` read a counter that another test of its file adds to: 0.84 for 0.42 when that one ran first. It reads before and after now.
+
+**The workflows, read as GitHub would run them** (RUN-P3)
+
+- `ubuntu-latest` moves to a release with other tools; the restore drill needs `pg_restore` 16. Every job names `ubuntu-24.04`, and the job checks the version.
+- Three jobs had no time limit, so one that hangs would hold a runner for 6 hours. All have one.
+- The nightly mutation job was six parts of 120 minutes. By the times recorded in earlier runs, the longest part takes about 59 minutes with 3 workers and 176 with the one worker of a runner with 2 CPUs. It is twelve parts of 240 minutes now: about 35 and 106.
+
+**Left**
+
+- CI has still never run on GitHub. Only that shows whether the pinned actions, the downloads and the times are right. The job `previous-release` fetches commit 720cead, which is on no remote branch until this one is pushed.
+- Readiness asks only for the folder's rights: one file in it that cannot be written, or a quota, shows on the metric and not in readiness.
+- The dashboard has no panel for the new gauge. `.env.example` does not have the new setting.
+- All four alert receivers are placeholders.
+
+**Tests**
+
+- `tests/gateway/test_outbox_not_writable.py`, and one with a real process in `tests/test_entrypoint.py`. New cases in `tests/auth/test_setup.py`, `test_deploy_compose.py`, `test_failure_table.py`, `test_smoke_deploy.py`, `test_supply_chain.py`, `test_alert_rules.py`, `alerts.test.yml` and `alerts.limits.test.yml`. On the code before, 38 tests fail, and so do the new cases of the rules.
+
+**What an operator will notice after the upgrade**
+
+- A gateway in keys mode does not start when its outbox volume belongs to root, or when its tenant secret has under 32 characters. Both messages say what to do. Check both before the roll-out.
+
+**Defaults taken**
+
+- Default taken 2026-12-29, owner to confirm: an outbox that cannot be written stops the start in keys mode; a full disk does not.
+- Default taken 2026-12-29, owner to confirm: OutboxNotWritable is a page, without a wait.
+- Default taken 2026-12-29, owner to confirm: 32 characters for the tenant secret, and `INFERROUTE_TENANT_ID_SECRET_ALLOW_SHORT` as the way out.
+- Default taken 2026-12-29, owner to confirm: AlertsNotDelivered is a page to `second-way`, over 15 minutes.
+- Default taken 2026-12-29, owner to confirm: InferRouteLoopStalls is a ticket at three stops an hour of over 2.5 s.
+- Default taken 2026-12-29, owner to confirm: the receivers' secrets are in `ops/alertmanager/secrets`.
+- Default taken 2026-12-29, owner to confirm: `ubuntu-24.04`; limits of 20 minutes for lint and previous-release, 90 for the tests, 240 for each of twelve mutation parts.

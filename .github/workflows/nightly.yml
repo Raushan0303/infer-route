@@ -1,7 +1,7 @@
 name: Nightly
 
 # What is too slow or too heavy for every push: mutation testing on the code that bills, refuses and
-# serves (ci/mutate.py, a few thousand test runs, in six parallel jobs), the whole one-host deployment
+# serves (ci/mutate.py, a few thousand test runs, in twelve parallel jobs), the whole one-host deployment
 # started once (ops/smoke_deploy.py), two gateway processes sharing one Redis and one Postgres, and the
 # previous release against today's schema (tests/smoke).
 # `make test-nightly` and `make mutate` run the same steps on a developer's machine.
@@ -16,7 +16,7 @@ permissions:
 jobs:
   # Again each night: an advisory comes out when it does, not when somebody pushes.
   dependency-audit:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -27,7 +27,7 @@ jobs:
         run: make audit
 
   nightly:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 120
     services:
       redis:
@@ -95,7 +95,7 @@ jobs:
   # Alertmanager, Grafana and the backup are asked here, and one alert is seen to arrive and to end, with the
   # shipped waits: 12 minutes. No secret is used: the script makes its own.
   deployment:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 40
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -105,15 +105,17 @@ jobs:
       - name: Start the whole deployment, fill the dashboard, make an alert arrive
         run: make smoke-deploy PYTHON=python
 
-  # Each job takes whole modules, about a sixth of the mutants, and is held to the bar by itself. `--shard`
+  # Each job takes whole modules, about a twelfth of the mutants, and is held to the bar by itself. `--shard`
   # deals out every module in TARGETS, so one added there is in one of the jobs without a change here.
+  # Twelve and 240 minutes: at a laptop's speed the longest takes about 35 minutes with 3 workers, and 105 with the one
+  # worker a runner with 2 CPUs has (a private repository's). A job cut off keeps no report.
   mutation:
-    runs-on: ubuntu-latest
-    timeout-minutes: 120
+    runs-on: ubuntu-24.04
+    timeout-minutes: 240
     strategy:
       fail-fast: false
       matrix:
-        shard: [1, 2, 3, 4, 5, 6]
+        shard: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12]
     services:
       redis:
         image: redis:7
@@ -161,7 +163,7 @@ jobs:
       - name: Install the locked dependencies
         run: python -m pip install --require-hashes -r requirements-dev.lock
       - name: Mutation testing (90% killed, every survivor in tests/mutation/equivalent.json)
-        run: make mutate PYTHON=python SHARD=${{ matrix.shard }}/6
+        run: make mutate PYTHON=python SHARD=${{ matrix.shard }}/12
       - name: Keep the mutation report
         if: always()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
