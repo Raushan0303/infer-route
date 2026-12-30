@@ -131,7 +131,8 @@ def test_a_line_waits_a_moment_for_others_but_not_at_the_end(monkeypatch, ending
 
     _put(writer, [])
     monkeypatch.setattr(writer._changed, "wait", gathers)
-    writer._start()  # with nothing to write yet
+    with writer._changed:
+        writer._start()  # with nothing to write yet
     assert _until(writer, lambda: writer._idle)
     _put(writer, [0])
     assert _until(writer, lambda: writer._idle and not writer._unwritten())
@@ -383,11 +384,9 @@ def test_a_wait_for_a_writer_that_breaks_meanwhile_ends_with_what_it_did_not_say
     assert "1 log lines are missing here" in line and nothing == ""
 
 
-@pytest.mark.filterwarnings("ignore::pytest.PytestUnhandledThreadExceptionWarning")
-def test_what_follows_a_batch_that_was_cut_short_stands_on_a_line_of_its_own():
-    """The word of what is missing came right behind half a line, and no log reader could read either."""
-    stdout = Stdout()
-    takes = [None, LINE + 300]
+def _breaks_after(size: int, stdout: Stdout):
+    """What writes `size` bytes to `stdout`, then has no memory once, and then works."""
+    takes = [None, size]
 
     def write(data):
         if not takes:
@@ -395,8 +394,14 @@ def test_what_follows_a_batch_that_was_cut_short_stands_on_a_line_of_its_own():
         if (most := takes.pop()) is None:
             raise MemoryError
         return stdout(data[:most])
+    return write
 
-    writer = LogWriter(write)
+
+@pytest.mark.filterwarnings("ignore::pytest.PytestUnhandledThreadExceptionWarning")
+def test_what_follows_a_batch_that_was_cut_short_stands_on_a_line_of_its_own():
+    """The word of what is missing came right behind half a line, and no log reader could read either."""
+    stdout = Stdout()
+    writer = LogWriter(_breaks_after(LINE + 300, stdout))
     with writer._changed:  # so that all of it is one batch
         _put(writer, range(3))
         thread = writer._thread
@@ -408,6 +413,67 @@ def test_what_follows_a_batch_that_was_cut_short_stands_on_a_line_of_its_own():
     whole, half, told, *rest = [line + "\n" for line in stdout.lines]
     assert (whole, half) == (_line(0), _line(1)[:300] + "\n") and "3 log lines are missing here" in told
     assert rest == [_line(3), _line(4)]
+
+
+@pytest.mark.filterwarnings("ignore::pytest.PytestUnhandledThreadExceptionWarning")
+def test_so_does_what_follows_when_the_word_of_what_is_missing_was_cut_short_itself(monkeypatch):
+    monkeypatch.setattr(log_writer, "ROOM_BYTES", 2 * LINE)
+    stdout = Stdout()
+    writer = LogWriter(_breaks_after(30, stdout))
+    with writer._changed:
+        _put(writer, [0])
+        writer._lose(writer._next_of(writer._ordinary))  # so that nothing but the word of it is to be written
+        thread = writer._thread
+    thread.join(30)
+    writer._lose_the_batch()  # as a thread does that breaks before it has one
+    _put(writer, [1])
+    _read_on(writer, stdout)
+    half, told, last = stdout.lines
+    assert len(half) == 30 and told.startswith(half) and "1 log lines are missing here" in told
+    assert last + "\n" == _line(1) and writer.lost["other"] == 1
+
+
+@pytest.mark.filterwarnings("ignore::pytest.PytestUnhandledThreadExceptionWarning")
+def test_a_line_that_is_taken_out_as_the_memory_ends_is_counted():
+    """It was in the queue no more, and not in the batch yet."""
+    stdout = Stdout()
+    writer = LogWriter(stdout)
+    next_of, breaks = writer._next_of, [True]
+
+    def takes_it_and_breaks(lines):
+        line = next_of(lines)
+        if breaks:
+            raise MemoryError(breaks.pop())
+        return line
+
+    writer._next_of = takes_it_and_breaks
+    with writer._changed:
+        _put(writer, [0, 1])
+        thread = writer._thread
+    thread.join(30)
+    assert writer.lost["other"] == 1
+    _put(writer, [2])
+    _read_on(writer, stdout)
+    assert stdout.numbers == [1, 2] and "1 log lines are missing here" in "".join(stdout.lines)
+
+
+@pytest.mark.filterwarnings("ignore::pytest.PytestUnhandledThreadExceptionWarning")
+def test_when_the_thread_breaks_during_a_wait_the_exit_has_only_the_time_that_is_left(monkeypatch):
+    """It had all of it once more: a stop took 3.5 s, not 2."""
+    now, until = [100.0], []
+
+    def write(data):
+        now[0] += 20
+        raise MemoryError
+
+    monkeypatch.setattr(log_writer, "time", SimpleNamespace(monotonic=lambda: now[0], sleep=time.sleep))
+    monkeypatch.setattr(log_writer, "_as_far_as_it_goes", lambda data, at: until.append(at) or True)
+    writer = LogWriter(write, clock=lambda: now[0])
+    writer._patience = 30
+    with writer._changed:  # let go of by the wait alone
+        _put(writer, [0])
+        writer.flush()
+    assert until == [130] and writer._patience == 10
 
 
 @pytest.mark.filterwarnings("ignore::pytest.PytestUnhandledThreadExceptionWarning")
@@ -474,26 +540,47 @@ def test_a_stop_does_not_wait_for_that_moment(pipe, monkeypatch):
     assert stdout.numbers == [1, 4] and len(waited) == 1 and writer._patience > 0
 
 
-def test_a_writer_whose_start_was_cut_short_is_the_writer_all_the_same(monkeypatch):
-    """Ctrl-C as start() waits for the thread, which runs by then: nobody knew of it, and the exit waited for ever."""
-    start = threading.Thread.start
+@pytest.fixture
+def start_cut_short(monkeypatch):
+    """Ctrl-C as the writer's first start() waits for its thread, which has begun by then: the threads that began."""
+    start, begun = threading.Thread.start, []
 
     def cut_short(thread):
         start(thread)
         if thread.name == "inferroute-log":
-            raise KeyboardInterrupt
+            begun.append(thread)
+            if len(begun) == 1:
+                raise KeyboardInterrupt
 
-    stdout = Stdout(reads=False)
+    monkeypatch.setattr(threading.Thread, "start", cut_short)
+    return begun
+
+
+def test_after_a_start_that_was_cut_short_only_the_next_thread_writes(start_cut_short):
+    """Whoever caught the Ctrl-C logged at once: two threads wrote, and lines came out twice or in pieces."""
+    stdout = Stdout()
     writer = LogWriter(stdout)
-    with monkeypatch.context() as patched:
-        patched.setattr(threading.Thread, "start", cut_short)
+    with writer._changed:  # the first thread finds the second in its place
         with pytest.raises(KeyboardInterrupt):
             _put(writer, [0])
-    assert stdout.asked.wait(30)
-    assert {writer._thread} == stdout.threads
-    _put(writer, [1])
+        _put(writer, [1])
+    first, second = start_cut_short
+    first.join(30)
+    assert not first.is_alive() and writer._thread is second
+    _put(writer, [2])
     _read_on(writer, stdout)
-    assert stdout.numbers == [0, 1] and len(stdout.threads) == 1
+    assert stdout.numbers == [0, 1, 2] and stdout.threads == {second}
+
+
+def test_and_with_no_next_line_the_exit_writes_what_waits(start_cut_short, pipe):
+    """It waited for ever, for a thread nobody knew of."""
+    writer = LogWriter(Stdout())
+    with pytest.raises(KeyboardInterrupt):
+        _put(writer, [0])
+    start_cut_short[0].join(30)
+    assert writer._thread is None
+    writer.end()
+    assert not writer._unwritten() and pipe() == [_line(0).rstrip()]
 
 
 def test_with_no_thread_to_be_had_the_wait_writes_the_lines_itself(pipe, monkeypatch):

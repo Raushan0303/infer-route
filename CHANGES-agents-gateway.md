@@ -4566,6 +4566,7 @@ In every run now each billed call has its row, none was refused by the outbox, t
 - A tool server that failed, or never answered, was excused when the end of the session found no file afterwards, so its breaker stayed shut. Only a shortage that kept one of the call's own messages back excuses it now.
 - What follows a batch of log lines that was cut short begins on a line of its own. It stood behind half a line, and no reader of JSON lines could read either. An empty line may stand there instead of the half one.
 - With no memory for any write, the log's threads began and ended 3,800 times in 2 s, on a whole CPU. A thread that follows one that wrote nothing waits 0.1 s first now; a stop does not wait for that.
+- Three rare ones in the same file: a stop took 3.5 s, not 2, when the log's thread died during its wait; a line taken out of the queue as the memory ended was in no count; and in a script that goes on after Ctrl-C in its first log line, two threads wrote and mixed their lines. What stays is Python's own: Ctrl-C at one exact point inside `Thread.start()` leaves a lock of `threading` held, and that process starts no thread any more.
 
 **A rollback did not start, and the liveness example had no startupProbe** (RUN6-5, RUN-N8)
 

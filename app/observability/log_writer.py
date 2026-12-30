@@ -180,12 +180,12 @@ class LogWriter:
             self._changed.notify_all()  # no more gathering
             self._changed.wait_for(lambda: self._thread is None or self._failed or not self._unwritten(), self._patience)
             if self._thread is None:
-                self._write_here()
+                self._write_here(self._patience - (self._clock() - began))
         self._patience = max(0.0, self._patience - (self._clock() - began))
 
-    def _write_here(self) -> None:
+    def _write_here(self, for_s: float) -> None:
         """No thread is to be had, for want of memory or so late in the exit: write what stdout takes in the time left."""
-        until = time.monotonic() + self._patience
+        until = time.monotonic() + for_s
         try:
             while self._unwritten() and _as_far_as_it_goes(self._next_batch(), until):
                 self._writing_since, self._in_hand, self._telling = None, [], None
@@ -227,6 +227,7 @@ class LogWriter:
         self._in_hand, self._telling = [], None
 
     def _start(self) -> None:
+        """Call it with the lock. Only the thread it puts down writes: one that began as Ctrl-C cut start() short leaves."""
         thread = threading.Thread(target=self._run, name="inferroute-log", daemon=True)
         try:
             thread.start()
@@ -237,7 +238,8 @@ class LogWriter:
     def _run(self) -> None:
         try:
             with self._changed:
-                self._thread = threading.current_thread()  # _start() does not say so when it was cut short (Ctrl-C)
+                if self._thread is not threading.current_thread():
+                    return
                 if self._in_vain and not self._ending:
                     self._changed.wait(RETRY_S)  # else thousands of threads begin and end in a second; a flush ends it
                 self._in_vain = True
@@ -246,9 +248,10 @@ class LogWriter:
                 self._in_vain = False
         finally:  # an error nobody foresaw (no memory): the next line starts another thread
             with self._changed:
-                self._thread = None
-                self._lose_the_batch()
-                self._changed.notify_all()  # whoever waits in flush()
+                if self._thread is threading.current_thread():
+                    self._thread = None
+                    self._lose_the_batch()
+                    self._changed.notify_all()  # whoever waits in flush()
 
     def _next_batch(self) -> bytes:
         with self._changed:
@@ -262,9 +265,8 @@ class LogWriter:
             self._writing_since = self._clock()
             self._telling, self._gap, size = self._gap, None, 0
             while size < BATCH_BYTES and (lines := self._first()):
-                line = self._next_of(lines)
-                self._in_hand.append(line)
-                size += line.size
+                self._in_hand.append(lines[0])  # first: a line that is in neither place is in no count
+                size += self._next_of(lines).size
             start, self._torn = "\n" * self._torn, False
         told = self._told(self._telling) if self._telling else ""
         return "".join([start, told, *(line.text for line in self._in_hand)]).encode("utf-8", "backslashreplace")
