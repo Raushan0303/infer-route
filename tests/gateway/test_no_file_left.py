@@ -3,6 +3,7 @@
 It was taken for the provider's failure: at a limit of 1,024 a healthy provider's breaker opened, 25 callers got "no
 provider available", and at 256 the outbox, which opened its file for each row, could not keep 7 of 116.
 """
+import asyncio
 import builtins
 import errno
 import fcntl
@@ -10,11 +11,14 @@ import json
 import os
 import subprocess
 import sys
+import threading
 from types import SimpleNamespace
 
 import httpx
 import httpx2
 import pytest
+import pytest_asyncio
+from mcp import Client
 from prometheus_client import REGISTRY
 from redis.exceptions import ConnectionError as RedisConnectionError
 
@@ -22,15 +26,24 @@ from app.adapters.anthropic import AnthropicAdapter
 from app.adapters.errors import FailureKind, ProviderError, ProviderUnreachable, not_connected
 from app.adapters.openai import OpenAIAdapter
 from app.core import open_files
+from app.core.config import settings
+from app.core.database import Database, DatabaseUnavailable
 from app.core.redis_store import RedisUnavailable, redis_client
 from app.gateway import usage_outbox
 from app.gateway.models import InferRouteRequest
 from app.gateway.usage_outbox import UsageOutbox
+from app.mcp.connection import Exchange, _HTTPClient
+from app.mcp.gateway import MCPBusy, MCPGateway, MCPNoAnswer
+from app.mcp.registry import MCPRegistry
 from app.rag.embeddings import RAGEmbeddingService
 from app.resilience.circuit_breaker import CircuitBreakerState
+from app.routing.replicas import Replica, ReplicaPool, VLLMReplicaAdapter
 from tests.core.test_open_files import files_as_they_were  # noqa: F401 - a fixture
 from tests.dockerfile import REPO
 from tests.gateway.app_harness import SONNET, FakeAdapter, reply
+from tests.gateway.test_mcp_fair_share import invoke, issue
+from tests.mcp.test_endings import BOOKED, HERE, ToolServer, cut_after, plain
+from tests.mcp.test_fair_tools import OK, Tool, clock, fails, gateway_of  # noqa: F401 - clock is a fixture
 from tests.resilience.test_failover_answers import Chain
 
 REQUEST = InferRouteRequest(model="claude-sonnet-5-5", messages=[{"role": "user", "content": "hi"}])
@@ -177,6 +190,34 @@ async def test_a_redis_there_was_no_file_for_keeps_its_breaker_shut(monkeypatch)
 
 
 @pytest.mark.asyncio
+async def test_no_replica_of_a_model_server_is_blamed_either():
+    replicas = [Replica(f"r{n}", FakeAdapter(ProviderError.no_file_left("vllm"))) for n in range(2)]
+    adapter = VLLMReplicaAdapter(ReplicaPool(replicas))
+    for _ in range(5):
+        _assert_nothing_was_sent(await _failure(adapter, False))
+    assert adapter.retries == 0 and all(replica.is_up(adapter.pool.clock()) and not replica.connect_errors for replica in replicas)
+    assert all([await adapter.pool.gate(replica, None).admit() for replica in replicas])
+
+
+@pytest.mark.asyncio
+async def test_postgres_is_asked_again_as_soon_as_there_is_a_file(monkeypatch):
+    """It was taken to be down for 30 s."""
+    errors = [_full(), ConnectionRefusedError(errno.ECONNREFUSED, "Connection refused")]
+
+    async def create_pool(**options):
+        raise errors.pop(0)
+
+    monkeypatch.setattr("app.core.database.asyncpg.create_pool", create_pool)
+    database = Database()
+    with pytest.raises(OSError, match="Too many open files"):
+        await database.get_pool()
+    with pytest.raises(ConnectionRefusedError):
+        await database.get_pool()
+    with pytest.raises(DatabaseUnavailable):
+        await database.get_pool()
+
+
+@pytest.mark.asyncio
 async def test_a_call_that_comes_when_no_file_is_left_is_told_so_and_costs_nothing(harness, monkeypatch):
     adapter = harness.sonnet(reply())
     harness.open_mode()
@@ -275,6 +316,48 @@ def test_a_scrape_does_not_wait_for_an_append_on_a_disk_that_hangs(outbox):
     outbox.append(_row(1))
     with outbox._appending:
         assert outbox.writable()
+
+
+def test_an_append_beside_it_does_not_close_the_file_a_row_is_written_to(outbox, monkeypatch):
+    """A scrape's, once the disk refused a row (check_writable): each append opens the file again, and closes the last."""
+    lock, waits, write_lines = threading.Lock(), threading.Event(), usage_outbox.write_lines
+
+    class Appending:
+        def __enter__(self):
+            if not lock.acquire(blocking=False):
+                waits.set()
+                lock.acquire()
+
+        def __exit__(self, *_):
+            lock.release()
+
+    others = []
+
+    def beside(file, lines, *, sync):
+        if lines:
+            others.append(threading.Thread(target=outbox._append_lines, args=([],), daemon=True))
+            others[0].start()
+            assert waits.wait(30) and not file.closed
+        write_lines(file, lines, sync=sync)
+
+    outbox._appending = Appending()
+    monkeypatch.setattr(usage_outbox, "write_lines", beside)
+    outbox.append(_row(1))
+    others[0].join(30)
+    assert _kept(outbox) == ["req_1"] and not others[0].is_alive()
+
+
+@pytest.mark.parametrize("error, writable", [(_full(), True), (PermissionError(errno.EACCES, "Permission denied"), False)])
+def test_a_scrape_that_finds_no_file_says_that_rows_are_kept(outbox, monkeypatch, error, writable):
+    """They are, in the file of the last append: this would page for an outbox that works."""
+    outbox.append(_row(1))
+
+    def refused(*_, **__):
+        raise error
+
+    with monkeypatch.context() as full:
+        full.setattr(os, "open", refused)
+        assert outbox.writable() is writable
 
 
 def test_a_row_that_finds_no_file_in_time_goes_to_postgres(outbox, no_file_left, monkeypatch):
@@ -377,3 +460,155 @@ print(json.dumps([json.loads(line)["n"] for path in (*outbox._claims(), outbox.p
 """
     done = subprocess.run([sys.executable, "-c", code], cwd=REPO, capture_output=True, text=True, timeout=60)
     assert json.loads(done.stdout) == list(range(100)), done.stderr
+
+
+# -- tool servers -------------------------------------------------------------------------
+
+
+@pytest_asyncio.fixture
+async def booking(monkeypatch):
+    """A gateway to two servers of the tool "book", which close the connection after each reply. `files` says how many
+    more connections it may open."""
+    monkeypatch.setattr(settings, "mcp_circuit_breaker_threshold", 1)
+    loop, files = asyncio.get_running_loop(), SimpleNamespace(left=0, tries=0)
+    connect = loop.create_connection
+
+    async def while_there_are_files(*args, **options):
+        files.tries += 1
+        files.left -= 1
+        if files.left < 0:
+            raise _full()
+        return await connect(*args, **options)
+
+    monkeypatch.setattr(loop, "create_connection", while_there_are_files)
+    first, second = ToolServer(False, {}), ToolServer(False, {})
+    async with first as one, second as other:
+        registry = MCPRegistry()
+        registry.register("book", "r1", one)
+        registry.register("book", "r2", other)
+        yield SimpleNamespace(gateway=MCPGateway(registry), files=files, first=first,
+                              runs=lambda: (first.runs, second.runs))
+
+
+def _nobody_is_blamed(gateway: MCPGateway) -> bool:
+    return all(breaker.state is CircuitBreakerState.CLOSED for breaker in gateway._breakers.values()) and \
+        all(replica["healthy"] for replica in gateway._registry.get_status())
+
+
+@pytest.mark.asyncio
+async def test_no_tool_server_is_blamed_for_a_connection_there_was_no_file_for(booking):
+    """Both breakers opened and both replicas were marked unhealthy, so the tool stayed off once there were files again."""
+    busy = _moved("inferroute_mcp_tool_invoke_total", tool_name="book", status="busy")
+    for tries in (1, 2, 3):
+        with pytest.raises(MCPBusy) as refused:
+            await booking.gateway.invoke("book", {})
+        assert (refused.value.full, refused.value.retry_after_s) == ("open_files", 1)
+        assert booking.files.tries == tries  # the other server's connection needs a file too
+    assert _nobody_is_blamed(booking.gateway) and booking.runs() == (0, 0) and busy() == 3
+    booking.files.left = 100
+    assert await booking.gateway.invoke("book", {}) == BOOKED
+
+
+@pytest.mark.asyncio
+async def test_wherever_in_a_call_the_files_run_out_the_caller_hears_whether_the_tool_ran(booking):
+    """A call that found no file for its own connection was said to have maybe run, and nobody dares to repeat that."""
+    booking.files.left = 100
+    assert await booking.gateway.invoke("book", {}) == BOOKED
+    ends = []
+    for files in range(1, 100 - booking.files.left):  # the last ones are lacking
+        booking.files.left, before = files, booking.first.runs
+        try:
+            ends.append(await booking.gateway.invoke("book", {}))
+        except (MCPBusy, MCPNoAnswer) as failed:
+            ends.append(type(failed))
+        assert _nobody_is_blamed(booking.gateway), ends
+        assert (ends[-1] is MCPBusy) == (booking.first.runs == before), ends
+    assert MCPBusy in ends and MCPNoAnswer in ends and booking.runs()[1] == 0
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("answer, end, blamed", [
+    (plain(500), MCPNoAnswer, True), (cut_after(b""), MCPNoAnswer, True), (plain(307, headers=HERE), MCPBusy, False),
+], ids=["500", "drops it", "sends it elsewhere"])
+async def test_a_shortage_after_the_call_failed_does_not_excuse_the_server(booking, answer, end, blamed):
+    """The end of the session found no file, and a server that failed every call kept its breaker shut."""
+    def the_last_file_was_the_calls(message):
+        booking.files.left = 0
+        return answer(message)
+
+    booking.files.left = 100
+    booking.first.answers["tools/call"] = [the_last_file_was_the_calls]
+    with pytest.raises(end):
+        await booking.gateway.invoke("book", {})
+    assert booking.files.left < 0 and _nobody_is_blamed(booking.gateway) is not blamed
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("verb, asks, error, no_file, never_got_it", [
+    ("POST", "tools/call", httpx2.ConnectError, True, True),
+    ("POST", "tools/call", OSError, True, False),  # not one of a connection: it may be out
+    ("POST", "tools/list", httpx2.ConnectError, True, True),
+    ("POST", "initialize", httpx2.ConnectError, True, True),
+    ("GET", None, httpx2.ConnectError, False, True),
+    ("DELETE", None, httpx2.ConnectError, False, True),
+])
+async def test_only_what_a_call_cannot_do_without_ends_it_for_want_of_a_file(verb, asks, error, no_file, never_got_it):
+    def refused(request):
+        raise error("no file") from _full()
+
+    exchange = Exchange()
+    async with _HTTPClient(transport=httpx2.MockTransport(refused),
+                           event_hooks={"request": [exchange.look_ahead]}) as http:
+        http.exchange = exchange
+        body = {"content": b'{"jsonrpc":"2.0","id":1,"method":"%s"}' % asks.encode()} if asks else {}
+        with pytest.raises(error):
+            await http.request(verb, "http://t/mcp", **body)
+    assert (exchange.no_file, exchange.tool_never_got_it) == (no_file, never_got_it)
+
+
+@pytest.mark.asyncio
+async def test_a_call_whose_server_refused_the_connection_ends_as_before():
+    exchange = Exchange()
+    refused = ConnectionRefusedError(errno.ECONNREFUSED, "Connection refused")
+    async with _HTTPClient(transport=httpx2.MockTransport(_refused_connection(httpx2, refused)),
+                           event_hooks={"request": [exchange.look_ahead]}) as http:
+        http.exchange = exchange
+        with pytest.raises(httpx2.ConnectError):
+            await http.post("http://t/mcp", content=b'{"jsonrpc":"2.0","id":1,"method":"tools/call"}')
+    assert not exchange.no_file and not exchange.tool_never_got_it
+
+
+@pytest.mark.asyncio
+async def test_a_trial_there_was_no_file_for_is_due_again_at_once(clock):  # noqa: F811
+    """It counted as made: a replica that works again waited twice as long for its next."""
+    works, down = Tool(), [ConnectionError("refused")]
+    gateway = gateway_of(r1=lambda: down.pop() if down else Client(works.server), r2=lambda: Client(Tool().server))
+    assert await gateway.invoke("search", {}) == OK
+    clock.now += settings.mcp_circuit_breaker_cooldown
+    connect = gateway._client_factory
+
+    def without_a_file(endpoint, exchange):
+        exchange.no_file = True
+        raise _full()
+
+    gateway._client_factory = without_a_file
+    assert (await fails(gateway, MCPBusy)).full == "open_files"
+    gateway._client_factory = connect
+    assert await gateway.invoke("search", {}) == OK and works.runs == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("full, says", [("open_files", "The gateway has as many files and connections open as it may"),
+                                        ("provider_share", "calls in flight as one may have now")])
+async def test_the_caller_of_a_tool_is_told_what_was_full(harness, full, says):
+    class Fails:
+        async def invoke(self, *args, **kwargs):
+            raise MCPBusy("", full=full)
+
+    counted = _moved("inferroute_gateway_overloaded_total", cause=full)
+    harness.keys_mode()
+    harness.set_state(mcp_registry=MCPRegistry(), mcp_gateway=Fails())
+    r = await invoke(harness, await issue(harness, "acme"))
+    assert (r.status_code, r.json()["error"]["code"], r.headers["retry-after"]) == (503, "gateway_overloaded", "1")
+    assert says in r.json()["error"]["message"] and "the tool did not run" in r.json()["error"]["message"]
+    assert counted() == 1

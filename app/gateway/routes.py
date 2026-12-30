@@ -2039,9 +2039,11 @@ def _tool_unanswered(tool_name: str, error: Exception, deadline_s: float) -> Gat
                                  f"{deadline_s:g} s; it did not run", error_type="server_error",
                             code="request_deadline_exceeded")
     if isinstance(error, MCPBusy):
-        gateway_overloaded_total.labels(cause="provider_share").inc()
-        return GatewayError(503, f"The server of the tool {tool_name!r} already has as many of the gateway's calls in "
-                                 "flight as one may have now; the tool did not run", error_type="server_error",
+        gateway_overloaded_total.labels(cause=error.full).inc()
+        why = (f"The server of the tool {tool_name!r} already has as many of the gateway's calls in flight as one may "
+               "have now" if error.full == "provider_share" else
+               "The gateway has as many files and connections open as it may")
+        return GatewayError(503, f"{why}; the tool did not run", error_type="server_error",
                             code="gateway_overloaded", headers={"Retry-After": "1"})
     if isinstance(error, MCPUnavailable) and error.retry_after_s is not None:
         return GatewayError(503, f"The tool {tool_name!r} is unavailable: its recent calls went unanswered. Try again "

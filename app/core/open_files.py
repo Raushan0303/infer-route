@@ -40,6 +40,7 @@ WANTED = 16_384
 # workers' pipes, tool servers, the tracing backend.
 OTHER_FILES = 100
 REDIS_POOLS = 3  # the limits', the caches', the classifier's: app/main.py
+NO_FILE = (errno.EMFILE, errno.ENFILE)  # for this process, on the machine
 RESERVE = 64  # kept back, and of a small limit a thirty-second part: less than what the page at 95% waits for
 
 # A name that cannot be looked up is all that is left of the error when the lookup had no file to open. It needs up to
@@ -105,14 +106,15 @@ def _reserve() -> int:
 
 
 def _keep_back() -> None:
-    global _short
+    global _short, _said_at
     try:
         while len(_kept_back) < _reserve():
             _kept_back.append(os.open(os.devnull, os.O_RDONLY))
     except OSError as e:
-        _note(e)
+        if e.errno in NO_FILE:
+            _note(e)
     else:
-        _short = False
+        _short, _said_at = False, float("-inf")  # the next shortage is a new one, and the log says so
 
 
 def room_for_a_call() -> bool:
@@ -129,7 +131,8 @@ def room_for_a_call() -> bool:
         _tried_at = now
         if _can_open(2 * _reserve()):
             _keep_back()
-            logger.warning("There are files to open again")
+            if not _short:
+                logger.warning("There are files to open again")
     return True
 
 
@@ -150,7 +153,7 @@ def out_of_files(error: BaseException) -> bool:
         met.add(id(one))
         if isinstance(one, socket.gaierror):  # an OSError too, with numbers of its own
             lookup = True
-        elif isinstance(one, OSError) and one.errno in (errno.EMFILE, errno.ENFILE):
+        elif isinstance(one, OSError) and one.errno in NO_FILE:
             _note(one)
             return True
         waiting += [one.__cause__, one.__context__, *getattr(one, "exceptions", ())]
@@ -164,6 +167,8 @@ def fewer_left_than(files: int) -> bool:
     try:
         _open_and_close(files)
     except OSError as e:
+        if e.errno not in NO_FILE:  # a container without /dev/null, say
+            return False
         _note(e)
         return True
     return False

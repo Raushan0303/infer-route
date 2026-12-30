@@ -11,6 +11,7 @@ from urllib.parse import urlsplit, urlunsplit
 
 import asyncpg
 from app.core.config import settings
+from app.core.open_files import out_of_files
 from app.observability.log_words import told
 from app.observability.logs import start_outside_request
 
@@ -733,8 +734,9 @@ class Database:
                 timeout=settings.postgres_connect_timeout_s,
                 command_timeout=settings.postgres_command_timeout_s,
             )
-        except BaseException:
-            self._next_attempt_at = time.monotonic() + self.reconnect_backoff_s
+        except BaseException as e:
+            if not out_of_files(e):  # that costs no wait, and Postgres was not asked
+                self._next_attempt_at = time.monotonic() + self.reconnect_backoff_s
             raise
         self._next_attempt_at = 0.0
         logger.info("Postgres connected: %s", loggable_dsn(dsn))

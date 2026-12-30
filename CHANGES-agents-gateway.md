@@ -4547,6 +4547,27 @@ In every run now each billed call has its row, none was refused by the outbox, t
 
 - Two alerts, a ticket at 80% of the limit and a page at 95%, a panel, a runbook section, and a row in Failure modes.
 
+**What an independent check of the two repairs above found**
+
+- A stop with a second signal (SIGTERM, then Ctrl-C) skipped the step that writes the log out, a regression of this lane: of three usage rows whose only record was a line, none came out for a reader that had paused for 1.5 s. The forced stop writes the log out too now, and so does the last resort 10 s after the stop.
+- With no file left to open, an MCP tool server was still blamed: both replicas' breakers opened, and the tool stayed off once there were files again. Now a tool call does what a chat does: a 503 `gateway_overloaded`, no second replica, no verdict. The SDK says of few requests why they failed, so the shortage is noted where the connection is made (`app/mcp/connection.py`).
+- Every other caller that opens a connection was looked at. Postgres was taken to be down for 30 s after a connect that found no file, and is asked again at once now. Right as they were: the replicas of a model server, the health probes and the embeddings of RAG. The semantic cache's embeddings, shadow calls and the trace export give no verdict on anybody.
+- A second shortage of files within a minute of the first left "There are files to open again" as the log's last word. Each shortage is named now.
+- The thread that writes the log could die with lines in its hand (no memory), and they were in no count. They are counted, and the next line says how many are missing.
+- With no thread to be had the log stayed empty, and the exit waited 2 s for it. The exit writes the lines itself then.
+- On a stdout that makes no write wait (`O_NONBLOCK`), a full pipe was taken for a reader that is gone, so a burst just before the exit was cut off. It is waited for now.
+- A process started without stdout counted no line as lost. It counts each now.
+- A line of more than 8 MiB pushed out every line that waited. Only that line is dropped now. A machine without `/dev/null` was taken for one without files.
+
+**What its second look found**
+
+- With no thread to be had, Ctrl-C or a lack of memory during the exit's own write left the process waiting for a write nobody made any more, without a limit. So did Ctrl-C just as the log's thread began. Both end now, and the lines are counted.
+- A tool call that found no file for its own connection got a 502 `tool_may_have_run`, though nothing had gone out. It gets the 503 now. The 502 stays for a call that was out before the files ran out.
+- A tool server that failed, or never answered, was excused when the end of the session found no file afterwards, so its breaker stayed shut. Only a shortage that kept one of the call's own messages back excuses it now.
+- What follows a batch of log lines that was cut short begins on a line of its own. It stood behind half a line, and no reader of JSON lines could read either. An empty line may stand there instead of the half one.
+- With no memory for any write, the log's threads began and ended 3,800 times in 2 s, on a whole CPU. A thread that follows one that wrote nothing waits 0.1 s first now; a stop does not wait for that.
+- Three rare ones in the same file: a stop took 3.5 s, not 2, when the log's thread died during its wait; a line taken out of the queue as the memory ended was in no count; and in a script that goes on after Ctrl-C in its first log line, two threads wrote and mixed their lines. What stays is Python's own: Ctrl-C at one exact point inside `Thread.start()` leaves a lock of `threading` held, and that process starts no thread any more.
+
 **A rollback did not start, and the liveness example had no startupProbe** (RUN6-5, RUN-N8)
 
 - Rollback step 1 says to take out the settings added for the release first, or to set `INFERROUTE_UNKNOWN_SETTINGS=warn`: the older image refuses names it does not know.
@@ -4576,6 +4597,8 @@ In every run now each billed call has its row, none was refused by the outbox, t
 - New: `tests/observability/test_log_writer.py`, `tests/core/test_open_files.py`, `tests/gateway/test_no_file_left.py`, with real processes for the stuck reader, each way a process can end, the last lines, the limit and the kept rows. New cases in `tests/test_stop_of_a_process.py`, `test_deploy_compose.py`, `test_failure_table.py`, `test_alert_rules.py`, the three files of promtool cases, and in the tests of the usage writer.
 - With one fix taken out at a time, in a copy: the log on the event loop again, 3 tests fail, one of them a gateway that stops answering; no wait for the last lines, 1; a stop with 8 calls and the log of before, 2 (neither process ended); crashes on stderr, 6; a last write that waits for room, 2; uvicorn's own log setup, 1; lost rows not marked, 6; a missing file counted against the provider, 2; failover to every provider, 2; no refusal at the door, 1; Redis's breaker told of it, 1; the outbox opened for each row, 8; the limit not raised, 1; nothing kept back, 8; no `ulimits`, 1; the old rules and panels, 6; the old runbook, 13.
 - Planted bugs: 191 of 206 killed in `log_writer.py` and `open_files.py`, 211 of 229 in `usage_outbox.py`, and the others are listed in `equivalent.json` (17 of them new). In `failover.py`, `openai.py`, `anthropic.py`, `redis_store.py` and `usage_writer.py` only this lane's lines were run: 13 of 13. The first three ran without Postgres and Redis, the 13 with them.
+- The repairs after the independent check: with each one taken out in a copy, at least one test fails. Of the bugs planted in their lines, 81 of 83 are killed, and the other two are listed in `equivalent.json`. The parts that check found without a test have one now: the limit raised and the watch started at the start, a crash of the gateway's own process, an outbox that is scraped with no file left, the lock over its kept file, half a character in a line, and the rule by which a provider's alert silences those of its models. The two alert rules it could take apart unseen fail promtool's cases, which it had no promtool to run.
+- The repairs after its second look: with each one taken out in a copy, at least one test fails. All 24 bugs planted in their lines are killed by `test_log_writer.py` or `test_no_file_left.py`.
 
 **Defaults taken**
 

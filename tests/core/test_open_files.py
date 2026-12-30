@@ -213,6 +213,47 @@ def test_calls_are_refused_while_files_are_kept_for_saying_so(system, caplog):
     assert ["No file left" in line for line in _said(caplog)] == [True, False]
 
 
+def test_a_shortage_right_after_another_is_the_log_s_last_word(system, caplog):
+    """For up to a minute it was "There are files to open again", with every call refused."""
+    machine = system(1024)
+    begin(SHIPPED)
+    caplog.clear()
+    for _ in range(2):
+        connections = machine.others_open(1024 - KEPT)
+        assert not room_for_a_call()
+        machine.others_close(connections)
+        machine.now += 1
+        assert room_for_a_call()
+    machine.others_open(1024 - KEPT)
+    assert not room_for_a_call()
+    assert ["No file left" in line for line in _said(caplog)] == [True, False, True, False, True]
+
+
+def test_an_end_that_another_thread_took_the_files_of_is_none(system, monkeypatch, caplog):
+    machine = system(1024)
+    begin(SHIPPED)
+    caplog.clear()
+    connections = machine.others_open(1024 - KEPT)
+    assert not room_for_a_call()
+    machine.others_close(connections)
+    machine.now += 1
+
+    def taken_at_once(files):
+        machine.others_open(1024 - len(machine.open_now))
+        return True
+
+    monkeypatch.setattr(open_files, "_can_open", taken_at_once)
+    room_for_a_call()
+    assert open_files._short and ["No file left" in line for line in _said(caplog)] == [True]
+
+
+def test_a_machine_without_dev_null_refuses_no_call(system, caplog):
+    machine = system(1024)
+    machine.open = lambda *_: os.open("/no/such/file", os.O_RDONLY)
+    begin(SHIPPED)
+    assert room_for_a_call() and not open_files._short and "No file left" not in " ".join(_said(caplog))
+
+
 def test_a_shortage_that_lasts_costs_few_looks_for_its_end(system):
     """960 idle connections of 1,024: each call that finds a place is served, and looks once."""
     machine = system(1024)

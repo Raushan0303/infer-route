@@ -288,7 +288,7 @@ def _silenced_by(source: str) -> list[tuple[set[str], list[str]]]:
     return [({name for matcher in rule["target_matchers"] for name in alert_named.fullmatch(matcher)[1].split("|")},
              rule["equal"])
             for rule in yaml.safe_load(ALERTMANAGER.read_text())["inhibit_rules"]
-            if rule["source_matchers"] == [f'alertname="{source}"']]
+            if any(source in alert_named.fullmatch(matcher)[1].split("|") for matcher in rule["source_matchers"])]
 
 
 def test_a_hang_of_the_whole_route_pages_once_and_silences_no_other_route():
@@ -304,6 +304,12 @@ def test_nearly_gone_silences_running_low_for_the_same_instance_or_disk():
     assert _silenced_by("InferRouteLateLoop") == [({"InferRouteLoopStalls"}, ["instance"])]
     assert _silenced_by("HostDiskAlmostFull") == [({"HostDiskFilling"}, ["instance", "device"])]
     assert _silenced_by("InferRouteOpenFilesAlmostOut") == [({"InferRouteOpenFilesHigh"}, ["instance"])]
+
+
+def test_a_provider_that_fails_altogether_silences_its_models_and_no_other_provider_s():
+    for source in ("ProviderErrorRatioHigh", "CircuitBreakerOpen"):
+        assert _silenced_by(source) == [({"ModelFailing"}, ["provider"])]
+    assert {"ProviderErrorRatioHigh", "CircuitBreakerOpen", "ModelFailing"} <= {rule["alert"] for rule in _alerts()}
 
 
 def test_the_cpu_ticket_and_the_sizing_text_name_the_same_number():

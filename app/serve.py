@@ -147,6 +147,7 @@ class GatewayServer(uvicorn.Server):
                     await calls.finished()
             except TimeoutError:
                 logger.warning("Calls still open %d s after a second SIGINT ended them, leaving", ENDING_S)
+            _write_the_log_out()  # the lifespan's end, which does it in any other stop, is skipped too
         if self._leave_within_s is not None:
             _leave_within(self._leave_within_s)
 
@@ -161,11 +162,17 @@ class GatewayServer(uvicorn.Server):
                            "drain): each caller is told whether it was billed", ended, self._calls_get_s)
 
 
+def _write_the_log_out() -> None:
+    from app.observability.log_writer import writer  # here: --health loads this module, and has no log
+    writer.end()
+
+
 def _leave_within(seconds: float) -> None:
     """End the process in `seconds` if it has not ended by then. asyncio.run waits for every task and thread, and one
     that ignores its cancel would hold the stop until the container's SIGKILL."""
     def leave() -> None:
         logger.error("Something still runs %g s after the last step of the stop: leaving without it", seconds)
+        _write_the_log_out()
         os._exit(1)
 
     timer = threading.Timer(seconds, leave)
