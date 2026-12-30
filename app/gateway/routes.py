@@ -1078,6 +1078,7 @@ async def _stream_chat(request: Request, principal: Principal, internal_request:
         if stream is not None:
             # Cancelled between the reply's start and its response, which would have closed it. Dropped, it held its
             # place at the provider for good, and its budget was given back unspent (QUAL-R6-BACKEND-SHARE).
+            mark_billed("maybe")
             await stream.close()
             raise
         await hold.release()

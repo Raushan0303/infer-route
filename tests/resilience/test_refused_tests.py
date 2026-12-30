@@ -74,16 +74,60 @@ async def test_a_tenant_refused_leaves_the_last_place_to_the_others_for_a_cooldo
 
 
 @pytest.mark.asyncio
-async def test_where_there_is_one_place_it_leaves_that_for_a_second():
+async def test_where_there_is_one_place_it_leaves_that_for_a_second_to_another_who_found_it_taken():
     breaker = await _half_open(clock := FakeClock(), half_open_max_calls=1)
-    await _refused(breaker)
-    assert await breaker.admit("bad") is None and breaker.seconds_until_admitted("good") == 0
+    admission = await breaker.admit("bad")
+    assert await breaker.admit("good") is None
+    await breaker.record_refusal(admission, "bad")
+    assert await breaker.admit("bad") is None and breaker.seconds_until_admitted("bad") == 1
+    assert breaker.seconds_until_admitted("good") == 0
     clock.advance(0.9)
     assert await breaker.admit("bad") is None
     clock.advance(0.1)
     await _refused(breaker)
     await breaker.record_success(await breaker.admit("good"), "good")
     assert breaker.state is CLOSED
+
+
+@pytest.mark.asyncio
+async def test_the_only_place_is_not_left_for_nobody():
+    """A client that repairs its refused call at once was kept out for good: its good call always came in that second."""
+    breaker = await _half_open(clock := FakeClock(), half_open_max_calls=1)
+    await _refused(breaker)
+    clock.advance(0.3)
+    assert breaker.seconds_until_admitted("bad") == 0
+    await breaker.record_success(await breaker.admit("bad"), "bad")
+    assert breaker.state is CLOSED
+
+
+@pytest.mark.asyncio
+async def test_one_who_found_the_only_place_taken_is_waited_for_until_it_gets_in_or_a_cooldown_has_passed():
+    breaker = await _half_open(clock := FakeClock(), half_open_max_calls=1)
+    for gets_in in (True, False):
+        admission = await breaker.admit("bad")
+        assert await breaker.admit("other") is None and await breaker.admit("bad") is None
+        await breaker.record_refusal(admission, "bad")
+        assert await breaker.admit("bad") is None
+        if gets_in:
+            await _refused(breaker, "other")
+        else:
+            clock.advance(COOLDOWN_S - 0.1)
+            await _refused(breaker)
+            assert await breaker.admit("bad") is None
+            clock.advance(0.1)
+        await _refused(breaker)  # nobody waits any more
+        clock.advance(1)
+
+
+@pytest.mark.asyncio
+async def test_two_who_wait_for_the_only_place_are_remembered_and_forgotten_when_it_closes():
+    breaker = await _half_open(FakeClock(), half_open_max_calls=1)
+    admission = await breaker.admit("bad")
+    for number in range(100):
+        assert await breaker.admit(f"t{number}") is None
+    assert list(breaker._found_it_full) == ["t98", "t99"]  # whichever of them asks, another one waits
+    await breaker.record_success(admission, "bad")
+    assert breaker.state is CLOSED and breaker._found_it_full == {}
 
 
 @pytest.mark.asyncio
@@ -201,9 +245,12 @@ async def _well_again_behind_a_crowd(seed: int, *, crowd: int, places: int) -> t
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("crowd, places", [(5, 3), (1, 1)])
+@pytest.mark.parametrize("crowd, places", [(5, 3), (1, 1), (2, 1)])
 async def test_a_provider_well_again_is_back_soon_however_many_bad_requests_come_with_the_good_ones(crowd, places):
-    """The first good call is let in within seconds: without a place kept for it, half of the runs took over 45 s."""
+    """The first good call is let in within seconds: without a place kept for it, half of the runs took over 45 s.
+
+    Where there is one place, a good call may have to find it taken once before it is kept for the next.
+    """
     runs = [await _well_again_behind_a_crowd(seed, crowd=crowd, places=places) for seed in range(10)]
     assert max(took_s for took_s, _ in runs) < 45
-    assert sum(turned_away for _, turned_away in runs) <= 10
+    assert sum(turned_away for _, turned_away in runs) <= (10 if places > 1 else 20)

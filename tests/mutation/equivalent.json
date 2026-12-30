@@ -444,16 +444,8 @@
   "why": "Every event the reader hands over has a chunk (ChunkFormatter.event): StreamStart and StreamEnd never reach the body. So the two are None together."
  },
  {
-  "id": "app/gateway/streaming.py::ChatCompletionStream._stop_reading::constant::'True'->'False'#1",
-  "why": "_stop_reading runs only inside close(), and EventStreamResponse calls that in a shielded scope already."
- },
- {
-  "id": "app/gateway/streaming.py::ChatCompletionStream._end::constant::'True'->'False'#1",
-  "why": "_end runs inside close(), which is shielded already, or in a task of its own (_finish), which no cancel scope is around."
- },
- {
   "id": "app/gateway/streaming.py::EventStreamResponse.__call__::constant::'True'->'False'#1",
-  "why": "Every wait inside has a shield of its own (_stop_reading, _end), and the task does not stop between them. This one is a second lock on the same door."
+  "why": "close() leaves the provider's side and the books to a task that no cancel scope reaches (_end), so without this shield the request only ends a moment before they are done."
  },
  {
   "id": "app/gateway/streaming.py::EventStreamResponse.__call__::drop-call::'await self.body_iterator.aclose()'->'pass'#1",

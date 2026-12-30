@@ -14,6 +14,7 @@ from mcp import Client
 
 from app.auth.keys import Limits
 from app.core.config import settings
+from app.main import app
 from app.mcp.gateway import MCPGateway
 from app.mcp.registry import MCPRegistry
 from app.rag.embeddings import RAGEmbeddingService
@@ -196,13 +197,17 @@ async def test_every_place_at_a_backend_comes_back_however_its_call_ends(gateway
 @pytest.mark.parametrize("finish", [True, False], ids=["finished-for-the-bill", "cut-off"])
 async def test_a_stream_cancelled_at_any_step_gives_its_place_back_and_is_billed(harness, monkeypatch, finish):
     """The test above failed once in 700 orders: a cancel between the provider's first event and the response dropped
-    the stream. Its place at the provider was never free again, and nobody paid for it (QUAL-R6-BACKEND-SHARE)."""
+    the stream. Its place at the provider was never free again, and nobody paid for it (QUAL-R6-BACKEND-SHARE).
+
+    Cancelled as a server cancels at the very end of a stop, where the gateway still writes the reply: one that is no
+    stream yet says that the call may be billed, once the provider has it.
+    """
     monkeypatch.setattr(settings, "finish_after_client_leaves", finish)
     harness.keys_mode()
     adapter = harness.sonnet()
     key = await harness.issue("acme")
     assert (await harness.chat(key)).status_code == 200  # the app is up, its middlewares built
-    before_it_was_sent = steps = 0
+    before_it_was_sent = steps = told = 0
     while True:
         rows, sent = len(harness.usage_rows), len(adapter.requests)
         call = asyncio.create_task(harness.chat(key, stream=True))
@@ -210,12 +215,17 @@ async def test_a_stream_cancelled_at_any_step_gives_its_place_back_and_is_billed
             await asyncio.sleep(0)
         if call.done():
             break
+        monkeypatch.setattr(app.state.open_calls, "ended", True)
         call.cancel()
-        await asyncio.gather(call, return_exceptions=True)
+        [answer] = await asyncio.gather(call, return_exceptions=True)
+        monkeypatch.setattr(app.state.open_calls, "ended", False)
+        if len(adapter.requests) > sent and getattr(answer, "status_code", 0) == 504:
+            assert answer.headers["x-inferroute-billed"] != "no", steps
+            told += 1
         await finishing_streams_done(timeout_s=5)
         assert app_in_flight().total == 0 and not app_in_flight()._at_backend, steps
         assert adapter.open_streams == 0, steps
         assert len(harness.usage_rows) - rows == len(adapter.requests) - sent, steps
         before_it_was_sent += len(adapter.requests) == sent
         steps += 1
-    assert 5 < before_it_was_sent < steps - 5  # both sides of the moment it is sent were tried
+    assert told and 5 < before_it_was_sent < steps - 5  # both sides of the moment it is sent were tried

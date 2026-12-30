@@ -815,7 +815,7 @@ curl -X POST http://localhost:8070/v1/chat/completions \
 | `cache_control` on a `text` part or a tool | Claude's own breakpoint (`{"type": "ephemeral"}`, optional `"ttl": "5m"` or `"1h"`), placed where the client puts it on a system, developer or user part, a tool result, or a tool; it replaces the gateway's system-prompt breakpoint. At most 4 in all, 1-hour ones before 5-minute ones, none on assistant turns or on a system message after the first turn (each a 400 naming it). Never sent to OpenAI. |
 | `store` | Accepted so stock clients work; never forwarded. |
 
-Any other field is a 400 naming it (`unsupported_parameter`), unless it is null, and so are `n` other than 1, `logprobs: true`, a `top_logprobs` above 0, and a `tool_choice` naming a tool that is not in `tools`: a field dropped in silence would quietly change the answer.
+Any other field is a 400 naming it (`unsupported_parameter`), unless it is null at the top level of the body, and so are `n` other than 1, `logprobs: true`, a `top_logprobs` above 0, and a `tool_choice` naming a tool that is not in `tools`: a field dropped in silence would quietly change the answer.
 
 Out of scope for now, each refused with a 400 and never ignored:
 

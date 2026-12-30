@@ -17,7 +17,7 @@ To run the gateway itself: [Quick Start](README.md#quick-start).
 make test                                        # no services needed: what wants Redis or Postgres skips
 .venv/bin/python -m pytest -q tests/budget       # one folder while you work
 make test-services TEST_ENV=~/ir-test.env        # with services: a test that skips fails
-make ci TEST_ENV=~/ir-test.env                   # what CI runs on a push
+make ci TEST_ENV=~/ir-test.env                   # what CI runs on a pull request
 ```
 
 `TEST_ENV` is a file that names throwaway servers. Tests delete keys and create databases there, so never name one that anything else uses:

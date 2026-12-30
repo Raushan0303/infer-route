@@ -166,6 +166,45 @@ async def test_a_stream_left_the_moment_shutdown_begins_still_settles():
     assert [outcome for outcome, _ in books.settled] == ["client_closed"] and closes == [None]
 
 
+class SlowBooks(Books):
+    """A settlement that takes a few steps of the loop, as a store's does, and counts only when it got to its end."""
+
+    async def settle(self, result):
+        for _ in range(5):
+            await asyncio.sleep(0)
+        await super().settle(result)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("finish", [True, False], ids=["finished-for-the-bill", "cut-off"])
+async def test_a_request_cancelled_again_and_again_still_settles_once(finish):
+    """A server made to stop cancels the request's own task, which a shield of anyio's does not keep out: the row of a
+    stream whose books were half written was lost, and so was its place."""
+    steps = 0
+    while True:
+        closes, sent = [], []
+        books = SlowBooks(sent)
+        stream = ChatCompletionStream(opened(TextDelta("hi"), StreamEnd(REPLY), closes=closes), books,
+                                      include_usage=False, started_at=time.monotonic(), finish_after_client_leaves=finish)
+
+        async def send(message, sent=sent):
+            sent.append(message)
+
+        task = asyncio.create_task(response(stream)(SCOPE, receive, send))
+        for _ in range(steps):
+            await asyncio.sleep(0)
+        if task.done():
+            break
+        while not task.done():
+            task.cancel()
+            await asyncio.sleep(0)
+        if steps:  # else it never began, and the response with it
+            await stop_finishing_streams()
+            assert (len(books.settled), closes) == (1, [None]), steps
+        steps += 1
+    assert steps > 10
+
+
 @pytest.mark.asyncio
 async def test_with_finishing_off_a_cancelled_request_settles_at_once():
     closes, sent = [], []

@@ -237,7 +237,9 @@ class CircuitBreaker:
     - A tenant whose test call was refused never takes the last free place for
       a base cooldown after it, or tenants that send nothing but bad requests
       could hold all of them. Where there is one place only, it leaves that to
-      the others for a second.
+      the others for a second, and only if another found it taken within the
+      last cooldown: left for nobody, it kept out a client that repairs its
+      refused call at once, for good.
 
     A stream is one call, judged by how it ends (ROUTE-C1). Its start used to
     count as a success and its break as a failure, so a provider that broke
@@ -333,6 +335,9 @@ class CircuitBreaker:
         self._left_in_silence = 0
         self._failed_tests: dict[str | None, float] = {}  # since it last closed: each tenant's last failed test call
         self._refused_tests: dict[str, float] = {}  # the tenants that leave the last place to others for it, and since when
+        # Who found every place taken last, and when: the last two of them, so that whoever asks next can be told
+        # from another who waits.
+        self._found_it_full: dict[str | None, float] = {}
         self._state = CircuitBreakerState.CLOSED
         # False for a breaker whose name must not become a metric label (a tenant, a model name a caller typed).
         if report_state:
@@ -433,8 +438,14 @@ class CircuitBreaker:
         return len(self._tests) >= self._half_open_max - kept_for_others
 
     def _was_refused_lately(self, source: str) -> bool:
-        lately_s = self._cooldown if self._half_open_max > 1 else _ONLY_PLACE_LEFT_S
-        return self._clock() - self._refused_tests.get(source, -math.inf) < lately_s
+        now = self._clock()
+        if self._half_open_max > 1:
+            lately_s = float(self._cooldown)
+        elif any(whose != source and now - at < self._cooldown for whose, at in self._found_it_full.items()):
+            lately_s = _ONLY_PLACE_LEFT_S
+        else:
+            return False  # nobody waits for the only place: left free, it would keep this tenant itself out
+        return now - self._refused_tests.get(source, -math.inf) < lately_s
 
     def _test_overdue(self) -> bool:
         return bool(self._tests) and self._clock() - self._tests[0].at >= self._half_open_timeout
@@ -456,8 +467,12 @@ class CircuitBreaker:
         state = self.state
         if state == CircuitBreakerState.CLOSED:
             return Admission(source=source, at=self._clock())
+        if state == CircuitBreakerState.HALF_OPEN and len(self._tests) >= self._half_open_max:
+            self._found_it_full.pop(source, None)
+            self._found_it_full = dict([*self._found_it_full.items(), (source, self._clock())][-2:])
         if state == CircuitBreakerState.OPEN or self._tests_out(source) or self._turn_in(source) > 0:
             return None
+        self._found_it_full.pop(source, None)
         test = Admission(self._test_round, source, self._clock())
         self._tests.append(test)
         return test
@@ -764,6 +779,7 @@ class CircuitBreaker:
         self._left.clear()
         self._failed_tests.clear()
         self._refused_tests.clear()
+        self._found_it_full.clear()
         self._test_streams = []
         self._state = CircuitBreakerState.CLOSED
 

@@ -201,7 +201,7 @@ async def test_a_long_reply_whose_reader_left_is_read_to_its_end_billed_and_forg
         await asyncio.sleep(0)
     await body.aclose()
     await stream.close()  # the client has left
-    finishing = weakref.ref(next(iter(streaming._finishing_here())))
+    finishing = weakref.ref(next(iter(streaming._here(streaming._finishing))))
     async with asyncio.timeout(30):
         await streaming.finishing_streams_done()
     assert settled == [("client_closed", USAGE)]  # from the usage the provider reported at the very end

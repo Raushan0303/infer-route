@@ -285,6 +285,8 @@ class _Ended:
 # Streams finishing after their clients left, kept here so none is collected
 # mid-way, and so shutdown can end them (stop_finishing_streams).
 _finishing: set[asyncio.Task] = set()
+# Streams whose books are being written (ChatCompletionStream._end). A stop waits for them and ends none.
+_ending: set[asyncio.Task] = set()
 
 
 class ChatCompletionStream:
@@ -454,14 +456,12 @@ class ChatCompletionStream:
             # The reader is done when it handed the body its last item. It still
             # runs only when the gateway failed in the body: the stream ends
             # there, so it is stopped, which closes the provider's stream.
-            await self._stop_reading()
             await self._end()
             return
         self._client_gone = True
         while not self._events.empty():  # a reader waiting for room gets it, then queues nothing more
             self._events.get_nowait()
         if not self._finish_after_client_leaves:
-            await self._stop_reading()
             await self._end()
             return
         self._start_reading()  # a client gone before the body started: read it now
@@ -479,8 +479,7 @@ class ChatCompletionStream:
         if self._reader is not None and not self._reader.done():
             self._reader.cancel()
         if self._reader is not None:
-            with anyio.CancelScope(shield=True):
-                await asyncio.gather(self._reader, return_exceptions=True)
+            await asyncio.gather(self._reader, return_exceptions=True)
 
     async def _finish(self) -> None:
         assert self._reader is not None  # close() started it
@@ -490,7 +489,21 @@ class ChatCompletionStream:
             await self._end()
 
     async def _end(self) -> None:
-        with anyio.move_on_after(CLOSE_TIMEOUT_S, shield=True):
+        """Close the provider's side and write the books, whatever happens to the request meanwhile.
+
+        In a task of its own: anyio's shield keeps out the cancel of a scope,
+        but not one of the task itself, which a server made to stop sends to
+        every request. It lost the row and the place of a stream whose books
+        were half written.
+        """
+        ending = asyncio.get_running_loop().create_task(self._close_and_settle())
+        _ending.add(ending)
+        ending.add_done_callback(_ending.discard)
+        await asyncio.shield(ending)
+
+    async def _close_and_settle(self) -> None:
+        await self._stop_reading()
+        with anyio.move_on_after(CLOSE_TIMEOUT_S):
             await self._opened.aclose(self.result.error or self._read_error)
             try:
                 await self._accounting.settle(self.result)
@@ -515,15 +528,15 @@ class ChatCompletionStream:
         return closing + DONE
 
 
-def _finishing_here() -> set[asyncio.Task]:
-    """The streams finishing on this event loop (a test's loop that closed may have left its own)."""
+def _here(tasks: set[asyncio.Task]) -> set[asyncio.Task]:
+    """Those of this event loop (a test's loop that closed may have left its own)."""
     loop = asyncio.get_running_loop()
-    return {task for task in _finishing if task.get_loop() is loop}
+    return {task for task in tasks if task.get_loop() is loop}
 
 
 async def finishing_streams_done(timeout_s: float | None = None) -> None:
     """Until every stream finishing after its client left has settled, or `timeout_s` passed."""
-    tasks = _finishing_here()
+    tasks = _here(_finishing | _ending)
     if tasks:
         await asyncio.wait(tasks, timeout=timeout_s)
 
@@ -545,13 +558,17 @@ async def stop_finishing_streams() -> None:
 
     Cancelling one cancels its reader, which closes the provider's stream;
     the stream then settles with what it knows, as one cut off part-way.
+    Books that are being written are waited for, not cut off.
     """
-    tasks = _finishing_here()
+    tasks = _here(_finishing)
     await asyncio.sleep(0)  # a task cancelled before its first step never runs: its books would not be written
     for task in tasks:
         task.cancel()
     if tasks:
         await asyncio.gather(*tasks, return_exceptions=True)
+    ending = _here(_ending)
+    if ending:
+        await asyncio.wait(ending)
 
 
 class EventStreamResponse(StreamingResponse):

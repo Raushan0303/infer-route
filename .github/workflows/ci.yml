@@ -1,10 +1,13 @@
 name: CI
 
 # A branch with a pull request is checked by the pull request's run alone: with a bare `push:` every commit ran twice.
+# A pull request is checked as merged with master, so one that conflicts with it gets no run. A branch without a pull
+# request and a tag get none either: run those by hand.
 on:
   push:
     branches: [master]
   pull_request:
+  workflow_dispatch:
 
 permissions:
   contents: read
