@@ -18,6 +18,7 @@ from app.mcp.gateway import MCPGateway
 from app.mcp.registry import MCPRegistry
 from app.rag.embeddings import RAGEmbeddingService
 from app.gateway.embeddings import ObservedEmbeddings
+from app.gateway.streaming import finishing_streams_done
 from app.resilience.in_flight import InFlight, newcomer_places
 from tests.gateway.app_harness import SONNET, FakeAdapter, reply, until
 from tests.gateway.test_fair_share import app_in_flight
@@ -189,3 +190,32 @@ async def test_every_place_at_a_backend_comes_back_however_its_call_ends(gateway
     await asyncio.gather(*tasks, return_exceptions=True)
     await until(lambda: app_in_flight().total == 0)
     assert not app_in_flight()._at_backend
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("finish", [True, False], ids=["finished-for-the-bill", "cut-off"])
+async def test_a_stream_cancelled_at_any_step_gives_its_place_back_and_is_billed(harness, monkeypatch, finish):
+    """The test above failed once in 700 orders: a cancel between the provider's first event and the response dropped
+    the stream. Its place at the provider was never free again, and nobody paid for it (QUAL-R6-BACKEND-SHARE)."""
+    monkeypatch.setattr(settings, "finish_after_client_leaves", finish)
+    harness.keys_mode()
+    adapter = harness.sonnet()
+    key = await harness.issue("acme")
+    assert (await harness.chat(key)).status_code == 200  # the app is up, its middlewares built
+    before_it_was_sent = steps = 0
+    while True:
+        rows, sent = len(harness.usage_rows), len(adapter.requests)
+        call = asyncio.create_task(harness.chat(key, stream=True))
+        for _ in range(steps):
+            await asyncio.sleep(0)
+        if call.done():
+            break
+        call.cancel()
+        await asyncio.gather(call, return_exceptions=True)
+        await finishing_streams_done(timeout_s=5)
+        assert app_in_flight().total == 0 and not app_in_flight()._at_backend, steps
+        assert adapter.open_streams == 0, steps
+        assert len(harness.usage_rows) - rows == len(adapter.requests) - sent, steps
+        before_it_was_sent += len(adapter.requests) == sent
+        steps += 1
+    assert 5 < before_it_was_sent < steps - 5  # both sides of the moment it is sent were tried

@@ -1052,6 +1052,7 @@ async def _stream_chat(request: Request, principal: Principal, internal_request:
                            code="no_provider_available")
     hold = BudgetHold.inactive()
     complexity: str | None = None
+    stream: ChatCompletionStream | None = None
     try:
         # Reserved before any provider is called, as for a plain call: 402/503/400 here.
         hold = await _open_budget(request, principal, internal_request)
@@ -1064,20 +1065,27 @@ async def _stream_chat(request: Request, principal: Principal, internal_request:
                 route_request = await covered(internal_request) if covered is not None else internal_request
                 opened = await routing_service.open_stream(route_request, extra_headers=extra_headers,
                                                            inputs=RouteInputs(complexity=complexity, config=config))
+                # At once, with no await in between: from here on it is the stream that gives back the
+                # provider's place and pays the bill, however the request ends.
+                accounting = _StreamAccounting(
+                    request, principal, internal_request, hold, metadata, quota, sent=route_request,
+                    complexity=complexity, attempts=getattr(request.state, "attempts", None), served_tier=opened.tier)
+                stream = ChatCompletionStream(
+                    opened, accounting, started_at=started_at, place=getattr(request.state, PLACE_STATE_KEY, None),
+                    include_usage=bool(internal_request.stream_options and internal_request.stream_options.include_usage))
+                request.state.stream_ends_trace_span = True  # the accounting ends it, once the usage is known
     except BaseException as e:
+        if stream is not None:
+            # Cancelled between the reply's start and its response, which would have closed it. Dropped, it held its
+            # place at the provider for good, and its budget was given back unspent (QUAL-R6-BACKEND-SHARE).
+            await stream.close()
+            raise
         await hold.release()
         await quota.release()
         if isinstance(e, Exception):
             request_total.labels(provider=noted().get("provider", "unknown"), status="error", tenant_id=tenant_id).inc()
             raise from_routing_failure(e) from None
         raise
-    accounting = _StreamAccounting(request, principal, internal_request, hold, metadata, quota, sent=route_request,
-                                   complexity=complexity, attempts=getattr(request.state, "attempts", None),
-                                   served_tier=opened.tier)
-    include_usage = bool(internal_request.stream_options and internal_request.stream_options.include_usage)
-    stream = ChatCompletionStream(opened, accounting, include_usage=include_usage, started_at=started_at,
-                                  place=getattr(request.state, PLACE_STATE_KEY, None))
-    request.state.stream_ends_trace_span = True  # the accounting ends it, once the usage is known
     headers = {**_STREAM_HEADERS, **_cost_unknown_headers(_stream_cost_unknown(
         request, opened, web_search=internal_request.searches_the_web))}
     return EventStreamResponse(stream, headers=headers)
