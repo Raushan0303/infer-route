@@ -228,17 +228,17 @@ class LogWriter:
 
     def _start(self) -> None:
         """Call it with the lock. Only the thread it puts down writes: one that began as Ctrl-C cut start() short leaves."""
-        thread = threading.Thread(target=self._run, name="inferroute-log", daemon=True)
+        thread = threading.Thread(target=lambda: self._run(thread), name="inferroute-log", daemon=True)
         try:
             thread.start()
         except RuntimeError:  # no thread to be had: the next line tries again
             return
         self._thread = thread
 
-    def _run(self) -> None:
+    def _run(self, me: threading.Thread) -> None:
         try:
             with self._changed:
-                if self._thread is not threading.current_thread():
+                if self._thread is not me:
                     return
                 if self._in_vain and not self._ending:
                     self._changed.wait(RETRY_S)  # else thousands of threads begin and end in a second; a flush ends it
@@ -248,7 +248,7 @@ class LogWriter:
                 self._in_vain = False
         finally:  # an error nobody foresaw (no memory): the next line starts another thread
             with self._changed:
-                if self._thread is threading.current_thread():
+                if self._thread is me:  # nothing in here asks for memory before the thread is out of its place
                     self._thread = None
                     self._lose_the_batch()
                     self._changed.notify_all()  # whoever waits in flush()

@@ -458,6 +458,35 @@ def test_a_line_that_is_taken_out_as_the_memory_ends_is_counted():
 
 
 @pytest.mark.filterwarnings("ignore::pytest.PytestUnhandledThreadExceptionWarning")
+def test_a_thread_that_has_no_memory_even_to_ask_who_it_is_leaves_its_place_to_the_next(monkeypatch):
+    """It stayed the writer for good, and no later line of the process came out."""
+    stdout, broke, who = Stdout(), set(), threading.current_thread
+
+    def write(data):
+        if not broke:
+            broke.add(threading.get_ident())
+            raise MemoryError
+        return stdout(data)
+
+    def current_thread():
+        if threading.get_ident() in broke:
+            raise MemoryError
+        return who()
+
+    monkeypatch.setattr(threading, "current_thread", current_thread)
+    writer = LogWriter(write)
+    with writer._changed:
+        _put(writer, [0])
+        thread = writer._thread
+    thread.join(30)
+    broke.clear()
+    broke.add(0)  # there is memory again, and no thread has this number
+    _put(writer, [1])
+    _read_on(writer, stdout)
+    assert stdout.numbers == [1] and writer.lost["other"] == 1
+
+
+@pytest.mark.filterwarnings("ignore::pytest.PytestUnhandledThreadExceptionWarning")
 def test_when_the_thread_breaks_during_a_wait_the_exit_has_only_the_time_that_is_left(monkeypatch):
     """It had all of it once more: a stop took 3.5 s, not 2."""
     now, until = [100.0], []
