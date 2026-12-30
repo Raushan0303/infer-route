@@ -13,6 +13,7 @@ import pytest
 from prometheus_client import REGISTRY
 
 from app.core.config import settings
+from app.rag import store as store_module
 from app.rag.store import Document, UpsertResult, VectorStore
 from tests.rag.fake_postgres import DocumentTable
 from tests.rag.test_store import _EarlierKeyTable, _UnreachableDatabase
@@ -229,10 +230,13 @@ async def test_without_postgres_an_upsert_says_how_many_documents_memory_had_roo
 
 
 class _WhileItIsRead(DocumentTable):
-    """The table, where `then` happens after the third row has been read."""
+    """The table, where `then` happens once the third row has been read and kept: each row says it fills a batch."""
 
     def then(self):
         raise NotImplementedError
+
+    def _read(self, key, short=None):
+        return super()._read(key, short) | {"size": store_module._BATCH_BYTES}
 
     def cursor(self, sql, *args, prefetch=None):
         rows = super().cursor(sql, *args, prefetch=prefetch)
@@ -242,7 +246,7 @@ class _WhileItIsRead(DocumentTable):
             async for row in rows:
                 yield row
                 read += 1
-                if read == 3:
+                if read == 4:  # which sent the third on its way
                     self.then()
         return with_an_event()
 

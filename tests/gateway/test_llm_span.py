@@ -6,6 +6,7 @@ from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanE
 from opentelemetry.trace import SpanKind
 
 from app.gateway.models import InferRouteUsage
+from app.observability.logs import EVENT_FIELDS
 from app.observability.tracing import TracingContext
 from app.observability.tracing_backend import NoopBackend
 from tests.gateway.app_harness import FakeAdapter, reply
@@ -76,3 +77,17 @@ async def test_the_exported_span_has_the_cost_and_cache_tokens(harness, ended_sp
     assert (attributes["gen_ai.usage.input_tokens"], attributes["gen_ai.usage.cache_read.input_tokens"],
             attributes["gen_ai.usage.cache_creation.input_tokens"]) == (1000, 400, 100)
     assert attributes["inferroute.cost_status"] == "priced"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("length", [256, 257, 60_000])
+async def test_a_path_goes_to_the_span_and_the_log_with_its_beginning_alone(harness, ended_spans, exported, caplog, length):
+    """One of 60 KB was a log line of 120 KB and more in each span, 2,048 of which wait while the trace store is away."""
+    path = "/v1/routing/configs/".ljust(length, "a")
+    shown = path if length == 256 else path[:256] + "..."
+    with caplog.at_level("INFO", logger="inferroute"):
+        await harness.request("GET", path)
+    [line] = [record for record in caplog.records if getattr(record, EVENT_FIELDS, {}).get("event") == "access"]
+    assert getattr(line, EVENT_FIELDS)["path"] == shown and shown in line.getMessage() and len(line.getMessage()) < 320
+    [span] = [span for span in exported.get_finished_spans() if "url.path" in span.attributes]
+    assert span.attributes["url.path"] == shown and span.name == f"GET {shown}"

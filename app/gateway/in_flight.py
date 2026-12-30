@@ -8,6 +8,10 @@ stream whose client left counts until the provider's stream ends: it is read
 to its end in the background (app/gateway/streaming.py), over a provider
 connection. Given back at the hang-up, the place let a tenant limited to 2
 calls hold all 100 of a provider's connections, and other tenants got a 503.
+
+A call to any other route takes no place. It is refused only while its tenant's
+calls hold all the memory they may: 1,000 groups of /v1/usage are up to 3 MB
+of reply, and a tenant could ask for 10 a second and read none (SEC-R6-1).
 """
 import re
 
@@ -17,7 +21,7 @@ from starlette.types import ASGIApp, Receive, Scope, Send
 
 from app.auth.authenticator import Principal
 from app.core.config import settings
-from app.gateway.body import BODY_HOLD_STATE_KEY, BodyHold
+from app.gateway.body import BODY_HOLD_STATE_KEY, BodiesInFlight, BodyHold
 from app.gateway.errors import GatewayError
 from app.observability.metrics import (
     gateway_calls_in_flight,
@@ -74,19 +78,28 @@ def _refusal(principal: Principal, full: str, scopes: list[tuple[str, int]]) -> 
         error = GatewayError(429, f"{whose.capitalize()} already has {limit} calls in flight, its plan's limit; "
                                   "send the next when one ends", error_type="rate_limit_error",
                              code="tenant_concurrency_limit", headers=headers, extra={"limit": limit})
+    return _answer(error)
+
+
+def _answer(error: GatewayError) -> JSONResponse:
     return JSONResponse(status_code=error.status, content=error.body(), headers=error.headers)
 
 
 class InFlightLimitMiddleware:
 
-    def __init__(self, app: ASGIApp, in_flight: InFlight | None = None):
+    def __init__(self, app: ASGIApp, in_flight: InFlight | None = None, bodies: BodiesInFlight | None = None):
         self.app = app
         self.in_flight = in_flight or InFlight()
+        self.bodies = bodies or BodiesInFlight()
 
     async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
         principal: Principal | None = scope.get("state", {}).get("principal") if scope["type"] == "http" else None
-        if principal is None or not counts_in_flight(get_route_path(scope)):
+        if principal is None:
             await self.app(scope, receive, send)
+            return
+        if not counts_in_flight(get_route_path(scope)):
+            refused = self.bodies.refusal_for(principal)
+            await (_answer(refused) if refused is not None else self.app)(scope, receive, send)
             return
         scopes = _scopes(principal)
         call = CallInFlight(self.in_flight, self.in_flight.ceiling_for(scopes, settings.gateway_max_in_flight))

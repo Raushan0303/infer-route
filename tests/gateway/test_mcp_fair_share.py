@@ -7,10 +7,12 @@ from mcp import Client
 from app.auth.keys import Limits
 from app.core.config import settings
 from app.gateway.in_flight import counts_in_flight
+from app.main import bodies_in_flight
 from app.mcp.gateway import MCPDeadline, MCPGateway, MCPNoAnswer, MCPNoRoom, MCPUnavailable
 from app.mcp.registry import MCPRegistry
 from tests.chaos.test_error_table import until
 from tests.gateway.app_harness import ADMIN_TOKEN
+from tests.gateway.test_rag_held import Client as SlowClient
 from tests.mcp.http_server import HTTPTool
 from tests.mcp.test_fair_tools import Tool
 
@@ -134,6 +136,23 @@ async def test_results_count_in_the_bytes_in_flight_and_one_without_room_says_th
         tool.release.set()
         assert (await held).status_code == 200
         assert (await call(acme, size=200_000)).status_code == 200  # a result alone always fits, and all is given back
+
+
+@pytest.mark.asyncio
+async def test_a_result_is_not_counted_again_while_its_reply_goes_out(harness):
+    """It counts four times its size by then: what it took to read and to write it."""
+    tool = HTTPTool()
+    async with tool.serving() as endpoint:
+        registry = MCPRegistry()
+        registry.register("search", "r1", endpoint)
+        harness.keys_mode()
+        harness.set_state(mcp_registry=registry, mcp_gateway=MCPGateway(registry))
+        slow = SlowClient("/v1/mcp/tools/search/invoke", await issue(harness, "acme"), {"size": 400_000}, reads=False)
+        await until(lambda: slow.waits)
+        assert slow.status == 200 and bodies_in_flight.total == slow.counted_at_first > 400_000
+        slow.may_read.set()
+        await slow.done
+        assert slow.size > 400_000 and not bodies_in_flight.total
 
 
 @pytest.mark.asyncio

@@ -1012,7 +1012,7 @@
   "why": "Tuning: how much of a long query is searched, chosen for how long the reading takes."
  },
  {
-  "id": "app/rag/store.py::<module>::constant::'1024'->'1025'#1",
+  "id": "app/rag/store.py::<module>::constant::'1024'->'1025'#3",
   "why": "Tuning: how much of a long query is searched, chosen for how long the reading takes."
  },
  {
@@ -1036,7 +1036,7 @@
   "why": "The rows it reads bring no vector, so there is none to leave out: only no list becomes an empty array, and both read as no vector."
  },
  {
-  "id": "app/rag/store.py::VectorStore.query_bm25::constant::'0'->'1'#1",
+  "id": "app/rag/store.py::VectorStore.query_bm25::constant::'0'->'1'#2",
   "why": "No word is in more documents than there are, so the fraction is above 0 and the sum above 1: neither floor is ever reached."
  },
  {
@@ -1052,7 +1052,23 @@
   "why": "The upsert and the deletion at the same instant, by two clocks and to the last digit: either order is true."
  },
  {
-  "id": "app/rag/store.py::VectorStore.get_document::compare::'<'->'<='#1",
+  "id": "app/rag/store.py::VectorStore.documents::compare::'<'->'<='#1",
   "why": "The upsert and the deletion at the same instant, by two clocks and to the last digit: either order is true."
+ },
+ {
+  "id": "app/gateway/reply.py::ReplyInPieces.__init__::constant::'False'->'True'#1",
+  "why": "Every reply begins with http.response.start, which sets it."
+ },
+ {
+  "id": "app/rag/store.py::VectorStore.query_bm25::constant::'True'->'False'#1",
+  "why": "note() adds to both arrays at once, so they are of one length: strict only says so."
+ },
+ {
+  "id": "app/rag/store.py::<module>::constant::'50_000'->'50001'#1",
+  "why": "After how many words a count lets others have a turn. One more is some 50 ns."
+ },
+ {
+  "id": "app/gateway/routes.py::_reply_json::constant::'False'->'True'#2",
+  "why": "A search's reply holds texts and ranks, and a rank is a sum of fractions: there is no NaN to refuse."
  }
 ]

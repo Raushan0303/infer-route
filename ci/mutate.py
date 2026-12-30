@@ -99,7 +99,7 @@ _ROUTES = _gateway("routes_money", "routes", "charged_amount", "caller_chosen_na
                    "trace_correlation", "admin_api", "tenant_walls", "mcp_registrations_kept", "health_ready",
                    "openai_embeddings", "unusable_embeddings", "streaming", "fair_share", "see_failures",
                    "cancelled_attempts", "embedding_attempts", "body_cost", "llm_span", "trace_content", "stop_ends_calls",
-                   "storage_limit_postgres") + [
+                   "storage_limit_postgres", "rag_held", "reply_held") + [
                        "tests/ratelimit/test_outage_modes.py", "tests/experiments/test_ab_routing_e2e.py",
                        "tests/chaos/test_error_table.py"]
 # Each target module, and the tests that pin it, the closest first (a run stops at its first failure).
@@ -219,9 +219,9 @@ TARGETS: dict[str, list[str]] = {
     "app/core/tenant_storage.py": ["tests/core/test_tenant_storage.py", "tests/rag/test_storage_limit_postgres.py",
                                    *_gateway("failed_writes_postgres", "storage_limit_postgres")],
     "app/rag/store.py": ["tests/rag/test_stored_bytes.py", "tests/rag/test_store.py", "tests/rag/test_store_memory_cap.py",
-                         "tests/rag/test_document_versions.py",
+                         "tests/rag/test_document_versions.py", "tests/rag/test_documents_by_bytes.py",
                          "tests/rag/test_degraded_search.py", "tests/rag/test_rag_service.py", "tests/rag/test_retriever.py",
-                         *_gateway("rag_inputs", "tenant_deletion"), "tests/rag/test_store_state_postgres.py",
+                         *_gateway("rag_inputs", "tenant_deletion", "rag_held"), "tests/rag/test_store_state_postgres.py",
                          "tests/rag/test_storage_limit_postgres.py", "tests/rag/test_store_postgres.py",
                          *_gateway("failed_writes_postgres", "storage_limit_postgres")],
     "app/gateway/attribution.py": _gateway("attribution", "usage_log"),
@@ -241,7 +241,11 @@ TARGETS: dict[str, list[str]] = {
     "app/gateway/middleware.py": [*_gateway("middleware", "open_mode_callers", "body_limit", "body_held", "cors",
                                             "trusted_proxies", "keys_mode", "operator_surfaces", "tenant_limits",
                                             "trace_correlation", "internal_errors", "body_cost", "see_failures",
-                                            "write_deadline", "route_access", "redis_outage", "stop_ends_calls")],
+                                            "write_deadline", "route_access", "redis_outage", "stop_ends_calls",
+                                            "reply_held", "llm_span")],
+    # What a reply and a search's documents count for, and for how long.
+    "app/gateway/reply.py": _gateway("reply_held"),
+    "app/rag/counted.py": _gateway("rag_held", "rag_chat"),
     # Which providers may be asked, in what order, and what a call takes of their limits.
     "app/routing/routing_service.py": ["tests/routing/test_routing_service.py",
                                        "tests/routing/test_how_a_stream_ended.py",

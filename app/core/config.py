@@ -240,7 +240,8 @@ class Settings(BaseSettings):
     max_chat_schema_bytes: int = Field(default=1024 * 1024, gt=0)
     # How long a body may take to arrive, from when it is first read; then a
     # 408. 32 MiB in 120 s is 2.3 Mbit/s. (Writes have tenant_write_deadline_s
-    # besides, for the body and the write together.)
+    # besides, for the body and the write together.) A client that takes nothing
+    # at all of a large reply for as long is let go of (app/gateway/reply.py).
     body_read_timeout_s: float = Field(default=120.0, gt=0)
     # Memory that request bodies hold at once, in this process: each counts from
     # its first byte until its response has been sent. What counts is what a
@@ -252,7 +253,9 @@ class Settings(BaseSettings):
     # total, which counts what has come in, a 503 gateway_overloaded, so a few
     # tenants cannot take all of it. One body alone always fits, and one of up to
     # 256 KiB (as counted) is never refused for the total. The vectors a call
-    # asks for count as well, 768 bytes each and 5 a number (app/rag/embeddings.py).
+    # asks for count as well, 768 bytes each and 5 a number (app/rag/embeddings.py),
+    # and a tool's result, the documents a search found, and a reply of over
+    # 64 KiB until it has been read (app/gateway/reply.py).
     # In the 1.5 GiB an instance is advised, the total leaves room for the process
     # itself (about 200 MiB), the small bodies beside it (128 MiB at most), the
     # RAG documents (128 MiB) and

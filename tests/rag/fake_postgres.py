@@ -4,6 +4,7 @@ import hashlib
 import json
 
 from app.core.database import DatabaseUnavailable, UndefinedTableError
+from app.rag import store
 
 
 class _Connection:
@@ -51,11 +52,19 @@ class DocumentTable(_Connection):
     def link(self) -> "Link":
         return Link(self)
 
-    def cursor(self, sql, *args, prefetch=None):
+    def _read(self, key, short=None):
+        """The row as Postgres gives it: with a `short`, its size too, and NULLs for the texts of a longer one."""
+        content, metadata = self.rows[key][0], json.dumps(self.rows[key][1])
+        size = len(content.encode()) + len(metadata.encode())
+        if short is not None and size > short:
+            content = metadata = None
+        return dict(zip(("tenant_id", "namespace", "id"), key, strict=True), size=size, content=content, metadata=metadata)
+
+    def cursor(self, sql, short, *args, prefetch=None):
         async def newest():
-            for (tenant, namespace, doc_id), (content, metadata) in self.rows.items():
-                yield {"tenant_id": tenant, "namespace": namespace, "id": doc_id, "content": content,
-                       "metadata": json.dumps(metadata)}
+            for key in list(self.rows):
+                if key in self.rows:
+                    yield self._read(key, short)
         return newest()
 
     async def fetchval(self, sql, *args):
@@ -70,9 +79,13 @@ class DocumentTable(_Connection):
         assert sql.startswith("UPDATE")
         self._write(tenant, namespace, ids, contents, metadata)
 
-    async def fetchrow(self, sql, doc_id, tenant, namespace):
-        row = self.rows.get((tenant, namespace, doc_id))
-        return row and {"id": doc_id, "content": row[0], "namespace": namespace, "metadata": json.dumps(row[1])}
+    async def fetchrow(self, sql, tenant, namespace, ids, here):
+        assert "DELETE" in sql
+        there = {i for t, n, i in self.rows if (t, n) == (tenant, namespace)}
+        gone = there if ids is None else there & set(ids)
+        for i in gone:
+            del self.rows[tenant, namespace, i]
+        return {"documents": len(gone), "bytes": 0, "of_these": len(there & set(here))}
 
     async def fetch(self, sql, *args):
         if sql.startswith("INSERT"):
@@ -82,12 +95,11 @@ class DocumentTable(_Connection):
                 self._write(tenant, namespace, *zip(*(row for row in zip(ids, contents, metadata, strict=True)
                                                       if row[0] in new), strict=True))
             return [{"id": i} for i in new]
-        if sql.startswith("DELETE"):
-            tenant, namespace, ids = args
-            gone = [i for t, n, i in self.rows if (t, n) == (tenant, namespace) and (ids is None or i in ids)]
-            for i in gone:
-                del self.rows[tenant, namespace, i]
-            return [{"id": i} for i in gone]
+        if sql == store._THESE_DOCUMENTS:
+            tenant, namespace, ids, short = args
+            return [self._read((tenant, namespace, i), short) for i in ids if (tenant, namespace, i) in self.rows]
+        if sql == store._LONG_DOCUMENTS:
+            return [self._read(key) for key in zip(*args, strict=True) if key in self.rows]
         if sql.endswith("FOR UPDATE"):
             tenant, namespace, ids = args
             return [{"id": i} for i in ids if (tenant, namespace, i) in self.rows]

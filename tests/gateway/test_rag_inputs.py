@@ -8,7 +8,11 @@
   lived in one instance's memory), and a list or an object was a 500.
 """
 import json
+import math
+import random
+import struct
 
+import asyncpg
 import pytest
 
 from app.core.config import settings
@@ -141,6 +145,47 @@ def test_what_json_takes_is_counted_to_the_byte(value):
     size = len(json.dumps(value, ensure_ascii=False, separators=(",", ":")).encode())
     assert routes._compact_json_bytes(value, max_depth=9, max_bytes=size, where="metadata") == size
     assert routes._compact_json_bytes(value, max_depth=9, max_bytes=size - 1, where="metadata") is None
+
+
+def _some_numbers() -> list[float]:
+    """Those at the edges, and as many of any size as there are bit patterns to draw (0.1 % are no number)."""
+    drawn = struct.iter_unpack("d", random.Random(17).randbytes(8 * 2_000))
+    return [1e308, 1e-300, 5e-324, 1.7976931348623157e308, -1.5e-300, 1e16, 1e22, 1.5e10, 1e-5, 0.0001, 0.1, 1.0, -123.5,
+            *(number for (number,) in drawn if math.isfinite(number))]
+
+
+@pytest.mark.parametrize("number, digits", [(1e308, 309), (-1e308, 310), (1e-300, 302), (1.5e-10, 13), (1e16, 17), (1e-5, 7),
+                                            (0.1, 3), (2.0, 3)])
+def test_a_number_counts_for_the_digits_postgres_gives_it_back_in(number, digits):
+    """40 KB of numbers like 1e308 were let in, and were 1.7 MB in each reply and each load (SEC-R6-1)."""
+    assert routes._compact_json_bytes([number], max_depth=1, max_bytes=2 + digits, where="metadata") == 2 + digits
+    assert routes._compact_json_bytes([number], max_depth=1, max_bytes=1 + digits, where="metadata") is None
+
+
+@pytest.mark.asyncio
+async def test_postgres_writes_each_number_in_as_many_digits_as_it_was_counted_for(plain_dsn):
+    numbers = _some_numbers()
+    conn = await asyncpg.connect(plain_dsn)
+    try:
+        written = (await conn.fetchval("SELECT $1::jsonb::text", json.dumps(numbers)))[1:-1].split(", ")
+    finally:
+        await conn.close()
+    assert [routes._number_bytes(number) for number in numbers] == [len(digits) for digits in written]
+    assert [float(digits) for digits in written] == numbers
+
+
+@pytest.mark.asyncio
+async def test_metadata_of_long_numbers_is_refused_and_a_few_of_them_are_kept(harness):
+    """An honest p-value or two is no trouble."""
+    _rag_service(harness)
+
+    async def refused(numbers: list[float]) -> str | None:
+        documents = [{"id": "fine", "content": "a"}, {"id": "d1", "content": "a", "metadata": {"x": numbers}}]
+        return await _refused(harness, "/v1/rag/upsert", {"documents": documents})
+
+    assert await refused([1e308] * 5_714) == "documents[1].metadata"
+    assert await refused([1e308] * 100 + [3.2e-45] * 100) is None
+    assert await refused([0.123456789] * 3_000) is None
 
 
 @pytest.mark.parametrize("value", [[[[]]], {"a": {"b": {}}}, [{"a": []}]])
