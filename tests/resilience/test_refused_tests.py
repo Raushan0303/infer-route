@@ -38,13 +38,19 @@ async def _refused(breaker: CircuitBreaker, tenant: str | None = "bad") -> None:
     await breaker.record_refusal(admission, tenant)
 
 
+async def _answered(breaker: CircuitBreaker, tenant: str | None = "good") -> None:
+    admission = await breaker.admit(tenant)
+    assert admission is not None
+    await breaker.record_success(admission, tenant)
+
+
 @pytest.mark.asyncio
 async def test_a_refused_test_call_gives_its_place_back_and_the_first_good_one_closes_it():
     breaker = await _half_open(FakeClock())
     for _ in range(50):  # with nothing but refused calls it stays as it is, and lets each of them through
         await _refused(breaker)
         assert breaker.state is HALF_OPEN and breaker.seconds_until_admitted("bad") == 0
-    await breaker.record_success(await breaker.admit("good"), "good")
+    await _answered(breaker)
     assert breaker.state is CLOSED
 
 
@@ -85,7 +91,7 @@ async def test_where_there_is_one_place_it_leaves_that_for_a_second_to_another_w
     assert await breaker.admit("bad") is None
     clock.advance(0.1)
     await _refused(breaker)
-    await breaker.record_success(await breaker.admit("good"), "good")
+    await _answered(breaker)
     assert breaker.state is CLOSED
 
 
@@ -96,7 +102,7 @@ async def test_the_only_place_is_not_left_for_nobody():
     await _refused(breaker)
     clock.advance(0.3)
     assert breaker.seconds_until_admitted("bad") == 0
-    await breaker.record_success(await breaker.admit("bad"), "bad")
+    await _answered(breaker, "bad")
     assert breaker.state is CLOSED
 
 
@@ -117,6 +123,19 @@ async def test_one_who_found_the_only_place_taken_is_waited_for_until_it_gets_in
             clock.advance(0.1)
         await _refused(breaker)  # nobody waits any more
         clock.advance(1)
+
+
+@pytest.mark.asyncio
+async def test_a_tenant_that_leaves_the_only_place_does_not_wait_for_it():
+    """Else two that each repair a refused call at once would keep each other out, with the place free."""
+    breaker = await _half_open(FakeClock(), half_open_max_calls=1)
+    admission = await breaker.admit("a")
+    assert await breaker.admit("b") is None
+    await breaker.record_refusal(admission, "a")
+    assert await breaker.admit("a") is None  # left to b
+    await _refused(breaker, "b")
+    await _answered(breaker, "b")
+    assert breaker.state is CLOSED
 
 
 @pytest.mark.asyncio
@@ -152,7 +171,7 @@ async def test_who_was_refused_is_forgotten_when_it_closes_and_after_a_cooldown(
         await _refused(breaker, f"t{number}")
         clock.advance(1)
     assert len(breaker._refused_tests) == COOLDOWN_S
-    await breaker.record_success(await breaker.admit("good"), "good")
+    await _answered(breaker)
     for tenant in "xyxyx":
         await breaker.record_failure(source=tenant)
     clock.advance(1)  # not a cooldown since t99 was refused: what it was refused in is over
@@ -175,7 +194,7 @@ async def test_a_breaker_without_tenants_gives_the_place_back_as_well():
     breaker = await _half_open(FakeClock(), half_open_max_calls=1)
     await _refused(breaker, None)
     assert breaker.state is HALF_OPEN and breaker._refused_tests == {}
-    await breaker.record_success(await breaker.admit())
+    await _answered(breaker, None)
     assert breaker.state is CLOSED
 
 
