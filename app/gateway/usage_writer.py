@@ -26,6 +26,7 @@ from app.gateway.attempt_journal import OrphanJournal
 from app.gateway.usage_outbox import BatchCutShort, ReplayResult, UsageOutbox, Waiting
 from app.gateway.usage_row import OUTBOX_LINE_VERSION, LineFromNewerBuild, UsageRow, outbox_file
 from app.observability.log_words import told
+from app.observability.log_writer import ONLY_RECORD
 from app.observability.logs import start_outside_request
 from app.observability.metrics import (
     usage_attempts_interrupted_total,
@@ -42,6 +43,8 @@ from app.core.config import settings
 from app.routing.pricing import PRICE_VERSION, PricedPart
 
 logger = logging.getLogger("inferroute")
+# The extra of a line that holds a row nothing else holds any more: it never makes way for another line.
+_ONLY_RECORD = {ONLY_RECORD: True}
 
 
 # A plain INSERT, which runs before idx_usage_log_row_id is built as after.
@@ -313,7 +316,8 @@ async def _insert_now(row: UsageRow, disk_error: OSError) -> None:
         usage_rows_dropped_total.inc()
         _lost_at = time.monotonic()
         logger.error("Usage row for request %s LOST: the outbox %s could not keep it (%s) and Postgres did not "
-                     "take it (%s). The row: %s", row.request_id, _outbox.path, disk_error, error, _values_of(row))
+                     "take it (%s). The row: %s", row.request_id, _outbox.path, disk_error, error, _values_of(row),
+                     extra=_ONLY_RECORD)
         if not isinstance(error, Exception):
             raise
         return
@@ -324,7 +328,7 @@ async def _insert_now(row: UsageRow, disk_error: OSError) -> None:
 def _drop(row: UsageRow, created_at: datetime | None, error: Exception) -> None:
     usage_rows_dropped_total.inc()
     logger.error("Usage row for request %s rejected by Postgres and dropped: %s. The row: %s", row.request_id, error,
-                 _values_of(row, created_at))
+                 _values_of(row, created_at), extra=_ONLY_RECORD)
 
 
 # What a lost row's log line leaves out: what the caller worded, and what the bill does not need.
@@ -434,7 +438,8 @@ def _drop_unreadable(kept, error: Exception) -> None:
         line = json.dumps(kept)[:2000]
     except RecursionError:  # brackets the parser had stack for and the writer has not: no row was in there
         line = "(nested too deep to write out)"
-    logger.error("An outbox line is not a usage row and was dropped (%s: %s): %s", type(error).__name__, error, line)
+    logger.error("An outbox line is not a usage row and was dropped (%s: %s): %s", type(error).__name__, error, line,
+                 extra=_ONLY_RECORD)
 
 
 class UsageWriter:

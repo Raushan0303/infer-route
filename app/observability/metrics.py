@@ -159,7 +159,7 @@ gateway_overloaded_total = Counter(
     "inferroute_gateway_overloaded_total",
     "Calls refused because the gateway itself was full (503 gateway_overloaded), by the limit that was reached",
     # "calls_in_flight", "attempts_in_flight", "provider_share" (any one backend), "connection_pool",
-    # "postgres_connections" or "body_bytes"
+    # "postgres_connections", "body_bytes" or "open_files"
     ["cause"],
 )
 

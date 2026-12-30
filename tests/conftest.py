@@ -111,7 +111,7 @@ def _usage_outbox_per_test(monkeypatch, tmp_path):
     monkeypatch.setattr(usage_writer, "_writer", usage_writer.UsageWriter())  # each test its own batch writer
     monkeypatch.setattr(usage_writer, "_spooled", set())
     yield
-    outbox.attempts.close()  # this process's journal lock, released
+    outbox.close()  # this process's journal lock, released
 
 
 @pytest.fixture(autouse=True)

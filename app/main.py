@@ -43,6 +43,7 @@ from app.gateway.middleware import (
     TracingMiddleware,
     cors_options,
 )
+from app.core import open_files
 from app.core.config import settings
 from app.adapters.openai import OpenAIAdapter
 from app.adapters.anthropic import AnthropicAdapter
@@ -75,6 +76,7 @@ from app.rag.versions import DocumentVersions
 from app.mcp.registry import MCPRegistry
 from app.mcp.gateway import MCPGateway
 from app.observability.access_log import AccessLogMiddleware
+from app.observability import log_writer
 from app.observability.build import VERSION
 from app.observability.logs import configure_logging, start_outside_request
 from app.observability.memory_gauge import register_memory_limit_gauge
@@ -269,6 +271,7 @@ async def lifespan(app: FastAPI):
     # First, so every line from here on goes out as the settings say, uvicorn's
     # too (a startup refusal's included).
     configure_logging(settings.log_level, settings.log_format)
+    open_files.begin(settings)
     open_calls.begin()
     # Before anything else: refuse unsafe settings (app/auth/setup.py). The
     # address this checks is INFERROUTE_GATEWAY_HOST, the one server.py binds
@@ -574,6 +577,7 @@ async def lifespan(app: FastAPI):
         timeout_s=settings.ready_check_timeout_s, ride_out=postgres_ride_out(settings, app.state.key_registry))
     app.state.readiness_watch = start_outside_request(app.state.readiness.watch())
     app.state.loop_watch = start_outside_request(observe_delay(event_loop_delay.observe))
+    app.state.files_watch = start_outside_request(open_files.watch())
     if settings.auth_mode == "keys":  # so that no valid key is held back as unknown, its first use here included
         loaders.append(start_outside_request(_load_from_postgres(
             "API key hashes", app.state.auth.learn_known_keys, db.reconnect_backoff_s)))
@@ -667,6 +671,7 @@ async def lifespan(app: FastAPI):
         ("health checker", health_checker.stop),
         ("readiness watch", lambda: _cancel([app.state.readiness_watch])),  # before the stores it asks close
         ("event loop watch", lambda: _cancel([app.state.loop_watch])),
+        ("open files watch", lambda: _cancel([app.state.files_watch])),
         ("provider clients", app.state.routing_service.close),
         ("tracing flush", tracing_ctx and tracing_ctx.flush),
         ("budget reconcile", reconcile.stop if reconcile else None),  # before the ledger Redis closes
@@ -688,6 +693,8 @@ async def lifespan(app: FastAPI):
         "streams finishing after their clients left":
             settings.finishing_streams_grace_s + settings.shutdown_step_timeout_s,
     })
+    # The server's own last lines come after this, and then the signal, which ends the process on the spot.
+    log_writer.writer.end()
 
 
 async def _shutdown(steps: list[tuple[str, Callable[[], object] | Any]], *,
@@ -769,6 +776,7 @@ app.include_router(usage_export_router)
 # module at each scrape, so it is the outbox the routes write to.
 register_outbox_gauge(lambda: usage_writer._outbox)
 register_memory_limit_gauge()
+log_writer.register_log_gauge()
 
 
 # A plain def, so FastAPI runs it in its thread pool: rendering every series

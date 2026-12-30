@@ -43,6 +43,7 @@ from app.adapters.errors import (
     ProviderUnreachable,
     error_words,
     is_hosted_api,
+    not_connected,
     parse_retry_after,
     redact,
     status_for_error_type,
@@ -60,6 +61,7 @@ from app.adapters.schema_check import DEFAULT_LIMIT_S, SchemaChecker, SchemaChec
 from app.adapters.silence import ClaudeEvents, WentSilent, silence_limit_s
 from app.adapters.token_counts import token_count, total_count
 from app.core.foreign_text import writable_text
+from app.core.open_files import out_of_files
 from app.core.per_object import once_per_object
 from app.resilience.billable_attempts import report_billable_attempt, report_cancelled_attempt
 from app.resilience.timeouts import ReadTimeouts
@@ -1350,7 +1352,7 @@ class AnthropicAdapter:
             # reached Anthropic, for anyone. A connect timeout used to be a 504
             # like a read timeout, which counts against the calling tenant
             # only, so a black-holed Anthropic never opened the shared breaker.
-            return ProviderUnreachable(self._provider_id, "could not reach Anthropic")
+            return not_connected(self._provider_id, exc, "could not reach Anthropic")
         if isinstance(exc, anthropic.APIConnectionError) and _went_unanswered(exc):
             if isinstance(exc, anthropic.APITimeoutError):
                 return ProviderError.no_answer(self._provider_id, "timed out waiting for Anthropic", model=model)
@@ -1376,7 +1378,7 @@ class AnthropicAdapter:
         except anthropic.APIStatusError as exc:
             return shows_up(exc.status_code)
         except Exception as exc:
-            return None if _caused_by(exc, (httpx2.PoolTimeout,)) else False
+            return None if _caused_by(exc, (httpx2.PoolTimeout,)) or out_of_files(exc) else False
 
     async def close(self) -> None:
         try:

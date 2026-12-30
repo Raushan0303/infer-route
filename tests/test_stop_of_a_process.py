@@ -19,8 +19,9 @@ import httpx2
 import openai
 import pytest
 
+from app.observability.log_writer import FLUSH_S
 from tests.adapters.loopback_server import Held, answer, loopback
-from tests.test_entrypoint import EXIT_SLACK_S, _wait_for_exit, start_gateway  # noqa: F401 - a fixture
+from tests.test_entrypoint import EXIT_SLACK_S, _get, _wait_for_exit, start_gateway  # noqa: F401 - a fixture
 
 MODEL = "slow-model"
 MESSAGES = [{"role": "user", "content": "hi"}]
@@ -167,6 +168,50 @@ async def test_a_second_signal_neither_hangs_the_stop_nor_loses_the_reply(start_
         await _ended(gateway, 5 + EXIT_SLACK_S)
     rows, open_attempts = _kept(tmp_path / "usage_outbox.jsonl")
     assert len(rows) == 1 and open_attempts == 0
+
+
+AS_THE_FIRST_PROCESS_OF_A_CONTAINER = """
+import signal
+signal.signal(signal.SIGTERM, signal.SIG_IGN)  # so the signal that uvicorn raises at its end does nothing
+from app import serve
+raise SystemExit(serve.main([]))
+"""
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("argv, returncode", [
+    (("-m", "app.serve"), -signal.SIGTERM), (("-c", AS_THE_FIRST_PROCESS_OF_A_CONTAINER), 0)], ids=["process", "container"])
+async def test_a_stop_whose_log_nobody_reads_gives_each_call_its_reply_and_ends(
+        start_gateway, tmp_path, argv, returncode):  # noqa: F811
+    """It did not end in 75 s: SIGKILL, no reply for 8 calls, and each was billed at its bound (RUN6-4)."""
+    reply = answer({"id": "c", "object": "chat.completion", "created": 1, "model": MODEL, "choices": [
+        {"index": 0, "message": {"role": "assistant", "content": "ok"}, "finish_reason": "stop"}],
+        "usage": {"prompt_tokens": 1, "completion_tokens": 1, "total_tokens": 2}})
+
+    def provider_works(served: int, body: dict | None):
+        return _slow_provider(served, body) if body is None else Held(2, reply)
+
+    async with loopback(provider_works) as provider:
+        gateway = start_gateway(argv, **_settings(provider, INFERROUTE_GRACEFUL_SHUTDOWN_TIMEOUT_S="60",
+                                                  INFERROUTE_RATE_LIMIT_ENABLED="false"))
+        await asyncio.to_thread(gateway.wait_until_healthy)
+        # start_gateway reads the log only once the process is over: this fills the pipe three times.
+        nowhere = gateway.url("/v1/" + "x" * 1000)
+        assert {await asyncio.to_thread(_get, nowhere) for _ in range(200)} == {404}
+        async with _sdk(gateway) as sdk:
+            calls = [asyncio.create_task(sdk.chat.completions.create(  # each its own: equal ones may share an answer
+                model=MODEL, messages=[{"role": "user", "content": f"hi {number}"}], timeout=60)) for number in range(8)]
+            async with asyncio.timeout(60):
+                while _chats(provider) < 8:
+                    assert not any(call.done() for call in calls)
+                    await asyncio.sleep(0.02)
+            gateway.process.send_signal(signal.SIGTERM)
+            answers = await asyncio.gather(*calls)
+        assert [one.choices[0].message.content for one in answers] == ["ok"] * 8 and _chats(provider) == 8
+        await _ended(gateway, FLUSH_S + EXIT_SLACK_S)
+    assert gateway.process.returncode == returncode
+    rows, open_attempts = _kept(tmp_path / "usage_outbox.jsonl")
+    assert len(rows) == 8 and open_attempts == 0
 
 
 STUBBORN = '''

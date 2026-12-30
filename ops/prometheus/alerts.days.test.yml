@@ -204,3 +204,44 @@ tests:
       - expr: 'count by (alertname) (ALERTS{alertstate="firing", alertname="FirstTokenSlow"})'
         eval_time: 38h
         exp_samples: []
+
+  # A batch of long replies each night is no slow provider: only its first night raises a ticket.
+  # That is what the other one's third night is.
+  - name: calls that are slow at the same hour every night
+    interval: 10m
+    input_series:
+      - series: 'inferroute_provider_attempt_duration_seconds_bucket{provider="nightly", outcome="success", le="0.5", job="inferroute", instance="gw-1:8070"}'
+        values: '0+0x431'
+      - series: 'inferroute_provider_attempt_duration_seconds_bucket{provider="nightly", outcome="success", le="1.0", job="inferroute", instance="gw-1:8070"}'
+        values: '50+50x11 600+0x11 650+50x131 7200+0x11 7250+50x131 13800+0x11 13850+50x119'
+      - series: 'inferroute_provider_attempt_duration_seconds_bucket{provider="nightly", outcome="success", le="60.0", job="inferroute", instance="gw-1:8070"}'
+        values: '50+50x11 600+0x11 650+50x131 7200+0x11 7250+50x131 13800+0x11 13850+50x119'
+      - series: 'inferroute_provider_attempt_duration_seconds_bucket{provider="nightly", outcome="success", le="120.0", job="inferroute", instance="gw-1:8070"}'
+        values: '50+50x431'
+      - series: 'inferroute_provider_attempt_duration_seconds_bucket{provider="nightly", outcome="success", le="+Inf", job="inferroute", instance="gw-1:8070"}'
+        values: '50+50x431'
+      - series: 'inferroute_provider_attempt_duration_seconds_count{provider="nightly", outcome="success", job="inferroute", instance="gw-1:8070"}'
+        values: '50+50x431'
+      - series: 'inferroute_provider_attempt_duration_seconds_bucket{provider="third-night", outcome="success", le="0.5", job="inferroute", instance="gw-1:8070"}'
+        values: '0+0x431'
+      - series: 'inferroute_provider_attempt_duration_seconds_bucket{provider="third-night", outcome="success", le="1.0", job="inferroute", instance="gw-1:8070"}'
+        values: '50+50x299 15000+0x11 15050+50x119'
+      - series: 'inferroute_provider_attempt_duration_seconds_bucket{provider="third-night", outcome="success", le="60.0", job="inferroute", instance="gw-1:8070"}'
+        values: '50+50x299 15000+0x11 15050+50x119'
+      - series: 'inferroute_provider_attempt_duration_seconds_bucket{provider="third-night", outcome="success", le="120.0", job="inferroute", instance="gw-1:8070"}'
+        values: '50+50x431'
+      - series: 'inferroute_provider_attempt_duration_seconds_bucket{provider="third-night", outcome="success", le="+Inf", job="inferroute", instance="gw-1:8070"}'
+        values: '50+50x431'
+      - series: 'inferroute_provider_attempt_duration_seconds_count{provider="third-night", outcome="success", job="inferroute", instance="gw-1:8070"}'
+        values: '50+50x431'
+    promql_expr_test:
+      - expr: 'count by (alertname, provider) (ALERTS{alertstate="firing", alertname="ProviderCallsSlow"})'
+        eval_time: 27h30m
+        exp_samples: []
+      - expr: 'count by (alertname, provider) (ALERTS{alertstate="firing", alertname="ProviderCallsSlow"})'
+        eval_time: 51h30m
+        exp_samples:
+          - {labels: '{alertname="ProviderCallsSlow", provider="third-night"}', value: 1}
+      - expr: 'count by (alertname, provider) (ALERTS{alertstate="firing", alertname="ProviderCallsSlow"})'
+        eval_time: 56h
+        exp_samples: []

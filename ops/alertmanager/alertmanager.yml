@@ -72,6 +72,13 @@ inhibit_rules:
   - source_matchers: ['alertname="InferRouteMemoryAlmostOut"']
     target_matchers: ['alertname="InferRouteMemoryHigh"']
     equal: [instance]
+  - source_matchers: ['alertname="InferRouteOpenFilesAlmostOut"']
+    target_matchers: ['alertname="InferRouteOpenFilesHigh"']
+    equal: [instance]
+  # A provider that fails altogether fails with each of its models.
+  - source_matchers: ['alertname=~"ProviderErrorRatioHigh|CircuitBreakerOpen"']
+    target_matchers: ['alertname="ModelFailing"']
+    equal: [provider]
   - source_matchers: ['alertname="InferRouteLateLoop"']
     target_matchers: ['alertname="InferRouteLoopStalls"']
     equal: [instance]

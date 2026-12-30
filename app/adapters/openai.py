@@ -31,6 +31,7 @@ from app.adapters.errors import (
     ProviderUnreachable,
     error_words,
     is_hosted_api,
+    not_connected,
     parse_retry_after,
     redact,
 )
@@ -47,6 +48,7 @@ from app.adapters.split_pool import SplitTransport
 from app.adapters.sse import sse_lines
 from app.adapters.token_counts import is_count, token_count, total_count
 from app.core.foreign_text import writable_text
+from app.core.open_files import out_of_files
 from app.resilience.billable_attempts import report_cancelled_attempt
 from app.resilience.timeouts import ReadTimeouts
 from app.adapters.stream_events import (
@@ -436,8 +438,8 @@ class OpenAIAdapter:
                 if not stream:  # else the headers only: the caller reads the body, and closes it
                     await self._read_whole(resp, model)
                 return resp
-            except (httpx.ConnectError, httpx.ConnectTimeout):
-                raise ProviderUnreachable(self._provider_id) from None
+            except (httpx.ConnectError, httpx.ConnectTimeout) as e:
+                raise not_connected(self._provider_id, e) from None
             except _UNANSWERED as e:
                 if not (isinstance(e, _CLOSED) and exchange.closed_unread):
                     raise self._unanswered(e, model, exchange) from None
@@ -458,6 +460,10 @@ class OpenAIAdapter:
                 if exchange.sent_at is not None:
                     raise
                 raise ProviderError.unwritable(self._provider_id) from None  # httpx could not write the request
+            except OSError as e:  # a module that httpx imports with its first connection is a file too
+                if exchange.sent_at is not None or not out_of_files(e):
+                    raise
+                raise ProviderError.no_file_left(self._provider_id) from None
             except asyncio.CancelledError:
                 if exchange.may_have_run:
                     report_cancelled_attempt(self._provider_id, model)
@@ -627,8 +633,8 @@ class OpenAIAdapter:
                 return await self._shows_up(response)
         except httpx.PoolTimeout:
             return None
-        except Exception:
-            return False
+        except Exception as e:
+            return None if out_of_files(e) else False
 
     async def _shows_up(self, response: httpx.Response) -> Verdict:
         return shows_up(response.status_code)

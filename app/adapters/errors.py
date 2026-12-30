@@ -37,6 +37,7 @@ from enum import StrEnum
 from urllib.parse import urlsplit
 
 from app.core.foreign_text import repeatable
+from app.core.open_files import out_of_files
 from app.gateway.models import InferRouteResponse
 
 # Upstream statuses that describe the request, not the provider.
@@ -232,6 +233,9 @@ def error_words(value: object) -> str:
         return ""
 
 
+OPEN_FILES = "open_files"  # ProviderError.full of a call held back because this process can open no more of them
+
+
 class ProviderError(Exception):
     """An upstream call failed.
 
@@ -382,6 +386,14 @@ class ProviderError(Exception):
         return error
 
     @classmethod
+    def no_file_left(cls, provider_id: str) -> "ProviderError":
+        """This process has as many files open as it may (app/core/open_files.py), and a connection is one."""
+        error = cls.held_back(provider_id, 503, "the gateway could not open a connection to the provider: it has as many "
+                              "files open as it may", code="gateway_overloaded", retry_after_s=1)
+        error.full = OPEN_FILES
+        return error
+
+    @classmethod
     def unusable_reply(cls, provider_id: str, message: str, *, code: str,
                        billed: InferRouteResponse | None = None) -> "ProviderError":
         """The provider answered, but the answer must not be used (it broke the requested schema,
@@ -428,3 +440,13 @@ class ProviderUnreachable(ProviderError):
 
     def __init__(self, provider_id: str, message: str = "could not connect to the provider"):
         super().__init__(provider_id, FailureKind.PROVIDER, 502, message, error_type="upstream_error")
+
+
+def not_connected(provider_id: str, error: BaseException, message: str = "could not connect to the provider") -> ProviderError:
+    """`error` ended the opening of a connection: the provider's failure, or this process had no file left for it.
+
+    The second said nothing about the provider, and charged every breaker in turn.
+    """
+    if out_of_files(error):
+        return ProviderError.no_file_left(provider_id)
+    return ProviderUnreachable(provider_id, message)

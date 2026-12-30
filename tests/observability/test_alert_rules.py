@@ -96,8 +96,9 @@ def exported() -> dict[str, frozenset[str]]:
     names = {family.name + ("_total" if family.type == "counter" else ""): frozenset()
              for family in _process_series()}
     for collector in list(REGISTRY._collector_to_names):
-        labels = frozenset(getattr(collector, "_labelnames", ()))
         for family in collector.describe() if hasattr(collector, "describe") else collector.collect():
+            # A metric of the client's has them itself, a collector of the gateway's own on each family.
+            labels = frozenset(getattr(collector, "_labelnames", None) or getattr(family, "_labelnames", ()))
             for suffix in {"counter": ("_total",), "histogram": ("_bucket", "_count", "_sum"),
                            "summary": ("_count", "_sum")}.get(family.type, ("",)):
                 names[family.name + suffix] = labels | ({"le"} if suffix == "_bucket" else set())
@@ -302,6 +303,7 @@ def test_nearly_gone_silences_running_low_for_the_same_instance_or_disk():
     assert _silenced_by("InferRouteMemoryAlmostOut") == [({"InferRouteMemoryHigh"}, ["instance"])]
     assert _silenced_by("InferRouteLateLoop") == [({"InferRouteLoopStalls"}, ["instance"])]
     assert _silenced_by("HostDiskAlmostFull") == [({"HostDiskFilling"}, ["instance", "device"])]
+    assert _silenced_by("InferRouteOpenFilesAlmostOut") == [({"InferRouteOpenFilesHigh"}, ["instance"])]
 
 
 def test_the_cpu_ticket_and_the_sizing_text_name_the_same_number():
@@ -364,8 +366,19 @@ def test_the_dashboard_shows_what_the_process_runs_on():
     for metric in ("process_cpu_seconds_total", "inferroute_event_loop_delay_seconds_sum",
                    "process_resident_memory_bytes", "inferroute_memory_limit_bytes",
                    "inferroute_usage_outbox_free_bytes", "node_filesystem_avail_bytes",
-                   "node_memory_MemAvailable_bytes"):
+                   "node_memory_MemAvailable_bytes",
+                   "process_open_fds", "inferroute_usage_outbox_writable", "inferroute_log_lines_lost_total",
+                   "inferroute_provider_attempt_duration_seconds_bucket"):  # RUN6-1, RUN6-2, RUN6-4, RUN5-3
         assert metric in exprs
+
+
+def test_a_slow_plain_call_is_sent_to_the_rule_that_sees_it():
+    """LatencyP95High sent the reader to FirstTokenSlow for exactly what that one does not see (RUN5-3)."""
+    text = " ".join(OPERATIONS.read_text().split())
+    latency = text[text.index("### LatencyP95High"):text.index("### InferRouteCpuHigh")]
+    assert "[FirstTokenSlow](#firsttokenslow) is for its streams, [ProviderCallsSlow](#providercallsslow) for its plain calls" in latency
+    first_token = text[text.index("### FirstTokenSlow"):text.index("### ProviderCallsSlow")]
+    assert "What it does not see: plain calls (no first token to time: [ProviderCallsSlow](#providercallsslow))" in first_token
 
 
 def test_prometheus_loads_the_rules_and_compose_mounts_them():

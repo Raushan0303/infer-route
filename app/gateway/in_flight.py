@@ -15,7 +15,9 @@ from starlette.responses import JSONResponse
 from starlette.routing import get_route_path
 from starlette.types import ASGIApp, Receive, Scope, Send
 
+from app.adapters.errors import OPEN_FILES
 from app.auth.authenticator import Principal
+from app.core import open_files
 from app.core.config import settings
 from app.gateway.body import BODY_HOLD_STATE_KEY, BodyHold
 from app.gateway.errors import GatewayError
@@ -61,6 +63,15 @@ def _scopes(principal: Principal) -> list[tuple[str, int]]:
     return scopes
 
 
+def _no_file_left() -> JSONResponse:
+    """Nothing of the call was done. The connection closes with the answer: it is a file, and one is what is missing."""
+    gateway_overloaded_total.labels(cause=OPEN_FILES).inc()
+    error = GatewayError(503, "The gateway has as many files and connections open as it may; try again shortly",
+                         error_type="server_error", code="gateway_overloaded",
+                         headers={"Retry-After": str(RETRY_AFTER_S), "Connection": "close"})
+    return JSONResponse(status_code=error.status, content=error.body(), headers=error.headers)
+
+
 def _refusal(principal: Principal, full: str, scopes: list[tuple[str, int]]) -> JSONResponse:
     headers = {"Retry-After": str(RETRY_AFTER_S)}
     if full == GATEWAY:
@@ -87,6 +98,9 @@ class InFlightLimitMiddleware:
         principal: Principal | None = scope.get("state", {}).get("principal") if scope["type"] == "http" else None
         if principal is None or not counts_in_flight(get_route_path(scope)):
             await self.app(scope, receive, send)
+            return
+        if not open_files.room_for_a_call():
+            await _no_file_left()(scope, receive, send)
             return
         scopes = _scopes(principal)
         call = CallInFlight(self.in_flight, self.in_flight.ceiling_for(scopes, settings.gateway_max_in_flight))

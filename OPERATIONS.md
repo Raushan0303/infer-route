@@ -127,6 +127,10 @@ new calls meanwhile, so there it trades a few ended calls for a longer gap; with
 load balancer it costs nothing but a slower deploy. The log counts what a stop ended ("Ended 3 calls ..."); no
 metric does, since nobody scrapes a process whose port is closed.
 
+The last lines of the log leave before the process does. When nobody reads its stdout, the stop goes on all the same and
+every call in flight gets its reply; the process then waits 2 s for a reader, once, and goes without those lines
+([LogLinesLost](#loglineslost)): the 25 s for the last steps have room for that.
+
 A second SIGTERM changes nothing. A second SIGINT (Ctrl-C) ends the calls at once. A call that ignores its end cannot hold
 the process: it leaves 10 s after the last step, whatever still runs.
 
@@ -138,6 +142,11 @@ Kubernetes StatefulSet scaled down: its volume keeps the rows, and nobody writes
 **Probes** (Kubernetes; other platforms have the same two):
 
 ```yaml
+startupProbe:            # the two others wait until this one has passed
+  httpGet: {path: /v1/health/live, port: 8070}
+  periodSeconds: 5
+  timeoutSeconds: 3
+  failureThreshold: 60   # 5 minutes
 livenessProbe:
   httpGet: {path: /v1/health/live, port: 8070}
   periodSeconds: 10
@@ -149,6 +158,9 @@ readinessProbe:
   timeoutSeconds: 3      # more than INFERROUTE_READY_CHECK_TIMEOUT_S (2 s)
   failureThreshold: 2
 ```
+
+Do not leave the startupProbe out. A start took 9 s on a calm laptop and 42 to 81 s on an overloaded one, and the
+liveness probe alone gives a new process 30 s: on a busy node it would kill each one before it is up.
 
 **Sizing.** Default taken 2026-12-28, owner to confirm: start each instance at 1 vCPU and 1.5 GiB (it was 1 GiB),
 and run at least two behind the load balancer, so a deploy or a lost node never takes the gateway
@@ -221,8 +233,18 @@ requests one after the other slows the others' calls on that instance. Size the 
 | Disk for the outbox | about 1 KB per usage row while Postgres is away | a few GB covers a long outage; `inferroute_usage_outbox_pending_bytes` shows it |
 
 Each provider may hold as many connections as `INFERROUTE_GATEWAY_MAX_IN_FLIGHT`, or its own number in
-`INFERROUTE_UPSTREAM_MAX_CONNECTIONS` (`anthropic=800,vllm=64`), so allow that many open files for each
-provider. Each vLLM replica has a pool of that size of its own: `vllm=64` with 4 replicas is up to 256.
+`INFERROUTE_UPSTREAM_MAX_CONNECTIONS` (`anthropic=800,vllm=64`). Each vLLM replica has a pool of that size of its own:
+`vllm=64` with 4 replicas is up to 256.
+
+**Open files.** Every connection is one: a call in flight has two, its caller's and its provider's, and a caller's idle
+connection has one for as long as it stays open. With the default settings a process needs up to 1,498: 2 x 512 calls,
+3 x 100 connections to Redis, 10 to Postgres, 100 for everything else, and 64 it keeps back for the moment it runs out.
+At the start it raises its own soft limit to 16,384, or to what the settings need when that is more, as far as the hard
+limit lets it. When the hard limit is under what they need, the log warns and says how much that is and which settings it
+comes from. So the hard limit is yours to set: `ops/deploy/compose.yml` gives 16,384 (`ulimits`); elsewhere `docker run
+--ulimit nofile=16384`, or `LimitNOFILE=16384` in a systemd unit. On Kubernetes it is the node's container runtime that
+sets it. More than the calls need is room for idle connections, which cost about 5 KB of memory each: 16,384 files are
+80 MB at the most. [InferRouteOpenFilesHigh](#inferrouteopenfileshigh) says what happens at the limit.
 
 Strict JSON schemas are checked in up to 2 small child processes, started at first use and killed when a
 check passes `INFERROUTE_STRICT_SCHEMA_CHECK_LIMIT_S` (2 s): a log line says so. Each tenant has one check
@@ -341,8 +363,10 @@ moves the key, an old one's RAG writes reach its memory only (`app/core/database
 
 **Rollback**
 
-1. Roll the previous image back out the same way. It runs on the newer schema (above). Do it
-   while Postgres answers: an instance writes the rows that wait in its outbox as it stops. An
+1. First take the settings that you added for the release out of the environment, or set
+   `INFERROUTE_UNKNOWN_SETTINGS=warn` there: the previous image does not know them, and does not start ("these
+   environment variables name no setting"). Then roll that image back out the same way. It runs on the newer schema
+   (above). Do it while Postgres answers: an instance writes the rows that wait in its outbox as it stops. An
    earlier build does not read a newer line format's file (`.v3`), so rows and `.attempts.` files
    still there afterwards are kept, but wait until a build that reads them runs again.
 2. If a release wrote data the old one misreads (CHANGES would say so), restore the pre-upgrade
@@ -451,6 +475,8 @@ are floors, not a restore time objective: time the drill on a copy of production
 | The host's disk filling (one host: `ops/deploy/compose.yml`) | Nothing until it is full. Then Postgres takes no rows and the outbox has no room for them, both at once: calls go on and are not billed, until Postgres or the ledger Redis stops and they are refused | [HostDiskFilling and HostDiskAlmostFull](#outboxdisklow), OutboxDiskLow | Free space before it is full: old images, old backups, Prometheus's history |
 | The gateway out of CPU | Every call on the instance waits, for seconds; new connections wait longest, and some fail | [InferRouteCpuHigh](#inferroutecpuhigh), [InferRouteLateLoop](#inferroutelateloop) | Add instances; find a tenant that sends far more than before |
 | The gateway out of memory | The kernel kills it: calls in flight are cut off, and the next ones are refused until it is back | [InferRouteMemoryHigh](#inferroutememoryhigh), then [CallsInterrupted](#callsinterrupted) and, if it goes on, [InferRouteRestarting](#inferrouterestarting) or [InferRouteOftenAway](#inferrouteoftenaway) | Give it more, or lower what it may hold |
+| The gateway out of open files (more connections than its limit allows) | New calls get a 503 `gateway_overloaded` with Retry-After: nothing was sent, and they may be sent again. Calls already in go on. Far past the limit new connections are closed without an answer. No provider's breaker opens for it, and no usage row is lost | [InferRouteOpenFilesHigh and InferRouteOpenFilesAlmostOut](#inferrouteopenfileshigh), [GatewayOverloaded](#gatewayoverloaded) (`open_files`), the log line "No file left to open" | Raise the hard limit ([Sizing](#deploy-and-sizing)); find who holds the connections |
+| Nobody reads the gateway's log (a log driver that hangs, a full disk under it) | Nothing: calls, health checks and scrapes go on, and a stop ends as usual. The newest lines wait in memory, 8 MiB of them, and the oldest are dropped | [LogLinesLost](#loglineslost) | Bring the reader back; the log then says how many lines are missing |
 | One tenant's store full | 403 `storage_full`, or 429 `storage_write_limit` when it wrote too much within an hour, on its RAG upserts or feedback; nobody else notices | `inferroute_storage_refused_total{store,tenant_id}` | [Room on the Postgres disk](#room-on-the-postgres-disk): it deletes documents, or you raise its plan |
 | Postgres refusing rows (not away: a bad row) | Nothing | UsageRowsDropped, the log line "Usage row for request ... LOST" or "refused" | The log has the reason and the row itself; fix the cause, then insert it again from the log ([UsageRowsDropped](#usagerowsdropped)) |
 | An instance killed with SIGKILL (no drain) | Requests in flight on it are cut off | [CallsInterrupted](#callsinterrupted), from `inferroute_usage_attempts_interrupted_total`: each call a provider had is billed at its bound, as an `attempt:interrupted` row with `cost_status` `unconfirmed`, from the attempt journal on the outbox volume, once a gateway runs on that volume again | Give the container its stop grace period (above), and start the next one on the same volume |
@@ -481,7 +507,7 @@ tenant from having all of it. First what a call holds while it runs, and gives b
 | Redis connections (100 a client) | no limit of its own: each command ends within 1 s, and its calls in flight bound them | 100 | `app/core/redis_store.py` |
 | Copies for the shadow provider (off by default: `INFERROUTE_SHADOW_TRAFFIC_ENABLED`) | **no limit of its own**, and in none of the counts above: one in 10 of its calls routed `auto` | as one tenant | `app/experiments/shadow_traffic.py` |
 | The event loop (one CPU) | **no limit**: its largest requests hold it for up to about 0.3 s each (Sizing) | the CPU | [InferRouteLateLoop](#inferroutelateloop) |
-| Connections to the gateway | **no limit**: one is an open file and a little memory, and needs no key. A body has 120 s to arrive | the process's open files | the load balancer's to limit |
+| Connections to the gateway | **no limit**: one is an open file and a little memory, and needs no key. A body has 120 s to arrive | the process's open files (16,384): past them new calls get a 503, from every tenant ([InferRouteOpenFilesHigh](#inferrouteopenfileshigh)) | `app/core/open_files.py`; the load balancer's to limit |
 
 Then what stays when the call is over:
 
@@ -497,7 +523,7 @@ Then what stays when the call is over:
 | Memory of RAG documents | 64 MiB, 2,000 documents | 128 MiB; the longest unused leave, and are loaded back when searched | `app/rag/store.py` |
 | Memory of the rest | its newest feedback, among the newest 1,000 of all; breakers, waits and local rate counts, each in a list of fixed length; for each RAG namespace it changes while the cache Redis is away, a note of some 300 bytes, until it is back and the namespace is next read (**no limit**: 10 MB an hour at 10 a second) | 4,096 breakers of tenants, 1,024 models with 64 waits each, 100,000 local counts, 100 shadow replies | `app/evals/feedback.py`, `app/resilience/`, `app/ratelimit/outage.py`, `app/rag/versions.py` |
 | Metric series | about 6 for each model it uses, and one for each kind of refusal it got, kept until the process ends. No name a caller makes up is a label | **no limit**: 1,000 tenants with 3 models each are 1.6 MB a scrape and 0.06 s of the event loop, 5,000 are 8 MB and 0.33 s. Past some 2,000 tenants, scrape less often or give groups of tenants instances of their own | `app/observability/metrics.py` |
-| Logs | **no limit of its own**: a few lines a call, by its rate, with none of its text | what the host keeps: 5 files of 50 MB for each container in `ops/deploy/compose.yml`, where a busy tenant's lines push out the others' | `app/observability/logs.py` |
+| Logs | **no limit of its own**: a few lines a call, by its rate, with none of its text | what the host keeps: 5 files of 50 MB for each container in `ops/deploy/compose.yml`, where a busy tenant's lines push out the others'. While nobody reads them, 8 MiB in memory, and in there too | `app/observability/logs.py`, `app/observability/log_writer.py` |
 | Traces | **no limit of its own**: its calls' spans, by its rate and `INFERROUTE_TRACE_SAMPLE_RATIO` | 2,048 spans wait to be sent, then they are dropped and counted ([TraceSpansLost](#tracespanslost)); what the trace store keeps is its own setting | `app/observability/trace_export.py` |
 
 Those in bold are left open: what they count is the bill, or a limit is the operator's to set (the load balancer, the
@@ -622,9 +648,14 @@ What it cannot see:
 - calls that end as the caller's doing. A gateway that hangs until clients leave is
   [CallersGivingUp](#callersgivingup); one that refuses everybody is
   [CallersMostlyRefused](#callersmostlyrefused);
-- one tenant or one model failing while the rest of the route goes well: the metric names neither. A
-  provider's failures have their own alert ([ProviderErrorRatioHigh](#providererrorratiohigh)), and
-  the access log has the tenant;
+- one model failing while the rest of the route goes well: the metric does not name it. When it fails every call, its
+  own breaker covers that: each model of a provider has one, it opens after a few failures, and the model's callers then
+  get the next provider that has it, or a 503 at once. [CircuitBreakerOpen](#circuitbreakeropen) names it
+  (`provider/model family`) once it stays open for 2 minutes, and [ModelFailing](#modelfailing) is the ticket for one that
+  fails more than half of its calls, from 20 failures in an hour on. A provider that fails altogether is
+  [ProviderErrorRatioHigh](#providererrorratiohigh);
+- one tenant failing alone. No alert says so: a rule for each tenant would fire for every small one with a bad hour. The
+  access log has the tenant;
 - fewer than 10 failures of a route in six hours, and requests that never reach the gateway.
 
 ### CallersGivingUp
@@ -707,7 +738,15 @@ Alertmanager tries that long first. One missed beat of the watchdog fires it too
   Test it when you test the others.
 - a message the service took and showed to nobody: a muted channel, a phone that is off.
 - anything while Alertmanager or Prometheus is down: that is the [Watchdog](#watchdog)'s.
-- an Alertmanager Prometheus does not scrape: outside the two compose files, give it the job `inferroute-alertmanager`.
+- an Alertmanager Prometheus does not scrape. When it fails to, that is [AlertmanagerNotScraped](#alertmanagernotscraped).
+  When it was never told to, nothing says so: outside the two compose files, give it the job `inferroute-alertmanager`.
+
+### AlertmanagerNotScraped
+
+For 10 minutes Prometheus could not read Alertmanager's own numbers, so [AlertsNotDelivered](#alertsnotdelivered) is
+blind: a page that reaches nobody is seen by nobody. Prometheus's target page has the error. If Alertmanager runs and only
+the scrape fails, mend the address or the network between the two. If it is down, this ticket went nowhere either:
+you see it on Prometheus's `/alerts` page, and what tells you is the dead man's switch ([Watchdog](#watchdog)).
 
 ### Watchdog
 
@@ -726,8 +765,10 @@ refused from 480 on, so that a quiet one still gets in), `attempts_in_flight`
 `INFERROUTE_UPSTREAM_MAX_CONNECTIONS`), `provider_share` (one chat provider, one MCP tool server or the embeddings
 API has all the calls it may have: 360, or fewer while it looks hung, `INFERROUTE_PROVIDER_IN_FLIGHT_SHARE`),
 `body_bytes` (request bodies, MCP results, and the vectors asked for, held at once: a tenant has more than three times
-what is still free of `INFERROUTE_MAX_BODY_BYTES_IN_FLIGHT`, 320 MiB) or `postgres_connections`
-(a write got no pooled connection in time: `INFERROUTE_POSTGRES_POOL_MAX_SIZE`, below).
+what is still free of `INFERROUTE_MAX_BODY_BYTES_IN_FLIGHT`, 320 MiB), `postgres_connections`
+(a write got no pooled connection in time: `INFERROUTE_POSTGRES_POOL_MAX_SIZE`, below) or `open_files` (the process has as
+many files and connections open as it may: go to [InferRouteOpenFilesHigh](#inferrouteopenfileshigh), the rest of this
+section does not help).
 
 First find out whether one provider holds the places: compare `inferroute_provider_in_flight{provider}` with
 `inferroute_gateway_calls_in_flight`. (Calls to tools and to the embeddings API are in the second number and not
@@ -750,7 +791,8 @@ those the client gave up on are in). Compare
 in the gateway: Redis or Postgres slow, or the instance out of CPU
 ([InferRouteLateLoop](#inferroutelateloop) pages for that long before this fires). Long plan calls are normal for
 some deployments: tune the 120 s to yours. A provider whose calls got much slower and still end within the 2 minutes
-does not show here: [FirstTokenSlow](#firsttokenslow) is for that.
+does not show here: [FirstTokenSlow](#firsttokenslow) is for its streams, [ProviderCallsSlow](#providercallsslow) for its
+plain calls.
 
 ### InferRouteCpuHigh
 
@@ -812,13 +854,42 @@ process that shares a machine with others and has no limit of its own can be kil
 Redis servers have no limit of their own there, so the kernel may kill one of them instead of the gateway. `docker
 stats` says who has it.
 
+### InferRouteOpenFilesHigh
+
+This process has more than 80% of the files open that it may, for 15 minutes. A connection is an open file. At 95%, for 2
+minutes, **InferRouteOpenFilesAlmostOut** pages. When none is left:
+
+- new calls get a 503 `gateway_overloaded` with `Retry-After: 1`, counted under `cause="open_files"`. Nothing was sent to a
+  provider, so they may be sent again, and the SDKs do that by themselves;
+- calls that are in go on, and their usage rows are kept: the outbox file stays open for them;
+- no provider's breaker hears of it, and a call is not sent round the other providers, which it could not reach either;
+- health checks and scrapes are answered, from the files the process had kept back: 64, or fewer under a limit of 2,048.
+  When these are gone too, new connections are closed without an answer, and no metric counts them.
+
+The log says "No file left to open", once a minute while it lasts, and "There are files to open again" when it is over.
+
+1. What is the limit? `process_max_fds` has it, and so has `cat /proc/<pid>/limits`; the dashboard's "Open files" panel shows
+   the share in use. Under 16,384 the hard limit is low (the start warned if it is under what the settings need). Raise it
+   ([Sizing](#deploy-and-sizing)) and replace the instance: a running process does not take it up.
+2. Who has them? Compare with `inferroute_gateway_calls_in_flight`: two files a call is normal. Far more are connections
+   that carry no call, since a client may open one and send nothing, without a key. `ss -tn state established '( sport = :8070 )'`
+   on the host or in the container's network shows from where. Limit them at the load balancer, by address, and give idle
+   ones a timeout there: the gateway has no limit of its own.
+3. Rising day by day whatever the traffic is a leak: a restart with a drain helps for now; compare builds by
+   `inferroute_build_info`.
+
+Both alerts read numbers the Prometheus client has on Linux only. ENFILE in the log line instead of EMFILE means that the
+whole machine is out of files (`fs.file-max`), and raising the process's limit does not help.
+
 ### InferRouteDown
 
 Prometheus has not scraped an instance for 2 minutes. The process is gone, is not listening, or
 refuses the scrape's token (a 401 shows as `up` 0 too). Check the instance is running and its
 liveness answers; check Prometheus's target page for the error. A 401 means the metrics token in
 Prometheus's credentials file is not the gateway's `INFERROUTE_METRICS_TOKEN`; "permission denied" means Prometheus's
-user (65534) cannot read that file, as with mode 600 under your own name. Alertmanager holds
+user (65534) cannot read that file, as with mode 600 under your own name. A connection that is reset, from a process
+that runs, can be one that is out of open files ("No file left to open" in its log:
+[InferRouteOpenFilesHigh](#inferrouteopenfileshigh)). Alertmanager holds
 back every other alert from that instance while this one fires.
 
 ### InferRouteRestarting
@@ -889,11 +960,31 @@ else fires.
 3. The provider's status page. If it is the provider, send `"auto"` calls elsewhere with a routing config that ranks
    it lower; a call that names its model waits.
 
-What it does not see: plain calls (no first token to time), a stream whose client left before its first token
+What it does not see: plain calls (no first token to time: [ProviderCallsSlow](#providercallsslow)), a stream whose client left before its first token
 ([CallersGivingUp](#callersgivingup)), and a stream until it has ended, which is when its time is counted. The times
 are read from a histogram with edges at 1, 2, 5, 10, 30, 60, 120 and 300 s, so a figure between two edges is an
 estimate. A slowdown that stays becomes the provider's normal, and the ticket closes by itself after about half a
 day. The 5 s, the three times and the 20 streams are defaults to tune.
+
+### ProviderCallsSlow
+
+A provider's calls take much longer than they usually do. Over 15 minutes half of those that worked took more than 30 s,
+and more than five times what half of them took over the last day (up to an hour ago); and three in four took longer than
+that half did. It has been so for half an hour, with at least 20 calls in 15 minutes, and 100 over the day to know the normal
+by. No call fails, so nothing else fires, and [LatencyP95High](#latencyp95high) begins at two minutes.
+
+1. The dashboard's panel "A provider's calls that worked" shows since when, and which providers. All of them at once: look
+   at the gateway first ([InferRouteLateLoop](#inferroutelateloop)).
+2. Longer replies, not a slower provider? A plain call takes as long as its reply is. Compare the tokens of an average
+   reply, `sum(rate(inferroute_output_tokens_total[15m])) / sum(rate(inferroute_request_total[15m]))`, with the hours
+   before. A batch of long replies that runs every night raises this on its first night only: it stays quiet when the same
+   hour of the day before was over 30 s too.
+3. The provider's status page. Send `"auto"` calls elsewhere with a routing config that ranks it lower.
+
+What it does not see: a provider whose calls stay under 30 s, however much slower they got (from 1 s to 20, say); one that
+is slow at the same hour a day later, since that looks like the nightly batch; fewer than 20 calls in 15 minutes, too few to
+tell; and plain calls where most of the provider's calls are streams, because the metric counts a stream there too, by
+the time to its first event. The 30 s, the five times and the 20 calls are defaults to tune with real traffic.
 
 ### ProviderErrorRatioHigh
 
@@ -904,6 +995,19 @@ most of it from callers, at the cost of latency and a second attempt. Check the 
 page and `inferroute_provider_attempts_total` by outcome on the dashboard. A run of `unanswered`
 means timeouts: the provider is slow or the network is. A key problem shows as 401 or 403 in the
 access log's provider errors: [rotate the provider key](#provider-api-keys).
+
+### ModelFailing
+
+More than half of one model's calls at one provider failed over the last hour, and at least 20 of them, while the
+provider as a whole looks well: its other models hide this one. (When the provider's own alert fires, Alertmanager holds
+this one back.) The usual reasons are a model the provider is retiring, or one that is overloaded alone. Look at the
+dashboard's "Failed calls by model" panel, the provider's page of models, and the attempt lines' `detail` in the log. When
+nearly all fail, the model's own breaker is open most of the time ([CircuitBreakerOpen](#circuitbreakeropen) says so too):
+its calls go to another provider that has it, or get a 503 at once. Have callers name another model until it is well, and
+take this one out of the routing configs.
+
+What it does not see: a model with fewer than 20 failures in an hour, and replies that came and could not be used, since one
+tenant's schema can be behind all of those. It stays for up to an hour after the model is well.
 
 ### ProviderRateLimiting
 
@@ -1029,8 +1133,35 @@ rows into `usage_log`: `row_id` is unique there, so one inserted twice is refuse
 The log does not last. `ops/deploy/compose.yml` keeps 2 GB of the gateway's: at about 700 bytes a call that is 2.9 million
 calls, about 4 hours at the 200 calls a second one instance takes, and weeks at one a second. Replacing the
 container (every deploy) deletes it, and on a full disk nothing new is written to it. So ship the log off the host if
-these rows matter to you, with Docker's own drivers (`syslog`, `fluentd`, `awslogs`, `gcplogs`) or an agent that reads its files. A dropped row's cost is still counted in
+these rows matter to you: with an agent that reads Docker's files, or one of Docker's own drivers (`syslog`, `fluentd`, `awslogs`,
+`gcplogs`). A driver whose far end hangs stops reading, and the gateway bears that: such a row's line then waits in memory in a
+place of its own, up to 8 MiB (about 10,000 rows), and is dropped only when 8 MiB of newer ones wait behind it. It is gone
+when the process dies before the reader is back, so with [LogLinesLost](#loglineslost) firing beside this alert do not
+restart the instance: mend the reader first. Leave the driver in Docker's default mode. With `mode: non-blocking` Docker
+throws lines away by itself when its buffer is full, these too, and nobody counts them. A dropped row's cost is still counted in
 `inferroute_cost_usd_total`, which is how to estimate what is missing from the bill.
+
+### LogLinesLost
+
+Nobody reads this process's stdout, or not fast enough: a write of log lines has waited for more than a minute, or lines were
+dropped in the last half hour. Calls, health checks and scrapes go on, and so does a stop. Lines wait in memory, the newest 8 MiB
+(some 5,000 calls), and the oldest are dropped first. Lines that are the only record of a usage row
+([UsageRowsDropped](#usagerowsdropped)) have 8 MiB of their own and never make way for others.
+`inferroute_log_lines_lost_total` counts what was dropped, `line="usage_row"` for those and `line="other"` for the rest;
+`inferroute_log_write_stuck_seconds` is how long the write that runs now has waited.
+
+1. What reads it? With Docker, the log driver (`docker inspect -f '{{.HostConfig.LogConfig}}' <container>`): a remote one
+   (`syslog`, `fluentd`, `awslogs`, `gcplogs`) stops when its far end hangs, and `json-file` when the host's disk is full or
+   very slow. Elsewhere, the agent on the pipe.
+2. Mend that, and leave the process alone. What waits goes out by itself once somebody reads, and the first line then says how
+   many are missing and from when to when. A restart loses all that waits: a stop gives a stuck reader 2 s.
+3. `line="usage_row"` above 0: rows are lost for good, and `inferroute_usage_rows_dropped_total` is what is left of them. Their
+   cost is in `inferroute_cost_usd_total`.
+
+What can still be lost without a count: the lines of the last hundredth of a second when the process is killed (SIGKILL, out of
+memory), and everything that waited when it is killed with a stuck reader. A line that the driver or the agent took and lost is
+theirs. An error that nothing catches, a crash's too, is a log line like the others ("nothing caught this error"), so with a
+stuck reader it may be lost as well: the exit code (1) is then all there is.
 
 ### UsageOutboxNotDraining
 

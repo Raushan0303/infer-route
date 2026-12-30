@@ -1023,3 +1023,265 @@ tests:
       - expr: 'count by (alertname, instance) (ALERTS{alertstate="firing", alertname="InferRouteLoopStalls"})'
         eval_time: 75m
         exp_samples: []
+
+  # Each is named for its numbers now. The normal of the first two is 3.5 s, and five times that 17.5.
+  - name: calls that got slower
+    interval: 1m
+    input_series:
+      - series: 'inferroute_provider_attempt_duration_seconds_bucket{provider="33-s", outcome="success", le="2.0", job="inferroute", instance="gw-1:8070"}'
+        values: '0+0x120 0+0x60'
+      - series: 'inferroute_provider_attempt_duration_seconds_bucket{provider="33-s", outcome="success", le="5.0", job="inferroute", instance="gw-1:8070"}'
+        values: '0+4x120 480+0x60'
+      - series: 'inferroute_provider_attempt_duration_seconds_bucket{provider="33-s", outcome="success", le="10.0", job="inferroute", instance="gw-1:8070"}'
+        values: '0+4x120 480+0x60'
+      - series: 'inferroute_provider_attempt_duration_seconds_bucket{provider="33-s", outcome="success", le="30.0", job="inferroute", instance="gw-1:8070"}'
+        values: '0+4x120 481.76+1.76x60'
+      - series: 'inferroute_provider_attempt_duration_seconds_bucket{provider="33-s", outcome="success", le="60.0", job="inferroute", instance="gw-1:8070"}'
+        values: '0+4x120 484+4x60'
+      - series: 'inferroute_provider_attempt_duration_seconds_bucket{provider="33-s", outcome="success", le="+Inf", job="inferroute", instance="gw-1:8070"}'
+        values: '0+4x120 484+4x60'
+      - series: 'inferroute_provider_attempt_duration_seconds_count{provider="33-s", outcome="success", job="inferroute", instance="gw-1:8070"}'
+        values: '0+4x120 484+4x60'
+      - series: 'inferroute_provider_attempt_duration_seconds_bucket{provider="28-s", outcome="success", le="2.0", job="inferroute", instance="gw-1:8070"}'
+        values: '0+0x120 0+0x60'
+      - series: 'inferroute_provider_attempt_duration_seconds_bucket{provider="28-s", outcome="success", le="5.0", job="inferroute", instance="gw-1:8070"}'
+        values: '0+4x120 480+0x60'
+      - series: 'inferroute_provider_attempt_duration_seconds_bucket{provider="28-s", outcome="success", le="10.0", job="inferroute", instance="gw-1:8070"}'
+        values: '0+4x120 480+0x60'
+      - series: 'inferroute_provider_attempt_duration_seconds_bucket{provider="28-s", outcome="success", le="30.0", job="inferroute", instance="gw-1:8070"}'
+        values: '0+4x120 482.2+2.2x60'
+      - series: 'inferroute_provider_attempt_duration_seconds_bucket{provider="28-s", outcome="success", le="60.0", job="inferroute", instance="gw-1:8070"}'
+        values: '0+4x120 484+4x60'
+      - series: 'inferroute_provider_attempt_duration_seconds_bucket{provider="28-s", outcome="success", le="+Inf", job="inferroute", instance="gw-1:8070"}'
+        values: '0+4x120 484+4x60'
+      - series: 'inferroute_provider_attempt_duration_seconds_count{provider="28-s", outcome="success", job="inferroute", instance="gw-1:8070"}'
+        values: '0+4x120 484+4x60'
+      # Normally 7.5 s, and now 45 s, which is six times that, and 33 s, which is 4.4 times.
+      - series: 'inferroute_provider_attempt_duration_seconds_bucket{provider="6-times", outcome="success", le="5.0", job="inferroute", instance="gw-1:8070"}'
+        values: '0+0x120 0+0x60'
+      - series: 'inferroute_provider_attempt_duration_seconds_bucket{provider="6-times", outcome="success", le="10.0", job="inferroute", instance="gw-1:8070"}'
+        values: '0+4x120 480+0x60'
+      - series: 'inferroute_provider_attempt_duration_seconds_bucket{provider="6-times", outcome="success", le="30.0", job="inferroute", instance="gw-1:8070"}'
+        values: '0+4x120 480+0x60'
+      - series: 'inferroute_provider_attempt_duration_seconds_bucket{provider="6-times", outcome="success", le="60.0", job="inferroute", instance="gw-1:8070"}'
+        values: '0+4x120 484+4x60'
+      - series: 'inferroute_provider_attempt_duration_seconds_bucket{provider="6-times", outcome="success", le="+Inf", job="inferroute", instance="gw-1:8070"}'
+        values: '0+4x120 484+4x60'
+      - series: 'inferroute_provider_attempt_duration_seconds_count{provider="6-times", outcome="success", job="inferroute", instance="gw-1:8070"}'
+        values: '0+4x120 484+4x60'
+      - series: 'inferroute_provider_attempt_duration_seconds_bucket{provider="4.4-times", outcome="success", le="5.0", job="inferroute", instance="gw-1:8070"}'
+        values: '0+0x120 0+0x60'
+      - series: 'inferroute_provider_attempt_duration_seconds_bucket{provider="4.4-times", outcome="success", le="10.0", job="inferroute", instance="gw-1:8070"}'
+        values: '0+4x120 480+0x60'
+      - series: 'inferroute_provider_attempt_duration_seconds_bucket{provider="4.4-times", outcome="success", le="30.0", job="inferroute", instance="gw-1:8070"}'
+        values: '0+4x120 481.8+1.8x60'
+      - series: 'inferroute_provider_attempt_duration_seconds_bucket{provider="4.4-times", outcome="success", le="60.0", job="inferroute", instance="gw-1:8070"}'
+        values: '0+4x120 484+4x60'
+      - series: 'inferroute_provider_attempt_duration_seconds_bucket{provider="4.4-times", outcome="success", le="+Inf", job="inferroute", instance="gw-1:8070"}'
+        values: '0+4x120 484+4x60'
+      - series: 'inferroute_provider_attempt_duration_seconds_count{provider="4.4-times", outcome="success", job="inferroute", instance="gw-1:8070"}'
+        values: '0+4x120 484+4x60'
+      # Two kinds of calls, half and half but for two in a hundred: the long ones become 70%, and 80%.
+      - series: 'inferroute_provider_attempt_duration_seconds_bucket{provider="70%-long", outcome="success", le="0.5", job="inferroute", instance="gw-1:8070"}'
+        values: '0+0x120 0+0x60'
+      - series: 'inferroute_provider_attempt_duration_seconds_bucket{provider="70%-long", outcome="success", le="1.0", job="inferroute", instance="gw-1:8070"}'
+        values: '0+2.08x120 250.8+1.2x60'
+      - series: 'inferroute_provider_attempt_duration_seconds_bucket{provider="70%-long", outcome="success", le="30.0", job="inferroute", instance="gw-1:8070"}'
+        values: '0+2.08x120 250.8+1.2x60'
+      - series: 'inferroute_provider_attempt_duration_seconds_bucket{provider="70%-long", outcome="success", le="60.0", job="inferroute", instance="gw-1:8070"}'
+        values: '0+4x120 484+4x60'
+      - series: 'inferroute_provider_attempt_duration_seconds_bucket{provider="70%-long", outcome="success", le="+Inf", job="inferroute", instance="gw-1:8070"}'
+        values: '0+4x120 484+4x60'
+      - series: 'inferroute_provider_attempt_duration_seconds_count{provider="70%-long", outcome="success", job="inferroute", instance="gw-1:8070"}'
+        values: '0+4x120 484+4x60'
+      - series: 'inferroute_provider_attempt_duration_seconds_bucket{provider="80%-long", outcome="success", le="0.5", job="inferroute", instance="gw-1:8070"}'
+        values: '0+0x120 0+0x60'
+      - series: 'inferroute_provider_attempt_duration_seconds_bucket{provider="80%-long", outcome="success", le="1.0", job="inferroute", instance="gw-1:8070"}'
+        values: '0+2.08x120 250.4+0.8x60'
+      - series: 'inferroute_provider_attempt_duration_seconds_bucket{provider="80%-long", outcome="success", le="30.0", job="inferroute", instance="gw-1:8070"}'
+        values: '0+2.08x120 250.4+0.8x60'
+      - series: 'inferroute_provider_attempt_duration_seconds_bucket{provider="80%-long", outcome="success", le="60.0", job="inferroute", instance="gw-1:8070"}'
+        values: '0+4x120 484+4x60'
+      - series: 'inferroute_provider_attempt_duration_seconds_bucket{provider="80%-long", outcome="success", le="+Inf", job="inferroute", instance="gw-1:8070"}'
+        values: '0+4x120 484+4x60'
+      - series: 'inferroute_provider_attempt_duration_seconds_count{provider="80%-long", outcome="success", job="inferroute", instance="gw-1:8070"}'
+        values: '0+4x120 484+4x60'
+      # 21 calls in 15 minutes, and 19. Then a hundred in the day before by the time it matters, and 98 at most.
+      - series: 'inferroute_provider_attempt_duration_seconds_bucket{provider="21-in-15m", outcome="success", le="2.0", job="inferroute", instance="gw-1:8070"}'
+        values: '0+0x120 0+0x60'
+      - series: 'inferroute_provider_attempt_duration_seconds_bucket{provider="21-in-15m", outcome="success", le="5.0", job="inferroute", instance="gw-1:8070"}'
+        values: '0+1.4x120 168+0x60'
+      - series: 'inferroute_provider_attempt_duration_seconds_bucket{provider="21-in-15m", outcome="success", le="10.0", job="inferroute", instance="gw-1:8070"}'
+        values: '0+1.4x120 168+0x60'
+      - series: 'inferroute_provider_attempt_duration_seconds_bucket{provider="21-in-15m", outcome="success", le="30.0", job="inferroute", instance="gw-1:8070"}'
+        values: '0+1.4x120 168+0x60'
+      - series: 'inferroute_provider_attempt_duration_seconds_bucket{provider="21-in-15m", outcome="success", le="60.0", job="inferroute", instance="gw-1:8070"}'
+        values: '0+1.4x120 169.4+1.4x60'
+      - series: 'inferroute_provider_attempt_duration_seconds_bucket{provider="21-in-15m", outcome="success", le="+Inf", job="inferroute", instance="gw-1:8070"}'
+        values: '0+1.4x120 169.4+1.4x60'
+      - series: 'inferroute_provider_attempt_duration_seconds_count{provider="21-in-15m", outcome="success", job="inferroute", instance="gw-1:8070"}'
+        values: '0+1.4x120 169.4+1.4x60'
+      - series: 'inferroute_provider_attempt_duration_seconds_bucket{provider="19-in-15m", outcome="success", le="2.0", job="inferroute", instance="gw-1:8070"}'
+        values: '0+0x120 0+0x60'
+      - series: 'inferroute_provider_attempt_duration_seconds_bucket{provider="19-in-15m", outcome="success", le="5.0", job="inferroute", instance="gw-1:8070"}'
+        values: '0+1.27x120 152.4+0x60'
+      - series: 'inferroute_provider_attempt_duration_seconds_bucket{provider="19-in-15m", outcome="success", le="10.0", job="inferroute", instance="gw-1:8070"}'
+        values: '0+1.27x120 152.4+0x60'
+      - series: 'inferroute_provider_attempt_duration_seconds_bucket{provider="19-in-15m", outcome="success", le="30.0", job="inferroute", instance="gw-1:8070"}'
+        values: '0+1.27x120 152.4+0x60'
+      - series: 'inferroute_provider_attempt_duration_seconds_bucket{provider="19-in-15m", outcome="success", le="60.0", job="inferroute", instance="gw-1:8070"}'
+        values: '0+1.27x120 153.67+1.27x60'
+      - series: 'inferroute_provider_attempt_duration_seconds_bucket{provider="19-in-15m", outcome="success", le="+Inf", job="inferroute", instance="gw-1:8070"}'
+        values: '0+1.27x120 153.67+1.27x60'
+      - series: 'inferroute_provider_attempt_duration_seconds_count{provider="19-in-15m", outcome="success", job="inferroute", instance="gw-1:8070"}'
+        values: '0+1.27x120 153.67+1.27x60'
+      - series: 'inferroute_provider_attempt_duration_seconds_bucket{provider="enough-before", outcome="success", le="2.0", job="inferroute", instance="gw-1:8070"}'
+        values: '0+0x120 0+0x60'
+      - series: 'inferroute_provider_attempt_duration_seconds_bucket{provider="enough-before", outcome="success", le="5.0", job="inferroute", instance="gw-1:8070"}'
+        values: '0+1.3x120 156+0x60'
+      - series: 'inferroute_provider_attempt_duration_seconds_bucket{provider="enough-before", outcome="success", le="10.0", job="inferroute", instance="gw-1:8070"}'
+        values: '0+1.3x120 156+0x60'
+      - series: 'inferroute_provider_attempt_duration_seconds_bucket{provider="enough-before", outcome="success", le="30.0", job="inferroute", instance="gw-1:8070"}'
+        values: '0+1.3x120 156+0x60'
+      - series: 'inferroute_provider_attempt_duration_seconds_bucket{provider="enough-before", outcome="success", le="60.0", job="inferroute", instance="gw-1:8070"}'
+        values: '0+1.3x120 160+4x60'
+      - series: 'inferroute_provider_attempt_duration_seconds_bucket{provider="enough-before", outcome="success", le="+Inf", job="inferroute", instance="gw-1:8070"}'
+        values: '0+1.3x120 160+4x60'
+      - series: 'inferroute_provider_attempt_duration_seconds_count{provider="enough-before", outcome="success", job="inferroute", instance="gw-1:8070"}'
+        values: '0+1.3x120 160+4x60'
+      - series: 'inferroute_provider_attempt_duration_seconds_bucket{provider="98-before", outcome="success", le="2.0", job="inferroute", instance="gw-1:8070"}'
+        values: '0+0x120 0+0x60'
+      - series: 'inferroute_provider_attempt_duration_seconds_bucket{provider="98-before", outcome="success", le="5.0", job="inferroute", instance="gw-1:8070"}'
+        values: '0+0.85x120 102+0x60'
+      - series: 'inferroute_provider_attempt_duration_seconds_bucket{provider="98-before", outcome="success", le="10.0", job="inferroute", instance="gw-1:8070"}'
+        values: '0+0.85x120 102+0x60'
+      - series: 'inferroute_provider_attempt_duration_seconds_bucket{provider="98-before", outcome="success", le="30.0", job="inferroute", instance="gw-1:8070"}'
+        values: '0+0.85x120 102+0x60'
+      - series: 'inferroute_provider_attempt_duration_seconds_bucket{provider="98-before", outcome="success", le="60.0", job="inferroute", instance="gw-1:8070"}'
+        values: '0+0.85x120 106+4x60'
+      - series: 'inferroute_provider_attempt_duration_seconds_bucket{provider="98-before", outcome="success", le="+Inf", job="inferroute", instance="gw-1:8070"}'
+        values: '0+0.85x120 106+4x60'
+      - series: 'inferroute_provider_attempt_duration_seconds_count{provider="98-before", outcome="success", job="inferroute", instance="gw-1:8070"}'
+        values: '0+0.85x120 106+4x60'
+    promql_expr_test:
+      - expr: 'count by (alertname, provider) (ALERTS{alertstate="firing", alertname="ProviderCallsSlow"})'
+        eval_time: 2h30m
+        exp_samples: []
+      - expr: 'count by (alertname, provider) (ALERTS{alertstate="firing", alertname="ProviderCallsSlow"})'
+        eval_time: 2h55m
+        exp_samples:
+          - {labels: '{alertname="ProviderCallsSlow", provider="33-s"}', value: 1}
+          - {labels: '{alertname="ProviderCallsSlow", provider="6-times"}', value: 1}
+          - {labels: '{alertname="ProviderCallsSlow", provider="80%-long"}', value: 1}
+          - {labels: '{alertname="ProviderCallsSlow", provider="21-in-15m"}', value: 1}
+          - {labels: '{alertname="ProviderCallsSlow", provider="enough-before"}', value: 1}
+
+  # Named for the share of its calls that fail in an hour, and for how many do.
+  - name: one model that fails
+    interval: 1m
+    input_series:
+      - series: 'inferroute_provider_attempts_total{provider="anthropic", model_family="52%", outcome="provider_error", job="inferroute", instance="gw-1:8070"}'
+        values: '0+0.52x120'
+      - series: 'inferroute_provider_attempts_total{provider="anthropic", model_family="52%", outcome="success", job="inferroute", instance="gw-1:8070"}'
+        values: '0+0.48x120'
+      - series: 'inferroute_provider_attempts_total{provider="anthropic", model_family="48%", outcome="provider_error", job="inferroute", instance="gw-1:8070"}'
+        values: '0+0.48x120'
+      - series: 'inferroute_provider_attempts_total{provider="anthropic", model_family="48%", outcome="success", job="inferroute", instance="gw-1:8070"}'
+        values: '0+0.52x120'
+      - series: 'inferroute_provider_attempts_total{provider="anthropic", model_family="unanswered", outcome="unanswered", job="inferroute", instance="gw-1:8070"}'
+        values: '0+0.6x120'
+      - series: 'inferroute_provider_attempts_total{provider="anthropic", model_family="unanswered", outcome="success", job="inferroute", instance="gw-1:8070"}'
+        values: '0+0.4x120'
+      - series: 'inferroute_provider_attempts_total{provider="anthropic", model_family="unusable", outcome="unusable_reply", job="inferroute", instance="gw-1:8070"}'
+        values: '0+0.9x120'
+      - series: 'inferroute_provider_attempts_total{provider="anthropic", model_family="unusable", outcome="success", job="inferroute", instance="gw-1:8070"}'
+        values: '0+0.1x120'
+      - series: 'inferroute_provider_attempts_total{provider="anthropic", model_family="22-in-1h", outcome="provider_error", job="inferroute", instance="gw-1:8070"}'
+        values: '0+0.37x120'
+      - series: 'inferroute_provider_attempts_total{provider="anthropic", model_family="18-in-1h", outcome="provider_error", job="inferroute", instance="gw-1:8070"}'
+        values: '0+0.3x120'
+      - series: 'inferroute_provider_attempts_total{provider="anthropic", model_family="refused", outcome="caller_error", job="inferroute", instance="gw-1:8070"}'
+        values: '0+1x120'
+      - series: 'inferroute_provider_attempts_total{provider="anthropic", model_family="refused", outcome="provider_error", job="inferroute", instance="gw-1:8070"}'
+        values: '0+0.5x120'
+    promql_expr_test:
+      - expr: 'count by (alertname, model_family) (ALERTS{alertstate="firing", alertname="ModelFailing"})'
+        eval_time: 110m
+        exp_samples:
+          - {labels: '{alertname="ModelFailing", model_family="52%"}', value: 1}
+          - {labels: '{alertname="ModelFailing", model_family="unanswered"}', value: 1}
+          - {labels: '{alertname="ModelFailing", model_family="22-in-1h"}', value: 1}
+
+  # Named for the files each has open, of a hundred. gaps: every other scrape fails, for want of a file.
+  - name: files that are open
+    interval: 1m
+    input_series:
+      - series: 'process_open_fds{job="inferroute", instance="files-78"}'
+        values: '78x40'
+      - series: 'process_max_fds{job="inferroute", instance="files-78"}'
+        values: '100x40'
+      - series: 'process_open_fds{job="inferroute", instance="files-82"}'
+        values: '82x40'
+      - series: 'process_max_fds{job="inferroute", instance="files-82"}'
+        values: '100x40'
+      - series: 'process_open_fds{job="inferroute", instance="files-94"}'
+        values: '94x40'
+      - series: 'process_max_fds{job="inferroute", instance="files-94"}'
+        values: '100x40'
+      - series: 'process_open_fds{job="inferroute", instance="files-96"}'
+        values: '96x40'
+      - series: 'process_max_fds{job="inferroute", instance="files-96"}'
+        values: '100x40'
+      - series: 'process_open_fds{job="inferroute", instance="gaps-98"}'
+        values: '98 _ 98 _ 98 _ 98 _ 98 _ 98 _ 98 _ 98 _ 98 _ 98 _ 98 _ 98 _ 98 _ 98 _ 98 _ 98 _ 98 _ 98 _ 98 _ 98 _'
+      - series: 'process_max_fds{job="inferroute", instance="gaps-98"}'
+        values: '100 _ 100 _ 100 _ 100 _ 100 _ 100 _ 100 _ 100 _ 100 _ 100 _ 100 _ 100 _ 100 _ 100 _ 100 _ 100 _ 100 _ 100 _ 100 _ 100 _'
+      - series: 'process_open_fds{job="inferroute", instance="one-scrape"}'
+        values: '50x20 100 50x19'
+      - series: 'process_max_fds{job="inferroute", instance="one-scrape"}'
+        values: '100x40'
+    promql_expr_test:
+      - expr: 'count by (alertname, instance) (ALERTS{alertstate="firing", alertname=~"InferRouteOpenFilesHigh|InferRouteOpenFilesAlmostOut"})'
+        eval_time: 1m
+        exp_samples: []
+      - expr: 'count by (alertname, instance) (ALERTS{alertstate="firing", alertname=~"InferRouteOpenFilesHigh|InferRouteOpenFilesAlmostOut"})'
+        eval_time: 2m
+        exp_samples:
+          - {labels: '{alertname="InferRouteOpenFilesAlmostOut", instance="files-96"}', value: 1}
+          - {labels: '{alertname="InferRouteOpenFilesAlmostOut", instance="gaps-98"}', value: 1}
+      - expr: 'count by (alertname, instance) (ALERTS{alertstate="firing", alertname=~"InferRouteOpenFilesHigh|InferRouteOpenFilesAlmostOut"})'
+        eval_time: 14m
+        exp_samples:
+          - {labels: '{alertname="InferRouteOpenFilesAlmostOut", instance="files-96"}', value: 1}
+          - {labels: '{alertname="InferRouteOpenFilesAlmostOut", instance="gaps-98"}', value: 1}
+      - expr: 'count by (alertname, instance) (ALERTS{alertstate="firing", alertname=~"InferRouteOpenFilesHigh|InferRouteOpenFilesAlmostOut"})'
+        eval_time: 16m
+        exp_samples:
+          - {labels: '{alertname="InferRouteOpenFilesAlmostOut", instance="files-96"}', value: 1}
+          - {labels: '{alertname="InferRouteOpenFilesAlmostOut", instance="gaps-98"}', value: 1}
+          - {labels: '{alertname="InferRouteOpenFilesHigh", instance="files-82"}', value: 1}
+          - {labels: '{alertname="InferRouteOpenFilesHigh", instance="files-94"}', value: 1}
+          - {labels: '{alertname="InferRouteOpenFilesHigh", instance="files-96"}', value: 1}
+          - {labels: '{alertname="InferRouteOpenFilesHigh", instance="gaps-98"}', value: 1}
+      - expr: 'count by (alertname, instance) (ALERTS{alertstate="firing", alertname=~"InferRouteOpenFilesHigh|InferRouteOpenFilesAlmostOut"})'
+        eval_time: 22m
+        exp_samples:
+          - {labels: '{alertname="InferRouteOpenFilesAlmostOut", instance="files-96"}', value: 1}
+          - {labels: '{alertname="InferRouteOpenFilesAlmostOut", instance="gaps-98"}', value: 1}
+          - {labels: '{alertname="InferRouteOpenFilesHigh", instance="files-82"}', value: 1}
+          - {labels: '{alertname="InferRouteOpenFilesHigh", instance="files-94"}', value: 1}
+          - {labels: '{alertname="InferRouteOpenFilesHigh", instance="files-96"}', value: 1}
+          - {labels: '{alertname="InferRouteOpenFilesHigh", instance="gaps-98"}', value: 1}
+
+  - name: a write of the log that waits for 55 seconds, and one for 65
+    interval: 1m
+    input_series:
+      - series: 'inferroute_log_write_stuck_seconds{job="inferroute", instance="stuck-55"}'
+        values: '55x10'
+      - series: 'inferroute_log_write_stuck_seconds{job="inferroute", instance="stuck-65"}'
+        values: '65x10'
+    promql_expr_test:
+      - expr: 'count by (alertname, instance) (ALERTS{alertstate="firing", alertname="LogLinesLost"})'
+        eval_time: 5m
+        exp_samples:
+          - {labels: '{alertname="LogLinesLost", instance="stuck-65"}', value: 1}
