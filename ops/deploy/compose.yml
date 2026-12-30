@@ -61,8 +61,12 @@ services:
     security_opt: ["no-new-privileges:true"]
     cpus: 1
     mem_limit: 1536m  # the sum in OPERATIONS.md, Sizing, and room above it
+    # A connection is an open file, and 512 calls in flight need about 1,500 of them. Without this the host's Docker decides.
+    ulimits:
+      nofile: {soft: 16384, hard: 16384}
     # 2 GB: about 4 hours at this instance's most, 200 calls a second of some 700 bytes each. The runbook
-    # reads it, and a usage row that found no other place is in it alone: ship it off this host.
+    # reads it, and a usage row that found no other place is in it alone: ship it off this host. With another driver
+    # leave out `mode: non-blocking`: the gateway goes on when the driver hangs, and counts the lines it could not keep.
     logging:
       driver: json-file
       options: {max-size: "200m", max-file: "10"}

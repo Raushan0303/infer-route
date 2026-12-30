@@ -4,7 +4,7 @@ from typing import Any
 
 import anyio
 
-from app.adapters.errors import FailureKind, ProviderError
+from app.adapters.errors import OPEN_FILES, FailureKind, ProviderError
 from app.resilience.breakers import BreakerBoard, Gate, is_one_replicas
 from app.resilience.circuit_breaker import CircuitBreaker
 from app.resilience.retry_budget import RetryBudget
@@ -242,6 +242,8 @@ class FailoverChain:
                 logger.warning("Provider %s got the request and billed it, or may have, without a usable "
                                "answer: %s. Not failing over.", provider_id, failure)
                 raise failure
+            if kind in _NOT_SENT and getattr(failure, "full", None) == OPEN_FILES:
+                break  # the gateway's own trouble: it can open no connection to the next provider either
             if max_attempts is not None and sent >= max_attempts:
                 break  # as many calls as the caller allows: the next provider is not tried
             if index + 1 < len(providers):

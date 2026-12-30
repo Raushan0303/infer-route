@@ -57,14 +57,17 @@ import logging
 import os
 import shutil
 import tempfile
+import threading
 import time
 from collections.abc import Awaitable, Callable, Iterable
 from concurrent.futures import Future
 from dataclasses import dataclass
 from datetime import datetime
+from io import FileIO
 from pathlib import Path
 from typing import IO, TypeVar
 
+from app.core.open_files import out_of_files
 from app.gateway.attempt_journal import (
     AttemptJournal,
     OrphanJournal,
@@ -78,6 +81,10 @@ from app.gateway.group_commit import GroupCommit, write_lines
 logger = logging.getLogger("inferroute")
 
 T = TypeVar("T")
+
+# How long an append asks for the one file it needs when the process has none left, on the thread that writes the rows.
+ONE_FILE_WAIT_S = 2.0
+ONE_FILE_EVERY_S = 0.02
 
 
 @dataclass(frozen=True)
@@ -136,6 +143,9 @@ class UsageOutbox:
         self._lines = _LineCounter()
         self._commits: GroupCommit[list[str]] = GroupCommit(self._append_groups, "usage-outbox")
         self._refused = False  # the disk refused the last append
+        # The file of the last append, still open: for a row that comes when no other file can be opened (RUN6-1).
+        self._kept: FileIO | None = None
+        self._appending = threading.Lock()  # over it: a scrape appends too (check_writable)
         self._passed_over: dict[Path, OSError] = {}  # what a pass could not work through, and why
 
     @property
@@ -173,12 +183,13 @@ class UsageOutbox:
         still does, so that this turns true again without a call.
         """
         try:
+            self._follow()  # another process's pass
             if self._refused:
                 self.check_writable()
             self._open_what_is_there()
             return os.access(_folder_of(self._path), os.W_OK) and not self.unread()
-        except OSError:
-            return False
+        except OSError as e:
+            return not self._refused and out_of_files(e)  # rows are kept all the same: _to_append()
 
     def _open_what_is_there(self) -> None:
         """Open the outbox file and its replay lock, and list their folder, as a pass does. Raises OSError if one refuses."""
@@ -207,7 +218,7 @@ class UsageOutbox:
                 with open(path, "rb") as f:
                     f.read(size)
             except OSError as e:
-                if os.path.lexists(path):  # else a pass wrote and removed it since it was listed
+                if os.path.lexists(path) and not out_of_files(e):  # else a pass wrote and removed it since it was listed
                     found[path] = e
         for older in self._earlier:
             if older.pending() or older.has_journals():
@@ -403,6 +414,8 @@ class UsageOutbox:
 
     def _pass_over(self, file: Path, error: OSError) -> None:
         """Note, and log the first time, that a pass goes on without `file`."""
+        if out_of_files(error):  # nothing is wrong with this one: the next pass reads it
+            return
         if file not in self._passed_over:
             logger.error("The usage outbox file %s was passed over: its rows are not billed until this process (user "
                          "%d, group %d) can read and remove it. The others are written, and each pass tries it "
@@ -451,8 +464,9 @@ class UsageOutbox:
 
     def _append_lines(self, lines: list[str]) -> None:
         self._path.parent.mkdir(parents=True, exist_ok=True)
-        while True:
-            with open(self._path, "ab", buffering=0) as f:
+        with self._appending:
+            while True:
+                f = self._to_append()
                 fcntl.flock(f, fcntl.LOCK_EX)
                 try:
                     if not self._names(f):
@@ -461,6 +475,56 @@ class UsageOutbox:
                     return
                 finally:
                     fcntl.flock(f, fcntl.LOCK_UN)
+
+    def _to_append(self) -> FileIO:
+        """The outbox, opened to append to. With no file left to open, the one of the last append.
+
+        A pass may have renamed that one since. Then it is closed, which
+        frees its place for the new outbox, though a connection may take the
+        place first: so this asks for ONE_FILE_WAIT_S. The row's other way
+        out, Postgres, may need a connection, which is a file as well.
+        """
+        until = time.monotonic() + ONE_FILE_WAIT_S
+        while True:
+            try:
+                f = open(self._path, "ab", buffering=0)
+            except OSError as e:
+                if not out_of_files(e):
+                    raise
+                if self._kept is not None and self._names(self._kept):
+                    return self._kept
+                self._keep(None)
+                if time.monotonic() > until:
+                    raise
+                time.sleep(ONE_FILE_EVERY_S)
+            else:
+                self._keep(f)
+                return f
+
+    def _keep(self, file: FileIO | None) -> None:
+        before, self._kept = self._kept, file
+        if before is not None:
+            before.close()
+
+    def _follow(self) -> None:
+        """Once a pass has renamed the kept file: open the new outbox in its place, before a call needs it.
+
+        And let go of the old one: the pass removes it, but an open file
+        keeps its room on the disk.
+        """
+        if not self._appending.acquire(blocking=False):
+            return  # an append is under way, on a slow disk perhaps, and opens the new one itself
+        try:
+            if self._kept is not None and not self._names(self._kept):
+                self._to_append()
+        finally:
+            self._appending.release()
+
+    def close(self) -> None:
+        """Let go of the outbox and the journal (tests; a process that exits does so anyway)."""
+        with self._appending:
+            self._keep(None)
+        self.attempts.close()
 
     def _replay_lock(self) -> IO | None:
         """The replay lock, held; None while another replay, in this process or another, holds it."""
@@ -484,9 +548,13 @@ class UsageOutbox:
                 if not self._names(f):
                     return False  # another process's replay moved it first
                 os.rename(self._path, claim)
-                return True
             finally:
                 fcntl.flock(f, fcntl.LOCK_UN)
+        try:
+            self._follow()  # not under the flock: an append takes the two in the other order
+        except OSError:
+            pass  # the next row's append says so
+        return True
 
     def _claims(self) -> list[Path]:
         """Claims not yet written, oldest first: their names sort by the time they were made."""

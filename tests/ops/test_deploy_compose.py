@@ -13,6 +13,7 @@ import yaml
 
 from app.budget.startup import REQUIRED
 from app.core.config import Settings, unknown_setting_names
+from app.core.open_files import WANTED, files_needed
 from app.serve import ENDING_S
 
 REPO = Path(__file__).resolve().parents[2]
@@ -75,6 +76,29 @@ def test_the_gateway_has_time_to_drain_and_its_outbox_outlives_it():
     [outbox] = re.findall(r"INFERROUTE_USAGE_OUTBOX_PATH=(\S+)", dockerfile)
     assert gateway["volumes"] == [f"outbox:{Path(outbox).parent}"]
     assert gateway["read_only"] is True and gateway["cap_drop"] == ["ALL"]
+
+
+def test_the_gateway_may_open_the_files_its_calls_need():
+    """Nothing set the limit, and 512 calls need more than the 1,024 a host may give a container (RUN6-3)."""
+    limits = SERVICES["gateway"]["ulimits"]["nofile"]
+    assert limits["hard"] == limits["soft"] == WANTED > files_needed(Settings.model_construct())
+    runbook = " ".join((REPO / "OPERATIONS.md").read_text().split())
+    assert f"With the default settings a process needs up to {files_needed(Settings.model_construct()):,}:" in runbook
+    assert f"--ulimit nofile={WANTED}" in runbook and f"LimitNOFILE={WANTED}" in runbook
+
+
+def test_the_probes_give_a_slow_start_its_time():
+    """A start took up to 81 s on an overloaded machine, and the liveness probe alone kills a process after 30 (RUN-N8)."""
+    runbook = (REPO / "OPERATIONS.md").read_text()
+    probes = yaml.safe_load(runbook[runbook.index("```yaml\nstartupProbe:") + len("```yaml\n"):].partition("```")[0])
+    assert set(probes) == {"startupProbe", "livenessProbe", "readinessProbe"}
+    start = probes["startupProbe"]
+    assert start["httpGet"] == probes["livenessProbe"]["httpGet"] and start["periodSeconds"] * start["failureThreshold"] > 2 * 81
+
+
+def test_docker_may_not_throw_the_gateways_lines_away_uncounted():
+    """The gateway bears a driver that hangs and counts what it cannot keep; `non-blocking` drops in silence (RUN6-4)."""
+    assert "mode" not in SERVICES["gateway"]["logging"]["options"]
 
 
 def test_the_gateways_log_lasts_hours_at_its_most():

@@ -146,6 +146,7 @@ def production_config(gateway: FastAPI, config: Settings = settings) -> uvicorn.
         timeout_graceful_shutdown=config.graceful_shutdown_timeout_s + ENDING_S,  # GatewayServer ends them first
         forwarded_allow_ips=config.trusted_proxies or None,  # None: uvicorn's own default
         log_level="info",
+        log_config=None,  # uvicorn's would write to stderr itself: main() has set the log up
     )
 
 
@@ -179,6 +180,11 @@ def main(argv: list[str]) -> int:
     refuse_more_than_one_worker(os.environ)
     # Imported here, not at the top: the health probe runs every few seconds
     # and needs only the settings, not the whole app.
+    from app.observability.logs import configure_logging, log_crashes
+
+    # From the first line on, and a crash's too: nothing waits for whoever reads the log (app/observability/log_writer.py).
+    configure_logging(settings.log_level, settings.log_format)
+    log_crashes()
     from app.auth.setup import check_auth_settings
     from app.main import app as gateway
 

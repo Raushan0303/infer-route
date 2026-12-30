@@ -65,6 +65,7 @@ from redis.exceptions import TimeoutError as RedisTimeoutError
 
 from app.core.config import settings
 from app.core.loop_lateness import LoopLateness
+from app.core.open_files import out_of_files
 from app.observability.metrics import redis_breaker_open, redis_late_loop_timeouts_total
 
 logger = logging.getLogger("inferroute")
@@ -228,6 +229,8 @@ class _BreakerConnection:
         if getattr(error, "_breaker_counted", False):
             return
         error._breaker_counted = True  # type: ignore[attr-defined]
+        if out_of_files(error):  # Redis was not asked: its breaker, once open, would refuse the calls that need no new file
+            return
         if allowed_s and isinstance(error, (RedisTimeoutError, TimeoutError)):
             late_s = self.breaker.lateness.late_since(began)
             if time.monotonic() - began - late_s < allowed_s * ON_TIME_SHARE:

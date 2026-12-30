@@ -11,6 +11,7 @@ import pytest
 from app.gateway import usage_writer
 from app.gateway.usage_row import OUTBOX_LINE_FIELDS, UsageRow, outbox_file
 from app.gateway.usage_writer import interrupted_row
+from app.observability.log_writer import ONLY_RECORD
 from tests.gateway.test_usage_log_postgres import _rows, usage_db  # noqa: F401 - usage_db is a fixture
 
 MADE = datetime(2026, 12, 27, 9, tzinfo=timezone.utc)
@@ -75,5 +76,7 @@ async def test_a_line_whose_format_is_no_format_is_dropped_saying_so(version, ca
                                  "created_at": MADE.isoformat()})
     assert await usage_writer.flush_usage() == 0
     # Whoever puts the row in by hand is told what was wrong with the line, and has the line.
-    [dropped] = [r.getMessage() for r in caplog.records if "is not a usage row and was dropped" in r.getMessage()]
+    [record] = [r for r in caplog.records if "is not a usage row and was dropped" in r.getMessage()]
+    dropped = record.getMessage()
+    assert getattr(record, ONLY_RECORD)
     assert f"an outbox line's format is a positive number, not {version!r}" in dropped and '"tenant_id": "t_1"' in dropped

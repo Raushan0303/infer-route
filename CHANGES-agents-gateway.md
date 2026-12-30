@@ -4411,3 +4411,74 @@ A Redis that takes connections and never answers, with the loop held again and a
 **Defaults taken**
 
 - Default taken 2026-12-29, owner to confirm: 3 s of the loop's lateness at most are given back to one wait. Why: the bursts above needed up to 2, and without an end a request would wait at each Redis step for as long as the overload lasts.
+
+## Lane ops (2026-12-30): what changed and why
+
+**A stalled log reader stopped the gateway for every tenant** (RUN6-4)
+
+- Every log line was written to stdout on the event loop, and a write to a full pipe waits for its reader. With the reader stopped, 94 more calls were answered, then no call, no health check and no scrape, until it was back. Docker's log drivers block in the same way when their far end hangs, and the runbook advised four of them without a word on that.
+- Lines are handed to a thread now (`app/observability/log_writer.py`), which writes them in the order they came, many in one write. The same probe: 400 of 400 calls answered with the reader stopped, and `/v1/health/live` and `/metrics` 200 the whole time, also 20 s later.
+- Such a gateway could not be stopped either. With 8 calls at the provider and the log not read, it still ran 75 s after SIGTERM: SIGKILL, no reply for the 8 callers, and each call billed at its bound. Now all 8 get their 200 and the process ends after 7.2 s, 5.2 s with the log read. The same as the first process of a container, which SIGTERM alone cannot end (7.7 s).
+- Whatever else wrote to stdout or stderr by itself goes the same way now: uvicorn's first lines, and Python's report of an error that nothing catches (a crash, a thread, a destructor, which can run on the event loop). Such an error is a log line with a traceback, cut like every other line, where Python wrote it uncut. A process that ends with its reader gone waits 2 s at most, whatever ends it.
+- Memory is bounded: the newest 8 MiB of lines wait, and the oldest are dropped. When the reader is back, the first line says how many are missing and from when to when. `inferroute_log_lines_lost_total` counts them, `inferroute_log_write_stuck_seconds` says how long a write has waited, and LogLinesLost is a ticket.
+- A line that is the only record of a usage row ("LOST", "rejected by Postgres and dropped") has 8 MiB of its own and never makes way for another. It waits in memory, for the disk is what refused the row.
+- With a reader, the last lines of a process still come out: before exit code 3, at a normal stop, at a crash, and before the signal that uvicorn raises again after its own last line. A closed pipe and a full disk under the log are tried again every 0.1 s, and a stop does not wait for them.
+- A line costs the thread that logs it no write any more. In time it is the same: 19 to 22 µs before, 19 µs now, two runs each.
+- The runbook says to leave the driver in Docker's blocking mode: the gateway bears it and counts what it loses, while `mode: non-blocking` throws lines away uncounted.
+
+**The limit on open files was never looked at, and running out looked like a provider's outage** (RUN6-3, RUN6-1)
+
+- The start raises the soft limit to 16,384, or to what the settings need when that is more, as far as the hard limit lets it. With the default settings they need 1,498. When the hard limit is under that, a warning names the number, the settings it comes from and how to raise it. The compose file sets both limits.
+- When no file is left, the log says so once a minute. The caller gets a 503 `gateway_overloaded` with `Retry-After: 1` and billed `no` (cause `open_files`). No breaker hears of it, a provider's or Redis's, and the call is not sent round the other providers.
+- 64 files are kept back and given up in that moment. A connection the process has no file for is closed by the event loop without a word, so without them neither the refusals nor the health checks would get out.
+- Usage rows: the reviewer's 7 lost rows of 116 were refused by the outbox, which opened its file for each row, and then by Postgres, whose new connection is a file as well. The outbox keeps the file of its last append open now.
+
+What callers got with every file in use, before and now (the hard limit as given, one slow provider, 17 tenants):
+
+| Limit | Load | Before | Now |
+|---|---|---|---|
+| 256 | 200 calls | 119 answered, 81 cut off without an answer; health check and scrape cut off | 117 answered, 83 got the 503; both answered |
+| 1,024 | 500 calls, 80 idle connections | 463 answered, 37 cut off; health check and scrape cut off | 455 answered, 45 got the 503; both answered |
+| 1,024 | 40 calls, 960 idle connections | 23 answered, 17 cut off | 15 answered, 25 got the 503 |
+| 1,024, soft only | 40 calls, 960 idle connections | as above | 40 answered: the start raised it |
+
+In every run now each billed call has its row, none was refused by the outbox, the provider's breaker stayed closed, and the log names the open files as the cause. In the runs before one or two rows were refused by the outbox and went straight to Postgres, and the log had no word of the files. In the reviewer's the breaker opened, and 25 to 55 callers got a 503 for it.
+
+- Two alerts, a ticket at 80% of the limit and a page at 95%, a panel, a runbook section, and a row in Failure modes.
+
+**A rollback did not start, and the liveness example had no startupProbe** (RUN6-5, RUN-N8)
+
+- Rollback step 1 says to take out the settings added for the release first, or to set `INFERROUTE_UNKNOWN_SETTINGS=warn`: the older image refuses names it does not know.
+- The probes have a startupProbe of 5 minutes. A start took 9 s on a calm laptop and up to 81 s on an overloaded one, and the liveness probe alone kills a process after 30.
+
+**What the alerts did not see** (RUN5-3, RUN-N5, RUN6-2)
+
+- ProviderCallsSlow: half of a provider's calls take over 30 s and five times its normal of the last day, for half an hour, from 20 calls in 15 minutes on. LatencyP95High sent the reader to FirstTokenSlow for this, which does not see plain calls; both sections now name the right one. A batch of long replies that runs every night raises it on its first night only.
+- ModelFailing: one model fails more than half of its calls over an hour, from 20 failures on, while its provider looks well. The runbook says that a model that fails every call is covered by its own breaker, which CircuitBreakerOpen names.
+- One tenant failing alone still raises nothing. A rule for each tenant would fire for every small one with a bad hour, so the runbook says so instead.
+- AlertmanagerNotScraped: Prometheus could not read Alertmanager for 10 minutes. AlertsNotDelivered is blind then.
+- Panels for a provider's calls, failed calls by model, open files, the outbox gauge, and lost log lines.
+
+**Left**
+
+- Lines in memory are gone when the process is killed (SIGKILL, out of memory): those of the last hundredth of a second, or with a stuck reader all that wait, a lost usage row's too. `inferroute_usage_rows_dropped_total` still counts the row. More than 8 MiB of such lines, about 10,000 rows, are dropped and counted.
+- Two things still write to stderr by themselves: a refusal before the log is set up (a setting that cannot be read, `WEB_CONCURRENCY`), into a pipe that is still empty then, and the interpreter's own last words when it breaks down (`Fatal Python error`).
+- Far past the limit on open files, when the 64 are gone too, connections are still closed without an answer, and no metric of the gateway's sees them. Idle connections cost no key: only a load balancer can limit them.
+- The two alerts on open files need the Prometheus client's process numbers, which it has on Linux only. Nothing here was run on Linux.
+- A provider that gets most of its calls as streams hides slow plain calls from ProviderCallsSlow: its metric counts a stream by the time to its first event. One that goes from 1 s to 20 s stays under the 30 s.
+- When the client for embeddings makes its first connection with no file left, it cannot read its certificates, and that call gets a plain 500.
+- The thresholds of the new rules need real traffic.
+- The test stores went away on 2026-12-30 at 11:46. What changed after that (uvicorn's own lines, crashes, the very last write) ran without them: the stop with 8 calls was measured in open mode, with no Postgres. The tests that need a store have to run again.
+
+**Tests**
+
+- New: `tests/observability/test_log_writer.py`, `tests/core/test_open_files.py`, `tests/gateway/test_no_file_left.py`, with real processes for the stuck reader, each way a process can end, the last lines, the limit and the kept rows. New cases in `tests/test_stop_of_a_process.py`, `test_deploy_compose.py`, `test_failure_table.py`, `test_alert_rules.py`, the three files of promtool cases, and in the tests of the usage writer.
+- With one fix taken out at a time, in a copy: the log on the event loop again, 3 tests fail, one of them a gateway that stops answering; no wait for the last lines, 1; a stop with 8 calls and the log of before, 2 (neither process ended); crashes on stderr, 6; a last write that waits for room, 2; uvicorn's own log setup, 1; lost rows not marked, 6; a missing file counted against the provider, 2; failover to every provider, 2; no refusal at the door, 1; Redis's breaker told of it, 1; the outbox opened for each row, 8; the limit not raised, 1; nothing kept back, 8; no `ulimits`, 1; the old rules and panels, 6; the old runbook, 13.
+- Planted bugs: 191 of 206 killed in `log_writer.py` and `open_files.py`, 211 of 229 in `usage_outbox.py`, and the others are listed in `equivalent.json` (17 of them new). In `failover.py`, `openai.py`, `anthropic.py`, `redis_store.py` and `usage_writer.py` only this lane's lines were run: 13 of 13. The first three ran without Postgres and Redis, the 13 with them.
+
+**Defaults taken**
+
+- Default taken 2026-12-30, owner to confirm: 8 MiB of log lines wait for a reader, and 8 MiB of lines that are the only record of a row; the oldest go first. A stop gives a stuck reader 2 s.
+- Default taken 2026-12-30, owner to confirm: 16,384 open files, in the start and in the compose file; 64 of them kept back.
+- Default taken 2026-12-30, owner to confirm: with no file left a new call gets the 503 `gateway_overloaded` that a full gateway gives, not a code of its own.
+- Default taken 2026-12-30, owner to confirm: tickets for LogLinesLost (any line in 30 minutes, or 60 s stuck), InferRouteOpenFilesHigh (80% for 15 minutes), AlertmanagerNotScraped (10 minutes), ProviderCallsSlow and ModelFailing (above); a page for InferRouteOpenFilesAlmostOut (95% for 2 minutes).

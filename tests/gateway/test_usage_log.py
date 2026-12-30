@@ -18,6 +18,7 @@ from app.core.database import DatabaseUnavailable
 from app.gateway import routes, usage_writer
 from app.gateway.usage_outbox import UsageOutbox
 from app.gateway.usage_row import UsageRow
+from app.observability.log_writer import ONLY_RECORD
 
 
 class RecordingDB:
@@ -344,6 +345,7 @@ async def test_a_lost_rows_log_line_is_enough_to_insert_it_again_and_quotes_nobo
                             cache_read_tokens=1000, cost_status="priced", unit_prices={"input": 2.5})
     lost = caplog.records[-1].getMessage()
     assert "LOST" in lost and "secret" not in lost
+    assert getattr(caplog.records[-1], ONLY_RECORD)  # a stuck log reader costs other lines first
     row = _row_in(lost)
     assert before <= datetime.fromisoformat(row.pop("created_at")) <= datetime.now(timezone.utc)
     assert len(row.pop("row_id")) == 36

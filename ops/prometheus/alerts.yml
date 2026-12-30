@@ -92,6 +92,18 @@ groups:
           description: "A page may have reached nobody. Alertmanager's log names the receiver and why, and its page has the alerts that fire now."
           runbook: "OPERATIONS.md#alertsnotdelivered"
 
+      - alert: AlertmanagerNotScraped
+        # The rule above reads Alertmanager's own numbers: without them no failed delivery is seen. When it is down
+        # altogether, this ticket goes nowhere either, and the outside service that misses the watchdog's beats pages.
+        expr: up{job="inferroute-alertmanager"} == 0
+        for: 10m
+        labels:
+          severity: ticket
+        annotations:
+          summary: "Prometheus cannot scrape Alertmanager at {{ $labels.instance }}"
+          description: "It may be down. If it runs, a page it fails to deliver is seen by nobody."
+          runbook: "OPERATIONS.md#alertmanagernotscraped"
+
       - alert: Watchdog
         # Always firing, on purpose: it proves that Prometheus evaluates, Alertmanager routes and the
         # receiver delivers. The receiver (a dead man's switch) alarms when it stops arriving.
@@ -403,6 +415,41 @@ groups:
           description: "That is more than three times what half of them waited over the last day."
           runbook: "OPERATIONS.md#firsttokenslow"
 
+      # The same of all its calls that worked: a plain call to its last byte, a stream to its first event.
+      - record: inferroute:provider_attempt_duration_median_seconds:rate1d
+        expr: |
+          histogram_quantile(0.5, sum by (provider, le) (rate(inferroute_provider_attempt_duration_seconds_bucket{outcome="success"}[1d] offset 1h)))
+          and
+          sum by (provider) (increase(inferroute_provider_attempt_duration_seconds_count{outcome="success"}[1d] offset 1h)) >= 100
+
+      - alert: ProviderCallsSlow
+        # FirstTokenSlow sees streams only, and LatencyP95High nothing under two minutes. A plain call takes as long
+        # as its reply is, so this asks for more than FirstTokenSlow does: half of the calls take over 30 s and five
+        # times the provider's normal, and three in four longer than half did, for half an hour. And not when the
+        # same hour of yesterday was that slow too, which is a batch of long replies that runs every night. A first
+        # such batch does raise it, once. From 20 calls in 15 minutes on.
+        expr: |
+          (
+            histogram_quantile(0.5, sum by (provider, le) (rate(inferroute_provider_attempt_duration_seconds_bucket{outcome="success"}[15m]))) > 30
+            and
+            histogram_quantile(0.5, sum by (provider, le) (rate(inferroute_provider_attempt_duration_seconds_bucket{outcome="success"}[15m])))
+              > 5 * inferroute:provider_attempt_duration_median_seconds:rate1d
+            and
+            histogram_quantile(0.25, sum by (provider, le) (rate(inferroute_provider_attempt_duration_seconds_bucket{outcome="success"}[15m])))
+              > inferroute:provider_attempt_duration_median_seconds:rate1d
+            and
+            sum by (provider) (increase(inferroute_provider_attempt_duration_seconds_count{outcome="success"}[15m])) >= 20
+          )
+          unless
+          histogram_quantile(0.5, sum by (provider, le) (rate(inferroute_provider_attempt_duration_seconds_bucket{outcome="success"}[1h] offset 1d))) > 30
+        for: 30m
+        labels:
+          severity: ticket
+        annotations:
+          summary: "Half of {{ $labels.provider }}'s calls take {{ $value | humanizeDuration }} or longer"
+          description: "That is more than five times what half of them took over the last day."
+          runbook: "OPERATIONS.md#providercallsslow"
+
       - alert: ProviderErrorRatioHigh
         # Failures the provider caused (an error, no answer, a reply that could not be used) over every
         # call meant for it; only once there are at least 20 in 5 minutes, so a single failure at night
@@ -432,6 +479,27 @@ groups:
           summary: "{{ $labels.provider }} fails {{ $value | humanizePercentage }} of its calls"
           description: "Failover hides most of this from callers, at the price of latency and a second attempt."
           runbook: "OPERATIONS.md#providererrorratiohigh"
+
+      - alert: ModelFailing
+        # One model of several is lost in its provider's ratio above. More than half of an hour's calls and 20 of them
+        # at least, so a model that is little used, or has one bad minute, raises nothing. Once the model's own breaker
+        # is open few calls are sent, and those, one test after another, fail too. A reply that could not be used is
+        # left out: one tenant's schema can be behind all of a model's.
+        expr: |
+          (
+            sum by (provider, model_family) (increase(inferroute_provider_attempts_total{outcome=~"provider_error|unanswered"}[1h]))
+              /
+            sum by (provider, model_family) (increase(inferroute_provider_attempts_total[1h]))
+          ) > 0.5
+          and
+          sum by (provider, model_family) (increase(inferroute_provider_attempts_total{outcome=~"provider_error|unanswered"}[1h])) >= 20
+        for: 10m
+        labels:
+          severity: ticket
+        annotations:
+          summary: "{{ $labels.model_family }} fails {{ $value | humanizePercentage }} of its calls at {{ $labels.provider }}"
+          description: "The provider's other models hide it: its own error ratio may be low."
+          runbook: "OPERATIONS.md#modelfailing"
 
       - alert: ProviderRateLimiting
         # Its own rule: a 429 is not a failure of the provider's (the breaker does not count it), so
@@ -832,6 +900,42 @@ groups:
           summary: "InferRoute at {{ $labels.instance }} is about to be killed: {{ $value | humanizePercentage }} of its memory is used"
           description: "At 100% the kernel kills the process, and every call in flight on it is cut off."
           runbook: "OPERATIONS.md#inferroutememoryhigh"
+
+      - alert: InferRouteOpenFilesHigh
+        # A connection is an open file. Linux only: the client library reads both numbers from /proc.
+        expr: process_open_fds{job="inferroute"} / process_max_fds{job="inferroute"} > 0.8
+        for: 15m
+        labels:
+          severity: ticket
+        annotations:
+          summary: "InferRoute at {{ $labels.instance }} has {{ $value | humanizePercentage }} of the files open that it may"
+          description: "At 100% it refuses new calls with a 503, and may close connections without an answer."
+          runbook: "OPERATIONS.md#inferrouteopenfileshigh"
+
+      - alert: InferRouteOpenFilesAlmostOut
+        # Over five minutes: a scrape is a connection too, and some fail once there is no file left.
+        expr: avg_over_time(process_open_fds{job="inferroute"}[5m]) / avg_over_time(process_max_fds{job="inferroute"}[5m]) > 0.95
+        for: 2m
+        labels:
+          severity: page
+        annotations:
+          summary: "InferRoute at {{ $labels.instance }} is out of files to open: {{ $value | humanizePercentage }} are in use"
+          description: "It refuses new calls with a 503, for every tenant, and may close connections without an answer."
+          runbook: "OPERATIONS.md#inferrouteopenfileshigh"
+
+      - alert: LogLinesLost
+        # Calls go on without their log. What is lost for good is a line that is the only record of a usage row, and
+        # UsageRowsDropped has paged for the row itself. A write lasts microseconds while anybody reads.
+        expr: |
+          sum by (instance, job) (increase(inferroute_log_lines_lost_total[30m])) > 0
+            or
+          inferroute_log_write_stuck_seconds > 60
+        labels:
+          severity: ticket
+        annotations:
+          summary: "The log of {{ $labels.instance }} is not read, or not fast enough"
+          description: "The gateway keeps its newest lines in memory for the reader and drops the oldest. A process that dies now takes those with it."
+          runbook: "OPERATIONS.md#loglineslost"
 
       - alert: HostMemoryLow
         # The stores have no limit of their own there: the kernel kills whichever is largest.

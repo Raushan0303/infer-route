@@ -22,6 +22,7 @@ from app.core.database import DatabaseUnavailable
 from app.gateway import group_commit, routes, usage_writer
 from app.gateway.usage_outbox import UsageOutbox
 from app.gateway.usage_row import OUTBOX_LINE_VERSION, outbox_file
+from app.observability.log_writer import ONLY_RECORD
 from tests.virtual_time import run_in_virtual_time
 
 MADE = datetime(2026, 12, 28, 9, tzinfo=timezone.utc).isoformat()
@@ -110,6 +111,7 @@ async def test_a_row_postgres_refuses_for_good_is_said_to_be_lost(ledger, caplog
     assert await usage_writer.flush_usage() == 1
     assert ledger.requests == ["req_good"] and moved() == [1, 1]
     assert "request req_bad rejected by Postgres and dropped: integer out of range" in caplog.text
+    assert [getattr(r, ONLY_RECORD, False) for r in caplog.records if "and dropped" in r.getMessage()] == [True]
 
 
 @pytest.mark.asyncio

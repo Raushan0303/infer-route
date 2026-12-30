@@ -66,6 +66,17 @@ PROOFS: dict[str, tuple[str, ...]] = {
         "alert:InferRouteCpuHigh", "alert:InferRouteLateLoop"),
     "The gateway out of memory": ("alert:InferRouteMemoryHigh", "alert:InferRouteMemoryAlmostOut",
                                   "alert:InferRouteRestarting"),
+    "The gateway out of open files": (
+        "tests/gateway/test_no_file_left.py::test_a_call_that_comes_when_no_file_is_left_is_told_so_and_costs_nothing",
+        "tests/gateway/test_no_file_left.py::test_no_other_provider_is_tried_and_no_breaker_hears_of_it",
+        "tests/gateway/test_no_file_left.py::test_a_process_with_every_file_open_keeps_its_rows",
+        "alert:InferRouteOpenFilesHigh", "alert:InferRouteOpenFilesAlmostOut"),
+    "Nobody reads the gateway's log": (
+        "tests/observability/test_log_writer.py::test_a_gateway_whose_log_nobody_reads_serves_on_and_stops_in_time",
+        "tests/test_stop_of_a_process.py::test_a_stop_whose_log_nobody_reads_gives_each_call_its_reply_and_ends",
+        "tests/observability/test_log_writer.py::"
+        "test_a_reader_that_stopped_holds_up_nobody_and_the_newest_lines_wait_for_it",
+        "alert:LogLinesLost"),
     "One tenant's store full": (
         "tests/gateway/test_storage_limit_postgres.py::"
         "test_a_full_tenant_is_refused_before_its_embeddings_are_paid_for_and_makes_room_itself",
@@ -107,6 +118,11 @@ SAYS: dict[str, tuple[str, ...]] = {
     "The host's disk filling": ("Nothing until it is full", "calls go on and are not billed"),
     "The gateway out of CPU": ("Every call on the instance waits", "InferRouteLateLoop"),
     "The gateway out of memory": ("The kernel kills it", "calls in flight are cut off"),
+    "The gateway out of open files": ("503 `gateway_overloaded`", "nothing was sent, and they may be sent again",
+                                      "closed without an answer", "No provider's breaker opens for it",
+                                      "no usage row is lost"),
+    "Nobody reads the gateway's log": ("calls, health checks and scrapes go on, and a stop ends as usual", "8 MiB",
+                                       "the oldest are dropped"),
     "One tenant's store full": ("403 `storage_full`", "nobody else notices", "`inferroute_storage_refused_total"),
     "Postgres refusing rows": ("UsageRowsDropped", "LOST"),
     "An instance killed with SIGKILL": (
@@ -127,6 +143,9 @@ ELSEWHERE: dict[str, tuple[str, tuple[str, ...]]] = {
     "| `redis` |": ("\n", ("every tenant's model calls get 503 `limits_unavailable`",)),
     "### LedgerRedisBreakerOpen": ("\n### ", ("every tenant's model calls now get 503 `limits_unavailable`",)),
     "**Stop grace period.**": ("\n\n", ("get no answer, and each call a provider already had is billed at its bound",)),
+    # RUN6-5: the older image refused to start in the middle of an outage.
+    "**Rollback**": ("\n2. ", ("First take the settings that you added for the release out of the environment",
+                              "`INFERROUTE_UNKNOWN_SETTINGS=warn`", "does not start")),
     "What readiness cannot tell you": ("\n\n", ("every tenant has a token quota, and the quota refuses while Redis is away",
                                              "`INFERROUTE_QUOTA_ON_STORE_OUTAGE=local`",
                                              "A tenant with a USD cap is refused either way")),

@@ -11,7 +11,7 @@ from typing import Any
 
 import httpx
 
-from app.adapters.errors import ProviderError, ProviderUnreachable
+from app.adapters.errors import ProviderError, not_connected
 from app.adapters.exchange import Refusal, compression_cut_short, error_status_decides
 from app.adapters.openai import status_error
 from app.adapters.token_counts import token_count
@@ -133,8 +133,8 @@ class RAGEmbeddingService:
                         except ValueError:
                             readable = False
                             break
-        except (httpx.ConnectError, httpx.ConnectTimeout):
-            raise ProviderUnreachable(_PROVIDER) from None
+        except (httpx.ConnectError, httpx.ConnectTimeout) as e:
+            raise not_connected(_PROVIDER, e) from None
         except httpx.ReadTimeout:
             # The request went out and no answer came: the API may have run it, and bill it
             # (X-InferRoute-Billed: maybe, so a client does not pay twice by retrying on the status).

@@ -1765,3 +1765,206 @@ tests:
               summary: "gw-1:8070 stood still 6 times in an hour, for over 2.5 s each"
               description: "Every call on the instance waited meanwhile. The average delay hides it."
               runbook: "OPERATIONS.md#inferroutelateloop"
+
+  # RUN6-2: without its numbers no failed delivery is seen.
+  - name: Alertmanager is not scraped
+    interval: 1m
+    input_series:
+      - series: 'up{job="inferroute-alertmanager", instance="alertmanager:9093"}'
+        values: '1x4 0x20 1x5'
+      - series: 'up{job="inferroute-alertmanager", instance="am-2:9093"}'
+        values: '1x4 0x8 1x20'
+    alert_rule_test:
+      - eval_time: 14m
+        alertname: AlertmanagerNotScraped
+        exp_alerts: []
+      - eval_time: 15m
+        alertname: AlertmanagerNotScraped
+        exp_alerts:
+          - exp_labels: {severity: ticket, job: inferroute-alertmanager, instance: "alertmanager:9093"}
+            exp_annotations:
+              summary: "Prometheus cannot scrape Alertmanager at alertmanager:9093"
+              description: "It may be down. If it runs, a page it fails to deliver is seen by nobody."
+              runbook: "OPERATIONS.md#alertmanagernotscraped"
+      - eval_time: 26m
+        alertname: AlertmanagerNotScraped
+        exp_alerts: []
+
+  # RUN5-3: twenty times slower, and still under what LatencyP95High asks for. No stream, so no first token.
+  - name: a provider whose plain calls took under five seconds and now take a minute and a half
+    interval: 1m
+    input_series:
+      - series: 'inferroute_provider_attempt_duration_seconds_bucket{provider="anthropic", outcome="success", le="2.0", job="inferroute", instance="gw-1:8070"}'
+        values: '0+0x120 0+0x120'
+      - series: 'inferroute_provider_attempt_duration_seconds_bucket{provider="anthropic", outcome="success", le="5.0", job="inferroute", instance="gw-1:8070"}'
+        values: '0+10x120 1200+0x120'
+      - series: 'inferroute_provider_attempt_duration_seconds_bucket{provider="anthropic", outcome="success", le="60.0", job="inferroute", instance="gw-1:8070"}'
+        values: '0+10x120 1200+0x120'
+      - series: 'inferroute_provider_attempt_duration_seconds_bucket{provider="anthropic", outcome="success", le="120.0", job="inferroute", instance="gw-1:8070"}'
+        values: '0+10x120 1210+10x120'
+      - series: 'inferroute_provider_attempt_duration_seconds_bucket{provider="anthropic", outcome="success", le="+Inf", job="inferroute", instance="gw-1:8070"}'
+        values: '0+10x120 1210+10x120'
+      - series: 'inferroute_provider_attempt_duration_seconds_count{provider="anthropic", outcome="success", job="inferroute", instance="gw-1:8070"}'
+        values: '0+10x120 1210+10x120'
+      # Always that slow: its normal.
+      - series: 'inferroute_provider_attempt_duration_seconds_bucket{provider="openai", outcome="success", le="60.0", job="inferroute", instance="gw-1:8070"}'
+        values: '0+0x120 0+0x120'
+      - series: 'inferroute_provider_attempt_duration_seconds_bucket{provider="openai", outcome="success", le="120.0", job="inferroute", instance="gw-1:8070"}'
+        values: '0+10x120 1210+10x120'
+      - series: 'inferroute_provider_attempt_duration_seconds_bucket{provider="openai", outcome="success", le="+Inf", job="inferroute", instance="gw-1:8070"}'
+        values: '0+10x120 1210+10x120'
+      - series: 'inferroute_provider_attempt_duration_seconds_count{provider="openai", outcome="success", job="inferroute", instance="gw-1:8070"}'
+        values: '0+10x120 1210+10x120'
+      # A quiet one, with every call slow: 18 of them in 15 minutes.
+      - series: 'inferroute_provider_attempt_duration_seconds_bucket{provider="vllm", outcome="success", le="2.0", job="inferroute", instance="gw-1:8070"}'
+        values: '0+0x120 0+0x120'
+      - series: 'inferroute_provider_attempt_duration_seconds_bucket{provider="vllm", outcome="success", le="5.0", job="inferroute", instance="gw-1:8070"}'
+        values: '0+1.2x120 144+0x120'
+      - series: 'inferroute_provider_attempt_duration_seconds_bucket{provider="vllm", outcome="success", le="60.0", job="inferroute", instance="gw-1:8070"}'
+        values: '0+1.2x120 144+0x120'
+      - series: 'inferroute_provider_attempt_duration_seconds_bucket{provider="vllm", outcome="success", le="120.0", job="inferroute", instance="gw-1:8070"}'
+        values: '0+1.2x120 145.2+1.2x120'
+      - series: 'inferroute_provider_attempt_duration_seconds_bucket{provider="vllm", outcome="success", le="+Inf", job="inferroute", instance="gw-1:8070"}'
+        values: '0+1.2x120 145.2+1.2x120'
+      - series: 'inferroute_provider_attempt_duration_seconds_count{provider="vllm", outcome="success", job="inferroute", instance="gw-1:8070"}'
+        values: '0+1.2x120 145.2+1.2x120'
+    alert_rule_test:
+      - eval_time: 2h30m
+        alertname: ProviderCallsSlow
+        exp_alerts: []
+      - eval_time: 2h45m
+        alertname: ProviderCallsSlow
+        exp_alerts:
+          - exp_labels: {severity: ticket, provider: anthropic}
+            exp_annotations:
+              summary: "Half of anthropic's calls take 1m 30s or longer"
+              description: "That is more than five times what half of them took over the last day."
+              runbook: "OPERATIONS.md#providercallsslow"
+      - eval_time: 4h
+        alertname: LatencyP95High
+        exp_alerts: []
+
+  # RUN-N5: 1.4% of the provider's calls, so its own ratio says nothing.
+  - name: one model of ten fails every call
+    interval: 1m
+    input_series:
+      - series: 'inferroute_provider_attempts_total{provider="anthropic", model_family="claude-sonnet-5-5", outcome="success", job="inferroute", instance="gw-1:8070"}'
+        values: '0+986x90'
+      - series: 'inferroute_provider_attempts_total{provider="anthropic", model_family="claude-haiku-5", outcome="provider_error", job="inferroute", instance="gw-1:8070"}'
+        values: '0+14x90'
+    alert_rule_test:
+      - eval_time: 5m
+        alertname: ModelFailing
+        exp_alerts: []
+      - eval_time: 20m
+        alertname: ModelFailing
+        exp_alerts:
+          - exp_labels: {severity: ticket, provider: anthropic, model_family: claude-haiku-5}
+            exp_annotations:
+              summary: "claude-haiku-5 fails 100% of its calls at anthropic"
+              description: "The provider's other models hide it: its own error ratio may be low."
+              runbook: "OPERATIONS.md#modelfailing"
+      - eval_time: 90m
+        alertname: ProviderErrorRatioHigh
+        exp_alerts: []
+
+  # RUN6-1: 1,024 files, and callers' connections take them all.
+  - name: a process runs out of files to open
+    interval: 1m
+    input_series:
+      - series: 'process_open_fds{job="inferroute", instance="gw-1:8070"}'
+        values: '300x4 1000x40'
+      - series: 'process_max_fds{job="inferroute", instance="gw-1:8070"}'
+        values: '1024x44'
+      - series: 'process_open_fds{job="inferroute", instance="gw-2:8070"}'
+        values: '300x44'
+      - series: 'process_max_fds{job="inferroute", instance="gw-2:8070"}'
+        values: '1024x44'
+    alert_rule_test:
+      - eval_time: 8m
+        alertname: InferRouteOpenFilesAlmostOut
+        exp_alerts: []
+      - eval_time: 12m
+        alertname: InferRouteOpenFilesAlmostOut
+        exp_alerts:
+          - exp_labels: {severity: page, job: inferroute, instance: "gw-1:8070"}
+            exp_annotations:
+              summary: "InferRoute at gw-1:8070 is out of files to open: 97.66% are in use"
+              description: "It refuses new calls with a 503, for every tenant, and may close connections without an answer."
+              runbook: "OPERATIONS.md#inferrouteopenfileshigh"
+      - eval_time: 19m
+        alertname: InferRouteOpenFilesHigh
+        exp_alerts: []
+      - eval_time: 20m
+        alertname: InferRouteOpenFilesHigh
+        exp_alerts:
+          - exp_labels: {severity: ticket, job: inferroute, instance: "gw-1:8070"}
+            exp_annotations:
+              summary: "InferRoute at gw-1:8070 has 97.66% of the files open that it may"
+              description: "At 100% it refuses new calls with a 503, and may close connections without an answer."
+              runbook: "OPERATIONS.md#inferrouteopenfileshigh"
+
+  # RUN6-4: a reader that stopped, one that came back after lines were lost, and one that reads.
+  - name: the log is not read
+    interval: 1m
+    input_series:
+      - series: 'inferroute_log_lines_lost_total{line="other", job="inferroute", instance="gw-1:8070"}'
+        values: '0x40'
+      - series: 'inferroute_log_lines_lost_total{line="usage_row", job="inferroute", instance="gw-1:8070"}'
+        values: '0x40'
+      - series: 'inferroute_log_write_stuck_seconds{job="inferroute", instance="gw-1:8070"}'
+        values: '0x4 30 90 150 210 0x30'
+      - series: 'inferroute_log_lines_lost_total{line="other", job="inferroute", instance="gw-2:8070"}'
+        values: '0x4 25x36'
+      - series: 'inferroute_log_lines_lost_total{line="usage_row", job="inferroute", instance="gw-2:8070"}'
+        values: '0x40'
+      - series: 'inferroute_log_write_stuck_seconds{job="inferroute", instance="gw-2:8070"}'
+        values: '0x40'
+      - series: 'inferroute_log_lines_lost_total{line="other", job="inferroute", instance="gw-3:8070"}'
+        values: '0x40'
+      - series: 'inferroute_log_lines_lost_total{line="usage_row", job="inferroute", instance="gw-3:8070"}'
+        values: '0x40'
+      - series: 'inferroute_log_write_stuck_seconds{job="inferroute", instance="gw-3:8070"}'
+        values: '0x40'
+      - series: 'inferroute_log_lines_lost_total{line="other", job="inferroute", instance="gw-4:8070"}'
+        values: '7x40'
+      - series: 'inferroute_log_lines_lost_total{line="usage_row", job="inferroute", instance="gw-4:8070"}'
+        values: '0x40'
+      - series: 'inferroute_log_write_stuck_seconds{job="inferroute", instance="gw-4:8070"}'
+        values: '3x40'
+    alert_rule_test:
+      - eval_time: 4m
+        alertname: LogLinesLost
+        exp_alerts: []
+      - eval_time: 5m
+        alertname: LogLinesLost
+        exp_alerts:
+          - exp_labels: {severity: ticket, job: inferroute, instance: "gw-2:8070"}
+            exp_annotations:
+              summary: "The log of gw-2:8070 is not read, or not fast enough"
+              description: "The gateway keeps its newest lines in memory for the reader and drops the oldest. A process that dies now takes those with it."
+              runbook: "OPERATIONS.md#loglineslost"
+      - eval_time: 6m
+        alertname: LogLinesLost
+        exp_alerts:
+          - exp_labels: {severity: ticket, job: inferroute, instance: "gw-1:8070"}
+            exp_annotations:
+              summary: "The log of gw-1:8070 is not read, or not fast enough"
+              description: "The gateway keeps its newest lines in memory for the reader and drops the oldest. A process that dies now takes those with it."
+              runbook: "OPERATIONS.md#loglineslost"
+          - exp_labels: {severity: ticket, job: inferroute, instance: "gw-2:8070"}
+            exp_annotations:
+              summary: "The log of gw-2:8070 is not read, or not fast enough"
+              description: "The gateway keeps its newest lines in memory for the reader and drops the oldest. A process that dies now takes those with it."
+              runbook: "OPERATIONS.md#loglineslost"
+      - eval_time: 12m
+        alertname: LogLinesLost
+        exp_alerts:
+          - exp_labels: {severity: ticket, job: inferroute, instance: "gw-2:8070"}
+            exp_annotations:
+              summary: "The log of gw-2:8070 is not read, or not fast enough"
+              description: "The gateway keeps its newest lines in memory for the reader and drops the oldest. A process that dies now takes those with it."
+              runbook: "OPERATIONS.md#loglineslost"
+      - eval_time: 38m
+        alertname: LogLinesLost
+        exp_alerts: []

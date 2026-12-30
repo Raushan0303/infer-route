@@ -24,12 +24,14 @@ import asyncio
 import json
 import logging
 import sys
+import threading
 import warnings
 from collections.abc import Coroutine
 from contextvars import Context, ContextVar, Token
 from datetime import datetime, timezone
 from typing import Any
 
+from app.observability import log_writer
 from app.observability.log_words import without_foreign_text
 
 GATEWAY_LOGGER = "inferroute"
@@ -140,6 +142,9 @@ class _StdoutHandler(logging.StreamHandler):
     A handler holding the stream it was built with keeps writing to it after
     it is closed or replaced (a test runner's capture), as logging's own
     last-resort handler avoids for stderr.
+
+    The process's own stdout gets its lines from a thread (app/observability/log_writer.py):
+    whoever logs, the event loop most of all, never waits for its reader.
     """
 
     def __init__(self):
@@ -153,13 +158,46 @@ class _StdoutHandler(logging.StreamHandler):
     def stream(self, value):  # StreamHandler.__init__ sets it; the property decides
         pass
 
+    def handle(self, record: logging.LogRecord) -> bool:
+        if self.stream is not sys.__stdout__:
+            return super().handle(record)
+        # Without the handler's lock: the writer has its own, and two could be taken in either order.
+        kept = bool(self.filter(record))
+        if kept:
+            self.emit(record)
+        return kept
+
+    def emit(self, record: logging.LogRecord) -> None:
+        if self.stream is not sys.__stdout__:
+            super().emit(record)
+            return
+        try:
+            line = self.format(record) + self.terminator
+        except RecursionError:  # as StreamHandler does
+            raise
+        except Exception:
+            self.handleError(record)
+            return
+        log_writer.writer.put(line, record.created, getattr(record, log_writer.ONLY_RECORD, False))
+
+    def flush(self) -> None:
+        """Called by logging.shutdown as the process exits, whatever the reason: a refused start's line is the last."""
+        if self.stream is not sys.__stdout__:
+            super().flush()
+        else:
+            log_writer.writer.flush()
+
     def handleError(self, record: logging.LogRecord) -> None:
         """Say which line could not be written. logging prints its message and arguments to stderr, uncut."""
         kind = type(sys.exception()).__name__
+        line = json.dumps({"level": "ERROR", "logger": GATEWAY_LOGGER, "message":
+                           f"A log line could not be written: {record.pathname}:{record.lineno} "
+                           f"({record.name}): {kind}"}) + self.terminator
+        if self.stream is sys.__stdout__:
+            log_writer.writer.put(line, record.created)
+            return
         try:
-            self.stream.write(json.dumps({"level": "ERROR", "logger": GATEWAY_LOGGER, "message":
-                                          f"A log line could not be written: {record.pathname}:{record.lineno} "
-                                          f"({record.name}): {kind}"}) + self.terminator)
+            self.stream.write(line)
         except (OSError, ValueError):  # stdout is gone, and with it every line
             pass
 
@@ -167,6 +205,33 @@ class _StdoutHandler(logging.StreamHandler):
 def _log_warning(message, category, filename, lineno, file=None, line=None) -> None:
     """warnings.showwarning. Python's own prints the text to stderr; as an exception it is cut like any other."""
     logging.getLogger(GATEWAY_LOGGER).warning("%s at %s:%s: %s", category.__name__, filename, lineno, message)
+
+
+def log_crashes() -> None:
+    """For the gateway's own process: an error that nothing catches is a log line too.
+
+    Python's own hooks write it to stderr, uncut, on the thread it happened
+    on. In a container that is one more pipe to the same reader: with that one
+    stopped, an error in a destructor would hold up the event loop, and the
+    traceback of a crash the exit.
+    """
+    def ended_by(kind, error, tb) -> None:
+        if not issubclass(kind, KeyboardInterrupt):  # a second Ctrl-C: the server has said that it stops
+            logging.getLogger(GATEWAY_LOGGER).critical("The process ends: nothing caught this error",
+                                                       exc_info=(kind, error, tb))
+
+    def thread_ended_by(args) -> None:
+        if args.exc_type is not SystemExit:
+            logging.getLogger(GATEWAY_LOGGER).error("The thread %s ended: nothing caught this error",
+                                                    args.thread.name if args.thread else "?",
+                                                    exc_info=(args.exc_type, args.exc_value, args.exc_traceback))
+
+    def ignored(args) -> None:
+        logging.getLogger(GATEWAY_LOGGER).error("Python went on after an error that nothing could catch, in a %s",
+                                                type(args.object).__name__,
+                                                exc_info=(args.exc_type, args.exc_value, args.exc_traceback))
+
+    sys.excepthook, threading.excepthook, sys.unraisablehook = ended_by, thread_ended_by, ignored
 
 
 def configure_logging(level: str = "INFO", fmt: str = "json") -> logging.Handler:
@@ -184,6 +249,7 @@ def configure_logging(level: str = "INFO", fmt: str = "json") -> logging.Handler
     handler = _StdoutHandler()
     handler.setFormatter(JsonFormatter() if fmt == "json" else TextFormatter())
     handler.addFilter(RequestContextFilter())
+    log_writer.writer.serve(handler.format)
     root = logging.getLogger()
     for old in [h for h in root.handlers if isinstance(h, _StdoutHandler)]:
         root.removeHandler(old)

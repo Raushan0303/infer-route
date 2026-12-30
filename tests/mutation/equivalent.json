@@ -1054,5 +1054,73 @@
  {
   "id": "app/rag/store.py::VectorStore.get_document::compare::'<'->'<='#1",
   "why": "The upsert and the deletion at the same instant, by two clocks and to the last digit: either order is true."
+ },
+ {
+  "id": "app/observability/log_writer.py::<module>::constant::'64'->'65'#1",
+  "why": "How much one write takes at most. A pipe takes what it has room for, and the rest is written next."
+ },
+ {
+  "id": "app/observability/log_writer.py::<module>::constant::'1024'->'1025'#3",
+  "why": "As above: 64 KiB in one write, or a little more."
+ },
+ {
+  "id": "app/observability/log_writer.py::<module>::constant::'0.01'->'0.02'#1",
+  "why": "How long a line waits for others to share its write: 10 or 20 ms later in the log, which nobody waits for. A flush ends the wait."
+ },
+ {
+  "id": "app/observability/log_writer.py::<module>::constant::'0.1'->'0.2'#1",
+  "why": "How often a closed pipe or a full disk is tried again. The lines wait meanwhile, whichever it is."
+ },
+ {
+  "id": "app/observability/log_writer.py::LogWriter._start_over::constant::'0'->'1'#2",
+  "why": "The number of the first line. Numbers are only compared with each other."
+ },
+ {
+  "id": "app/observability/log_writer.py::LogWriter._start_over::constant::'False'->'True'#1",
+  "why": "The first line starts the thread and does not ask. If the second finds it True, it wakes a thread that is awake."
+ },
+ {
+  "id": "app/observability/log_writer.py::LogWriter.put::constant::'1'->'2'#1",
+  "why": "Each line's number is larger than the one before, by one or by two: they are only compared."
+ },
+ {
+  "id": "app/observability/log_writer.py::LogWriter.flush::drop-call::'self._changed.notify_all()'->'pass'#1",
+  "why": "It ends the 10 ms in which lines gather. Without it the flush waits for them to end by themselves."
+ },
+ {
+  "id": "app/observability/log_writer.py::LogWriter._next_batch::constant::'0'->'1'#1",
+  "why": "One write may take 64 KiB, or a byte less."
+ },
+ {
+  "id": "app/observability/log_writer.py::LogWriter._next_batch::compare::'<'->'<='#1",
+  "why": "A batch of exactly 64 KiB takes one more line, or leaves it for the next write."
+ },
+ {
+  "id": "app/observability/log_writer.py::LogWriter._first::compare::'<'->'<='#1",
+  "why": "No two lines have the same number."
+ },
+ {
+  "id": "app/core/open_files.py::<module>::constant::'1.0'->'2.0'#1",
+  "why": "How often the process looks for a shortage that no call came in to find: the refusals and the log line begin a second later."
+ },
+ {
+  "id": "app/core/open_files.py::<module>::constant::'0.1'->'0.2'#1",
+  "why": "How often a process short of files looks whether the shortage is over. Calls are let in meanwhile, as long as half of what was kept back is free."
+ },
+ {
+  "id": "app/core/open_files.py::<module>::constant::'False'->'True'#1",
+  "why": "begin() sets it before the process takes its first call, from what it finds."
+ },
+ {
+  "id": "app/core/open_files.py::room_for_a_call::compare::'>='->'>'#1",
+  "why": "At exactly 0.1 s after the last look, to the last digit of the clock."
+ },
+ {
+  "id": "app/core/open_files.py::out_of_files::compare::'<'->'<='#1",
+  "why": "At exactly 5 s after the shortage, to the last digit of the clock."
+ },
+ {
+  "id": "app/gateway/usage_outbox.py::UsageOutbox._to_append::compare::'>'->'>='#1",
+  "why": "At exactly 2 s after the first try, to the last digit of the clock: one more try or none."
  }
 ]
