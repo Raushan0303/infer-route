@@ -331,6 +331,7 @@ class BodyHold:
         self._bodies = bodies
         self._principal = principal
         self._caller = principal.tenant_id if principal else ""
+        self._is_tenant = principal is not None and principal.is_tenant
         self._announced = 0
         self._arrived = 0
         self._holders = 1
@@ -371,7 +372,7 @@ class BodyHold:
         while there is still room for a body of one that holds nothing. Only replies are compared: one body with an
         emoji may hold more than the tenant's limit, and its tenant's other calls go on. The operator is not refused:
         /metrics is one of these."""
-        if self._principal is None or not self._principal.is_tenant:
+        if not self._is_tenant:
             return None
         unread, others = self._bodies.unread_by(self._caller), self._bodies.total
         if unread and unread + size > settings.max_body_bytes_in_flight_per_tenant:
@@ -383,11 +384,12 @@ class BodyHold:
 
     def hold_reply(self, size: int) -> None:
         """Hold this much of the reply from now on (ReplyInPieces). Never refused here: it is paid for by now, or
-        refusal_of_reply() was asked."""
+        refusal_of_reply() was asked. The operator's counts in all, and is never held against its own next call."""
         more, self._reply = size - self._reply, size
-        self._bodies.add_unread(self._caller, more)
+        of_tenant = more if self._is_tenant else 0
+        self._bodies.add_unread(self._caller, of_tenant)
         if not self.reply_counted:
-            self._set(self._announced + more, self._arrived + more)
+            self._set(self._announced + of_tenant, self._arrived + more)
 
     def grow_by_document(self, size: int) -> None:
         """grow_by() for one a search has read, until give_back_documents()."""

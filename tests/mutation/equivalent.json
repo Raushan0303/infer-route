@@ -1124,10 +1124,6 @@
   "why": "_hold() takes whatever is not more than a piece as nothing."
  },
  {
-  "id": "app/gateway/reply.py::ReplyInPieces.__init__::constant::'False'->'True'#1",
-  "why": "Every reply begins with http.response.start, which sets it."
- },
- {
   "id": "app/rag/store.py::VectorStore.query_bm25::constant::'True'->'False'#1",
   "why": "note() adds to both arrays at once, so they are of one length: strict only says so."
  },

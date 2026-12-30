@@ -241,8 +241,7 @@ class Settings(BaseSettings):
     # How long a body may take to arrive, from when it is first read; then a
     # 408. 32 MiB in 120 s is 2.3 Mbit/s. (Writes have tenant_write_deadline_s
     # besides, for the body and the write together.) A client that takes nothing
-    # at all for as long, while a reply waits for it, is let go of
-    # (app/gateway/reply.py).
+    # at all of its replies for as long is let go of (app/gateway/reply.py).
     body_read_timeout_s: float = Field(default=120.0, gt=0)
     # Memory that request bodies hold at once, in this process: each counts from
     # its first byte until its response has been sent. What counts is what a

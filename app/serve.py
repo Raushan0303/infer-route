@@ -50,7 +50,7 @@ from uvicorn.protocols.http.httptools_impl import HttpToolsProtocol
 
 from app.core.config import Settings, settings
 from app.core.open_calls import OpenCalls
-from app.gateway.reply import CONNECTION_STATE_KEY
+from app.gateway.reply import TimedReplies
 
 if TYPE_CHECKING:
     from fastapi import FastAPI
@@ -90,14 +90,17 @@ class GatewayConnection(HttpToolsProtocol):
     has a request to look at, so this needs no key: 50 MB of headers were 0.5 to 2.4 GB of memory, and 37 MB of small
     requests sent ahead on 20 connections 3 GB (SEC-R6-1, the walk).
 
-    And it tells each request its connection: how much of a reply the client has not taken yet is seen there alone
-    (app/gateway/reply.py).
+    And it times a client that leaves its replies unread: how much of them it has not taken yet is seen here alone.
     """
 
     def connection_made(self, transport: asyncio.Transport) -> None:  # type: ignore[override]
         super().connection_made(transport)
-        self.app_state = {**self.app_state, CONNECTION_STATE_KEY: transport}  # uvicorn copies it to each request's state
+        self.app = self._replies = TimedReplies(self.app, transport)
         self._head_bytes = 0
+
+    def connection_lost(self, exc: Exception | None) -> None:
+        super().connection_lost(exc)
+        self._replies.end_patience()
 
     def data_received(self, data: bytes) -> None:
         self._head_bytes += len(data)

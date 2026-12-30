@@ -21,10 +21,11 @@ from app.gateway.body import (
 )
 from app.gateway.errors import GatewayError, cut_by_the_server, limits_unavailable
 from app.gateway.in_flight import RETRY_AFTER_S
-from app.gateway.reply import CONNECTION_STATE_KEY, PIECE_BYTES, ReplyInPieces, announced_length
+from app.gateway.reply import PIECE_BYTES, ReplyInPieces, announced_length
 from app.observability import genai
 from app.observability.access_log import PROBES_AND_SCRAPES, error_cause, noted, route_template, shown_path
 from app.gateway.write_deadline import mark_admitted
+from app.observability.log_words import reason
 from app.observability.metrics import rate_limit_rejected_total
 from app.observability.trace_context import TraceContext
 from app.ratelimit.outage import LimitsUnavailable, outage_mode
@@ -207,7 +208,7 @@ class BodySizeLimitMiddleware:
         header = Headers(scope=scope).get("content-length", "")
         declared = int(header) if header.isdigit() else 0
         body = _ArrivingBody(self.bodies, scope, declared=declared, limit=limit, max_values=json_values_limit_for(path))
-        reply = ReplyInPieces(send, body.hold_reply, scope["state"].get(CONNECTION_STATE_KEY))
+        reply = ReplyInPieces(send, body.hold_reply)
         if declared > limit:
             await _answer(_too_large(limit))(scope, receive, reply)
             return
@@ -226,7 +227,7 @@ class BodySizeLimitMiddleware:
             if message["type"] == "http.response.start":
                 refusal = body.refusal_of_reply(announced_length(message))
                 if refusal is not None:
-                    raise _ReplyRefused
+                    raise _ReplyRefused(refusal)
                 started = True
             await reply(message)
 
@@ -248,7 +249,10 @@ class BodySizeLimitMiddleware:
 
 
 class _ReplyRefused(Exception):
-    """Ends the app's call at the start of a reply that finds no room."""
+    """Ends the app's call at the start of a reply that finds no room, and says inside what the caller gets instead."""
+
+    def __init__(self, refusal: GatewayError):
+        self.refusal = refusal
 
 
 class _ArrivingBody:
@@ -691,11 +695,18 @@ class TracingMiddleware:
 
         async def watched_send(message: Message) -> None:
             nonlocal started
-            if message["type"] == "http.response.start":
-                started = True
-                _record_response(tracing_ctx, span, request, message["status"])
+            if message["type"] != "http.response.start":
+                await send(message)
+                return
+            started, status = True, message["status"]
+            try:
+                await send(message)
+            except _ReplyRefused as refused:
+                status, request.state.error_code = refused.refusal.status, reason(refused.refusal.code)
+                raise
+            finally:
+                _record_response(tracing_ctx, span, request, status)
                 end_unless_the_stream_does()
-            await send(message)
 
         request.state.end_trace_span = end_span
         try:

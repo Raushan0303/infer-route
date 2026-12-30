@@ -29,7 +29,7 @@ from app.gateway import usage
 from app.gateway.body import BodiesInFlight, BodyHold
 from app.gateway.middleware import BodySizeLimitMiddleware
 from app.gateway.errors import GatewayError
-from app.gateway.reply import CONNECTION_STATE_KEY, PIECE_BYTES, ReplyInPieces, bytes_not_taken
+from app.gateway.reply import PIECE_BYTES, ReplyInPieces, TimedReplies, bytes_not_taken
 from app.gateway.tenancy import tenant_id_for_name
 from app.main import app, bodies_in_flight
 from app.serve import production_config
@@ -218,7 +218,17 @@ class Client:
         return SimpleNamespace(fileno=lambda: -1)
 
     def abort(self) -> None:
-        self.aborted_at = asyncio.get_running_loop().time()
+        assert self.aborted_at is None, "let go of twice"
+        self.aborted_at, self.buffered = asyncio.get_running_loop().time(), 0
+
+    async def _reads_once(self) -> None:
+        await asyncio.sleep(self.every)
+        self.buffered -= min(self.takes, self.buffered)
+
+    async def reads_on(self, seconds: float) -> None:
+        """As it did, while no call waits for it."""
+        for _ in range(round(seconds / self.every)):
+            await self._reads_once()
 
     async def send(self, message: dict) -> None:
         """As uvicorn's: it waits while the server's buffer is full, and says nothing of a client that has gone."""
@@ -226,8 +236,7 @@ class Client:
         while self.buffered > 16 * 1024 and self.aborted_at is None:
             waited += 1
             assert waited < 10_000, "it waits for ever"
-            await asyncio.sleep(self.every)
-            self.buffered -= min(self.takes, self.buffered)
+            await self._reads_once()
         if self.aborted_at is None:
             self.messages.append(message)
             self.buffered += len(message.get("body", b""))
@@ -241,15 +250,19 @@ def _send(client: Client, body: bytes, content_type: str = "application/json", *
     async def scenario() -> float:
         loop = asyncio.get_running_loop()
         began = loop.time()
-        sent = ReplyInPieces(client.send, counted.append, client)
         length = [(b"content-length", str(len(body)).encode())] if announced else []
+
+        async def app(scope, receive, send) -> None:
+            sent = ReplyInPieces(send, counted.append)
+            await sent({"type": "http.response.start", "status": 200,
+                        "headers": [(b"content-type", content_type.encode()), *length]})
+            await sent({"type": "http.response.body", "body": body})
+
         with contextlib.suppress(TimeoutError):
             async with asyncio.timeout(stop_after):
-                await sent({"type": "http.response.start", "status": 200,
-                            "headers": [(b"content-type", content_type.encode()), *length]})
-                await sent({"type": "http.response.body", "body": body})
+                await TimedReplies(app, client)({"type": "http"}, None, client.send)
         took = loop.time() - began
-        await asyncio.sleep(10 * settings.body_read_timeout_s)  # nothing of it is left to wake up
+        await client.reads_on(10 * settings.body_read_timeout_s)
         return took
 
     return run_in_virtual_time(scenario()), counted
@@ -384,6 +397,130 @@ def test_a_call_that_is_ended_while_its_client_reads_gives_back_what_it_counted(
     assert took == 50.0 and max(counted) == 1_000_000 and counted[-1] == 0 and client.aborted_at is None
 
 
+def timers() -> int:
+    """What the loop would still wake up for."""
+    return sum(not timer.cancelled() for timer in asyncio.get_running_loop()._scheduled)
+
+
+class Calls:
+    """Calls on one connection, each a reply of `size` bytes: sent whole, and unread unless the client reads."""
+
+    def __init__(self, client: Client):
+        self.client = client
+        self.replies = TimedReplies(self._app, client)
+
+    async def _app(self, scope, receive, send) -> None:
+        await asyncio.sleep(scope["thinks"])
+        await send({"type": "http.response.start", "status": 200, "headers": [(b"content-type", scope["content_type"])]})
+        await send({"type": "http.response.body", "body": b"a" * scope["size"], "more_body": True})
+        await asyncio.sleep(scope["pauses"])
+        await send({"type": "http.response.body", "body": b""})
+        await asyncio.sleep(scope["tidies_up"])
+
+    async def __call__(self, size: int, *, thinks: float = 0, pauses: float = 0, tidies_up: float = 0,
+                       content_type: bytes = b"application/json") -> None:
+        scope = {"type": "http", "size": size, "thinks": thinks, "pauses": pauses, "tidies_up": tidies_up,
+                 "content_type": content_type}
+        await self.replies(scope, None, self.client.send)
+
+
+def _on_one_connection(client: Client, scenario) -> None:
+    async def run() -> None:
+        await scenario(Calls(client), asyncio.get_running_loop())
+
+    run_in_virtual_time(run())
+
+
+PATIENCE = settings.body_read_timeout_s
+
+
+def test_small_replies_that_no_call_waits_for_are_timed_too():
+    """150 connections of one tenant kept 107 KiB each, in no count, for as long as they stayed."""
+    client = Client()
+
+    async def scenario(call: Calls, loop) -> None:
+        for _ in range(2):
+            await call(8_000)
+            await asyncio.sleep(PATIENCE - 1)  # each one has the client's time begin anew
+        assert client.aborted_at is None and timers() == 1
+        await asyncio.sleep(1)
+        assert client.aborted_at == loop.time() and not timers()
+
+    _on_one_connection(client, scenario)
+
+
+def test_a_client_that_reads_slowly_between_its_calls_keeps_its_connection():
+    """A byte in a second."""
+    client = Client(takes=100, every=100.0)
+
+    async def scenario(call: Calls, loop) -> None:
+        await call(60_000)
+        await client.reads_on(60_000)
+        assert client.aborted_at is None and not client.buffered
+        await asyncio.sleep(PATIENCE)
+        assert not timers()
+
+    _on_one_connection(client, scenario)
+
+
+def test_a_client_that_took_all_of_an_earlier_reply_is_timed_from_the_last():
+    """The amount is that of the last reply: compared with an earlier one it would seem that nothing was taken."""
+    client = Client(takes=100, every=10.0)
+
+    async def scenario(call: Calls, loop) -> None:
+        await call(100)
+        await client.reads_on(PATIENCE - 20)
+        assert not client.buffered
+        await call(10_000)
+        await client.reads_on(10 * PATIENCE)
+        assert client.aborted_at is None and not client.buffered
+
+    _on_one_connection(client, scenario)
+
+
+def test_a_connection_with_nothing_unsent_is_not_timed():
+    client = Client()
+
+    async def scenario(call: Calls, loop) -> None:
+        await call(0)
+        assert not timers() and client.aborted_at is None
+
+    _on_one_connection(client, scenario)
+
+
+@pytest.mark.parametrize("next_call", [{"size": 100, "pauses": 1_000, "content_type": b"text/event-stream"}, {"size": 100, "thinks": 1_000}],
+                         ids=["a paused event stream", "a slow model"])
+def test_the_next_call_is_not_cut_for_what_is_unread_before_it(next_call):
+    client = Client()
+
+    async def scenario(call: Calls, loop) -> None:
+        await call(10_000)
+        await asyncio.sleep(PATIENCE - 1)
+        await call(**next_call)
+        assert client.aborted_at is None and [len(m.get("body", b"")) for m in client.messages] == [0, 10_000, 0, 0, 100, 0]
+        ended = loop.time()
+        await asyncio.sleep(2 * PATIENCE)
+        assert client.aborted_at == ended + PATIENCE and not timers()
+
+    _on_one_connection(client, scenario)
+
+
+def test_a_call_that_ends_after_the_next_has_begun_does_not_time_that_one():
+    """uvicorn begins it when the last byte is out, and an app may have more to do then."""
+    client = Client()
+
+    async def scenario(call: Calls, loop) -> None:
+        async with asyncio.TaskGroup() as group:
+            group.create_task(call(10_000, tidies_up=5))
+            await asyncio.sleep(1)
+            group.create_task(call(100, pauses=1_000, content_type=b"text/event-stream"))
+        assert client.aborted_at is None and loop.time() == 2_001
+        await asyncio.sleep(PATIENCE)
+        assert client.aborted_at == loop.time()
+
+    _on_one_connection(client, scenario)
+
+
 class Call:
     """A call of the tenant `who` through the layer that counts, whose reply waits until it is read."""
 
@@ -414,8 +551,12 @@ class Call:
 
         scope = {"type": "http", "method": self.method, "path": "/v1/chat/completions",
                  "headers": [(b"content-length", str(declared or len(sent)).encode())],
-                 "state": {"principal": self.principal, CONNECTION_STATE_KEY: self.client}}
-        await BodySizeLimitMiddleware(app, bodies=bodies)(scope, receive, self.client.send if self.client else self.send)
+                 "state": {"principal": self.principal}}
+        counted = BodySizeLimitMiddleware(app, bodies=bodies)
+        if self.client is None:
+            await counted(scope, receive, self.send)
+        else:
+            await TimedReplies(counted, self.client)(scope, receive, self.client.send)
 
     async def ended_after(self, seconds: float, bodies: BodiesInFlight) -> int:
         """What was counted then."""
@@ -480,14 +621,19 @@ async def test_a_tenant_that_holds_nothing_finds_room_beside_any_number_that_rea
         assert quiet.status == 200
 
 
-@pytest.mark.asyncio
-async def test_a_usage_report_too_many_is_a_429_like_any_other(harness, bodies, monkeypatch):
+def report_of_300_kb(monkeypatch) -> None:
+    """GET /v1/usage has one, and asks no database."""
     async def nothing(*args, **kwargs):
         return [], []
 
     monkeypatch.setattr(usage, "fetch_usage", nothing)
     monkeypatch.setattr(usage, "_storage_view", nothing)
-    monkeypatch.setattr(usage, "summarize", lambda rows: ({}, [{"model": "m" * 100_000}]))
+    monkeypatch.setattr(usage, "summarize", lambda rows: ({}, [{"model": "m" * 300_000}]))
+
+
+@pytest.mark.asyncio
+async def test_a_usage_report_too_many_is_a_429_like_any_other(harness, bodies, monkeypatch):
+    report_of_300_kb(monkeypatch)
     harness.keys_mode()
     key, tenant = await harness.issue("acme"), tenant_id_for_name("acme")
     assert (await harness.request("GET", "/v1/usage", key=key)).status_code == 200
@@ -520,6 +666,28 @@ async def test_a_small_reply_and_the_operator_s_go_out_when_nothing_is_left():
     async with _calls_left_unread(bodies, large, small, operator):
         assert (large.status, large.code) == (503, "gateway_overloaded") and small.status == operator.status == 200
         bodies.add("others", announced=0, arrived=-320 * MIB)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("size", [3 * MIB, 6 * MIB], ids=["less than a tenant may hold", "more"])
+async def test_what_the_operator_left_unread_refuses_none_of_its_calls(size, small_limits):
+    """Its POST /v1/admin/keys was a 503 while its own report was unread and nothing was left. A tenant's is one."""
+    bodies = BodiesInFlight()
+    bodies.add("others", announced=0, arrived=10 * MIB)
+    report, issue = Call("admin", size=size, is_tenant=False), Call("admin", "POST", size=100, is_tenant=False)
+    chat, refused = Call("acme", "POST", size=size), Call("acme", "POST", size=100)
+    async with _calls_left_unread(bodies, report, issue, chat, refused):
+        assert report.status == issue.status == chat.status == 200 and refused.status in (429, 503)
+        assert bodies.total == (10 * MIB + 2 * size) and not bodies.unread_by("admin")  # and it counts in all
+        bodies.add("others", announced=0, arrived=-10 * MIB)
+
+
+@pytest.mark.asyncio
+async def test_a_lone_reply_is_not_refused_however_large(small_limits):
+    """It is over the tenant's limit, and leaves less than it takes. With nothing else held there is room for it."""
+    bodies, large = BodiesInFlight(), Call(size=6 * MIB)
+    async with _calls_left_unread(bodies, large):
+        assert (large.status, large.code) == (200, "") and bodies.total == 6 * MIB
 
 
 @pytest.mark.asyncio

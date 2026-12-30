@@ -7,6 +7,7 @@ import asyncio
 import contextlib
 import logging
 import re
+from types import SimpleNamespace
 
 import pytest
 from starlette.requests import Request
@@ -14,7 +15,8 @@ from starlette.responses import PlainTextResponse
 from uvicorn.server import ServerState
 
 from app.serve import MAX_HEAD_BYTES, MAX_HEADERS, MAX_REQUESTS_AHEAD, production_config
-from tests.gateway.test_reply_held import asked, served
+from tests.gateway.test_reply_held import PATIENCE, asked, served, timers
+from tests.virtual_time import run_in_virtual_time
 
 HEAD = b"POST / HTTP/1.1\r\nHost: test\r\n"
 GET = b"GET / HTTP/1.1\r\nHost: test\r\n\r\n"
@@ -119,11 +121,18 @@ async def test_a_few_requests_may_be_sent_ahead_and_no_more():
 
 
 class Socket(asyncio.Transport):
-    """A connection's other side: what was answered, and whether it was closed."""
+    """A connection's other side: what was answered, and whether it was closed, or given up with what was unsent."""
 
-    def __init__(self):
-        super().__init__({"peername": ("127.0.0.1", 1), "sockname": ("127.0.0.1", 2)})
-        self.answered, self.closed = b"", False
+    def __init__(self, reads: bool = True):
+        super().__init__({"socket": SimpleNamespace(getpeername=lambda: ("127.0.0.1", 1), getsockname=lambda: ("127.0.0.1", 2),
+                                                    fileno=lambda: -1)})
+        self.answered, self.closed, self.reads, self.aborted = b"", False, reads, False
+
+    def get_write_buffer_size(self) -> int:
+        return 0 if self.reads or self.aborted else len(self.answered)
+
+    def abort(self) -> None:
+        self.closed = self.aborted = True
 
     def write(self, data) -> None:
         self.answered += data
@@ -141,23 +150,23 @@ class Socket(asyncio.Transport):
 
 
 @contextlib.asynccontextmanager
-async def _connection(app=None):
+async def _connection(app=None, *, reads: bool = True):
     """The server's side of one connection, whose calls do not end by themselves."""
     async def waits(scope, receive, send):
         await asyncio.Event().wait()
 
     app = app or waits
-    config, state, connection = production_config(app), ServerState(), Socket()
+    config, state, connection = production_config(app), ServerState(), Socket(reads)
     config.load()
     protocol = config.http_protocol_class(config=config, server_state=state, app_state={})
     protocol.connection_made(connection)
     try:
         yield protocol, connection
     finally:
+        protocol.connection_lost(None)
         for task in state.tasks:
             task.cancel()
         await asyncio.gather(*state.tasks, return_exceptions=True)
-        protocol.connection_lost(None)
 
 
 @pytest.mark.asyncio
@@ -226,3 +235,43 @@ async def test_a_400_is_never_read_as_another_request_s_answer(before, sent_of_r
         protocol.data_received(b"no HTTP\r\n\r\n")
         assert connection.closed
         assert re.findall(rb"HTTP/1\.1 (\d+)", connection.answered) == answered
+
+
+@pytest.mark.parametrize("sent, then, closed_first", [
+    (GET, None, True),  # unused for 5 s
+    (GET * 3, None, True),
+    (GET * (2 + MAX_REQUESTS_AHEAD), None, True),
+    (GET[:-2] + b"Connection: close\r\n\r\n", None, True),
+    (GET, "shutdown", True),
+    (GET, "pause_writing", False),
+], ids=["one", "three", "one too many ahead", "the last by its own words", "a stop", "the next reply cannot begin"])
+def test_a_client_that_takes_none_of_its_small_replies_is_let_go_of(sent, then, closed_first):
+    """Each way to close a connection first sends what is unsent, so for such a client none of them ended. No layer of
+    the gateway is here: a refusal, or the answer to a browser's preflight, is timed like any reply."""
+    async def scenario() -> None:
+        async with _connection(_sizes, reads=False) as (protocol, connection):
+            protocol.data_received(sent)
+            await asyncio.sleep(1)
+            assert connection.answered.count(b"HTTP/1.1 200")
+            if then:
+                getattr(protocol, then)()
+            if then == "pause_writing":
+                protocol.data_received(GET)
+            await asyncio.sleep(PATIENCE - 2)
+            assert connection.closed == closed_first and not connection.aborted
+            await asyncio.sleep(2)
+            assert connection.aborted
+
+    run_in_virtual_time(scenario())
+
+
+def test_a_client_that_hangs_up_leaves_no_timer_behind():
+    async def scenario() -> None:
+        async with _connection(_sizes, reads=False) as (protocol, connection):
+            protocol.data_received(GET[:-2] + b"Connection: close\r\n\r\n")
+            await asyncio.sleep(1)
+            assert connection.answered and timers() == 1
+            protocol.connection_lost(None)
+            assert not timers()
+
+    run_in_virtual_time(scenario())
