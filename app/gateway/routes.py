@@ -6,6 +6,7 @@ import time
 import logging
 from collections.abc import Sequence
 from dataclasses import dataclass
+from decimal import Decimal
 from typing import Any
 
 import anyio
@@ -123,6 +124,7 @@ from app.core.connection_share import PoolBusy
 from app.core.tenant_storage import DataRefused
 from app.core.database import db
 from app.core.config import settings
+from app.rag.counted import counting_documents
 from app.rag.embeddings import EmbeddingCall, held_bytes
 from app.rag.fencing import context_prefix, fenced_documents
 from app.rag.store import DocumentIdTaken
@@ -1481,7 +1483,8 @@ def _embedding_inputs(value, param: str) -> list[str]:
 # rag_documents.id is VARCHAR(128) (app/core/database.py): a longer id failed the whole batch's
 # write, leaving the documents in one instance's memory only.
 RAG_DOCUMENT_ID_MAX_CHARS = 128
-# Pinecone's limit on a record's metadata, so metadata that fits there fits here.
+# Pinecone's limit on a record's metadata, so metadata that fits there fits here (but for numbers like 1e308, which
+# Postgres writes out: _number_bytes).
 _MAX_RAG_DOCUMENT_METADATA_BYTES = 40 * 1024
 # Levels of objects and arrays a document's metadata may nest. json.loads takes
 # far deeper nesting than json.dumps (here, in the store, in a query's reply)
@@ -1489,8 +1492,17 @@ _MAX_RAG_DOCUMENT_METADATA_BYTES = 40 * 1024
 _MAX_RAG_DOCUMENT_METADATA_DEPTH = 32
 
 
+def _number_bytes(number: float) -> int:
+    """The digits Postgres gives a number back in. It keeps jsonb's as numeric, and that knows no exponent: 1e308 comes
+    back as 309 digits, and 1e-300 as 302. Such numbers are honest (a p-value, say), and a few of them take little; 40 KB
+    of them were 1.7 MB in every reply and every load (SEC-R6-1)."""
+    text = json.dumps(number)
+    return len(format(Decimal(text), "f")) if "e" in text else len(text)
+
+
 def _compact_json_bytes(value: object, *, max_depth: int, max_bytes: int, where: str) -> int | None:
-    """The UTF-8 bytes of `value` (parsed JSON) as compact JSON, or None if it cannot be kept.
+    """The UTF-8 bytes of `value` (parsed JSON) as compact JSON, its numbers as Postgres writes them, or None if it
+    cannot be kept.
 
     None when it nests deeper than `max_depth`, passes `max_bytes`, or holds
     NaN or Infinity (json.loads takes them; a reply is encoded with
@@ -1529,9 +1541,11 @@ def _compact_json_bytes(value: object, *, max_depth: int, max_bytes: int, where:
                 return None
             refuse_unstorable(item, where)
             total += len(json.dumps(item, ensure_ascii=False).encode("utf-8"))
-        elif isinstance(item, float) and not math.isfinite(item):
-            return None
-        else:  # a number, true, false or null
+        elif isinstance(item, float):
+            if not math.isfinite(item):
+                return None
+            total += _number_bytes(item)
+        else:  # a whole number, true, false or null
             total += len(json.dumps(item))
         if total > max_bytes:
             return None
@@ -1568,7 +1582,8 @@ def _check_rag_documents(documents: list[dict]) -> None:
                 metadata, max_depth=_MAX_RAG_DOCUMENT_METADATA_DEPTH,
                 max_bytes=_MAX_RAG_DOCUMENT_METADATA_BYTES, where=f"documents[{i}].metadata") is None:
             raise GatewayError(400, f"documents[{i}].metadata must be an object of at most "
-                                    f"{_MAX_RAG_DOCUMENT_METADATA_BYTES} bytes as compact JSON, nested at "
+                                    f"{_MAX_RAG_DOCUMENT_METADATA_BYTES} bytes as compact JSON, with each "
+                                    "number written out in full (1e300 is 301 digits), nested at "
                                     f"most {_MAX_RAG_DOCUMENT_METADATA_DEPTH} levels deep, with no NaN "
                                     "and no Infinity",
                                code="invalid_value", param=f"documents[{i}].metadata")
@@ -1724,8 +1739,10 @@ async def _metered_rag_query(request: Request, principal: Principal, rag_service
     same. /v1/rag/query and a chat request with a namespace (for_chat) both
     retrieve through here.
     """
+    body_hold: BodyHold | None = request.scope.get("state", {}).get(BODY_HOLD_STATE_KEY)
+
     async def search():
-        with answered_embeddings() as answered:
+        with answered_embeddings() as answered, counting_documents(body_hold and body_hold.grow_by_document):
             try:
                 retrieved = await rag_service.query_with_usage(principal.tenant_id, namespace, query, top_k=top_k)
             except ProviderError as e:
@@ -1744,13 +1761,43 @@ async def _metered_rag_query(request: Request, principal: Principal, rag_service
                 return _SearchFailed(e), answered[-1]
         return retrieved.documents, retrieved.embedding_call
 
-    found = await _metered_embedding(request, principal, settings.rag_embedding_model, texts,
-                                     purpose="rag:query", embed=search, for_chat=for_chat)
+    found, charge = await _charged_embedding(request, principal, settings.rag_embedding_model, texts,
+                                             purpose="rag:query", embed=search, for_chat=for_chat)
+    if charge is not None and not for_chat:  # there the header speaks of the model call, and none was made
+        mark_billed("yes")  # whatever fails from here on: the search, or its reply for want of memory
     if isinstance(found, _SearchFailed):
-        if not for_chat:  # there the header speaks of the model call, and none was made
-            mark_billed("yes")
         raise from_routing_failure(found.error) from None
+    if for_chat and body_hold is not None:
+        body_hold.give_back_documents()  # of all it found, the prompt gets settings.rag_max_context_bytes at most
     return found
+
+
+def _search_reply(documents: list[dict], namespace: str, hold: BodyHold | None) -> bytes:
+    """/v1/rag/query's reply. `documents` is empty afterwards: each goes as it is written, and what is written is counted
+    before the next, so that a search holds its documents twice for a moment at most, and then once.
+
+    Its metadata is JSON already and goes in as it came. Parsed, and walked value by value, it held the event loop.
+    """
+    count, written = len(documents), [b'{"results":[']
+    while documents:
+        document = documents.pop(0)
+        before = len(written)
+        for name, value in document.items():
+            text = value if name == "metadata" and isinstance(value, str) else _reply_json(value)
+            written += [b"{" if len(written) == before else b",", _reply_json(name).encode(), b":", text.encode()]
+        written.append(b"}," if documents else b"}")
+        if hold is not None:
+            hold.grow_by(sum(map(len, written[before:])))
+    written.append(b'],"namespace":%b,"count":%d}' % (_reply_json(namespace).encode(), count))
+    reply = b"".join(written)
+    if hold is not None:
+        hold.give_back_documents()
+    return reply
+
+
+def _reply_json(value: object) -> str:
+    """`value` as FastAPI's own replies write it."""
+    return json.dumps(value, ensure_ascii=False, allow_nan=False, separators=(",", ":"))
 
 
 async def _json_body(request: Request) -> dict:
@@ -1820,7 +1867,10 @@ async def rag_query(request: Request):
         raise HTTPException(status_code=503, detail="RAG service not available")
 
     results = await _metered_rag_query(request, principal, rag_service, namespace, query, texts, top_k=top_k)
-    return {"results": results, "namespace": namespace, "count": len(results)}
+    hold: BodyHold | None = request.scope.get("state", {}).get(BODY_HOLD_STATE_KEY)
+    if hold is not None:
+        hold.reply_counted = True
+    return Response(_search_reply(results, namespace, hold), media_type="application/json")
 
 
 @router.post("/v1/rag/upsert")
@@ -1948,6 +1998,8 @@ async def mcp_invoke(tool_name: str, request: Request):
         body_hold: BodyHold | None = request.scope.get("state", {}).get(BODY_HOLD_STATE_KEY)
         result = await mcp_gateway.invoke(tool_name, payload, caller=upstream_id_for(principal.tenant_id),
                                           deadline_s=deadline_s, hold=body_hold and body_hold.grow_by)
+        if body_hold is not None:
+            body_hold.reply_counted = True
         # Written here, not by FastAPI, which walks a returned dict value by value: 0.5 s of the event loop for 3 MB.
         return JSONResponse({"status": "ok", "tool": tool_name, "result": result})
     except MCPToolNotFound:

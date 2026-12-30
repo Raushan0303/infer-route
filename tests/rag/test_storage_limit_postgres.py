@@ -376,6 +376,31 @@ async def test_a_tenant_deletes_its_own_documents_and_no_others(db, conn):
 
 
 @pytest.mark.asyncio
+async def test_a_deletion_gives_back_what_was_counted_for_documents_of_an_earlier_release(db, conn):
+    """It let 40 KB of numbers like 1e308 in. They take 2 KB on the disk, packed, and 1.7 MB when Postgres writes them out."""
+    long = [Document(id=f"long{i}", content="a", metadata={"x": [1e308, 1e-300] * 2_800}) for i in range(4)]
+    plain = _documents("plain1", "plain2")
+    store = VectorStore(db)
+    await store.upsert(TENANT, "kb", plain)
+    without = (await _held(conn))[0]
+    await VectorStore(db).upsert(TENANT, "kb", long)  # by another instance: this one's memory does not have them
+    await _only_in_memory(store, "here1", "here2")
+    counted, summed = await _held(conn)
+    one = (counted - without) / 4
+    assert counted == summed and one > 2_000
+
+    assert await store.delete(TENANT, "kb", ["long0", "long1", "here1", "plain1", "never"]) == 4
+    assert await _texts(conn) == {"long2": "a", "long3": "a", "plain2": "a"}
+    counted, summed = await _held(conn)
+    assert counted == summed == without // 2 + 2 * one
+    await store.upsert(TENANT, "kb", _documents("long2"))  # replaced by one without them
+    assert len(set(await _held(conn))) == 1
+    assert await store.delete(TENANT, "kb", ["long3", "long2", "plain2"]) == 3
+    assert await _held(conn) == (0, 0)
+    assert await store.delete(TENANT, "kb", None) == 1  # here2
+
+
+@pytest.mark.asyncio
 async def test_another_instance_does_not_find_a_deleted_document_in_its_memory(db):
     here, there = VectorStore(db), VectorStore(db)
     for store in (here, there):

@@ -17,8 +17,10 @@ or not, stopped every other tenant's for 5 s and more. So three things here:
   interpreter copies the body there and back: 328 MiB at its peak for 27 MiB
   of text with one emoji, where the steps take 115.
 - BodiesInFlight bounds the memory of the bodies held at once, per tenant and
-  in all. It counts what a body takes in Python, not its bytes on the wire:
-  one emoji makes Python keep the whole text around it at 4 bytes a letter.
+  in all, with what a call asked for beside them (vectors, a tool's result, the
+  documents a search found) and its reply until that has been read (reply.py).
+  It counts what a body takes in Python, not its bytes on the wire: one emoji
+  makes Python keep the whole text around it at 4 bytes a letter.
 
 The scan and the count run in BodySizeLimitMiddleware (middleware.py), on
 every route's body; the routes read theirs with read_json_object() or
@@ -306,6 +308,12 @@ class BodiesInFlight:
         else:
             self._held.pop(caller, None)
 
+    def refusal_for(self, principal: Principal) -> GatewayError | None:
+        """The 429 for a call that brings no body to count, and may get a large reply: when its tenant's calls hold all
+        they may. No body gets a tenant there, only replies it has not read (reply.py)."""
+        full = self.held_by(principal.tenant_id) >= settings.max_body_bytes_in_flight_per_tenant
+        return _tenant_full(principal) if full and principal.is_tenant else None
+
 
 class BodyHold:
     """One request's part of BodiesInFlight, given back once, by the last part of the call that uses the body.
@@ -321,6 +329,8 @@ class BodyHold:
         self._announced = 0
         self._arrived = 0
         self._holders = 1
+        self._documents = 0
+        self.reply_counted = False  # the route has counted its reply with grow_by()
 
     def grow_to(self, *, announced: int, arrived: int) -> None:
         """Hold this much, or raise the 429 (the tenant's limit) or 503 (the process's) and hold what it did.
@@ -346,9 +356,26 @@ class BodyHold:
             self.give_back()
             raise
 
+    def count_reply(self, more: int) -> None:
+        """Hold the reply's bytes while they go out (ReplyInPieces), and fewer when they have gone. Never refused: it is
+        paid for by now."""
+        if not self.reply_counted:
+            self._set(self._announced + more, self._arrived + more)
+
+    def grow_by_document(self, size: int) -> None:
+        """grow_by() for one a search has read, until give_back_documents()."""
+        self.grow_by(size)
+        self._documents += size
+
+    def give_back_documents(self) -> None:
+        """The call has done with the documents its search read."""
+        self._set(self._announced - self._documents, self._arrived - self._documents)
+        self._documents = 0
+
     def give_back(self) -> None:
         """Hold nothing from now on: the body was refused, and its bytes are not kept."""
         self._set(0, 0)
+        self._documents = 0
 
     def _set(self, announced: int, arrived: int) -> None:
         self._bodies.add(self._caller, announced=announced - self._announced, arrived=arrived - self._arrived)
@@ -365,8 +392,8 @@ class BodyHold:
 
 def _gateway_full() -> GatewayError:
     gateway_overloaded_total.labels(cause="body_bytes").inc()
-    return GatewayError(503, "The gateway holds as many bytes of request bodies and embeddings as it can; try again "
-                             "shortly",
+    return GatewayError(503, "The gateway holds as many bytes of request bodies, embeddings and replies as it can; "
+                             "try again shortly",
                         error_type="server_error", code="gateway_overloaded",
                         headers=_RETRY_AFTER)
 
@@ -376,8 +403,8 @@ def _tenant_full(principal: Principal | None) -> GatewayError:
     limit = settings.max_body_bytes_in_flight_per_tenant
     return GatewayError(429, f"This tenant's calls in flight already hold as much of its {limit} bytes of request "
                              "bodies as leaves no room for this one (plain text counts twice its size, an image three "
-                             "times, text with an emoji about six times, and an embedding asked for 768 bytes and "
-                             "5 for each of its numbers); send it when one ends",
+                             "times, text with an emoji about six times, an embedding asked for 768 bytes and 5 for "
+                             "each of its numbers, and a reply its size until it has been read); send it when one ends",
                         error_type="rate_limit_error", code="tenant_concurrency_limit",
                         headers=_RETRY_AFTER, extra={"limit": limit})
 

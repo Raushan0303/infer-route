@@ -46,9 +46,11 @@ from collections.abc import Mapping
 from typing import TYPE_CHECKING
 
 import uvicorn
+from uvicorn.protocols.http.httptools_impl import HttpToolsProtocol
 
 from app.core.config import Settings, settings
 from app.core.open_calls import OpenCalls
+from app.gateway.reply import CONNECTION_STATE_KEY
 
 if TYPE_CHECKING:
     from fastapi import FastAPI
@@ -70,8 +72,54 @@ HEALTH_PROBE_TIMEOUT_S = 3.0
 _WILDCARD_HOSTS = {"": "127.0.0.1", "0.0.0.0": "127.0.0.1", "::": "::1"}
 
 
+# What a request may send that is no body: its address and headers, and what may follow a body sent in chunks. As much as
+# uvicorn allows with its other parser, h11, and many times what proxies let through (nginx 32 KiB).
+MAX_HEAD_BYTES = 64 * 1024
+# Each header takes some 100 bytes of memory more than it was sent as. Apache and gunicorn take 100 of them.
+MAX_HEADERS = 200
+# Requests a client may send on one connection ahead of their replies. Hardly any client sends one.
+MAX_REQUESTS_AHEAD = 16
+
+
 class MoreThanOneWorker(RuntimeError):
     """WEB_CONCURRENCY asks for workers this entrypoint never starts."""
+
+
+class GatewayConnection(HttpToolsProtocol):
+    """uvicorn's own choice of protocol, with what it leaves out. It holds whatever a client sends before the gateway
+    has a request to look at, so this needs no key: 50 MB of headers were 0.5 to 2.4 GB of memory, and 37 MB of small
+    requests sent ahead on 20 connections 3 GB (SEC-R6-1, the walk).
+
+    And it tells each request its connection: how much of a reply the client has not taken yet is seen there alone
+    (app/gateway/reply.py).
+    """
+
+    def connection_made(self, transport: asyncio.Transport) -> None:  # type: ignore[override]
+        super().connection_made(transport)
+        self.app_state = {**self.app_state, CONNECTION_STATE_KEY: transport}  # uvicorn copies it to each request's state
+        self._head_bytes = 0
+
+    def data_received(self, data: bytes) -> None:
+        self._head_bytes += len(data)
+        super().data_received(data)
+        if self._head_bytes > MAX_HEAD_BYTES and not self.transport.is_closing():
+            self.logger.warning("Request headers are too large.")
+            self.send_400_response("Request headers are too large.")
+
+    def on_header(self, name: bytes, value: bytes) -> None:
+        if len(self.headers) >= MAX_HEADERS:
+            raise ValueError("too many headers")  # uvicorn answers 400 and closes the connection
+        super().on_header(name, value)
+
+    def on_headers_complete(self) -> None:
+        self._head_bytes = 0
+        if len(self.pipeline) >= MAX_REQUESTS_AHEAD:
+            raise ValueError("too many requests ahead of their replies")  # the same
+        super().on_headers_complete()
+
+    def on_body(self, body: bytes) -> None:
+        self._head_bytes = 0
+        super().on_body(body)
 
 
 class GatewayServer(uvicorn.Server):
@@ -140,6 +188,7 @@ def production_config(gateway: FastAPI, config: Settings = settings) -> uvicorn.
         gateway,
         host=config.gateway_host,
         port=config.gateway_port,
+        http=GatewayConnection,
         reload=False,
         workers=1,
         timeout_lame_duck=config.shutdown_drain_s,

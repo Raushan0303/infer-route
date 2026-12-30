@@ -21,6 +21,7 @@ from app.core.redis_store import RedisBreakers
 from app.core.redis_store import redis_client as _breaker_redis_client
 from app.gateway.admin import admin_router
 from app.gateway.embeddings import ObservedEmbeddings
+from app.gateway.body import BodiesInFlight
 from app.gateway.catalog import catalog_router
 from app.gateway import usage_writer
 from app.gateway.readiness import Readiness, postgres_ride_out, standard_checks
@@ -752,9 +753,10 @@ add_framework_error_handlers(app)  # FastAPI's own errors in OpenAI's shape too
 app.add_middleware(TracingMiddleware)
 app.add_middleware(RateLimitMiddleware)
 # Inside auth, which names the tenant, and before any route reads a body.
-app.add_middleware(InFlightLimitMiddleware)
+bodies_in_flight = BodiesInFlight()
+app.add_middleware(InFlightLimitMiddleware, bodies=bodies_in_flight)
 app.add_middleware(AuthMiddleware)
-app.add_middleware(BodySizeLimitMiddleware)
+app.add_middleware(BodySizeLimitMiddleware, bodies=bodies_in_flight)
 # Outside everything that waits, and inside the layers that put their headers on every reply.
 app.add_middleware(StopMiddleware, open_calls=open_calls)
 app.add_middleware(TraceContextMiddleware)

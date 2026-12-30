@@ -7,10 +7,11 @@ import sys
 import time
 from array import array
 from collections import Counter, OrderedDict
-from collections.abc import Callable, Sequence
+from collections.abc import AsyncGenerator, AsyncIterable, Callable, Sequence
+from contextlib import aclosing
 from dataclasses import dataclass, field
-from itertools import chain
-from typing import TypeGuard
+from itertools import islice
+from typing import Any, TypeGuard
 from weakref import WeakValueDictionary
 
 from app.core.config import settings
@@ -19,6 +20,7 @@ from app.core.connection_share import PoolBusy, tenant_connection
 from app.core.database import POOL_ACQUIRE_TIMEOUT_S, Database, DataError, UndefinedColumnError, UndefinedTableError, db
 from app.core.tenant_storage import DataRefused, StorageFull, Store, Write, WrittenTooMuch
 from app.observability.metrics import rag_documents_forgotten_total
+from app.rag.counted import count_held
 from app.rag.degraded import note_degraded_search
 
 logger = logging.getLogger("inferroute")
@@ -30,7 +32,9 @@ class Document:
     content: str
     embedding: Sequence[float] = field(default_factory=list)
     namespace: str = ""
-    metadata: dict = field(default_factory=dict)
+    # A dict as a caller gave it, or the JSON as Postgres wrote it. Nothing between Postgres and the caller has to look
+    # into that, and parsed it can take 24 times its size.
+    metadata: dict | str = field(default_factory=dict)
     # The model `embedding` was made with: the store's, set when it is stored.
     embedding_model: str | None = None
     persisted: bool = True  # False: Postgres did not take it, so only this process's memory has it
@@ -120,20 +124,46 @@ RAG_STORE = Store("rag", "RAG documents",
                   f"SELECT COALESCE(sum({_DOCUMENT_BYTES}), 0) FROM rag_documents WHERE tenant_id = $1")
 _BYTES_OF_THESE = f"""SELECT COALESCE(sum({_DOCUMENT_BYTES}), 0) FROM rag_documents
     WHERE tenant_id = $1 AND namespace = $2 AND id = ANY($3::text[])"""
-# $3 NULL: every document of the namespace.
-_DELETE_DOCUMENTS = f"""DELETE FROM rag_documents WHERE tenant_id = $1 AND namespace = $2
-    AND ($3::text[] IS NULL OR id = ANY($3::text[])) RETURNING id, {_DOCUMENT_BYTES} AS bytes"""
+# $3 NULL: every document of the namespace. Only their number and bytes come back, and how many of $4 were there: the
+# ids of a tenant's 200,000 tiny documents took 60 MiB, and 1 GiB has room for ten times as many.
+_DELETE_DOCUMENTS = f"""WITH gone AS (DELETE FROM rag_documents WHERE tenant_id = $1 AND namespace = $2
+    AND ($3::text[] IS NULL OR id = ANY($3::text[])) RETURNING {_DOCUMENT_BYTES} AS bytes)
+    SELECT count(*) AS documents, COALESCE(sum(bytes), 0) AS bytes, (SELECT count(*) FROM rag_documents
+        WHERE tenant_id = $1 AND namespace = $2 AND id = ANY($4::text[])) AS of_these FROM gone"""
+# Documents are read from Postgres so many rows and so many bytes at a time: only a batch is held besides what is kept.
+# By rows alone, one of 200 was 340 MiB: Postgres writes 1e308 out as 309 digits, so 40 KB of metadata came as 1.7 MB.
+# A row larger than that comes by itself.
+_BATCH_ROWS = 200
+_BATCH_BYTES = 3 * 1024 * 1024
+_SHORT_ROW_BYTES = _BATCH_BYTES // _BATCH_ROWS  # so that a batch of rows can be asked for before their sizes are known
+
+
+def _sized(rows: str, short: str) -> str:
+    """The documents that `rows` selects, in its order, with the `size` of each in bytes as Postgres writes it out. One
+    no longer than `short` has its text and metadata with it, a longer one NULL in their place (_whole reads those).
+
+    OFFSET 0 has Postgres write out each metadata once, and only those that `rows` leaves.
+    """
+    return f"""SELECT tenant_id, namespace, id, size, CASE WHEN size <= {short} THEN content END AS content,
+        CASE WHEN size <= {short} THEN metadata END AS metadata
+    FROM (SELECT *, octet_length(content) + COALESCE(octet_length(metadata), 0) AS size
+          FROM (SELECT tenant_id, namespace, id, content, metadata::text AS metadata FROM ({rows}) d OFFSET 0) d) d"""
+
+
+_THESE_DOCUMENTS = _sized("""SELECT tenant_id, namespace, id, content, metadata FROM rag_documents
+    WHERE tenant_id = $1 AND namespace = $2 AND id = ANY($3::text[])""", "$4")
+_LONG_DOCUMENTS = """SELECT tenant_id, namespace, id, content, metadata::text AS metadata FROM rag_documents
+    JOIN unnest($1::text[], $2::text[], $3::text[]) AS long(of_tenant, in_namespace, long_id)
+    ON (tenant_id, namespace, id) = (of_tenant, in_namespace, long_id)"""
 # Each tenant's newest documents, as many as memory keeps (the keyword index's start, warm()),
 # newest first across tenants: a process-wide budget then fills with what was written last.
-_NEWEST_DOCUMENTS = """SELECT tenant_id, namespace, id, content, metadata FROM (
+_NEWEST_DOCUMENTS = _sized("""SELECT tenant_id, namespace, id, content, metadata FROM (
     SELECT tenant_id, namespace, id, content, metadata, created_at,
            row_number() OVER (PARTITION BY tenant_id ORDER BY created_at DESC, id) AS newest
     FROM rag_documents) d
-    WHERE newest <= $1 ORDER BY created_at DESC, id"""
-_NEWEST_OF_TENANT = """SELECT tenant_id, namespace, id, content, metadata FROM rag_documents
-    WHERE tenant_id = $2 ORDER BY created_at DESC, id LIMIT $1"""
-# Rows read from Postgres per round trip while documents are loaded: only a batch is held besides what is kept.
-_WARM_BATCH_ROWS = 200
+    WHERE newest <= $2 ORDER BY created_at DESC, id""", "$1")
+_NEWEST_OF_TENANT = _sized("""SELECT tenant_id, namespace, id, content, metadata FROM rag_documents
+    WHERE tenant_id = $3 ORDER BY created_at DESC, id LIMIT $2""", "$1")
 
 
 # Which of these documents Postgres holds just as they are here (recheck_unpersisted).
@@ -198,6 +228,54 @@ class _Pauses:
         if time.monotonic() - self._since >= _STEP_S:
             await asyncio.sleep(0)
             self._since = time.monotonic()
+
+
+@dataclass(frozen=True)
+class _Row:
+    """A document of rag_documents, whole."""
+
+    tenant_id: str
+    namespace: str
+    id: str
+    content: str
+    metadata: str  # JSON
+
+
+def _row(row: Any) -> _Row:
+    return _Row(row["tenant_id"], row["namespace"], row["id"], row["content"], row["metadata"] or "{}")
+
+
+async def _whole(conn: Any, sized: AsyncIterable[Any]) -> AsyncGenerator[_Row, None]:
+    """The documents of a _sized() statement's rows, in their order, no more than _BATCH_BYTES of them held at a time
+    (or one that is larger). One deleted since its row was read is passed over."""
+    batch: list[Any] = []
+    size = 0
+    async for row in sized:
+        if batch and size + row["size"] > _BATCH_BYTES:
+            for whole in await _with_long_ones(conn, batch):
+                yield _row(whole)
+            batch, size = [], 0
+        batch.append(row)
+        size += row["size"]
+    for whole in await _with_long_ones(conn, batch):
+        yield _row(whole)
+
+
+async def _each(rows: list[Any]) -> AsyncGenerator[Any, None]:
+    for row in rows:
+        yield row
+
+
+async def _with_long_ones(conn: Any, batch: list[Any]) -> list[Any]:
+    """The batch's rows: those that came without their text are read now, all in one statement."""
+    long = [row for row in batch if row["content"] is None]
+    if not long:
+        return batch
+    keys = [[row[name] for row in long] for name in ("tenant_id", "namespace", "id")]
+    read = {(row["tenant_id"], row["namespace"], row["id"]): row for row in await conn.fetch(_LONG_DOCUMENTS, *keys)}
+    whole = (row if row["content"] is not None else read.get((row["tenant_id"], row["namespace"], row["id"]))
+             for row in batch)
+    return [row for row in whole if row is not None]
 
 
 async def _write_documents(conn, tenant_id: str, namespace: str, documents: list[Document], *,
@@ -299,6 +377,10 @@ def _keyword_entry(doc: Document) -> dict:
     return {"id": doc.id, "counts": Counter(tokens), "length": len(tokens), "content": doc.content}
 
 
+_FEW_NOTES_BYTES = 64 * 1024
+_WORDS_AT_A_TIME = 50_000  # counted in one step: some ms
+
+
 class _KeywordSearch:
     """One keyword search's notes: what BM25 needs of each document of its namespace, and not the document.
 
@@ -312,17 +394,31 @@ class _KeywordSearch:
         if len(query) > SEARCHED_CHARS:
             query = f"{query[:SEARCHED_CHARS // 2]} {query[-SEARCHED_CHARS // 2:]}"
         self._ns_key = ns_key
-        self._words = set(query.lower().split())
+        self._words = {word: number for number, word in enumerate(set(query.lower().split()))}
         self._noted: set[str] = set()
-        self.found: list[tuple[str, int, dict[str, int]]] = []  # each one's id, its length, and its count of each word asked for
+        self.found: list[tuple[str, int, int]] = []  # each one's id, its length, and how many of the words it has
+        # Those words of all of them in turn: each one's number, and how often it is there. As dicts by word, those of a
+        # question of 10,900 words and 110 documents that have them all were 23 MiB, and 30 such searches 700.
+        self.words = array("I")
+        self.times = array("I")
+        self._counted = 0
 
     def note(self, ns_key: str, entry: dict) -> None:
         """Take down a document's _keyword_entry, once, if it is of the namespace searched."""
         if ns_key == self._ns_key and entry["id"] not in self._noted:
             self._noted.add(entry["id"])
             counts = entry["counts"]
-            words = counts.keys() & self._words  # walks the smaller side, in C
-            self.found.append((entry["id"], entry["length"], {word: counts[word] for word in words}))
+            words = counts.keys() & self._words.keys()  # walks the smaller side, in C
+            self.found.append((entry["id"], entry["length"], len(words)))
+            self.words.extend(map(self._words.__getitem__, words))
+            self.times.extend(map(counts.__getitem__, words))
+
+    def count(self) -> None:
+        """Count the notes as held by the call, or raise its 429 or 503. A usual search's are too few to count."""
+        held = 2 * self.words.itemsize * len(self.words)
+        if held > self._counted + _FEW_NOTES_BYTES:
+            count_held(held - self._counted)
+            self._counted = held
 
 
 def _memory_cost(doc: Document, keyword_entry: dict) -> int:
@@ -536,20 +632,21 @@ class VectorStore:
         out_of_date: set[str] = set()
         self._loads.append(out_of_date)
         try:
-            async with conn.transaction(readonly=True):
-                async for row in conn.cursor(newest_first, *args, prefetch=_WARM_BATCH_ROWS):
+            async with (conn.transaction(readonly=True),
+                        aclosing(_whole(conn, conn.cursor(newest_first, _SHORT_ROW_BYTES, *args,
+                                                          prefetch=_BATCH_ROWS))) as rows):
+                async for row in rows:
                     await pauses.point()
-                    tenant_id, ns_key = row["tenant_id"], self._ns_key(row["tenant_id"], row["namespace"])
+                    tenant_id, ns_key = row.tenant_id, self._ns_key(row.tenant_id, row.namespace)
                     tenants.add(tenant_id)
-                    entry = self._bm25_index.get(ns_key, {}).get(row["id"])
+                    entry = self._bm25_index.get(ns_key, {}).get(row.id)
                     keep = entry is None and tenant_id not in out_of_date
                     if search is None and not keep:
                         continue
                     if entry is not None:
-                        cost = self._remembered[tenant_id][ns_key, row["id"]]
+                        cost = self._remembered[tenant_id][ns_key, row.id]
                     else:
-                        doc = Document(id=row["id"], content=row["content"], namespace=row["namespace"],
-                                       metadata=json.loads(row["metadata"]) if row["metadata"] else {})
+                        doc = Document(id=row.id, content=row.content, namespace=row.namespace, metadata=row.metadata)
                         _as_remembered(doc)
                         entry = _keyword_entry(doc)
                         cost = _memory_cost(doc, entry)
@@ -789,7 +886,7 @@ class VectorStore:
 
         From Postgres, all or none, then from this process's memory. Another
         instance that has one in memory leaves it out of what it finds, and
-        forgets it, when it asks Postgres for its text (get_document): the row
+        forgets it, when it asks Postgres for its text (documents()): the row
         is gone, or, for a document Postgres never took, the deletion's time is
         there. That time is the namespace's, so its other documents of that
         kind go too. Raises when Postgres cannot be asked: a document is not
@@ -806,22 +903,22 @@ class VectorStore:
                 # The lock an upsert takes too, and before it touches a document, so neither waits for the other in turn.
                 held = await tenant_storage.hold(conn, tenant_id, RAG_STORE,
                                                  self._limit(max_stored_bytes)) if counted else None
-                rows = await conn.fetch(_DELETE_DOCUMENTS, tenant_id, namespace, ids)
+                gone = await conn.fetchrow(_DELETE_DOCUMENTS, tenant_id, namespace, ids, list(here))
                 if held is not None:
-                    await tenant_storage.add(conn, tenant_id, held, -int(sum(row["bytes"] for row in rows)))
+                    await tenant_storage.add(conn, tenant_id, held, -int(gone["bytes"]))
                     await tenant_storage.note_deletion(conn, tenant_id, RAG_STORE, namespace)
-            deleted = {row["id"] for row in rows}
+            count = gone["documents"] + len(here) - gone["of_these"]  # and those that only this process had
         except DataError as e:
             raise DataRefused(e.sqlstate) from None
         except UndefinedTableError:
-            deleted = set()  # Postgres answered: it has no RAG table, so memory is all there is
+            count = len(here)  # Postgres answered: it has no RAG table, so memory is all there is
         for doc_id, doc in here.items():
             if self._store.get(ns_key, {}).get(doc_id) is doc:
                 self._forget(tenant_id, ns_key, doc_id)
         if self._loads:
             self._ask_again(tenant_id)  # one under way may have read them before they went
-        logger.info("Deleted %d documents from namespace '%s'", len(deleted | here.keys()), ns_key)
-        return len(deleted | here.keys())
+        logger.info("Deleted %d documents from namespace '%s'", count, ns_key)
+        return count
 
     def _forget(self, tenant_id: str, ns_key: str, doc_id: str) -> None:
         order = self._remembered[tenant_id]
@@ -945,8 +1042,10 @@ class VectorStore:
         if tenant_id in self._remembered:
             self._remembered.move_to_end(tenant_id)
         pauses = _Pauses()
+        search.count()  # what it noted while it loaded them
         for entry in list(self._bm25_index.get(ns_key, {}).values()):  # a copy: an upsert may come in during a pause
             search.note(ns_key, entry)
+            search.count()
             await pauses.point()
         found = search.found
         if not found:
@@ -955,17 +1054,21 @@ class VectorStore:
         avg_doc_len = sum(length for _, length, _ in found) / len(found)
         k1 = 1.5
         b = 0.75
-        doc_freq = Counter(chain.from_iterable(counts for _, _, counts in found))
+        doc_freq: Counter[int] = Counter()
+        for start in range(0, len(search.words), _WORDS_AT_A_TIME):
+            doc_freq.update(search.words[start:start + _WORDS_AT_A_TIME])
+            await pauses.point()
         N = len(found)
-        idf = {token: max(0, ((N - df + 0.5) / (df + 0.5) + 1)) for token, df in doc_freq.items()}
+        weight = {word: max(0, (N - df + 0.5) / (df + 0.5) + 1) * (k1 + 1) for word, df in doc_freq.items()}
         scores = []
+        words = zip(search.words, search.times, strict=True)
 
-        for doc_id, length, counts in found:
+        for doc_id, length, has in found:
             await pauses.point()
             score = 0.0
-            length_norm = k1 * (1 - b + b * length / avg_doc_len) if counts else 0.0
-            for token, tf in counts.items():
-                score += idf[token] * (tf * (k1 + 1)) / (tf + length_norm)
+            length_norm = k1 * (1 - b + b * length / avg_doc_len) if has else 0.0
+            for word, tf in islice(words, has):
+                score += weight[word] * tf / (tf + length_norm)
             if score > 0:
                 scores.append((doc_id, score))
 
@@ -973,37 +1076,49 @@ class VectorStore:
         scores.sort(key=lambda x: (-x[1], x[0]))
         return scores[:top_k or settings.rag_top_k]
 
-    async def get_document(self, tenant_id: str, namespace: str, doc_id: str) -> Document | None:
+    async def documents(self, tenant_id: str, namespace: str, ids: list[str]) -> AsyncGenerator[Document, None]:
+        """The namespace's documents with these ids, each as Postgres, or else memory, has it. In no order, and one
+        that was deleted since the search had it is left out.
+
+        They are read a batch at a time (_whole), and the caller counts what has come before it takes the next.
+        """
         ns_key = self._ns_key(tenant_id, namespace)
-        remembered = self._store.get(ns_key, {}).get(doc_id)
+        here = self._store.get(ns_key, {})
+        remembered = {doc_id: here[doc_id] for doc_id in ids if doc_id in here}
+        left = dict.fromkeys(ids)
         # Try Postgres first
         try:
             async with tenant_connection(self._db, tenant_id) as conn:
-                row = await conn.fetchrow(
-                    "SELECT id, content, namespace, metadata FROM rag_documents WHERE id = $1 AND tenant_id = $2 AND namespace = $3",
-                    doc_id, tenant_id, namespace,
-                )
-                if row:
-                    return Document(
-                        id=row["id"],
-                        content=row["content"],
-                        namespace=row["namespace"],
-                        metadata=json.loads(row["metadata"]) if row["metadata"] else {},
-                    )
-                if remembered is not None and (
-                        remembered.persisted
-                        or remembered.taken_at < await self._deleted_up_to(conn, tenant_id, namespace)):
-                    # Postgres had it and has it no more, or never had it: deleted, by another instance (delete()).
-                    if self._store.get(ns_key, {}).get(doc_id) is remembered:
-                        self._forget(tenant_id, ns_key, doc_id)
-                    return None
+                rows = await conn.fetch(_THESE_DOCUMENTS, tenant_id, namespace, ids, _SHORT_ROW_BYTES)
+                async with aclosing(_whole(conn, _each(rows))) as whole:
+                    async for row in whole:
+                        del left[row.id]
+                        yield Document(id=row.id, content=row.content, namespace=row.namespace, metadata=row.metadata)
+                missing = {doc_id: doc for doc_id, doc in remembered.items() if doc_id in left}
+                deleted_up_to = -math.inf
+                if any(not doc.persisted for doc in missing.values()):
+                    deleted_up_to = await self._deleted_up_to(conn, tenant_id, namespace)
+                for doc_id, doc in missing.items():
+                    if doc.persisted or doc.taken_at < deleted_up_to:
+                        # Postgres had it and has it no more, or never had it: deleted, by another instance (delete()).
+                        del left[doc_id]
+                        if self._store.get(ns_key, {}).get(doc_id) is doc:
+                            self._forget(tenant_id, ns_key, doc_id)
         except UndefinedTableError:
             pass
         except Exception as e:
             note_degraded_search()
-            logger.debug("Postgres get_document failed, falling back to in-memory: %s", e)
+            logger.debug("Reading documents from Postgres failed, falling back to in-memory: %s", e)
 
-        return self._store.get(ns_key, {}).get(doc_id)
+        for doc_id in left:
+            kept = self._store.get(ns_key, {}).get(doc_id)
+            if kept is not None:
+                yield kept
+
+    async def get_document(self, tenant_id: str, namespace: str, doc_id: str) -> Document | None:
+        """One of documents(), or None."""
+        async with aclosing(self.documents(tenant_id, namespace, [doc_id])) as found:
+            return await anext(found, None)
 
     async def list_namespaces(self, tenant_id: str) -> list[str]:
         # Try Postgres first

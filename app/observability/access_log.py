@@ -197,6 +197,16 @@ def _routes_of(app) -> list:
     return list(iter_route_contexts(routes)) if iter_route_contexts is not None else routes
 
 
+# No path of the gateway's is as long. One of 60 KB, from a caller without a key too, was a log line of 120 to 240 KB,
+# and as much in each span that waits to be sent.
+_MAX_SHOWN_PATH = 256
+
+
+def shown_path(path: str) -> str:
+    """A path a caller wrote, cut for a log line or a span."""
+    return path if len(path) <= _MAX_SHOWN_PATH else path[:_MAX_SHOWN_PATH] + "..."
+
+
 @dataclass
 class _AccessLine:
     scope: Scope
@@ -221,7 +231,7 @@ class _AccessLine:
         client = self.scope.get("client")
         return {
             "method": self.scope.get("method"),
-            "path": get_route_path(self.scope),
+            "path": shown_path(get_route_path(self.scope)),
             "route": route_template(self.scope),
             "status": status,
             "duration_ms": round(self.seconds * 1000, 1),

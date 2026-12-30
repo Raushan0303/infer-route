@@ -4583,3 +4583,75 @@ In every run now each billed call has its row, none was refused by the outbox, t
 - Default taken 2026-12-30, owner to confirm: 16,384 open files, in the start and in the compose file; 64 of them kept back.
 - Default taken 2026-12-30, owner to confirm: with no file left a new call gets the 503 `gateway_overloaded` that a full gateway gives, not a code of its own.
 - Default taken 2026-12-30, owner to confirm: tickets for LogLinesLost (any line in 30 minutes, or 60 s stuck), InferRouteOpenFilesHigh (80% for 15 minutes), AlertmanagerNotScraped (10 minutes), ProviderCallsSlow and ModelFailing (above); a page for InferRouteOpenFilesAlmostOut (95% for 2 minutes).
+
+## Lane mem (2026-12-30): what changed and why
+
+A few bytes from a tenant could become hundreds of megabytes that no limit saw. Measured on a real Postgres and a real gateway process, unless it says otherwise.
+
+**A search counted for its 50 bytes, and brought 8.6 MB** (SEC-R6-1)
+
+- Postgres keeps the numbers of a document's metadata as `numeric`, which knows no exponent: `1e308` comes back as 309 digits, `1e-300` as 302. So 40 KB of metadata, the limit, were 1.7 MB in every search, every reply and every load. The limit now counts a number at the digits Postgres gives it back in. A few such numbers (a p-value) take little and go in as before.
+- 30 searches at once by one tenant on the default plan, whose replies nobody read, took the process from 219 to 698 MiB, all 30 answered. Two such tenants took it from 173 to 1,471 MiB, and 200 searches on a larger plan from 219 to 2,585 (both measured by the reviewer). Now 30 take it from 229 to 420 MiB with documents an earlier release let in: 7 are answered and 23 get a 429, while another tenant's search takes 0.01 to 0.03 s. 200 take it to between 565 and 701, with 14 of the large replies held.
+- What is in use then is what is counted. In a test whose Postgres is a stand-in, 200 such searches held 119 MiB where 117 were counted, 130 for a moment, and the process grew by 120 MiB. With a real Postgres it grew by three to four times that. The rest is most likely freed memory that macOS's allocator had not given back; that was not looked into.
+- The documents a search finds now count in the tenant's memory in flight as they are read (`app/rag/counted.py`), from the RAG cache as from Postgres, and so does the reply until its client has read it. With no room the search is a 429 or 503, billed for the embedding it made and marked so.
+- A document's metadata stays the text Postgres wrote, from there to the reply. It was parsed (up to 24 times its size), cached, parsed again and walked value by value.
+
+**Documents were read 200 rows at a time, however long**
+
+- They are read by bytes now, 3 MiB at a time, at a start, in a search and when a tenant's are loaded back. A row longer than that comes alone. The first search of a tenant with 200 such documents took the process from 246 to 665 MiB, and now from 172 to 299; four at once from 354 to 1,876 in 8.1 s, and now from 172 to 450 in 2.0 s. A start peaked at 644 MiB, and now at 267.
+- After a start fewer of these documents are in memory, 37 of 200 where it was 68, and that is right: as text each takes 1.7 MB, as parsed numbers it took 0.96. What is counted is what they take (62.7 and 62.8 MiB). A usual document takes 1.9 KiB, where it took 2.6.
+- A deletion gives back exactly what was counted, also for documents of an earlier release. It asks Postgres for their number and bytes, no longer for each id: 200,000 ids were 60 MiB.
+
+**A reply was over when the server had it, not when the client did**
+
+- The server keeps what the client has not taken, on every route. A large reply gave its place and its bytes back at once and stayed in memory for as long as nobody read it. One over 64 KiB now goes out in pieces, and until the last has gone the call goes on and the reply counts (`app/gateway/reply.py`).
+- A client that takes nothing at all for as long as a body may take to arrive (120 s, up to twice that) loses its connection. One that always takes something keeps it: at 0.1 KB a second for over an hour of a clock moved by hand, and in a Linux container at 80 KB a second with 2 s of patience. On Linux what the kernel still holds for the client is asked too; without that, this client was let go of.
+- Bytes and headers are the same as before, for GET and HEAD, for replies without a body, of one piece, a byte more, 5 MB, in chunks without a length and broken off in the middle, and for event streams, which are never timed. The gateway compresses nothing, so there was nothing to test there.
+- While a tenant's unread replies fill its 128 MiB, every route is a 429 for it, `/v1/usage` too. The operator is never refused for that.
+
+**A neighbour waited for each of these replies**
+
+- One tenant that asked one question again and again, 10 times a second, for documents like those, made another's chats take 556 ms where they took 62 (the reviewer's numbers). Each reply was read from the cache, parsed and written again in one go. Now no result over 256 KiB is cached or written out to find that out, and metadata is never parsed: a search of such documents takes 29 ms of the gateway's CPU, not 108, and one of usual documents 4, not 15. The chats beside it have not been measured again yet.
+- So a large result is embedded and paid for each time it is asked for.
+
+**What else a few bytes could take: every row of "What one tenant can take", and every route**
+
+- A keyword search noted each word of the question for each document. A question of 32 KB against 110 documents that have all its words took 23.3 MiB, and 30 at once 697, counted nowhere. It takes 9.2 now, and it counts. A usual search takes the same 2.9 ms as before.
+- Anybody, without a key, could send 50 MB of headers on one connection (529 MiB of memory; 2,390 for one long header), or small requests ahead of their replies: 37 MB on 20 connections were 2 million requests and 3,061 MiB. A connection is now closed past 64 KiB of address and headers, 200 headers or 16 requests ahead (`GatewayConnection` in `app/serve.py`). The same 50 MB take 2 MiB, and 85 MB of requests on 200 connections 10.
+- An address of 60 KB was written to the log whole (120 to 240 KB), and into its span. Both have its first 256 characters now.
+- The other ratios are in OPERATIONS.md, "From few bytes to many".
+
+**What it costs**
+
+- A search asks Postgres for its documents in one statement, where it was one for each. A batch with a document of over 15 KB takes one more.
+- A reply of up to 64 KiB costs what it did (47 µs, server and client). One of 200 KB costs 84 µs instead of 58, one of 8 MB 2.2 ms instead of 1.7.
+
+**For operators:** connect to Postgres directly or through a pooler in session mode, never in transaction mode. The turn a tenant's upserts take is a lock of the session. OPERATIONS.md says so at the sizing now (SEC-R6-2).
+
+**What an existing caller will notice**
+
+- Metadata full of numbers like `1e308` is a 400 where it went in. What is stored stays, and is found as before.
+- A call with a large reply keeps its place among its tenant's calls in flight until the reply has been read, and its duration in the log and the metrics is as long. A search, and any route while replies are unread, can get a 429 `tenant_concurrency_limit`.
+
+**Left**
+
+- Two such tenants at once, and the chats of a neighbour beside such searches, have not been measured on this code: the test databases went away on 2026-12-30. The tests that need a real Postgres were last run before the last changes.
+- Not counted: rows on their way from Postgres (3 MiB, or one longer row, for each of a tenant's 2 reads), an unread reply of up to 64 KiB for each connection, the vectors a lookup in the semantic cache reads (1.6 MB), the prompts of shadow calls.
+- A connection that never finishes its headers has no time limit, and how many connections there are is the load balancer's to limit.
+- An event stream whose client reads nothing keeps its place for up to `INFERROUTE_STREAM_MAX_S`, 30 minutes.
+- A server other than the shipped one (`python -m app.serve`) does not tell the gateway its connections, so there a client may take as long as it likes, and the limits on headers are the server's own.
+
+**Tests**
+
+- `tests/gateway/test_reply_held.py`, over a real socket and on a clock moved by hand: everything said of replies above, and that the count and the place are free again however a call ends. `tests/gateway/test_rag_held.py`: what searches hold, count and give back, by the bytes held, and how much JSON is parsed or written for one reply between two turns of a neighbour. `tests/rag/test_documents_by_bytes.py`, `tests/test_connection_bounds.py`. New cases in `test_rag_inputs.py`, `test_storage_limit_postgres.py`, `test_store.py` and `test_llm_span.py`.
+- Each change was taken out in a copy, 40 in all, and its tests failed.
+- Planted bugs, on the lines this lane changed and without a real Postgres or Redis: 222 of 240 killed. 10 of the others are in `equivalent.json`, one changes nothing (`rag_service.py`, which is no target of `ci/mutate.py`), and 7 in `store.py` need the tests with a real Postgres, which have not been run on them yet. `reply.py` and `counted.py` are new targets.
+
+**Defaults taken**
+
+- Default taken 2026-12-30, owner to confirm: a client that takes nothing of a large reply for `INFERROUTE_BODY_READ_TIMEOUT_S` (120 s, let go of between that and twice that) loses its connection; no setting of its own. Why: without an end, its place is gone for good.
+- Default taken 2026-12-30, owner to confirm: 64 KiB of address and headers, 200 headers and 16 requests ahead for each connection, no settings.
+- Default taken 2026-12-30, owner to confirm: a tenant whose unread replies hold its 128 MiB gets a 429 on every route.
+- Default taken 2026-12-30, owner to confirm: metadata's 40 KB count each number written out in full.
+- Default taken 2026-12-30, owner to confirm: search results over 256 KiB are not cached. The entries of the release before are not read, so each question misses once after the deploy.
+- Default taken 2026-12-30, owner to confirm: paths are cut at 256 characters in the log and in spans.

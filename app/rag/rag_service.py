@@ -1,11 +1,14 @@
 import hashlib
 import json
 import logging
+import sys
 import time
+from contextlib import aclosing
 from dataclasses import dataclass
 from app.core.config import settings
 from app.auth.tenant_data import delete_keys_matching
 from app.core.constants import RAG_KEY_PREFIX
+from app.rag.counted import count_held
 from app.rag.degraded import watching_searches
 from app.rag.embeddings import EmbeddingCall
 from app.rag.store import Document, UpsertResult, VectorStore
@@ -15,11 +18,19 @@ from app.observability.metrics import rag_query_total, rag_query_duration
 
 logger = logging.getLogger("inferroute")
 
+# A larger result is not cached. An entry is read whole before it can be counted (_count), by every search in flight at
+# once, and the five longest documents are 0.4 MB, or 1.2 of control characters, for a question of 50 bytes.
+MAX_CACHED_BYTES = 256 * 1024
+
+
+def _count(*texts: str) -> None:
+    count_held(sum(map(sys.getsizeof, texts)))
+
 
 @dataclass(frozen=True)
 class RetrievedDocuments:
     """What a query found, and the paid embedding call it took to find it."""
-    documents: list[dict]
+    documents: list[dict]  # each one's metadata is JSON text, for a reply to hold as it is
     # None: no call was made. The result came from this service's cache, or
     # there is no embedding service and BM25 alone ranked the documents.
     embedding_call: EmbeddingCall | None
@@ -67,7 +78,8 @@ class RAGService:
         version = await self._versions.current(tenant_id, namespace) if self._versions else None
         if version is None:
             return None
-        asked = json.dumps([namespace, version, top_k, query])
+        # "text": how an entry has its metadata. The release before this one has it parsed, under another key.
+        asked = json.dumps([namespace, version, top_k, query, "text"])
         return f"{RAG_KEY_PREFIX}:{tenant_id}:{hashlib.sha256(asked.encode()).hexdigest()}"
 
     async def query(
@@ -101,19 +113,27 @@ class RAGService:
         if self._redis and cache_key:
             try:
                 cached = await self._redis.get(cache_key)
-                if cached:
-                    rag_query_duration.observe(time.monotonic() - start)
-                    return RetrievedDocuments(json.loads(cached), embedding_call=None)
+                found = json.loads(cached) if cached else None
             except Exception as e:
                 logger.warning("RAG cache read error: %s", e)
+                found = None
+            if found is not None:
+                rag_query_duration.observe(time.monotonic() - start)
+                for document in found:
+                    _count(document["content"], document.get("metadata", ""))
+                return RetrievedDocuments(found, embedding_call=None)
 
         query_embedding, embedding_call = await self._retriever.embed_query(query)
         with watching_searches() as search:
             enriched = await self._search(tenant_id, namespace, query, query_embedding, top_k)
 
-        if self._redis and cache_key and not search.degraded:
+        # The texts alone first: a long result was written out only to be found too long, and held the event loop for it.
+        if self._redis and cache_key and not search.degraded and sum(
+                len(d["content"]) + len(d["metadata"]) for d in enriched) <= MAX_CACHED_BYTES:
             try:
-                await self._redis.setex(cache_key, self._cache_ttl, json.dumps(enriched))
+                entry = json.dumps(enriched, ensure_ascii=False).encode()
+                if len(entry) <= MAX_CACHED_BYTES:
+                    await self._redis.setex(cache_key, self._cache_ttl, entry)
             except Exception as e:
                 logger.warning("RAG cache write error: %s", e)
         if not search.degraded:  # Postgres answers: it may have what it once did not take
@@ -127,19 +147,17 @@ class RAGService:
         """The best documents for the query, each with its text as Postgres, or else memory, has it."""
         results = await self._retriever.retrieve(tenant_id, namespace, query, query_embedding=query_embedding,
                                                  top_k=top_k)
-        enriched = []
-        for result in results:
-            doc = await self._store.get_document(tenant_id, namespace, result.doc_id)
-            if doc is None:  # deleted since this process's memory, or the search, had it
-                continue
-            enriched.append({
-                "doc_id": result.doc_id,
-                "content": doc.content,
-                "score": result.score,
-                "source": result.source,
-                "metadata": doc.metadata,
-            })
-        return enriched
+        if not results:
+            return []
+        found = {}
+        async with aclosing(self._store.documents(tenant_id, namespace, [r.doc_id for r in results])) as documents:
+            async for doc in documents:
+                metadata = doc.metadata if isinstance(doc.metadata, str) else _json_text(doc.metadata)
+                _count(doc.content, metadata)
+                found[doc.id] = (doc.content, metadata)
+        return [{"doc_id": result.doc_id, "content": found[result.doc_id][0], "score": result.score,
+                 "source": result.source, "metadata": found[result.doc_id][1]}
+                for result in results if result.doc_id in found]
 
     async def upsert(
         self,
@@ -180,6 +198,10 @@ class RAGService:
         finally:
             if self._versions:
                 await self._versions.outdate(tenant_id, namespace)
+
+
+def _json_text(value: object) -> str:
+    return json.dumps(value, ensure_ascii=False, separators=(",", ":"))
 
 
 def _as_documents(namespace: str, documents: list[dict], embeddings: list[list[float]] | None = None) -> list[Document]:

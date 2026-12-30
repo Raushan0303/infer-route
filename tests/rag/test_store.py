@@ -1,5 +1,7 @@
 import asyncio
 import contextlib
+import gc
+import tracemalloc
 from types import SimpleNamespace
 
 import asyncpg
@@ -7,9 +9,12 @@ import pytest
 
 from app.core.database import DatabaseUnavailable
 from app.core.tenant_storage import DataRefused
+from app.gateway.errors import GatewayError
 from app.rag import store as store_module
+from app.rag.counted import counting_documents
 from app.rag.degraded import watching_searches
 from app.rag.store import Document, DocumentIdTaken, UpsertResult, VectorStore
+from tests.rag.fake_postgres import DocumentTable
 
 
 @pytest.mark.asyncio
@@ -194,9 +199,12 @@ class _RefusingTable(_EarlierKeyTable):
         self._error = error
 
     async def fetch(self, sql: str, *args):
-        if "INSERT" in sql or "DELETE" in sql:
+        if "INSERT" in sql:
             raise self._error
         return await super().fetch(sql, *args)
+
+    async def fetchrow(self, sql: str, *args):
+        raise self._error  # the DELETE: nothing else reads one row
 
 
 @pytest.mark.asyncio
@@ -381,7 +389,7 @@ async def test_work_on_many_documents_may_pause_at_each(monkeypatch):
     await store._remember("tenant_a", "faq", documents)
     assert counted() == 7
     await store.query_bm25("tenant_a", "faq", "refund")
-    assert counted() == 14  # to note each, and to score it
+    assert counted() == 15  # to note each, to count their words in how many documents they are, and to score each
     await store.query_dense("tenant_a", "faq", [1.0])
     assert counted() == 7
     for document in documents:
@@ -390,13 +398,80 @@ async def test_work_on_many_documents_may_pause_at_each(monkeypatch):
     assert counted() == 7
 
 
+def _every_short_word(count: int) -> str:
+    letters = "abcdefghijklmnopqrstuvwxyz"
+    return " ".join(a + b + c for a in letters for b in letters for c in ("", *letters))[:4 * count]
+
+
+async def _long_documents(store: VectorStore, number: int, text: str) -> None:
+    await store._remember("tenant_a", "faq", [Document(id=f"d{n}", content=text) for n in range(number)])
+
+
+@pytest.mark.asyncio
+async def test_a_search_holds_no_more_for_its_words_than_it_counts():
+    """A question of 32 KB held 23 MiB while it searched a tenant's 110 documents of the same words, and 30 of them 700."""
+    text, counted = _every_short_word(5_000), []
+    store = VectorStore(_UnreachableDatabase())
+    await _long_documents(store, 40, text)
+    gc.collect()
+    tracemalloc.start(1)
+    try:
+        before = tracemalloc.get_traced_memory()[0]
+        with counting_documents(counted.append):
+            assert len(await store.query_bm25("tenant_a", "faq", text)) == 10
+        held = tracemalloc.get_traced_memory()[1] - before
+    finally:
+        tracemalloc.stop()
+    words = len(text.split())
+    assert 8 * 40 * words - store_module._FEW_NOTES_BYTES <= sum(counted) <= 8 * 40 * words
+    assert held < 1.2 * sum(counted) + 300 * words  # and the question's own words, once
+
+
+@pytest.mark.asyncio
+async def test_a_search_with_no_room_for_its_notes_ends_there():
+    text = _every_short_word(5_000)
+    store = VectorStore(_UnreachableDatabase())
+    await _long_documents(store, 40, text)
+    counted = []
+
+    def no_room(size: int) -> None:
+        counted.append(size)
+        raise GatewayError(429, "no room", code="tenant_concurrency_limit")
+
+    with counting_documents(no_room), pytest.raises(GatewayError):
+        await store.query_bm25("tenant_a", "faq", text)
+    assert len(counted) == 1 and counted[0] < 2 * store_module._FEW_NOTES_BYTES
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("words, bytes_counted", [(8_192, []), (8_193, [8 * 8_193])])
+async def test_notes_count_past_64_kib_also_when_memory_kept_none_of_the_documents(words, bytes_counted):
+    """A search notes what it loads, and others may have pushed it out by the time the last has come."""
+    text, counted, table = " ".join(_every_short_word(10_000).split()[:words]), [], DocumentTable()
+    table.rows["t", "faq", "d1"] = (text, {})
+    store = VectorStore(table)
+    store._max_documents = 0
+    with counting_documents(counted.append):
+        assert len(await store.query_bm25("t", "faq", text)) == 1
+    assert not store._store.get("t:faq") and counted == bytes_counted
+
+
+@pytest.mark.asyncio
+async def test_a_usual_question_counts_nothing_for_its_words():
+    store, counted = VectorStore(_UnreachableDatabase()), []
+    await _long_documents(store, 500, "how many days do refunds take in the end")
+    with counting_documents(counted.append):
+        assert len(await store.query_bm25("tenant_a", "faq", "how many days do refunds take")) == 10
+    assert counted == []
+
+
 def test_of_a_long_query_the_beginning_and_the_end_are_searched():
     half = store_module.SEARCHED_CHARS // 2
     whole = "first " + "x" * (half - 10) + " middle " + "y" * (half - 9) + " last"  # "middle" is across the middle
     assert len(whole) == store_module.SEARCHED_CHARS
-    assert {"first", "middle", "last"} <= store_module._KeywordSearch("t:faq", whole)._words
+    assert {"first", "middle", "last"} <= store_module._KeywordSearch("t:faq", whole)._words.keys()
     longer = "first " + "x" * half + " middle " + "y" * half + " last"
-    words = store_module._KeywordSearch("t:faq", longer)._words
+    words = store_module._KeywordSearch("t:faq", longer)._words.keys()
     assert {"first", "last"} <= words and "middle" not in words
     assert sum(map(len, words)) + len(words) - 1 <= store_module.SEARCHED_CHARS + 1
 

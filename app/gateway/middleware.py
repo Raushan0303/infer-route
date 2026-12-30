@@ -21,8 +21,9 @@ from app.gateway.body import (
 )
 from app.gateway.errors import GatewayError, cut_by_the_server, limits_unavailable
 from app.gateway.in_flight import RETRY_AFTER_S
+from app.gateway.reply import CONNECTION_STATE_KEY, ReplyInPieces
 from app.observability import genai
-from app.observability.access_log import PROBES_AND_SCRAPES, error_cause, noted, route_template
+from app.observability.access_log import PROBES_AND_SCRAPES, error_cause, noted, route_template, shown_path
 from app.gateway.write_deadline import mark_admitted
 from app.observability.metrics import rate_limit_rejected_total
 from app.observability.trace_context import TraceContext
@@ -180,8 +181,9 @@ class BodySizeLimitMiddleware:
       (chunked) is counted and refused at the chunk that passes it;
     - its JSON values and nesting: a 400 (app/gateway/body.py, JsonScan);
     - the memory of all the bodies held at once: a 429 for the caller's own
-      share, a 503 for the whole process. Counted until the response is sent,
-      or until the body is refused;
+      share, a 503 for the whole process. Counted until the client has read
+      the response, which counts too (ReplyInPieces), or until the body is
+      refused;
     - the time it takes to arrive: a 408. A body that never ends would hold
       its bytes, and its call's place among the calls in flight, for good.
 
@@ -210,6 +212,7 @@ class BodySizeLimitMiddleware:
         body = _ArrivingBody(self.bodies, scope, declared=declared, limit=limit, max_values=json_values_limit_for(path))
 
         started = False
+        reply = ReplyInPieces(send, body.count_reply, scope.get("state", {}).get(CONNECTION_STATE_KEY))
 
         async def counted_receive() -> Message:
             message = await body.next_message(receive)
@@ -220,7 +223,7 @@ class BodySizeLimitMiddleware:
         async def watched_send(message: Message) -> None:
             nonlocal started
             started = started or message["type"] == "http.response.start"
-            await send(message)
+            await reply(message)
 
         try:
             await self.app(scope, counted_receive, watched_send)
@@ -291,12 +294,19 @@ class _ArrivingBody:
 
     def _hold_bytes(self) -> None:
         """Count what the body takes in memory, for the caller auth named; a 429 or 503 when that is too much."""
+        # Its texts once in Python, and its bytes: as they came, then as the provider's client writes them.
+        arrived = self._received + self._scan.held_bytes
+        self._holding().grow_to(announced=max(2 * self._declared, arrived), arrived=arrived)
+
+    def _holding(self) -> BodyHold:
         state = self._scope.setdefault("state", {})
         if self._hold is None:
             self._hold = state[BODY_HOLD_STATE_KEY] = BodyHold(self._bodies, state.get("principal"))
-        # Its texts once in Python, and its bytes: as they came, then as the provider's client writes them.
-        arrived = self._received + self._scan.held_bytes
-        self._hold.grow_to(announced=max(2 * self._declared, arrived), arrived=arrived)
+        return self._hold
+
+    def count_reply(self, size: int) -> None:
+        """Of a call without a body too: a GET's reply can be as large."""
+        self._holding().count_reply(size)
 
     def _refuse(self, error: GatewayError) -> GatewayError:
         """The answer from now on. What came in is not kept, so it counts no more: while it still did, bodies that
@@ -681,13 +691,13 @@ class TracingMiddleware:
 
 def _start_span(tracing_ctx, trace: TraceContext, request: Request):
     span = tracing_ctx.start_span(
-        name=f"{request.method} {request.url.path}",
+        name=f"{request.method} {shown_path(request.url.path)}",
         trace_id=trace.trace_id,
         parent_id=trace.parent_id,
         attributes={
             genai.HTTP_REQUEST_METHOD: request.method,
             # The path, without the query string: it is the caller's text, and the trace store is shared.
-            genai.URL_PATH: request.url.path,
+            genai.URL_PATH: shown_path(request.url.path),
             genai.URL_SCHEME: request.url.scheme,
             genai.TENANT_ID: getattr(request.state, "tenant_id", "anonymous"),
             genai.REQUEST_ID: getattr(request.state, "request_id", None) or "",
