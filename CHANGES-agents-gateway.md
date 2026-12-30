@@ -4411,3 +4411,23 @@ A Redis that takes connections and never answers, with the loop held again and a
 **Defaults taken**
 
 - Default taken 2026-12-29, owner to confirm: 3 s of the loop's lateness at most are given back to one wait. Why: the bursts above needed up to 2, and without an end a request would wait at each Redis step for as long as the overload lasts.
+
+## Small finds of the sixth score (2026-12-30): what changed and why
+
+- **A stream could keep its place at a provider for good (QUAL-R6-BACKEND-SHARE).** A test that gives back every place failed once and nobody knew why. In 2,100 random orders of calls and cancels it failed three times, and from then on in every test after it: a place was never given back. A request whose task was cancelled after the provider's stream had begun and before its response existed dropped the stream. Its place at the provider stayed taken, and its budget was given back unspent, though the provider bills it (the attempt journal books it at the next start only, at its bound). The stream belongs to the object that closes and pays for it at once now, with no wait in between. 2,200 random orders pass. By reading the code, only a server that is made to stop cancels a request that way; a client that leaves, a deadline and an orderly stop do not. The new test cancels a stream at every step of its way, with and without finishing it for the bill; before, it failed at the seventh.
+
+- **An error in the log that nobody made (PERF-R6-SHIELD-LOG).** A caller that waited for another's identical call and then hung up left a mark: when the shared call failed later, Python 3.14 logged it as an unhandled error, once for each caller gone. Followers now wait for the result without awaiting it, as the key lookups do. Everything else is as it was: a follower that leaves cancels nothing, and the failure still goes to those who stayed.
+- **The README contradicted itself (PERF-R6-README-CONTRADICTS).** An exact cache hit takes 2.6 ms at p50 through the whole gateway; one table still said about 8. Coalescing cuts duplicate calls to one per instance, not to zero: instances do not share the calls they have under way.
+- **A tenant at its limit gets no cached reply (PERF-R6-HIT-NEEDS-QUOTA).** The limits are held before the caches are looked at. That stays, and the README says it now. Default taken 2026-12-30, owner to confirm: strict, so that whether a call is let in does not depend on what happens to be cached.
+- **Wrong numbers in `GET /v1/usage` went unnoticed (QUAL-R5-OUTSIDE-GATE).** A tenant could have been shown a wrong rest of its token quota and no test would have failed. `app/gateway/usage.py` is in the planted-bug gate now: 28 of its 92 planted bugs survived at first. The new tests check what is used and left below, at and above both limits, the longest range, the longest metadata key, amounts to a billionth of a dollar, an answer of exactly 1,000 groups, how many reads may run at once for each pool size, and that a slow read begins again after one second with ten. How many reads may run at once is a function of its own now (`_reads_at_once`), with the same numbers.
+- **A test of the planting tool took 5 s (QUAL-R6-SLOW-MUTATE-TEST).** It counted the planted bugs of every module to show that an empty part fails. One module in two parts shows the same.
+- **Every push ran the CI twice (QUAL-R6-CI-TWICE)**, once for the branch and once for its pull request. A branch is checked by its pull request alone, `master` by its pushes, and a newer commit of a pull request stops the run of the older one.
+
+**Left**
+
+- A plain call cancelled that way in the moment between its reply and its books: every place comes back, but its budget is given back unspent, and the attempt journal books it at the next start, at its bound.
+
+**Tests**
+
+- `tests/gateway/test_backend_share.py`, `test_usage_endpoint.py`, `tests/cache/test_coalescer_cancel.py`: one or more for each point above that changes what the gateway does; each fails without its fix.
+- Planted bugs: 92 of 92 killed in `usage.py`, 15 of 15 in `coalescer.py`.

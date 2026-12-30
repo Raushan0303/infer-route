@@ -545,7 +545,7 @@ The complexity classifier has two tiers:
 
 | Cache | What it catches | Latency | Hit rate |
 |---|---|---|---|
-| **Exact-match** | Identical requests | <1 ms for the lookup, about 8 ms through the whole gateway | not measured |
+| **Exact-match** | Identical requests | <1 ms for the lookup, 2.6 ms (p50) through the whole gateway | not measured |
 | **Semantic** (off by default) | A last question that means the same (cosine similarity ≥ 0.95), everything before it identical | a scan of at most 200 entries, + embedding call; to be measured again | not measured |
 
 The exact cache is a simple Redis string lookup — O(1), sub-millisecond. It catches the case where two users ask the exact same question.
@@ -553,6 +553,8 @@ The exact cache is a simple Redis string lookup — O(1), sub-millisecond. It ca
 The semantic cache compares meaning: "What's the weather?" can be answered with the reply to "What's the weather like?". Similar is a guess, so it is off, and a tenant has it only when its plan opts in. Only the last user turn is embedded. The rest must match exactly: the messages before it and their roles, the settings that change an answer, the namespace, the RAG documents and the embedding model. A question longer than 2,000 characters skips it. A partition keeps its newest 200 answers. How often a real embedding model puts two different questions above 0.95 (two that differ in one number, say) has not been measured: that is the risk a plan accepts by opting in.
 
 **A repeated request gets the stored reply at any temperature.** A request identical to an earlier one of the same tenant is answered from the cache for `INFERROUTE_CACHE_TTL_SECONDS` (an hour, give or take 10%), at `temperature: 1` too. To get a new answer each time (samples, retries of a bad reply), send `Cache-Control: no-cache`, or `no-store` to also keep the reply out of the cache. A stream is never served from the cache.
+
+**A tenant at its limit gets no cached replies either.** The token quota and the USD budget are held before the caches are looked at, at the most the call could cost, and given back when a cache answers. So a cached reply costs nothing, but a tenant whose limit has no room for the call is refused it (429 `quota_exceeded`, 402 `budget_exceeded`). That is on the strict side on purpose: whether a call is let in does not depend on what happens to be cached.
 
 **New documents, new answers.** Each tenant and namespace has a version, replaced on every `/v1/rag/upsert` and `/v1/rag/delete`. It is in the keys of the RAG cache and of every chat with that `namespace`, so an answer made from the old documents is not served once the upsert, or the deletion, has replied. When Redis cannot be read, such a chat skips the caches. Old answers can still be served in two cases, until they expire (after about an hour, or 30 minutes for `/v1/rag/query`) or until the next upsert to that namespace: Redis could not be told of the upsert, so another instance may still use them; or the gateway was killed after storing the documents and before replying.
 
@@ -564,7 +566,7 @@ The semantic cache compares meaning: "What's the weather?" can be answered with 
 
 **How much memory the documents take.** Each instance keeps the text and the keyword index of the newest documents: up to 2,000 and 64 MiB a tenant, and 128 MiB for all tenants together (`INFERROUTE_RAG_MEMORY_MAX_BYTES`). Vectors stay in Postgres. When the 128 MiB are full, the oldest documents of the tenants that used theirs longest ago leave. Such a tenant is answered as before: its next search loads its documents back from Postgres, which takes a moment longer (up to about a second for 2,000 long ones). When more tenants search at the same time than fit, each search may load again, and still finds all of them: raise the setting, with the container's memory. A document that is in memory only (`persisted: false`) leaves last, and is then gone; so is every one of them at a restart.
 
-**Request coalescing:** If two users ask the same question at the same time (cache miss for both), only one upstream call is made. The second request awaits the first's result via `asyncio.Future`. This cuts duplicate concurrent calls to zero.
+**Request coalescing:** If two users ask the same question at the same time (cache miss for both), only one upstream call is made. The second request awaits the first's result via `asyncio.Future`. This cuts duplicate concurrent calls to one per instance: instances do not share the calls they have under way.
 
 **Scope and opt-out:** every cache entry is keyed by tenant, so one tenant never gets another's answer. An answer is also reused only under the routing config (`X-Config-Id`) it was made under, as that config is now, and only within one A/B variant's provider. Requests with tools, tool turns, a JSON schema or images skip the semantic cache (similar text is not a similar request there) and use only the exact one. A cached reply costs nothing and says so: `cost_usd` is `0.0` and `x_routing.cache_status` is `"exact"`, `"semantic"` or `"coalesced"`. A request sent with `Cache-Control: no-store` neither reads, shares nor writes the cache; `no-cache` gets a fresh answer that may then be cached.
 
@@ -1289,7 +1291,7 @@ The tests that need Redis at `INFERROUTE_TEST_REDIS_URL` skip without it (there 
 
 **Semantic cache** — Redis + embedding cosine similarity. Serves the answer to one question for another that means the same ("What's the weather?" vs "What's the weather like?"). Off unless a tenant's plan opts in, because similar is a guess.
 
-**Request coalescing** — If two clients send the same query at the same time (both cache misses), only one upstream call is made. The second client awaits the first's result. Cuts duplicate concurrent calls to zero.
+**Request coalescing** — If two clients send the same query at the same time (both cache misses), only one upstream call is made. The second client awaits the first's result. Cuts duplicate concurrent calls to one per gateway instance.
 
 **Circuit breaker** — A reliability pattern that stops calling a failing provider after N consecutive failures (here also on a failure rate, per model at each provider). CLOSED (normal) → OPEN (fail fast, don't call) → HALF_OPEN (a few test calls to check recovery). Prevents cascading failures and eliminates timeout waits on down providers.
 

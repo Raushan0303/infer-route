@@ -225,6 +225,8 @@ TARGETS: dict[str, list[str]] = {
                          "tests/rag/test_storage_limit_postgres.py", "tests/rag/test_store_postgres.py",
                          *_gateway("failed_writes_postgres", "storage_limit_postgres")],
     "app/gateway/attribution.py": _gateway("attribution", "usage_log"),
+    # What a tenant is told it used, and what it has left.
+    "app/gateway/usage.py": _gateway("usage_endpoint", "usage_reads_postgres", "usage_export", "usage_export_postgres"),
     # The schema, how it changes under a gateway that runs, and the pool.
     "app/core/database.py": ["tests/core/test_schema.py", "tests/core/test_database_backoff.py",
                              "tests/core/test_schema_versions_postgres.py", "tests/core/test_migration_postgres.py",

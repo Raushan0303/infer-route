@@ -41,8 +41,13 @@ class RequestCoalescer:
         """
         while key in self._in_flight:
             logger.debug("Coalescing request for key=%s", key)
+            shared = self._in_flight[key]
+            # Waited for, not awaited: a follower that leaves does not cancel the result the others wait for.
+            # Not asyncio.shield: from Python 3.14 it logs the failure of a call whose follower had left as an
+            # unhandled error, one per follower.
+            await asyncio.wait({shared})
             try:
-                return await asyncio.shield(self._in_flight[key]), False
+                return shared.result(), False
             except _NothingToShare:
                 # The first follower to wake runs the call as the new leader;
                 # the others follow it (RR-11: they used to wait forever).

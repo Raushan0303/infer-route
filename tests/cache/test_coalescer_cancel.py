@@ -149,3 +149,33 @@ async def test_a_failure_that_is_the_leaders_own_is_not_its_followers_answer(own
     else:
         assert isinstance(results[1], PermissionError)  # a provider's failure is everyone's
     assert coalescer.in_flight_count == 0
+
+
+@pytest.mark.asyncio
+async def test_a_follower_that_left_logs_no_error_when_the_shared_call_fails_later():
+    """From Python 3.14 asyncio.shield logged it as an unhandled error, one per follower that had gone (PERF-R6)."""
+    reported = []
+    asyncio.get_running_loop().set_exception_handler(lambda loop, context: reported.append(context["message"]))
+    coalescer = RequestCoalescer()
+    fail = asyncio.Event()
+
+    async def call():
+        await fail.wait()
+        raise RuntimeError("upstream failed")
+
+    leader = asyncio.ensure_future(coalescer.join("k", call))
+    await asyncio.sleep(0)
+    left, stayed = (asyncio.ensure_future(coalescer.join("k", call)) for _ in range(2))
+    await asyncio.sleep(0)
+    left.cancel()  # its client hung up
+    with pytest.raises(asyncio.CancelledError):
+        await left
+    assert not leader.done() and not stayed.done()  # the others still wait for the call
+
+    fail.set()
+    results = await asyncio.wait_for(asyncio.gather(leader, stayed, return_exceptions=True), 2)
+    assert [str(error) for error in results] == ["upstream failed"] * 2
+    del leader, left, stayed, results
+    await asyncio.sleep(0)
+    gc.collect()
+    assert reported == []

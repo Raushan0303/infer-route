@@ -210,9 +210,8 @@ def test_a_run_with_no_mutants_fails(tmp_path, monkeypatch):
     monkeypatch.setattr(mutate, "check_uncalled", lambda: None)
     monkeypatch.setattr(mutate, "run", lambda *args: [])
     assert not mutate.verdict([], {})[0]
-    parts = len(mutate.TARGETS) + 1
-    with pytest.raises(SystemExit, match="nothing was checked"):
-        mutate.main(["--shard", f"{parts}/{parts}"])
+    with pytest.raises(SystemExit, match="nothing was checked"):  # one module in two parts: the second has none
+        mutate.main(["--only", "app/budget/reset.py", "--shard", "2/2"])
     report = tmp_path / "report.json"
     report.write_text("[]")
     with pytest.raises(SystemExit, match="nothing was checked"):

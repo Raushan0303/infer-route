@@ -203,6 +203,12 @@ async def _read(query: UsageQuery, turn: _Turn) -> tuple[list, list]:
         return rows, await conn.fetch(sql, *args)
 
 
+def _reads_at_once(pool: int) -> tuple[int, int]:
+    """(all callers' reads, the slow ones of them) that may run at once with `pool` connections to Postgres."""
+    reads = max(2, pool // 5) if pool >= 4 else 1  # two, so that a slow read leaves one
+    return reads, max(1, reads - 1)
+
+
 async def _read_among_the_others(query: UsageQuery, turn: _Turn) -> tuple[list, list]:
     """Read in a place among every caller's reads, begun again in the slow ones' if it is not quick.
 
@@ -211,10 +217,9 @@ async def _read_among_the_others(query: UsageQuery, turn: _Turn) -> tuple[list, 
     QUICK_S, and the slow reads never have all of them.
     """
     await db.get_pool()  # under no limit of ours: a connect cut off part way keeps everyone out for 30 s
-    size = settings.postgres_pool_max_size
-    at_once = max(2, size // 5) if size >= 4 else 1  # two, so that a slow read leaves one
-    places = _places.setdefault("every caller", asyncio.Semaphore(at_once))
-    slow = _places.setdefault("slow reads", asyncio.Semaphore(max(1, at_once - 1)))
+    reads, slow_reads = _reads_at_once(settings.postgres_pool_max_size)
+    places = _places.setdefault("every caller", asyncio.Semaphore(reads))
+    slow = _places.setdefault("slow reads", asyncio.Semaphore(slow_reads))
     async with held(places, POOL_ACQUIRE_TIMEOUT_S):
         try:
             async with asyncio.timeout(QUICK_S) as quick:

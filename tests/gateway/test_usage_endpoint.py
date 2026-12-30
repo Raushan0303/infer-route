@@ -3,14 +3,17 @@ import asyncio
 from contextlib import asynccontextmanager
 from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal
+from types import SimpleNamespace
 from weakref import WeakValueDictionary
 
 import pytest
 
 from app.auth.keys import Limits
 from app.gateway import usage
+from app.gateway.errors import GatewayError
 from app.gateway.tenancy import tenant_id_for_name
 from tests.gateway.app_harness import ADMIN_TOKEN
+from tests.virtual_time import run_in_virtual_time
 
 
 @pytest.fixture(autouse=True)
@@ -172,6 +175,34 @@ async def test_the_budget_shows_the_live_ledger(harness, usage_db):
     assert budget["day"]["cap_usd"] is None and budget["day"]["remaining_usd"] is None
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("used, daily, monthly", [(300, 700, 4700),  # below both limits
+                                                  (1000, 0, 4000),  # at the day's
+                                                  (6200, 0, 0)])  # above both: nothing left, not less than nothing
+async def test_the_quota_shows_what_is_used_and_what_is_left(harness, usage_db, used, daily, monthly):
+    harness.keys_mode()
+    await harness.keys.set_tenant_limits("acme", Limits(daily_tokens=1000, monthly_tokens=5000))
+    key = await harness.issue("acme")
+    await harness.quotas().consume(tenant_id_for_name("acme"), used)
+    before = datetime.now(timezone.utc)
+    body = (await get(harness, key)).json()
+    assert body["daily"] == {"used": used, "limit": 1000, "remaining": daily}
+    assert body["monthly"] == {"used": used, "limit": 5000, "remaining": monthly}
+    midnight = datetime.combine(before.date() + timedelta(days=1), datetime.min.time(), timezone.utc)
+    assert abs(body["reset_at"] - midnight.timestamp()) <= 2  # when the day's counter starts again
+
+
+@pytest.mark.asyncio
+async def test_without_a_token_quota_nothing_is_used_and_nothing_resets(harness, usage_db):
+    harness.keys_mode()
+    await harness.keys.set_tenant_limits("acme", Limits(daily_tokens=1000, monthly_tokens=5000))
+    harness.set_state(quota_enforcer=None)
+    body = (await get(harness, await harness.issue("acme"))).json()
+    assert body["daily"] == {"used": 0, "limit": 1000, "remaining": 1000}
+    assert body["monthly"] == {"used": 0, "limit": 5000, "remaining": 5000}
+    assert body["reset_at"] == 0
+
+
 class SlowUsageDB(FakeUsageDB):
     """Each query of the tenants in `slow` takes `takes_s`; the most reads at once are counted."""
 
@@ -329,3 +360,98 @@ def test_the_query_parser_on_its_own():
     assert (query.start, query.end, query.group_by) == (date(2026, 12, 1), date(2026, 12, 25), "metadata.run_id")
     totals, groups = usage.summarize([])
     assert totals["requests"] == 0 and totals["cost_usd"] == 0.0 and groups == []
+
+
+@pytest.mark.parametrize("params, days", [({"start": "2024-01-01", "end": "2024-12-31"}, 366),  # a leap year, whole
+                                          ({"start": "2026-12-25", "end": "2026-12-25"}, 1)])
+def test_the_longest_and_the_shortest_range(params, days):
+    query = usage.parse_usage_query(params, "t_x", date(2026, 12, 25))
+    assert (query.end_before - query.start_at).days == days
+
+
+@pytest.mark.parametrize("params, param", [({"start": "2023-12-31", "end": "2024-12-31"}, "start"),  # 367 days
+                                           ({"start": "2026-12-25", "end": "2026-12-24"}, "end"),
+                                           ({"group_by": "metadata."}, "group_by"),
+                                           ({"group_by": "metadata." + "k" * 65}, "group_by")])
+def test_just_past_what_a_query_may_ask(params, param):
+    with pytest.raises(GatewayError) as refused:
+        usage.parse_usage_query(params, "t_x", date(2026, 12, 25))
+    assert (refused.value.status, refused.value.param) == (400, param)
+
+
+@pytest.mark.parametrize("length", [1, 64])
+def test_a_metadata_key_of_1_to_64_characters_can_be_grouped_by(length):
+    key = "k" * length
+    query = usage.parse_usage_query({"group_by": f"metadata.{key}"}, "t_x", date(2026, 12, 25))
+    assert query.sql()[1][3] == key
+
+
+def test_amounts_are_exact_to_a_billionth_of_a_dollar():
+    totals, groups = usage.summarize([row("a", cost="0.12345678949"), row("b", cost="1")])
+    assert [group["cost_usd"] for group in groups] == [0.123456789, 1.0] and totals["cost_usd"] == 1.123456789
+    # Added as binary fractions, a thousand of these are 0.0000000005 off.
+    assert usage.summarize([row("a", cost="99.999999999")] * 1000)[0]["cost_usd"] == 99999.999999
+    assert [usage._number(value) for value in (None, 0, 0.12345678949)] == [0.0, 0.0, 0.123456789]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("groups, queries, has_more", [(1000, 1, False), (1001, 2, True)])
+async def test_an_answer_holds_a_thousand_groups_and_says_whether_there_are_more(harness, usage_db, groups, queries,
+                                                                                  has_more):
+    harness.keys_mode()
+    usage_db.rows = [row(f"run-{n}") for n in range(groups)]
+    body = (await get(harness, await harness.issue("acme"), "?group_by=metadata.run")).json()
+    assert (len(body["groups"]), body["has_more"], len(usage_db.queries)) == (1000, has_more, queries)
+    # One group more than an answer holds is asked for; the totals of all of them are one row.
+    assert [sql.split()[-1] for sql, _ in usage_db.queries] == ["1001", "1"][:queries]
+
+
+@pytest.mark.parametrize("pool, reads, slow", [(1, 1, 1), (3, 1, 1), (4, 2, 1), (10, 2, 1), (14, 2, 1), (15, 3, 2),
+                                               (29, 5, 4), (30, 6, 5)])
+def test_usage_reads_take_a_fifth_of_the_pool_and_the_slow_ones_never_all_of_it(pool, reads, slow):
+    assert usage._reads_at_once(pool) == (reads, slow)
+
+
+@pytest.mark.parametrize("takes_s, done_after_s", [(0.9, 0.9), (9.5, 1.0 + 9.5), (10.5, None)])
+def test_a_read_that_is_not_done_in_a_second_begins_again_with_ten(monkeypatch, takes_s, done_after_s):
+    monkeypatch.setattr(usage, "db", SlowUsageDB("acme", takes_s=takes_s))
+    tenant = tenant_id_for_name("acme")
+    query = usage.parse_usage_query({}, tenant, date(2026, 12, 25))
+
+    async def read():
+        began = asyncio.get_running_loop().time()
+        try:
+            await usage.fetch_usage(query, tenant)
+        except usage.UsageStoreUnavailable:
+            return None
+        return asyncio.get_running_loop().time() - began
+
+    assert run_in_virtual_time(read()) == (None if done_after_s is None else pytest.approx(done_after_s))
+
+
+@pytest.mark.asyncio
+async def test_without_a_key_registry_a_named_tenant_has_the_default_limits(harness, usage_db):
+    harness.keys_mode()
+    harness.set_state(key_registry=None)
+    r = await get(harness, ADMIN_TOKEN, "?tenant=acme")
+    assert r.status_code == 200, r.text
+    assert r.json()["daily"]["limit"] == usage.settings.quota_daily_token_limit
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("plan, limit", [(20_000, 20_000), (None, 1024 ** 3)])
+async def test_the_storage_shows_what_the_documents_take_and_the_plan_s_limit(harness, usage_db, monkeypatch, plan,
+                                                                               limit):
+    async def read(conn, tenant_id, store, limit):
+        assert (tenant_id, store) == (tenant_id_for_name("acme"), usage.RAG_STORE)
+        return SimpleNamespace(bytes=1234)
+
+    monkeypatch.setattr(usage.tenant_storage, "read", read)
+    monkeypatch.setattr(usage.settings, "rag_storage_max_bytes_per_tenant", 1024 ** 3)
+    harness.keys_mode()
+    await harness.keys.set_tenant_limits("acme", Limits(rag_storage_bytes=plan))
+    key = await harness.issue("acme")
+    assert (await get(harness, key)).json()["storage"] == {"rag": {"used_bytes": 1234, "limit_bytes": limit}}
+    # Postgres did not answer for the history: it is not asked again, and waited for again, for the storage.
+    monkeypatch.setattr(usage_db, "fail", ConnectionRefusedError("no postgres"))
+    assert (await get(harness, key)).json()["storage"] == {"rag": {"used_bytes": None, "limit_bytes": limit}}

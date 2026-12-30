@@ -1,11 +1,18 @@
 name: CI
 
+# A branch with a pull request is checked by the pull request's run alone: with a bare `push:` every commit ran twice.
 on:
   push:
+    branches: [master]
   pull_request:
 
 permissions:
   contents: read
+
+# A newer commit of the same pull request stops the run of the older one. Runs on master all finish.
+concurrency:
+  group: ci-${{ github.event.pull_request.number || github.sha }}
+  cancel-in-progress: true
 
 env:
   # meshloop is not on PyPI yet: this pins the agent-mesh commit the contract suite (tests/contract)
