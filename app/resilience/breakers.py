@@ -224,6 +224,16 @@ class Gate:
         if own is not None:
             await own.record_success(self._own_admission or Admission())
 
+    async def refused(self) -> None:
+        """The provider answered that it does not take this call (a 4xx about it, a 429): the model has shown nothing."""
+        if self._is_judged():
+            return
+        if self._shared is not None:
+            await self._shared.record_refusal(self._shared_admission or Admission(), self._tenant)
+        own = self._own_now(create=False)
+        if own is not None:
+            await own.record_refusal(self._own_admission or Admission())
+
     async def failed(self) -> None:
         """The provider failed: counted on the deployment's breaker as this tenant's, and on the tenant's own."""
         if self._is_judged():

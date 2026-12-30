@@ -248,8 +248,12 @@ class OpenedStream:
             return
         if _charges_breaker(error):
             await self.gate.failed()
-        elif not is_one_replicas(error):  # that one shows nothing of the provider: aclose() says so
-            await self.gate.succeeded()  # it answered all the same: a 429, or a reply that must not be used
+        elif is_one_replicas(error):
+            return  # it shows nothing of the provider: aclose() says so
+        elif error.kind != FailureKind.PROVIDER:
+            await self.gate.refused()  # a 429 after the first words
+        else:
+            await self.gate.succeeded()  # it answered all the same, with a reply that must not be used
 
     async def aclose(self, error: BaseException | None = None) -> None:
         """Idempotent, and shielded: it runs to the end even while the request is being cancelled."""

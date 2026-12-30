@@ -224,6 +224,56 @@ async def test_a_test_stream_whose_client_reads_no_further_has_not_stalled(words
     await test.aclose()
 
 
+# -- a test stream that is refused (ROUTE-N3) ------------------------------------------------------------------------
+LIMITED = ProviderError.from_status("openai", 429, "over the limit of tokens a minute")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("ran_s, state", [(PROVEN_AFTER_S - 1, HALF_OPEN), (PROVEN_AFTER_S, CLOSED)])
+async def test_a_test_stream_refused_midway_lets_nobody_in_unless_it_had_run_on(ran_s, state):
+    adapter = FakeAdapter(*[[START, STALLED]] * 5, [START, TextDelta("hi"), TextDelta("ho"), LIMITED], WHOLE)
+    service, breaker = _service(adapter, clock := FakeClock())
+    for tenant in "abcde":
+        opened = await _open(service, tenant)
+        clock.advance(24)
+        with pytest.raises(ProviderError):
+            await anext(opened)
+        await opened.aclose(STALLED)
+    clock.advance(15)
+    test = await _open(service, "x")
+    await anext(test)
+    clock.advance(ran_s)
+    await anext(test)
+    with pytest.raises(ProviderError) as refusal:
+        await anext(test)
+    await test.aclose(refusal.value)
+    assert breaker.state is state
+    await _read(service, "y")  # at once, though there is one place only
+    assert breaker.state is CLOSED
+
+
+@pytest.mark.asyncio
+async def test_a_replicas_test_stream_that_is_refused_does_not_bring_it_back():
+    clock = FakeClock()
+    adapter = FakeAdapter(*[BROKEN] * 5, [LIMITED], WHOLE)
+    replicas = VLLMReplicaAdapter(ReplicaPool([Replica("r0", adapter)], clock=clock))
+    request = InferRouteRequest(model="auto", messages=[{"role": "user", "content": "hi"}])
+    breaker = replicas.pool.gate(replicas.pool.replicas[0], None)._shared
+    breaker._clock = clock
+
+    async def read(tenant: str) -> int:
+        return len([event async for event in replicas.stream(request, {TENANT_HEADER: tenant})])
+
+    for tenant in "abcde":
+        with pytest.raises(ProviderError):
+            await read(tenant)
+    clock.advance(breaker.cooldown_s)
+    with pytest.raises(ProviderError, match="limit of tokens"):
+        await read("x")
+    assert breaker.state is HALF_OPEN
+    assert await read("y") == 3 and breaker.state is CLOSED
+
+
 # -- a replica's own breaker -----------------------------------------------------------------------------------------
 @pytest.mark.asyncio
 async def test_a_replicas_test_stream_brings_it_back_within_seconds_and_not_at_its_end():

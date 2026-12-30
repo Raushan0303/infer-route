@@ -372,8 +372,10 @@ class VLLMReplicaAdapter:
         elif error.kind in (FailureKind.UNSUPPORTED, FailureKind.HELD_BACK):
             await gate.no_verdict()  # never sent
         else:
-            if error.kind != FailureKind.PROVIDER or error.provider_answered:
-                await gate.succeeded()  # it answered
+            if error.kind != FailureKind.PROVIDER:
+                await gate.refused()
+            elif error.provider_answered:
+                await gate.succeeded()
             else:
                 await gate.failed()
             self.pool.note_wait(replica, tenant, error)

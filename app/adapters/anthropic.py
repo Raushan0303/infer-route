@@ -1113,7 +1113,7 @@ class AnthropicAdapter:
 
     def _reject_unsupported(self, request: InferRouteRequest) -> None:
         for field in ("seed", "frequency_penalty", "presence_penalty", *_OPENAI_ANSWER_FIELDS):
-            if getattr(request, field) is not None:
+            if request.asks_for(field):
                 raise ProviderError.unsupported(self._provider_id, f"{field} is not supported for Claude models",
                                            param=field)
 

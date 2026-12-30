@@ -18,10 +18,6 @@ class CircuitBreakerState(Enum):
     HALF_OPEN = CIRCUIT_HALF_OPEN
 
 
-def _wall_clock() -> float:
-    return time.time()  # looked up at each call, so a test can stand in for the clock
-
-
 @dataclass(frozen=True, eq=False)  # each is its own call's, and no other's however alike
 class Admission:
     """A call of `source` the breaker let through at `at`. `test_round` names the half-open round whose test slot it
@@ -60,6 +56,8 @@ _STREAK_KEPT = 1024  # failures in a row remembered: more than any threshold ask
 # opened (CircuitBreaker).
 PROVEN_AFTER_S = 5.0
 _LEFT_KEPT = 1024  # streams whose clients left, remembered for a window at most: the newest ones
+# For how long a tenant whose test call was refused leaves the only place to the others, where there is but one.
+_ONLY_PLACE_LEFT_S = 1.0
 
 
 @dataclass
@@ -227,6 +225,20 @@ class CircuitBreaker:
     Without a source (one tenant's own breaker, an MCP replica's) every
     failure counts alike.
 
+    A refusal (a 4xx about the request, a 429) is an answer while the breaker
+    is closed. Of a test call it is no verdict (record_refusal): it shows that
+    the front door works, not that the model answers. One quick 400 used to
+    let everybody back in to a provider whose streams still stalled, and with
+    one refusal in ten calls it got 18 times as many of them (ROUTE-N3).
+
+    - Its place is free again at once, so refusals keep nobody out: the first
+      call the model does answer closes the breaker. With nothing but refused
+      calls it stays half-open, and goes on letting them through.
+    - A tenant whose test call was refused never takes the last free place for
+      a base cooldown after it, or tenants that send nothing but bad requests
+      could hold all of them. Where there is one place only, it leaves that to
+      the others for a second.
+
     A stream is one call, judged by how it ends (ROUTE-C1). Its start used to
     count as a success and its break as a failure, so a provider that broke
     off 80% of its replies never had failures in a row, nor half of its calls
@@ -277,7 +289,7 @@ class CircuitBreaker:
         cooldown_seconds: int = None,
         half_open_max_calls: int = None,
         half_open_timeout_s: float | None = None,
-        clock: Callable[[], float] = _wall_clock,
+        clock: Callable[[], float] = time.monotonic,  # never the time of day: a clock set back would keep it open
         *,
         failure_rate: float | None = None,
         minimum_calls: int | None = None,
@@ -320,6 +332,7 @@ class CircuitBreaker:
         self._tests_left = 0
         self._left_in_silence = 0
         self._failed_tests: dict[str | None, float] = {}  # since it last closed: each tenant's last failed test call
+        self._refused_tests: dict[str, float] = {}  # the tenants that leave the last place to others for it, and since when
         self._state = CircuitBreakerState.CLOSED
         # False for a breaker whose name must not become a metric label (a tenant, a model name a caller typed).
         if report_state:
@@ -415,8 +428,13 @@ class CircuitBreaker:
 
     def _tests_out(self, source: str | None) -> bool:
         """Whether every test call this tenant may make now is out already."""
-        kept_for_others = 1 if source is not None and any(test.source == source for test in self._tests) else 0
+        kept_for_others = source is not None and (any(test.source == source for test in self._tests)
+                                                  or self._was_refused_lately(source))
         return len(self._tests) >= self._half_open_max - kept_for_others
+
+    def _was_refused_lately(self, source: str) -> bool:
+        lately_s = self._cooldown if self._half_open_max > 1 else _ONLY_PLACE_LEFT_S
+        return self._clock() - self._refused_tests.get(source, -math.inf) < lately_s
 
     def _test_overdue(self) -> bool:
         return bool(self._tests) and self._clock() - self._tests[0].at >= self._half_open_timeout
@@ -456,6 +474,20 @@ class CircuitBreaker:
         self._close_if_a_test_runs_on()  # this one's may have, before it stopped
         self._running.pop(admission, None)
         self._tests = [test for test in self._tests if test is not admission]
+
+    async def record_refusal(self, admission: Admission, source: str | None = None) -> None:
+        """The provider answered the call `admission` let through with a refusal: a 4xx about the request, or a 429.
+
+        An answer while the breaker is closed. Of a test call it is no verdict, and the place goes to the next call.
+        """
+        if self._state == CircuitBreakerState.CLOSED:
+            await self.record_success(admission, source)
+            return
+        if source is not None and admission in self._tests:
+            now = self._clock()
+            self._refused_tests = {whose: at for whose, at in self._refused_tests.items() if now - at < self._cooldown}
+            self._refused_tests[source] = now
+        await self.record_no_verdict(admission)
 
     async def record_left(self, admission: Admission) -> None:
         """Nobody reads the call on: its client left, or a limit of the gateway's or a shutdown ended it.
@@ -731,6 +763,7 @@ class CircuitBreaker:
         self._streak.clear()
         self._left.clear()
         self._failed_tests.clear()
+        self._refused_tests.clear()
         self._test_streams = []
         self._state = CircuitBreakerState.CLOSED
 

@@ -14,6 +14,9 @@ through the gateway. Two rules decide what happens to a field:
 - service_tier changes the price, so only a tier the price table prices is
   taken: "auto" and "default". Any other is a 400.
 - store is accepted so stock OpenAI clients work, and is never forwarded.
+- A value that asks for nothing is no reason for a 400 (NOTHING_ASKED: a
+  penalty of 0, an empty logit_bias, ...; null for any field): stock clients
+  and chat UIs send one with every call.
 - What a client copied from a reply into the assistant turn it replays
   (parsed, reasoning_content, a tool call's index) is accepted and dropped.
 
@@ -399,6 +402,13 @@ def check_namespace(value: Any, param: str = "namespace") -> str:
 # --------------------------------------------------------------------------
 
 
+# Fields some provider has no parameter for, each with the value that asks for what a model does anyway (OpenAI's
+# own default). Such a provider is not sent the field, and refuses any other value (InferRouteRequest.asks_for).
+# A seed has none: 0 is a seed like any other.
+NOTHING_ASKED: dict[str, Any] = {
+    "frequency_penalty": 0, "presence_penalty": 0, "logit_bias": {}, "verbosity": "medium"}
+
+
 class InferRouteRequest(_Strict):
     messages: list[InferRouteMessage]
     model: str
@@ -455,6 +465,14 @@ class InferRouteRequest(_Strict):
     prediction: dict[str, Any] | None = None
     web_search_options: dict[str, Any] | None = None
     modalities: list[str] | None = None
+
+    @model_validator(mode="before")
+    @classmethod
+    def _null_sets_nothing(cls, body: Any) -> Any:
+        """The body less the unknown fields that are null (`functions`, `audio`): null cannot change an answer."""
+        if not isinstance(body, dict):
+            return body
+        return {field: value for field, value in body.items() if value is not None or field in cls.model_fields}
 
     @field_validator("model")
     @classmethod
@@ -521,7 +539,7 @@ class InferRouteRequest(_Strict):
                                    code="invalid_value")
         if self.n not in (None, 1):
             raise UnsupportedValue("n", "InferRoute returns one choice per request; n must be 1")
-        if self.logprobs or self.top_logprobs is not None:
+        if self.logprobs or self.top_logprobs:
             raise UnsupportedValue("logprobs", "logprobs are not supported")
         self._check_tool_choice()
         self._check_enforced_schemas()
@@ -569,6 +587,11 @@ class InferRouteRequest(_Strict):
         for field in ("prediction", "web_search_options"):
             if getattr(self, field):
                 yield field, getattr(self, field)
+
+    def asks_for(self, field: str) -> bool:
+        """Whether `field` is set to something that can change the answer: not unset, nor its NOTHING_ASKED value."""
+        value = getattr(self, field)
+        return value is not None and value != NOTHING_ASKED.get(field)
 
     @property
     def searches_the_web(self) -> bool:

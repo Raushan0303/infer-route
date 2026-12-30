@@ -38,6 +38,7 @@ class Call:
     well: bool
     says_at_s: Iterable[float] | None = None  # None: a plain call
     left: bool = False  # its client left it then
+    refused: bool = False  # a 400 or a 429
 
 
 def _spoken(until_s: float, every_s: float = 1.0) -> Iterator[float]:
@@ -52,19 +53,34 @@ def breaks(after_s: float) -> Call:
     return Call(after_s, False, _spoken(after_s, 0.5))
 
 
-def stalls(after_s: float, given_up_after_s: float) -> Call:
-    """It speaks for `after_s`; the read timeout, or the silence limit, ends it so much later."""
-    return Call(after_s + given_up_after_s, False, _spoken(after_s, 0.5))
+def stalls(after_s: float, given_up_after_s: float, every_s: float = 0.5) -> Call:
+    """It speaks for `after_s`, up to its last quarter second; the read timeout, or the silence limit, ends it so much
+    later."""
+    words = itertools.chain(_spoken(after_s - 0.25, every_s), [after_s - 0.25] if after_s > 0.25 else [])
+    return Call(after_s + given_up_after_s, False, words)
 
 
 def hangs(given_up_after_s: float) -> Call:
     return Call(given_up_after_s, False)
 
 
+def refused() -> Call:
+    return Call(0.2, False, refused=True)
+
+
 def left_after(lasts_s: float, call: Call) -> Call:
     if lasts_s >= call.lasts_s:
         return call
     return Call(lasts_s, True, itertools.takewhile(lambda at_s: at_s < lasts_s, call.says_at_s), left=True)
+
+
+def _from(began: float, says_at_s: Iterable[float]) -> Iterator[float]:
+    return (began + said_s for said_s in says_at_s)
+
+
+# The most events one simulation may take: a quarter of a second's work. One took 950,000, and ran out of the two
+# minutes a test has on a busy machine. Counted, since a time would say how busy the machine is (ROUTE-T1).
+MAX_EVENTS = 150_000
 
 
 async def _traffic(provider: Callable[[float, random.Random], Call], *, seed: int, seconds: float = 3600,
@@ -77,14 +93,20 @@ async def _traffic(provider: Callable[[float, random.Random], Call], *, seed: in
     order = itertools.count()
     began = clock()
 
-    def at(when: float, what: str, gate: Gate | None = None, more: Iterator[float] | None = None) -> None:
-        heapq.heappush(events, (when, next(order), what, gate, more))
+    def at(when: float, what: str, gate: Gate | None = None, words: Iterator[float] | None = None) -> None:
+        heapq.heappush(events, (when, next(order), what, gate, words))
+
+    def next_word(gate: Gate, words: Iterator[float]) -> None:
+        said_at = next(words, None)
+        if said_at is not None:
+            at(said_at, "says", gate, words)
 
     calls: list[tuple[float, bool]] = []
     openings, was = 0, CLOSED
     at(began, "call")
     while events[0][0] - began <= seconds:
-        now, _, what, gate, more = heapq.heappop(events)
+        now, number, what, gate, words = heapq.heappop(events)
+        assert number < MAX_EVENTS, "a simulation this large runs out of time on a busy machine"
         clock.advance(now - clock())
         if what == "call":
             at(now + dice.expovariate(rate), "call")
@@ -95,16 +117,19 @@ async def _traffic(provider: Callable[[float, random.Random], Call], *, seed: in
                 call = provider(now - began, dice)
                 if call.says_at_s is not None:
                     await gate.started()
-                    for said_s in call.says_at_s:
-                        at(now + said_s, "says", gate)
-                at(now + call.lasts_s, "is left" if call.left else "ends" if call.well else "fails", gate)
+                    next_word(gate, _from(now, call.says_at_s))
+                at(now + call.lasts_s, "is refused" if call.refused else "is left" if call.left
+                   else "ends" if call.well else "fails", gate)
         elif what == "says":
             gate.goes_on(waiting=False)
             gate.goes_on(waiting=True)
+            next_word(gate, words)
         elif what == "ends":
             await gate.succeeded()
         elif what == "is left":
             await gate.left()
+        elif what == "is refused":
+            await gate.refused()
         else:
             await gate.failed()
         if what != "says":
@@ -128,18 +153,39 @@ SICK = {
     "some fail at once and the rest stall": lambda t, dice: hangs(1) if dice.random() < 0.4 else stalls(1, 120),
     "every stream breaks off after 30 s": lambda t, dice: breaks(30),
     "every stream breaks off after 10 to 60 s": lambda t, dice: breaks(dice.uniform(10, 60)),
+    # A refusal says that the front door works, not that the model answers (ROUTE-N3). Each let everybody in again.
+    "one in ten is refused at once, and the rest stall": lambda t, dice: refused() if dice.random() < 0.1 else stalls(1, 120),
+    "half are refused at once, and the rest stall": lambda t, dice: refused() if dice.random() < 0.5 else stalls(1, 120),
+    "half are refused at once, and the rest hang": lambda t, dice: refused() if dice.random() < 0.5 else hangs(120),
 }
+
+
+def _served(sick: Callable[[float, random.Random], Call], taken: list[float]):
+    """`sick`, noting when it got each call that it did not refuse: a refused one costs nobody anything."""
+    def provider(t: float, dice: random.Random) -> Call:
+        call = sick(t, dice)
+        if not call.refused:
+            taken.append(t)
+        return call
+    return provider
+
+
+@pytest.mark.parametrize("seed", [1, 2])
+@pytest.mark.asyncio
+async def test_a_provider_whose_plain_calls_hang_gets_a_handful_of_calls(seed):
+    calls, _ = await _traffic(lambda t, dice: hangs(120), seed=seed)
+    assert _sent_after(calls, 1800)[0] <= 20
 
 
 @pytest.mark.parametrize("seed", [1, 2])
 @pytest.mark.parametrize("sick", SICK)
 @pytest.mark.asyncio
 async def test_a_provider_whose_streams_all_fail_late_gets_as_few_calls_as_one_whose_plain_calls_hang(sick, seed):
-    """Of 7,200 in the second half hour. It was 1,384 to 3,273 for the stalls, and 564 to 875 for the breaks."""
-    streams, _ = await _traffic(SICK[sick], seed=seed)
-    plain, _ = await _traffic(lambda t, dice: hangs(120), seed=seed)
-    assert _sent_after(plain, 1800)[0] <= 20
-    assert _sent_after(streams, 1800)[0] <= 25
+    """Of 7,200 in the second half hour. It was 1,384 to 3,273 for the stalls, and 564 to 875 for the breaks; with one
+    in ten refused 227 to 336, and with half of them 928 to 995."""
+    taken: list[float] = []
+    await _traffic(_served(SICK[sick], taken), seed=seed)
+    assert len([t for t in taken if t >= 1800]) <= 25
 
 
 WELL_FOR_S = 900
@@ -151,15 +197,16 @@ def _well_at_first(sick: Callable[[float, random.Random], Call], *, until_s: flo
         if WELL_FOR_S <= t < until_s:
             return sick(t, dice)
         lasts_s = dice.uniform(300, 600)
-        return stalls(WELL_FOR_S - t, 120) if t < WELL_FOR_S < t + lasts_s else whole(lasts_s, 15)
+        return stalls(WELL_FOR_S - t, 120, 15) if t < WELL_FOR_S < t + lasts_s else whole(lasts_s, 15)
     return provider
 
 
 @pytest.mark.parametrize("sick", SICK)
 @pytest.mark.asyncio
 async def test_so_it_does_when_it_was_well_until_the_trouble_began(sick):
-    calls, _ = await _traffic(_well_at_first(SICK[sick]), seed=1, seconds=WELL_FOR_S + 3600)
-    assert _sent_after(calls, WELL_FOR_S + 1800)[0] <= 25
+    taken: list[float] = []
+    await _traffic(_served(_well_at_first(SICK[sick]), taken), seed=1, seconds=WELL_FOR_S + 3600)
+    assert len([t for t in taken if t >= WELL_FOR_S + 1800]) <= 25
 
 
 @pytest.mark.parametrize("broken, breaks_after_s, at_most", [

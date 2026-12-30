@@ -39,7 +39,7 @@ LEFT_OUT = {
     "prediction": "a draft of the answer that makes the same answer faster",
     "modalities": 'only ["text"] is accepted, which is what unset means',
     "logprobs": "only unset or false is accepted",
-    "top_logprobs": "only unset is accepted",
+    "top_logprobs": "only unset or 0 is accepted",
 }
 
 
