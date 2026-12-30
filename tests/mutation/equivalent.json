@@ -1068,7 +1068,7 @@
   "why": "The number of the first line. Numbers are only compared with each other."
  },
  {
-  "id": "app/observability/log_writer.py::LogWriter._start_over::constant::'False'->'True'#1",
+  "id": "app/observability/log_writer.py::LogWriter._start_over::constant::'False'->'True'#3",
   "why": "The first line starts the thread and does not ask. If the second finds it True, it wakes a thread that is awake."
  },
  {

@@ -126,7 +126,9 @@ class LogWriter:
         self._gap: _Gap | None = None
         self._in_hand: list[_Line] = []  # the batch that is being written
         self._telling: _Gap | None = None  # and the gap its first line tells of
+        self._torn = False  # a batch was cut short: stdout may stand in the middle of a line
         self._thread: threading.Thread | None = None
+        self._in_vain = False  # nothing was written since the last thread began
         self._idle = False  # the thread waits for a line
         self._writing_since: float | None = None
         self._failed = False  # the last write did
@@ -140,7 +142,7 @@ class LogWriter:
     def put(self, text: str, made_at: float, only_record: bool = False) -> None:
         if sys.is_finalizing():  # the thread is stopped for good, perhaps with the lock in its hand
             if self._writing_since is None:
-                _as_far_as_it_goes(text.encode("utf-8", "backslashreplace"))
+                self._torn = not _as_far_as_it_goes(("\n" * self._torn + text).encode("utf-8", "backslashreplace"))
             return
         size, kind = sys.getsizeof(text), "usage_row" if only_record else "other"
         with self._changed:
@@ -184,11 +186,11 @@ class LogWriter:
     def _write_here(self) -> None:
         """No thread is to be had, for want of memory or so late in the exit: write what stdout takes in the time left."""
         until = time.monotonic() + self._patience
-        while self._unwritten():
-            if not _as_far_as_it_goes(self._next_batch(), until):
-                self._lose_the_batch()
-                break
-            self._writing_since = None
+        try:
+            while self._unwritten() and _as_far_as_it_goes(self._next_batch(), until):
+                self._writing_since, self._in_hand, self._telling = None, [], None
+        finally:  # stdout took no more, or Ctrl-C or a lack of memory came between; else there is none to lose
+            self._lose_the_batch()
 
     def end(self) -> None:
         """The process ends soon, and not always by a way that flushes: from here on every line is waited for."""
@@ -217,6 +219,7 @@ class LogWriter:
     def _lose_the_batch(self) -> None:
         """It did not go out, or not to its end: which of its lines did is not known, so all count as lost."""
         self._writing_since = None
+        self._torn = self._torn or bool(self._in_hand or self._telling)
         for line in self._in_hand:
             self._lose(line)
         if self._telling is not None:
@@ -233,8 +236,14 @@ class LogWriter:
 
     def _run(self) -> None:
         try:
+            with self._changed:
+                self._thread = threading.current_thread()  # _start() does not say so when it was cut short (Ctrl-C)
+                if self._in_vain and not self._ending:
+                    self._changed.wait(RETRY_S)  # else thousands of threads begin and end in a second; a flush ends it
+                self._in_vain = True
             while True:
                 self._write_out(self._next_batch())
+                self._in_vain = False
         finally:  # an error nobody foresaw (no memory): the next line starts another thread
             with self._changed:
                 self._thread = None
@@ -256,8 +265,9 @@ class LogWriter:
                 line = self._next_of(lines)
                 self._in_hand.append(line)
                 size += line.size
-        told = [self._told(self._telling)] if self._telling else []
-        return "".join(told + [line.text for line in self._in_hand]).encode("utf-8", "backslashreplace")
+            start, self._torn = "\n" * self._torn, False
+        told = self._told(self._telling) if self._telling else ""
+        return "".join([start, told, *(line.text for line in self._in_hand)]).encode("utf-8", "backslashreplace")
 
     def _first(self) -> deque[_Line]:
         """Where the oldest line is. A stop may not get to the end, so there the only records go first."""

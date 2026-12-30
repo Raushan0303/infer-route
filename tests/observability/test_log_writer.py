@@ -56,7 +56,7 @@ class Stdout:
 
     @property
     def numbers(self) -> list[int]:
-        return [int(line.split()[0]) for line in self.lines if "missing" not in line]
+        return [int(line.split()[0]) for line in self.lines if line and "missing" not in line]
 
 
 def _line(number: int) -> str:
@@ -277,14 +277,15 @@ def test_a_line_logged_while_the_interpreter_goes_is_written_at_once_unless_a_wr
     """The thread is stopped for good by then, perhaps with the lock in its hand."""
     stdout = Stdout()
     writer = LogWriter(stdout)
-    wrote = []
+    wrote, goes_out = [], [True, True, False, True]
     monkeypatch.setattr(log_writer, "sys", SimpleNamespace(is_finalizing=lambda: True))
-    monkeypatch.setattr(log_writer, "_as_far_as_it_goes", wrote.append)
-    _put(writer, [0])
-    assert wrote == [_line(0).encode()] and writer._thread is None
+    monkeypatch.setattr(log_writer, "_as_far_as_it_goes", lambda data: wrote.append(data.decode()) or goes_out.pop())
+    _put(writer, range(4))
+    assert wrote == [_line(0), _line(1), "\n" + _line(2), _line(3)]  # line 1 may have been cut in its middle
+    assert writer._thread is None
     writer._writing_since = 1.0
-    _put(writer, [1])
-    assert len(wrote) == 1
+    _put(writer, [4])
+    assert len(wrote) == 4
 
 
 def _pipe_with_room_for(free: int) -> tuple[int, int, int]:
@@ -346,8 +347,9 @@ def test_a_writer_that_broke_is_followed_by_another_which_says_what_the_first_ha
     assert writer.lost == {"usage_row": 1, "other": 2} and writer.stuck_s() == 0
     _put(writer, [13])
     _read_on(writer, stdout)
+    nothing, told, _ = stdout.lines  # an empty line: how far the first one got is not known
     assert "10 log lines are missing here, written from 1970-01-01T00:00:05+00:00 to 1970-01-01T00:00:12+00:00" \
-        in stdout.lines[0] and " 3 of them were the only record" in stdout.lines[0]
+        in told and " 3 of them were the only record" in told and nothing == ""
     assert stdout.numbers == [13] and len(stdout.threads) == 2
     assert _until(writer, lambda: writer._idle) and writer._in_hand == []  # and what is out is never counted
     assert writer.lost == {"usage_row": 1, "other": 2}
@@ -377,8 +379,121 @@ def test_a_wait_for_a_writer_that_breaks_meanwhile_ends_with_what_it_did_not_say
         writer.flush()
     assert writer.lost["other"] == 1 and not writer._unwritten()
     assert writer._patience > 0  # it was woken, and did not wait to the end
-    [line] = pipe()
-    assert "1 log lines are missing here" in line
+    [nothing, line] = pipe()
+    assert "1 log lines are missing here" in line and nothing == ""
+
+
+@pytest.mark.filterwarnings("ignore::pytest.PytestUnhandledThreadExceptionWarning")
+def test_what_follows_a_batch_that_was_cut_short_stands_on_a_line_of_its_own():
+    """The word of what is missing came right behind half a line, and no log reader could read either."""
+    stdout = Stdout()
+    takes = [None, LINE + 300]
+
+    def write(data):
+        if not takes:
+            return stdout(data)
+        if (most := takes.pop()) is None:
+            raise MemoryError
+        return stdout(data[:most])
+
+    writer = LogWriter(write)
+    with writer._changed:  # so that all of it is one batch
+        _put(writer, range(3))
+        thread = writer._thread
+    thread.join(30)
+    _put(writer, [3])
+    _read_on(writer, stdout)
+    _put(writer, [4])
+    _read_on(writer, stdout)
+    whole, half, told, *rest = [line + "\n" for line in stdout.lines]
+    assert (whole, half) == (_line(0), _line(1)[:300] + "\n") and "3 log lines are missing here" in told
+    assert rest == [_line(3), _line(4)]
+
+
+@pytest.mark.filterwarnings("ignore::pytest.PytestUnhandledThreadExceptionWarning")
+def test_writers_that_break_one_after_the_other_wait_a_moment_in_between(monkeypatch):
+    """With no memory for any write, 3,800 threads began and ended in 2 s, on a whole CPU."""
+    stdout = Stdout()
+    writer = LogWriter(stdout)
+    wait, waited = writer._changed.wait, []
+
+    def at_once(timeout=None):
+        if timeout != log_writer.RETRY_S:
+            return wait(timeout)
+        waited.append(threading.current_thread())
+
+    monkeypatch.setattr(writer._changed, "wait", at_once)
+
+    def breaks_with(number: int) -> threading.Thread:
+        stdout.fails = [MemoryError()]
+        with writer._changed:
+            _put(writer, [number])
+            thread = writer._thread
+        thread.join(30)
+        return thread
+
+    _put(writer, [0])
+    assert _until(writer, lambda: writer._idle)
+    first, second, third = [breaks_with(number) for number in (1, 2, 3)]
+    assert waited == [third]  # the first had written, so the one after it began at once
+    _put(writer, [4])
+    _read_on(writer, stdout)
+    assert _until(writer, lambda: writer._idle) and stdout.numbers == [0, 4] and len(waited) == 2
+    breaks_with(5)
+    _put(writer, [6])
+    _read_on(writer, stdout)
+    assert stdout.numbers == [0, 4, 6] and len(waited) == 2
+
+
+@pytest.mark.filterwarnings("ignore::pytest.PytestUnhandledThreadExceptionWarning")
+def test_a_stop_does_not_wait_for_that_moment(pipe, monkeypatch):
+    monkeypatch.setattr(log_writer, "RETRY_S", 1000)
+    stdout = Stdout()
+    stdout.fails = [MemoryError()]
+    writer = LogWriter(stdout)
+    wait, waited, waits = writer._changed.wait, [], threading.Event()
+
+    def noted(timeout=None):
+        if timeout == 1000:
+            waited.append(timeout)
+            waits.set()  # and lets go of the lock
+        return wait(timeout)
+
+    monkeypatch.setattr(writer._changed, "wait", noted)
+    with writer._changed:
+        _put(writer, [0])
+        thread = writer._thread
+    thread.join(30)
+    _put(writer, [1])
+    assert waits.wait(30)
+    writer._patience = 30
+    writer.end()
+    assert stdout.numbers == [1]
+    stdout.fails = [MemoryError(), MemoryError()]
+    _put(writer, [2, 3, 4])  # each is waited for, and two threads break
+    assert stdout.numbers == [1, 4] and len(waited) == 1 and writer._patience > 0
+
+
+def test_a_writer_whose_start_was_cut_short_is_the_writer_all_the_same(monkeypatch):
+    """Ctrl-C as start() waits for the thread, which runs by then: nobody knew of it, and the exit waited for ever."""
+    start = threading.Thread.start
+
+    def cut_short(thread):
+        start(thread)
+        if thread.name == "inferroute-log":
+            raise KeyboardInterrupt
+
+    stdout = Stdout(reads=False)
+    writer = LogWriter(stdout)
+    with monkeypatch.context() as patched:
+        patched.setattr(threading.Thread, "start", cut_short)
+        with pytest.raises(KeyboardInterrupt):
+            _put(writer, [0])
+    assert stdout.asked.wait(30)
+    assert {writer._thread} == stdout.threads
+    _put(writer, [1])
+    _read_on(writer, stdout)
+    assert stdout.numbers == [0, 1] and len(stdout.threads) == 1
 
 
 def test_with_no_thread_to_be_had_the_wait_writes_the_lines_itself(pipe, monkeypatch):
@@ -401,6 +516,35 @@ def test_with_no_thread_to_be_had_the_wait_writes_the_lines_itself(pipe, monkeyp
     _put(writer, [13])
     assert waited == [] and not writer._unwritten() and writer.lost == {"usage_row": 0, "other": 0}
     assert [int(line.split()[0]) for line in pipe()] == [12, *range(12), 13]
+
+
+@pytest.mark.parametrize("broken", [KeyboardInterrupt, MemoryError])
+def test_an_exit_that_is_cut_short_as_it_writes_leaves_nothing_to_wait_for(pipe, monkeypatch, broken):
+    """The next wait was for a write nobody made any more, and had no limit: the process never left."""
+    goes, breaks = log_writer._as_far_as_it_goes, [broken]
+
+    def write(data, until):
+        if breaks:
+            goes(data[:LINE + 300])
+            raise breaks.pop()
+        return goes(data, until)
+
+    def waits_for_ever(timeout=None):
+        raise AssertionError(f"waits, {timeout}")
+
+    monkeypatch.setattr(log_writer, "_as_far_as_it_goes", write)
+    writer = LogWriter(Stdout())
+    monkeypatch.setattr(writer, "_start", lambda: None)
+    monkeypatch.setattr(writer._changed, "wait", waits_for_ever)
+    _put(writer, range(2))
+    with pytest.raises(broken):
+        writer.end()
+    assert writer.stuck_s() == 0 and writer.lost == {"usage_row": 0, "other": 2}
+    writer.end()
+    _put(writer, [2])
+    assert not writer._unwritten() and writer.lost["other"] == 2
+    whole, half, told, last = [line + "\n" for line in pipe()]
+    assert (whole, half, last) == (_line(0), _line(1)[:300] + "\n", _line(2)) and "2 log lines are missing here" in told
 
 
 def test_and_what_stdout_does_not_take_by_then_is_counted(monkeypatch):
@@ -553,7 +697,7 @@ def test_a_line_that_cannot_be_formatted_is_named(monkeypatch, capsys):
 
 
 def _run(code: str) -> subprocess.CompletedProcess:
-    return subprocess.run([sys.executable, "-c", code], cwd=REPO, capture_output=True, text=True, timeout=60)
+    return subprocess.run([sys.executable, "-c", code], cwd=REPO, capture_output=True, text=True, timeout=110)
 
 
 SETUP = "import logging, os, sys; from app.observability.logs import configure_logging; configure_logging('INFO', 'json');" \

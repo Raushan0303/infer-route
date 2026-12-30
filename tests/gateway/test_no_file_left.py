@@ -32,6 +32,7 @@ from app.core.redis_store import RedisUnavailable, redis_client
 from app.gateway import usage_outbox
 from app.gateway.models import InferRouteRequest
 from app.gateway.usage_outbox import UsageOutbox
+from app.mcp.connection import Exchange, _HTTPClient
 from app.mcp.gateway import MCPBusy, MCPGateway, MCPNoAnswer
 from app.mcp.registry import MCPRegistry
 from app.rag.embeddings import RAGEmbeddingService
@@ -41,7 +42,7 @@ from tests.core.test_open_files import files_as_they_were  # noqa: F401 - a fixt
 from tests.dockerfile import REPO
 from tests.gateway.app_harness import SONNET, FakeAdapter, reply
 from tests.gateway.test_mcp_fair_share import invoke, issue
-from tests.mcp.test_endings import BOOKED, ToolServer
+from tests.mcp.test_endings import BOOKED, HERE, ToolServer, cut_after, plain
 from tests.mcp.test_fair_tools import OK, Tool, clock, fails, gateway_of  # noqa: F401 - clock is a fixture
 from tests.resilience.test_failover_answers import Chain
 
@@ -485,7 +486,8 @@ async def booking(monkeypatch):
         registry = MCPRegistry()
         registry.register("book", "r1", one)
         registry.register("book", "r2", other)
-        yield SimpleNamespace(gateway=MCPGateway(registry), files=files, runs=lambda: (first.runs, second.runs))
+        yield SimpleNamespace(gateway=MCPGateway(registry), files=files, first=first,
+                              runs=lambda: (first.runs, second.runs))
 
 
 def _nobody_is_blamed(gateway: MCPGateway) -> bool:
@@ -508,18 +510,72 @@ async def test_no_tool_server_is_blamed_for_a_connection_there_was_no_file_for(b
 
 
 @pytest.mark.asyncio
-async def test_nor_for_the_connection_of_the_call_itself_which_may_have_run(booking):
+async def test_wherever_in_a_call_the_files_run_out_the_caller_hears_whether_the_tool_ran(booking):
+    """A call that found no file for its own connection was said to have maybe run, and nobody dares to repeat that."""
     booking.files.left = 100
     assert await booking.gateway.invoke("book", {}) == BOOKED
     ends = []
     for files in range(1, 100 - booking.files.left):  # the last ones are lacking
-        booking.files.left = files
+        booking.files.left, before = files, booking.first.runs
         try:
             ends.append(await booking.gateway.invoke("book", {}))
         except (MCPBusy, MCPNoAnswer) as failed:
             ends.append(type(failed))
         assert _nobody_is_blamed(booking.gateway), ends
-    assert MCPNoAnswer in ends and booking.runs()[1] == 0
+        assert (ends[-1] is MCPBusy) == (booking.first.runs == before), ends
+    assert MCPBusy in ends and MCPNoAnswer in ends and booking.runs()[1] == 0
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("answer, end, blamed", [
+    (plain(500), MCPNoAnswer, True), (cut_after(b""), MCPNoAnswer, True), (plain(307, headers=HERE), MCPBusy, False),
+], ids=["500", "drops it", "sends it elsewhere"])
+async def test_a_shortage_after_the_call_failed_does_not_excuse_the_server(booking, answer, end, blamed):
+    """The end of the session found no file, and a server that failed every call kept its breaker shut."""
+    def the_last_file_was_the_calls(message):
+        booking.files.left = 0
+        return answer(message)
+
+    booking.files.left = 100
+    booking.first.answers["tools/call"] = [the_last_file_was_the_calls]
+    with pytest.raises(end):
+        await booking.gateway.invoke("book", {})
+    assert booking.files.left < 0 and _nobody_is_blamed(booking.gateway) is not blamed
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("verb, asks, error, no_file, never_got_it", [
+    ("POST", "tools/call", httpx2.ConnectError, True, True),
+    ("POST", "tools/call", OSError, True, False),  # not one of a connection: it may be out
+    ("POST", "tools/list", httpx2.ConnectError, True, True),
+    ("POST", "initialize", httpx2.ConnectError, True, True),
+    ("GET", None, httpx2.ConnectError, False, True),
+    ("DELETE", None, httpx2.ConnectError, False, True),
+])
+async def test_only_what_a_call_cannot_do_without_ends_it_for_want_of_a_file(verb, asks, error, no_file, never_got_it):
+    def refused(request):
+        raise error("no file") from _full()
+
+    exchange = Exchange()
+    async with _HTTPClient(transport=httpx2.MockTransport(refused),
+                           event_hooks={"request": [exchange.look_ahead]}) as http:
+        http.exchange = exchange
+        body = {"content": b'{"jsonrpc":"2.0","id":1,"method":"%s"}' % asks.encode()} if asks else {}
+        with pytest.raises(error):
+            await http.request(verb, "http://t/mcp", **body)
+    assert (exchange.no_file, exchange.tool_never_got_it) == (no_file, never_got_it)
+
+
+@pytest.mark.asyncio
+async def test_a_call_whose_server_refused_the_connection_ends_as_before():
+    exchange = Exchange()
+    refused = ConnectionRefusedError(errno.ECONNREFUSED, "Connection refused")
+    async with _HTTPClient(transport=httpx2.MockTransport(_refused_connection(httpx2, refused)),
+                           event_hooks={"request": [exchange.look_ahead]}) as http:
+        http.exchange = exchange
+        with pytest.raises(httpx2.ConnectError):
+            await http.post("http://t/mcp", content=b'{"jsonrpc":"2.0","id":1,"method":"tools/call"}')
+    assert not exchange.no_file and not exchange.tool_never_got_it
 
 
 @pytest.mark.asyncio

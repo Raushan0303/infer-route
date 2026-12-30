@@ -864,7 +864,8 @@ minutes, **InferRouteOpenFilesAlmostOut** pages. When none is left:
   provider, so they may be sent again, and the SDKs do that by themselves;
 - calls that are in go on, and their usage rows are kept: the outbox file stays open for them;
 - no breaker hears of it, a provider's, a tool server's or Redis's, and a call is not sent round the other providers or
-  replicas, which it could not reach either. A tool call gets the same 503;
+  replicas, which it could not reach either. A tool call gets the same 503 when the tool did not run, and a 502
+  `tool_may_have_run` when the files ran out after the tool had the call;
 - health checks and scrapes are answered, from the files the process had kept back: 64, or fewer under a limit of 2,048.
   When these are gone too, new connections are closed without an answer, and no metric counts them.
 
@@ -1163,7 +1164,8 @@ dropped in the last half hour. Calls, health checks and scrapes go on, and so do
    cost is in `inferroute_cost_usd_total`.
 
 A process that was started with its stdout closed has nowhere to write, and counts every line as lost. A single line of more
-than 8 MiB is dropped and counted, and the others stay.
+than 8 MiB is dropped and counted, and the others stay. When a write was cut short (no memory, a stop with a stuck reader), half
+a line or an empty one may stand before the line that says how many are missing: your log's reader should pass over it.
 
 What can still be lost without a count: the lines of the last hundredth of a second when the process is killed (SIGKILL, out of
 memory), and everything that waited when it is killed with a stuck reader. A line that the driver or the agent took and lost is

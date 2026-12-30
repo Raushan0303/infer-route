@@ -79,7 +79,7 @@ class Exchange:
     # One call of the gateway's may be several of the SDK's: it follows a redirect, and repeats the call with the
     # input a tool asked for.
     calls: int = 0  # tools/call requests that went out
-    refusals: int = 0  # of those, the ones whose HTTP reply says that no tool got them
+    refusals: int = 0  # of those, the ones no tool got: their HTTP reply says so, or there was no file to connect with
     after_the_result: bool = False  # the SDK asks for the tools, as it does once a tool has answered
     # The last call's headers did not fit the tool, which the server sees before it runs one. The SDK then asks for
     # the tools and calls once more; if it does not, this is the server's answer to the call.
@@ -87,7 +87,7 @@ class Exchange:
     reply: str = ""  # the last HTTP reply to a request, in words of the gateway's own
     in_use: bool = False  # a request went out: False for good with a client that does not speak HTTP (tests)
     unanswered: int = 0  # messages that went out, and have no HTTP reply yet
-    no_file: bool = False  # this process had none left to open for one of its connections
+    no_file: bool = False  # this process had none left to open, and so a message of the call's did not go out
     # What the kept requests of the server's take of the limits, and what all it sent takes in memory: now, and at most.
     kept_bytes: int = 0
     kept_values: int = 0
@@ -328,7 +328,12 @@ class _HTTPClient(httpx2.AsyncClient):
         try:
             return await super().send(request, **options)
         except Exception as e:
-            self.exchange.no_file = self.exchange.no_file or out_of_files(e)
+            asks = await _method_of(request)
+            # The session's stream and its end do not count: the call can do without the one, and is over by the other.
+            if out_of_files(e) and asks is not None:
+                self.exchange.no_file = True
+                # Nothing goes out on a connection that was not made. Other errors do not prove that.
+                self.exchange.refusals += asks == _CALL and isinstance(e, httpx2.ConnectError)
             raise
 
 
