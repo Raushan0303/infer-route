@@ -50,13 +50,21 @@ async def _no_room(endpoint, exchange):
     yield
 
 
+@asynccontextmanager
+async def _no_file(endpoint, exchange):
+    exchange.no_file = True
+    raise ConnectionError("all connection attempts failed")
+    yield
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize("connect, error, options", [
     (_cannot_be_written, MCPUnavailable, {}),
     (_no_room, GatewayError, {}),
+    (_no_file, MCPBusy, {}),
     (lambda *_: Silent(), MCPDeadline, {"deadline_s": 0.05}),
     (lambda *_: Client(Tool().server), MCPNoAnswer, {"deadline_s": 0.5, "do": "hang"}),
-], ids=["never left", "no room", "little time to connect", "little time"])
+], ids=["never left", "no room", "no file left", "little time to connect", "little time"])
 async def test_an_end_that_says_nothing_of_the_replica_gives_the_test_place_back(monkeypatch, connect, error, options):
     monkeypatch.setattr(settings, "mcp_circuit_breaker_threshold", 1)
     monkeypatch.setattr(settings, "circuit_breaker_half_open_max_calls", 1)

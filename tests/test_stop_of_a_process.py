@@ -170,6 +170,31 @@ async def test_a_second_signal_neither_hangs_the_stop_nor_loses_the_reply(start_
     assert len(rows) == 1 and open_attempts == 0
 
 
+@pytest.mark.asyncio
+async def test_a_stop_that_is_forced_still_gives_a_slow_reader_the_lines_that_wait(start_gateway):  # noqa: F811
+    """SIGTERM, then Ctrl-C: uvicorn skips the lifespan's end, which writes the log out, and the raised SIGTERM ends the
+    process on the spot. Of three usage rows a full disk had refused, whose only record was a line, none came out."""
+    async with loopback(_slow_provider) as provider:
+        gateway = start_gateway(**_settings(provider, INFERROUTE_GRACEFUL_SHUTDOWN_TIMEOUT_S="600",
+                                            INFERROUTE_RATE_LIMIT_ENABLED="false"))
+        await asyncio.to_thread(gateway.wait_until_healthy)
+        nowhere = gateway.url("/v1/" + "x" * 1000)  # nobody reads yet: this fills the pipe three times
+        assert {await asyncio.to_thread(_get, nowhere) for _ in range(200)} == {404}
+        async with _sdk(gateway) as sdk:
+            call = asyncio.create_task(sdk.chat.completions.create(model=MODEL, messages=MESSAGES, timeout=60))
+            await _until_asked(provider, call)
+            gateway.process.send_signal(signal.SIGTERM)
+            await asyncio.sleep(0.5)
+            gateway.process.send_signal(signal.SIGINT)
+            with pytest.raises(openai.InternalServerError):
+                await call
+        await asyncio.sleep(0.5)  # a reader that was away for a moment, and less than FLUSH_S
+        log = await asyncio.wait_for(asyncio.to_thread(gateway.process.stdout.read), 60)
+        await _ended(gateway, EXIT_SLACK_S)
+    lines = [json.loads(line)["message"] for line in log.decode().splitlines()]
+    assert "Finished server process" in lines[-1] and gateway.process.returncode == -signal.SIGTERM
+
+
 AS_THE_FIRST_PROCESS_OF_A_CONTAINER = """
 import signal
 signal.signal(signal.SIGTERM, signal.SIG_IGN)  # so the signal that uvicorn raises at its end does nothing
@@ -234,7 +259,8 @@ raise SystemExit(serve.main([]))
 
 
 @pytest.mark.asyncio
-async def test_a_call_that_ignores_its_cancel_does_not_hold_the_stop(start_gateway):  # noqa: F811
+@pytest.mark.parametrize("forced", [False, True])
+async def test_a_call_that_ignores_its_cancel_does_not_hold_the_stop(start_gateway, forced):  # noqa: F811
     # SIGINT: on a SIGTERM uvicorn ends by raising the signal, which the first process of a container ignores, so there
     # too the loop is closed, and closing waits for every task.
     async with loopback(_slow_provider) as provider:
@@ -244,9 +270,13 @@ async def test_a_call_that_ignores_its_cancel_does_not_hold_the_stop(start_gatew
             call = asyncio.create_task(client.get(gateway.url("/v1/stubborn"), timeout=60))
             await asyncio.sleep(0.5)
             gateway.process.send_signal(signal.SIGINT)
+            if forced:
+                await asyncio.sleep(0.5)
+                gateway.process.send_signal(signal.SIGINT)
             await _ended(gateway, 5 + EXIT_SLACK_S)
             with pytest.raises(httpx2.HTTPError):
                 await call
     said = gateway.output()
-    assert "stubborn call began" in said and "'books of the calls cut off' took more than" in said
+    assert "stubborn call began" in said
+    assert forced or "'books of the calls cut off' took more than" in said  # a step of the lifespan's end
     assert "Something still runs 1 s after the last step of the stop" in said and gateway.process.returncode == 1

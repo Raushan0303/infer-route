@@ -14,6 +14,9 @@ What a call's end means, by the rules the chat route has:
   * none went out, as it could not be written -> the next one is asked, and
     that counts nowhere: it was the gateway's own doing, not the replica's.
     Had the replica dropped an earlier message, it is the replica's failure
+  * no connection, as this process has no file left to open one with
+    (app/core/open_files.py) -> MCPBusy. The next replica's needs one too,
+    and no replica has failed: it counts nowhere
   * the tool server answered, with a result or with a JSON-RPC error of any
     kind -> the replica works; the answer is the caller's (MCPToolError). So
     is any other HTTP 4xx to the only call sent: the handshake went through,
@@ -91,7 +94,13 @@ class MCPUnavailable(RuntimeError):
 
 
 class MCPBusy(MCPUnavailable):
-    """The tool's servers have all the calls one backend may have now (app/resilience/in_flight.py): it did not run."""
+    """The gateway had no place for the call, and the tool did not run. `full`: the cause that
+    inferroute_gateway_overloaded_total counts. "provider_share": the tool's servers have all the calls one backend may
+    have now (app/resilience/in_flight.py). "open_files": no file was left for the connection."""
+
+    def __init__(self, message: str, *, full: str):
+        super().__init__(message, retry_after_s=1)
+        self.full = full
 
 
 class MCPNoAnswer(RuntimeError):
@@ -270,9 +279,8 @@ class MCPGateway:
             backend = f"tool:{replica.endpoint}"  # one server answers for all its tools
             if backend_full(backend):
                 busy = True
-                if replica is trial:  # and it was not made: due from now on, after those that were due before
-                    replica.trial_at -= replica.trial_wait_s
-                    replica.trial_wait_s /= 2
+                if replica is trial:
+                    self._registry.trial_not_made(replica)
                 continue
             gate = self._gate(tool_name, replica.replica_id, caller)
             if not await gate.admit():
@@ -301,11 +309,19 @@ class MCPGateway:
                 await gate.succeeded()
                 self._registry.mark_healthy(tool_name, replica.replica_id)
                 return self._answer(tool_name, attempt)
+            if attempt.exchange.no_file and not attempt.may_have_run:
+                await gate.no_verdict()
+                if replica is trial:
+                    self._registry.trial_not_made(replica)
+                mcp_tool_invoke_total.labels(tool_name=tool_name, status="busy").inc()
+                raise MCPBusy(f"The gateway had no file left to open for a connection to a server of tool '{tool_name}'",
+                              full="open_files")
 
             out_of_time = attempt.cut_off and anyio.current_time() >= ends_at
             if replica is trial and attempt.may_have_run:
                 self._registry.put_off_trial(replica)
-            if attempt.stopped or attempt.never_left or out_of_time and deadline_s < settings.request_deadline_s:
+            if (attempt.stopped or attempt.never_left or attempt.exchange.no_file
+                    or out_of_time and deadline_s < settings.request_deadline_s):
                 # Not the replica's doing (nor is a stop), or the caller gave it less time than the gateway does.
                 await gate.no_verdict()
             else:
@@ -326,7 +342,8 @@ class MCPGateway:
         if not tried:
             mcp_tool_invoke_total.labels(tool_name=tool_name, status="busy" if busy else "no_replicas").inc()
             if busy:
-                raise MCPBusy(f"The servers of tool '{tool_name}' have all the calls they may have now", retry_after_s=1)
+                raise MCPBusy(f"The servers of tool '{tool_name}' have all the calls they may have now",
+                              full="provider_share")
         raise MCPUnavailable(f"All replicas for tool '{tool_name}' failed. Tried: {tried}. Last error: {last_failure}",
                              retry_after_s=min(breaker_waits, default=None) if not tried else None)
 

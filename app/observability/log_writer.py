@@ -52,7 +52,8 @@ FLUSH_S = 2.0  # what a stop gives a reader that does not read, once for the who
 
 LINES_LOST = "inferroute_log_lines_lost"
 WRITE_STUCK = "inferroute_log_write_stuck_seconds"
-_LOST_HELP = ("Log lines dropped because stdout did not take them and the room for lines that wait was full. "
+_LOST_HELP = ("Log lines dropped because stdout did not take them and the room for lines that wait was full, or there is "
+              "no stdout. "
               "usage_row: the only record of a usage row; other: any other line")
 _STUCK_HELP = "How long the write of log lines that runs now has waited for stdout, 0 when none does"
 
@@ -61,6 +62,7 @@ class _Line(NamedTuple):
     number: int  # in the order they came
     made_at: float
     size: int
+    kind: str  # "usage_row": the only record of one; "other"
     text: str
 
 
@@ -71,24 +73,32 @@ class _Gap(NamedTuple):
     lines: int
     usage_rows: int
 
+    def and_also(self, gap: _Gap | None) -> _Gap:
+        if gap is None:
+            return self
+        return _Gap(min(self.since, gap.since), max(self.until, gap.until), self.lines + gap.lines,
+                    self.usage_rows + gap.usage_rows)
+
 
 def _to_stdout(data: memoryview) -> int:
     """os.write, not sys.stdout.write: its buffer has a lock, which a write that waits would hold into the exit."""
-    if sys.__stdout__ is None:  # started without one: number 1 may be any file by now
-        return len(data)
+    assert sys.__stdout__ is not None  # put() keeps no line without one
     return os.write(sys.__stdout__.fileno(), data)
 
 
-def _as_far_as_it_goes(data: bytes) -> None:
-    """Write to stdout what it takes without waiting: select promises room for PIPE_BUF bytes, and no more."""
+def _as_far_as_it_goes(data: bytes, until: float = 0.0) -> bool:
+    """Write to stdout what it takes before `until` (time.monotonic()) or without waiting, and say whether that was all.
+    select promises room for PIPE_BUF bytes, and no more."""
     if sys.__stdout__ is None:
-        return
-    stdout, left = sys.__stdout__.fileno(), memoryview(data)
+        return False
+    left = memoryview(data)
     try:
-        while left and select.select([], [stdout], [], 0)[1]:
+        stdout = sys.__stdout__.fileno()
+        while left and select.select([], [stdout], [], max(0.0, until - time.monotonic()))[1]:
             left = left[os.write(stdout, left[:select.PIPE_BUF]):]
     except (OSError, ValueError):  # nobody reads any more
         pass
+    return not left
 
 
 def _utc(at: float) -> str:
@@ -114,6 +124,8 @@ class LogWriter:
         self._ordinary_bytes = self._only_records_bytes = 0
         self._count = 0
         self._gap: _Gap | None = None
+        self._in_hand: list[_Line] = []  # the batch that is being written
+        self._telling: _Gap | None = None  # and the gap its first line tells of
         self._thread: threading.Thread | None = None
         self._idle = False  # the thread waits for a line
         self._writing_since: float | None = None
@@ -130,20 +142,25 @@ class LogWriter:
             if self._writing_since is None:
                 _as_far_as_it_goes(text.encode("utf-8", "backslashreplace"))
             return
-        size = sys.getsizeof(text)
+        size, kind = sys.getsizeof(text), "usage_row" if only_record else "other"
         with self._changed:
+            if sys.__stdout__ is None:  # started without one, and number 1 may be any file by now
+                self.lost[kind] += 1
+                return
             self._count += 1
-            line = _Line(self._count, made_at, size, text)
-            if only_record:
+            line = _Line(self._count, made_at, size, kind, text)
+            if size > ROOM_BYTES:  # else all that waits would go to make room for it, and then it too
+                self._lose(line)
+            elif only_record:
                 self._only_records.append(line)
                 self._only_records_bytes += size
                 while self._only_records_bytes > ROOM_BYTES:
-                    self._lose(self._next_of(self._only_records), "usage_row")
+                    self._lose(self._next_of(self._only_records))
             else:
                 self._ordinary.append(line)
                 self._ordinary_bytes += size
                 while self._ordinary_bytes > ROOM_BYTES:
-                    self._lose(self._next_of(self._ordinary), "other")
+                    self._lose(self._next_of(self._ordinary))
             if self._thread is None:
                 self._start()
             elif self._idle:
@@ -159,8 +176,19 @@ class LogWriter:
         began = self._clock()
         with self._changed:
             self._changed.notify_all()  # no more gathering
-            self._changed.wait_for(lambda: self._failed or not self._unwritten(), self._patience)
+            self._changed.wait_for(lambda: self._thread is None or self._failed or not self._unwritten(), self._patience)
+            if self._thread is None:
+                self._write_here()
         self._patience = max(0.0, self._patience - (self._clock() - began))
+
+    def _write_here(self) -> None:
+        """No thread is to be had, for want of memory or so late in the exit: write what stdout takes in the time left."""
+        until = time.monotonic() + self._patience
+        while self._unwritten():
+            if not _as_far_as_it_goes(self._next_batch(), until):
+                self._lose_the_batch()
+                break
+            self._writing_since = None
 
     def end(self) -> None:
         """The process ends soon, and not always by a way that flushes: from here on every line is waited for."""
@@ -182,11 +210,18 @@ class LogWriter:
             self._ordinary_bytes -= line.size
         return line
 
-    def _lose(self, line: _Line, kind: str) -> None:
-        self.lost[kind] += 1
-        gap = self._gap or _Gap(line.made_at, line.made_at, 0, 0)
-        self._gap = _Gap(min(gap.since, line.made_at), max(gap.until, line.made_at), gap.lines + 1,
-                         gap.usage_rows + (kind == "usage_row"))
+    def _lose(self, line: _Line) -> None:
+        self.lost[line.kind] += 1
+        self._gap = _Gap(line.made_at, line.made_at, 1, line.kind == "usage_row").and_also(self._gap)
+
+    def _lose_the_batch(self) -> None:
+        """It did not go out, or not to its end: which of its lines did is not known, so all count as lost."""
+        self._writing_since = None
+        for line in self._in_hand:
+            self._lose(line)
+        if self._telling is not None:
+            self._gap = self._telling.and_also(self._gap)
+        self._in_hand, self._telling = [], None
 
     def _start(self) -> None:
         thread = threading.Thread(target=self._run, name="inferroute-log", daemon=True)
@@ -202,11 +237,13 @@ class LogWriter:
                 self._write_out(self._next_batch())
         finally:  # an error nobody foresaw (no memory): the next line starts another thread
             with self._changed:
-                self._thread = self._writing_since = None
+                self._thread = None
+                self._lose_the_batch()
+                self._changed.notify_all()  # whoever waits in flush()
 
     def _next_batch(self) -> bytes:
         with self._changed:
-            self._writing_since = None
+            self._writing_since, self._in_hand, self._telling = None, [], None  # the last one is out
             if not self._unwritten():
                 self._changed.notify_all()  # whoever waits in flush()
                 self._idle = True  # until put() has a line for it
@@ -214,15 +251,13 @@ class LogWriter:
                 if not self._ending:
                     self._changed.wait(GATHER_S)
             self._writing_since = self._clock()
-            texts, size = [], 0
-            gap, self._gap = self._gap, None
-            if gap:
-                texts.append(self._told(gap))
+            self._telling, self._gap, size = self._gap, None, 0
             while size < BATCH_BYTES and (lines := self._first()):
                 line = self._next_of(lines)
-                texts.append(line.text)
+                self._in_hand.append(line)
                 size += line.size
-        return "".join(texts).encode("utf-8", "backslashreplace")
+        told = [self._told(self._telling)] if self._telling else []
+        return "".join(told + [line.text for line in self._in_hand]).encode("utf-8", "backslashreplace")
 
     def _first(self) -> deque[_Line]:
         """Where the oldest line is. A stop may not get to the end, so there the only records go first."""
@@ -235,7 +270,8 @@ class LogWriter:
         return self._format(logging.LogRecord(
             "inferroute", logging.ERROR, __file__, 0,
             "%d log lines are missing here, written from %s to %s: stdout did not take them, and the room for lines "
-            "that wait was full. %d of them were the only record of a usage row (OPERATIONS.md, \"LogLinesLost\")",
+            "that wait was full or there was no memory to write them. %d of them were the only record of a usage row "
+            "(OPERATIONS.md, \"LogLinesLost\")",
             (gap.lines, _utc(gap.since), _utc(gap.until), gap.usage_rows), None)) + "\n"
 
     def _write_out(self, batch: bytes) -> None:
@@ -244,6 +280,8 @@ class LogWriter:
             try:
                 left = left[self._write(left):]
                 self._failed = False
+            except BlockingIOError:  # full, and whoever made the pipe chose that no write waits (O_NONBLOCK): wait here
+                time.sleep(GATHER_S)
             except (OSError, ValueError):  # nobody reads any more, or the disk under it is full: as for a stuck reader
                 with self._changed:
                     self._failed = True

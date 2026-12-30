@@ -13,6 +13,7 @@ import time
 import pytest
 from fastapi.testclient import TestClient
 
+from app.core import open_files
 from app.core.config import settings
 from app.gateway import usage_writer
 from app.gateway.embeddings import ObservedEmbeddings
@@ -285,6 +286,18 @@ def test_the_dependencies_are_checked_though_nobody_asks_for_readiness(productio
         watch = app.state.readiness_watch
         assert not watch.done()
     assert watch.cancelled()
+
+
+def test_the_limit_on_open_files_is_raised_at_the_start_and_shortages_are_looked_for(production_keys, monkeypatch):
+    begun, looks = [], []
+    monkeypatch.setattr(open_files, "begin", begun.append)
+    monkeypatch.setattr(open_files, "LOOK_EVERY_S", 0.001)
+    monkeypatch.setattr(open_files, "room_for_a_call", lambda: looks.append(1) or True)
+    with TestClient(app, base_url="http://127.0.0.1"):
+        until = time.monotonic() + 30
+        while not looks and time.monotonic() < until:
+            time.sleep(0.01)
+    assert begun == [settings] and looks
 
 
 def test_the_event_loop_s_delay_is_measured_while_the_app_runs(production_keys):

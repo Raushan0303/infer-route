@@ -72,7 +72,7 @@ def _gateway(*names: str) -> list[str]:
 
 _MCP = ["tests/mcp/test_endings.py", "tests/mcp/test_connection.py", "tests/mcp/test_gateway.py", *_gateway("stop_ends_calls"),
         "tests/mcp/test_fair_tools.py", "tests/mcp/test_what_a_call_leaves.py", "tests/mcp/test_tenant_edges.py",
-        *_gateway("mcp_fair_share", "mcp_grants", "mcp_registrations_kept", "busy_is_not_hung")]
+        *_gateway("mcp_fair_share", "mcp_grants", "mcp_registrations_kept", "busy_is_not_hung", "no_file_left")]
 
 
 # The usage rows: what each attempt is written as, the file that keeps a row Postgres did not take, and the
@@ -241,7 +241,7 @@ TARGETS: dict[str, list[str]] = {
                              "tests/core/test_schema_versions_postgres.py", "tests/core/test_migration_postgres.py",
                              "tests/core/test_usage_id_postgres.py", "tests/core/test_connection_share.py",
                              "tests/rag/test_store_postgres.py", "tests/rag/test_storage_limit_postgres.py",
-                             *_gateway("usage_log", "usage_log_postgres", "health_ready")],
+                             *_gateway("usage_log", "usage_log_postgres", "health_ready", "no_file_left")],
     # The request path. What an attempt that failed cost is read from how far its exchange got.
     "app/adapters/exchange.py": ["tests/adapters/test_exchange.py", "tests/adapters/test_kept_connection_partial_head.py",
                                  "tests/adapters/test_status_decides.py", "tests/adapters/test_kept_connections.py",

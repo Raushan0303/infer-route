@@ -69,6 +69,7 @@ PROOFS: dict[str, tuple[str, ...]] = {
     "The gateway out of open files": (
         "tests/gateway/test_no_file_left.py::test_a_call_that_comes_when_no_file_is_left_is_told_so_and_costs_nothing",
         "tests/gateway/test_no_file_left.py::test_no_other_provider_is_tried_and_no_breaker_hears_of_it",
+        "tests/gateway/test_no_file_left.py::test_no_tool_server_is_blamed_for_a_connection_there_was_no_file_for",
         "tests/gateway/test_no_file_left.py::test_a_process_with_every_file_open_keeps_its_rows",
         "alert:InferRouteOpenFilesHigh", "alert:InferRouteOpenFilesAlmostOut"),
     "Nobody reads the gateway's log": (
@@ -119,7 +120,7 @@ SAYS: dict[str, tuple[str, ...]] = {
     "The gateway out of CPU": ("Every call on the instance waits", "InferRouteLateLoop"),
     "The gateway out of memory": ("The kernel kills it", "calls in flight are cut off"),
     "The gateway out of open files": ("503 `gateway_overloaded`", "nothing was sent, and they may be sent again",
-                                      "closed without an answer", "No provider's breaker opens for it",
+                                      "closed without an answer", "No breaker opens for it, a provider's or a tool server's",
                                       "no usage row is lost"),
     "Nobody reads the gateway's log": ("calls, health checks and scrapes go on, and a stop ends as usual", "8 MiB",
                                        "the oldest are dropped"),

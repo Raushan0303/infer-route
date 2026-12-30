@@ -131,8 +131,9 @@ The last lines of the log leave before the process does. When nobody reads its s
 every call in flight gets its reply; the process then waits 2 s for a reader, once, and goes without those lines
 ([LogLinesLost](#loglineslost)): the 25 s for the last steps have room for that.
 
-A second SIGTERM changes nothing. A second SIGINT (Ctrl-C) ends the calls at once. A call that ignores its end cannot hold
-the process: it leaves 10 s after the last step, whatever still runs.
+A second SIGTERM changes nothing. A SIGINT (Ctrl-C) after either signal ends the calls at once; the last lines of the log
+still leave first. A call that ignores its end cannot hold the process: it leaves 10 s after the last step, whatever still
+runs.
 
 **Before you delete an outbox volume**, run a gateway on it once more, with Postgres up, until
 `inferroute_usage_outbox_pending_bytes` is 0. What a killed process left on it (calls it had not billed, rows
@@ -475,7 +476,7 @@ are floors, not a restore time objective: time the drill on a copy of production
 | The host's disk filling (one host: `ops/deploy/compose.yml`) | Nothing until it is full. Then Postgres takes no rows and the outbox has no room for them, both at once: calls go on and are not billed, until Postgres or the ledger Redis stops and they are refused | [HostDiskFilling and HostDiskAlmostFull](#outboxdisklow), OutboxDiskLow | Free space before it is full: old images, old backups, Prometheus's history |
 | The gateway out of CPU | Every call on the instance waits, for seconds; new connections wait longest, and some fail | [InferRouteCpuHigh](#inferroutecpuhigh), [InferRouteLateLoop](#inferroutelateloop) | Add instances; find a tenant that sends far more than before |
 | The gateway out of memory | The kernel kills it: calls in flight are cut off, and the next ones are refused until it is back | [InferRouteMemoryHigh](#inferroutememoryhigh), then [CallsInterrupted](#callsinterrupted) and, if it goes on, [InferRouteRestarting](#inferrouterestarting) or [InferRouteOftenAway](#inferrouteoftenaway) | Give it more, or lower what it may hold |
-| The gateway out of open files (more connections than its limit allows) | New calls get a 503 `gateway_overloaded` with Retry-After: nothing was sent, and they may be sent again. Calls already in go on. Far past the limit new connections are closed without an answer. No provider's breaker opens for it, and no usage row is lost | [InferRouteOpenFilesHigh and InferRouteOpenFilesAlmostOut](#inferrouteopenfileshigh), [GatewayOverloaded](#gatewayoverloaded) (`open_files`), the log line "No file left to open" | Raise the hard limit ([Sizing](#deploy-and-sizing)); find who holds the connections |
+| The gateway out of open files (more connections than its limit allows) | New calls get a 503 `gateway_overloaded` with Retry-After: nothing was sent, and they may be sent again. Calls already in go on. Far past the limit new connections are closed without an answer. No breaker opens for it, a provider's or a tool server's, and no usage row is lost | [InferRouteOpenFilesHigh and InferRouteOpenFilesAlmostOut](#inferrouteopenfileshigh), [GatewayOverloaded](#gatewayoverloaded) (`open_files`), the log line "No file left to open" | Raise the hard limit ([Sizing](#deploy-and-sizing)); find who holds the connections |
 | Nobody reads the gateway's log (a log driver that hangs, a full disk under it) | Nothing: calls, health checks and scrapes go on, and a stop ends as usual. The newest lines wait in memory, 8 MiB of them, and the oldest are dropped | [LogLinesLost](#loglineslost) | Bring the reader back; the log then says how many lines are missing |
 | One tenant's store full | 403 `storage_full`, or 429 `storage_write_limit` when it wrote too much within an hour, on its RAG upserts or feedback; nobody else notices | `inferroute_storage_refused_total{store,tenant_id}` | [Room on the Postgres disk](#room-on-the-postgres-disk): it deletes documents, or you raise its plan |
 | Postgres refusing rows (not away: a bad row) | Nothing | UsageRowsDropped, the log line "Usage row for request ... LOST" or "refused" | The log has the reason and the row itself; fix the cause, then insert it again from the log ([UsageRowsDropped](#usagerowsdropped)) |
@@ -862,11 +863,14 @@ minutes, **InferRouteOpenFilesAlmostOut** pages. When none is left:
 - new calls get a 503 `gateway_overloaded` with `Retry-After: 1`, counted under `cause="open_files"`. Nothing was sent to a
   provider, so they may be sent again, and the SDKs do that by themselves;
 - calls that are in go on, and their usage rows are kept: the outbox file stays open for them;
-- no provider's breaker hears of it, and a call is not sent round the other providers, which it could not reach either;
+- no breaker hears of it, a provider's, a tool server's or Redis's, and a call is not sent round the other providers or
+  replicas, which it could not reach either. A tool call gets the same 503;
 - health checks and scrapes are answered, from the files the process had kept back: 64, or fewer under a limit of 2,048.
   When these are gone too, new connections are closed without an answer, and no metric counts them.
 
-The log says "No file left to open", once a minute while it lasts, and "There are files to open again" when it is over.
+The log says "No file left to open", once a minute while it lasts, and "There are files to open again" when it is over. To see
+that, the process opens up to 128 files for a moment, so near the end of a shortage another part of it may be refused a file
+that was free.
 
 1. What is the limit? `process_max_fds` has it, and so has `cat /proc/<pid>/limits`; the dashboard's "Open files" panel shows
    the share in use. Under 16,384 the hard limit is low (the start warned if it is under what the settings need). Raise it
@@ -1157,6 +1161,9 @@ dropped in the last half hour. Calls, health checks and scrapes go on, and so do
    many are missing and from when to when. A restart loses all that waits: a stop gives a stuck reader 2 s.
 3. `line="usage_row"` above 0: rows are lost for good, and `inferroute_usage_rows_dropped_total` is what is left of them. Their
    cost is in `inferroute_cost_usd_total`.
+
+A process that was started with its stdout closed has nowhere to write, and counts every line as lost. A single line of more
+than 8 MiB is dropped and counted, and the others stay.
 
 What can still be lost without a count: the lines of the last hundredth of a second when the process is killed (SIGKILL, out of
 memory), and everything that waited when it is killed with a stuck reader. A line that the driver or the agent took and lost is

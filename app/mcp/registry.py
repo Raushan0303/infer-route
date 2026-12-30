@@ -191,6 +191,12 @@ class MCPRegistry:
         return sorted(replicas, key=lambda r: (r is not trial, not r.healthy, r.in_flight))
 
     @staticmethod
+    def trial_not_made(replica: MCPReplica):
+        """The gateway had no place for the trial call: due from now on, after those that were due before."""
+        replica.trial_at -= replica.trial_wait_s
+        replica.trial_wait_s /= 2
+
+    @staticmethod
     def put_off_trial(replica: MCPReplica):
         """The replica got its trial call and never answered."""
         replica.trial_wait_s = _TRIAL_AFTER_NO_ANSWER_S

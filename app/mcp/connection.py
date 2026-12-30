@@ -36,6 +36,7 @@ from mcp_types import HEADER_MISMATCH, JSONRPCError, JSONRPCNotification, JSONRP
 from pydantic import ValidationError
 
 from app.core.config import settings
+from app.core.open_files import out_of_files
 from app.gateway.body import JsonScan
 from app.gateway.errors import GatewayError
 
@@ -86,6 +87,7 @@ class Exchange:
     reply: str = ""  # the last HTTP reply to a request, in words of the gateway's own
     in_use: bool = False  # a request went out: False for good with a client that does not speak HTTP (tests)
     unanswered: int = 0  # messages that went out, and have no HTTP reply yet
+    no_file: bool = False  # this process had none left to open for one of its connections
     # What the kept requests of the server's take of the limits, and what all it sent takes in memory: now, and at most.
     kept_bytes: int = 0
     kept_values: int = 0
@@ -317,13 +319,27 @@ class _CountedStream(httpx2.AsyncByteStream):
         await self._stream.aclose()
 
 
+class _HTTPClient(httpx2.AsyncClient):
+    """Notes that a connection found no file left to open: of most requests the SDK does not say why they failed."""
+
+    exchange: Exchange
+
+    async def send(self, request: httpx2.Request, **options) -> httpx2.Response:
+        try:
+            return await super().send(request, **options)
+        except Exception as e:
+            self.exchange.no_file = self.exchange.no_file or out_of_files(e)
+            raise
+
+
 @asynccontextmanager
 async def tool_server(endpoint: str, exchange: Exchange) -> AsyncIterator[Client]:
     """An MCP client connected to `endpoint` (Streamable HTTP). Raises the exchange's fault, if there was one."""
     # No compression: its unpacked size is what fills the memory, and only the packed one is counted here.
-    async with httpx2.AsyncClient(timeout=httpx2.Timeout(settings.upstream_connect_timeout_s, read=None),
-                                  headers={"Accept-Encoding": "identity"},
-                                  event_hooks={"request": [exchange.look_ahead], "response": [exchange.look_at]}) as http:
+    async with _HTTPClient(timeout=httpx2.Timeout(settings.upstream_connect_timeout_s, read=None),
+                           headers={"Accept-Encoding": "identity"},
+                           event_hooks={"request": [exchange.look_ahead], "response": [exchange.look_at]}) as http:
+        http.exchange = exchange
         try:
             # The SDK's limit for an answer that comes as an event is 1 MiB; the one here is for both kinds.
             async with Client(streamable_http_client(endpoint, http_client=http,

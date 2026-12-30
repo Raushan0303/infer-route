@@ -1072,7 +1072,11 @@
   "why": "The first line starts the thread and does not ask. If the second finds it True, it wakes a thread that is awake."
  },
  {
-  "id": "app/observability/log_writer.py::LogWriter.put::constant::'1'->'2'#1",
+  "id": "app/observability/log_writer.py::_as_far_as_it_goes::constant::'False'->'True'#1",
+  "why": "With no stdout put() keeps no line, so only its own call at the exit gets here, and that does not look at the answer."
+ },
+ {
+  "id": "app/observability/log_writer.py::LogWriter.put::constant::'1'->'2'#2",
   "why": "Each line's number is larger than the one before, by one or by two: they are only compared."
  },
  {
