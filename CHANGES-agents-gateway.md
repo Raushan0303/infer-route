@@ -4411,3 +4411,82 @@ A Redis that takes connections and never answers, with the loop held again and a
 **Defaults taken**
 
 - Default taken 2026-12-29, owner to confirm: 3 s of the loop's lateness at most are given back to one wait. Why: the bursts above needed up to 2, and without an end a request would wait at each Redis step for as long as the overload lasts.
+
+## Lane route (2026-12-30): what changed and why
+
+**A quick refusal let everybody back in to a provider that stalled (ROUTE-N3)**
+
+- A 400 or a 429 comes from the provider's front door within a tenth of a second. While the breaker was half-open it counted as an answer and closed it, for all tenants and every kind of call, although each stream still stalled.
+- Now a refused test call (400, 404, 413, 422, 429) is no verdict. Its place is free again at once. While the breaker is closed a refusal is an answer, as before. A 401, 402, 403, 408, 409, 5xx or a 429 about the account's credit is a failure, as before; a reply that arrived and must not be used still closes it.
+- So that a crowd of bad requests cannot hold every place, a tenant whose test call was refused leaves the last free place to the others for one base cooldown (15 s). With one place only (`INFERROUTE_CIRCUIT_BREAKER_HALF_OPEN_MAX_CALLS=1`) it leaves that for a second.
+- A provider that is well while it gets nothing but bad requests: the breaker stays half-open and lets them through, and the first call the model answers closes it. The gauge shows 2, and no alert fires. Some of the bad requests then get a 503 with `Retry-After: 1` in place of their 400, since all places are taken: 15% of them at 4 a second, 61% at 20.
+
+Stalled streams sent in the second half hour, of about 7,200 (4 calls a second, 20 tenants, simulated):
+
+| Other calls refused | Before | Now |
+|---|---|---|
+| none | 14 to 20 | 14 to 20 |
+| 2% with a 400 | 14 to 113 | 14 to 20 |
+| 5% with a 400 | 16 to 143 | 13 to 20 |
+| 10% with a 400 | 18 to 614 | 15 to 18 |
+| 10% with a 429 | 227 to 426 | 14 to 16 |
+| 50% with a 429 | 928 to 995 | 15 to 17 |
+| all those of one tenant of 20, plain calls hang | 121 | 17 |
+
+What it costs a provider that is well again: before, the first refusal let everybody in, and now a good call has to. Behind five tenants with 50 bad requests a second each that is after 5 s (31 at most in 20 runs), and 0.2 good calls are refused. Without the place left to others it would be 48 s (156 at most) and 11.5 calls. Random sick spells with 2 to 90% refusals (300 runs): every breaker came back, the last good call was refused at most 309 s after the recovery (404 before), and 9.8% of the good calls were refused (9.1% before).
+
+**The breaker went by the time of day (ROUTE-N4)**
+
+- A clock set back an hour while the breaker was open held it open: `Retry-After` said 3,615 s. While it was closed, 30 good calls did not end a streak of failures, and two more opened it. It runs on `time.monotonic` now, as the replica pool and the Retry-After book did: 15 s, and the streak ends.
+- Nothing else changes. Logs and `Retry-After` give durations, the gauge gives the state, and no breaker time leaves the process.
+
+**A setting left at its default was a 400 on Claude (WIRE-N2)**
+
+- `presence_penalty: 0` and `frequency_penalty: 0`, which stock clients and chat UIs send with every call, were a 400 on every Claude model, and with `"auto"` took Claude off the list. A value that asks for what a model does anyway now counts as not sent wherever the provider has no parameter for it (`NOTHING_ASKED` in `app/gateway/models.py`). Both adapters ask the same question (`InferRouteRequest.asks_for`), and routing hears of a field from the adapter only, so they cannot disagree.
+- Every field with such a default, and what a call that sends it gets:
+
+| Field at its default | Before | Now |
+|---|---|---|
+| `presence_penalty`, `frequency_penalty` 0, 0.0, -0.0 | 400 on Claude; sent elsewhere | not sent to Claude; sent elsewhere |
+| `logit_bias` {} | 400 on Claude, Groq and vLLM | not sent there; sent to OpenAI |
+| `verbosity` "medium" | 400 on Claude, Groq and vLLM | not sent there; sent to OpenAI |
+| `top_logprobs` 0 | 400 on all | accepted, never sent |
+| an unknown field that is null (`functions`, `function_call`, `audio`, ...) | 400 on all | as if it were not there |
+| `temperature` 1, `top_p` 1 | Claude: left out and named in `dropped_params`; sent elsewhere | the same |
+| `parallel_tool_calls` true, `tools` [], `tool_choice` "auto" or "none" without tools | nothing on Claude; sent elsewhere | the same |
+| `stop` [] | nothing on Claude; sent elsewhere | the same |
+| `n` 1, `logprobs` false, `store` false, `stream` false, `metadata` {}, `user` "", `service_tier` "auto", `response_format` text, `modalities` ["text"], null in any known field | fine | the same |
+
+- Still refused, since they ask for something: `seed` 0 (a seed like any other), a penalty other than 0, `web_search_options` {} (a search), `reasoning_effort` "medium" on a Claude model without effort (Haiku 4.5).
+
+**A partly sick provider (ROUTE-PARTIAL)**
+
+- One line in the README and one in the runbook: plain calls and streams share a breaker, so when only the streams stall neither is served well. Nothing changed in the code.
+
+**The simulations of stalled streams ran out of their two minutes (ROUTE-T1)**
+
+- Eleven of the 74 took 0.9 million events each and 2.0 to 2.6 s on an idle machine, nearly all of them words of streams that were well for hours, one every half second. Such a stream now speaks every 15 s and once just before the trouble, a stalled one's words are made one at a time, and a loop that ran for every seed and share runs once per seed.
+- The whole file: 11.4 million events and 26 s before, 2.5 million and 7 s now, with eleven tests more. The largest one takes 137,000 events and 0.3 s. A test that needs more than 150,000 events fails, by count and not by time. The limit of 120 s is as it was.
+- The same ten bugs were planted under the old file and the new one. The new one sees every bug the old one saw, each with as many tests or more.
+
+**Left**
+
+- An MCP tool server's breaker still closes on a refusal. A tool that ran and reports an error looks the same there as one that refused its arguments.
+- With one place only (three is the default) a crowd of bad requests can keep a breaker half-open for as long as it goes on, over 10 minutes in the simulation: five tenants at 50 a second whose refusals take a second each, or a hundred tenants at 5. Before, their first refusal closed it. With three places the same crowds hold it up for 7 and 12 s (31 at most).
+- The partly sick case above. It needs a breaker for streams and one for plain calls.
+
+**Tests**
+
+- `tests/resilience/test_refused_tests.py` (new): a refused test call gives its place back and closes nothing; who leaves the last place to others, for how long, and when that is forgotten; the tenant's own breaker; a provider well again behind a crowd of bad requests is back within 45 s. With a refusal taken as an answer again eight of its tests fail, without the place left to others five.
+- `test_failover_answers.py`: every status, as the answer to a test call and while the breaker is closed. `test_how_a_stream_ended.py`: a stream refused after its first words, with one breaker for the provider and one for a replica. `test_stalled_streams.py`: three more sick providers that refuse a tenth or half of the calls; eight tests fail with the old rule.
+- Changed because they held the old rule: two cases of `test_failover_answers.py` and one of `test_replicas.py`.
+- `test_circuit_breaker.py`: the default clock is the monotonic one. The breaker, routing and MCP tests also pass as on a machine started one second or 15 minutes before.
+- `tests/gateway/test_values_that_ask_for_nothing.py` (new): what Claude, an OpenAI-compatible server and OpenAI are sent for each such value, what is still refused by name, and that `"auto"` takes turns between Claude and Groq for a client that sends all its defaults. Ten of its tests fail without the fix.
+- Planted bugs: 586 of 609 killed in `circuit_breaker.py`, `breakers.py` and `failover.py`, and the other 23 were listed in `equivalent.json` already. In `routing_service.py`, `replicas.py`, `anthropic.py` and `openai.py` only this lane's lines were run: 30 of 30. With a real Redis and Postgres. `models.py` is not a target of the gate.
+
+**Defaults taken**
+
+- Default taken 2026-12-30, owner to confirm: with nothing but refused calls a half-open breaker stays half-open. Why: a refusal cannot be told from the front door of a provider whose model does not answer. The cost: part of a flood of bad requests gets a 503 with `Retry-After: 1` in place of the 400.
+- Default taken 2026-12-30, owner to confirm: a tenant whose test call was refused leaves the last free place to others for one base cooldown (15 s), or for a second where there is one place only.
+- Default taken 2026-12-30, owner to confirm: `verbosity: "medium"` counts as not sent on Claude, Groq and vLLM. It is OpenAI's own default, but a caller may have meant it.
+- Default taken 2026-12-30, owner to confirm: an unknown field of the request itself that is null is ignored, a misspelt one too. With any other value it is a 400, as before.

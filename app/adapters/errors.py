@@ -8,6 +8,7 @@ from `kind` alone:
   failover, and the provider's breaker is not charged with a failure.
 - RATE_LIMITED: the provider is up but throttling us (429). Try the next
   provider; if every one is throttled the caller gets a 429 with Retry-After.
+  As the answer to a test call neither of the two is a verdict (ROUTE-N3).
 - PROVIDER: this provider failed (401/403, 5xx, timeouts, unreadable replies).
   Charge its breaker and try the next one. A 400 about the gateway's own
   account (no credit left) is one of these, read as a 402. Two failures end

@@ -84,7 +84,8 @@ _FINISH_REASONS: dict[str | None, FinishReason] = {
 # OpenAI's own request fields: forwarded unchanged when OpenAI serves the call
 # (openai_fields=True). Other servers that speak the API (Groq, vLLM) may
 # not take them, so there each gets what its kind calls for:
-#   answer-changing: refused (UNSUPPORTED), since without it the answer differs;
+#   answer-changing: refused (UNSUPPORTED), since without it the answer differs,
+#                    unless its value asks for nothing (models.NOTHING_ASKED);
 #   answer-neutral:  left out and named in dropped_params;
 #   no-op:           left out, nothing to say: "auto" and "default" are the
 #                    only tiers taken (models.PRICED_SERVICE_TIERS), and both
@@ -386,7 +387,7 @@ class OpenAIAdapter:
         """
         if not self._openai_fields:
             for field in OPENAI_ANSWER_FIELDS:
-                if getattr(request, field) is not None:
+                if request.asks_for(field):
                     raise ProviderError.unsupported(self._provider_id, f"{field} is OpenAI's own field, and "
                                                     f"{self._provider_id} does not take it", param=field)
         return build_payload(request, self.resolve_model(request.model), self._output_cap_field,

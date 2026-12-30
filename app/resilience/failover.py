@@ -211,13 +211,15 @@ class FailoverChain:
                 await gate.no_verdict()
                 if isinstance(failure, ProviderError) and failure.code == "gateway_overloaded":
                     gateway_overloaded_total.labels(cause=failure.full).inc()
-            elif kind != FailureKind.PROVIDER or getattr(failure, "provider_answered", False):
-                # The provider answered: a 4xx about the request, a 429 or a
-                # reply it must not hand over proves it is up, so its breaker
-                # is not charged.
-                await gate.succeeded()
+            elif kind != FailureKind.PROVIDER:
+                # A 4xx about the request, or a 429. The provider is up, so its
+                # breaker is not charged; whether the model answers, a test
+                # call refused at the door does not show (ROUTE-N3).
+                await gate.refused()
                 if kind == FailureKind.CALLER and not caller_errors_fail_over:
                     raise failure  # every candidate serves this model: each would refuse it
+            elif getattr(failure, "provider_answered", False):
+                await gate.succeeded()  # with a reply it must not hand over: the model works
             elif is_one_replicas(failure):
                 # One replica of several failed, and answers to a breaker of its
                 # own: what it says about the provider is nothing (WIRE-R5).

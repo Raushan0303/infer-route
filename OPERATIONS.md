@@ -951,8 +951,9 @@ calling, check that tenant's requests as well as the provider.
 **When the provider's streams stalled** (they begin, say a word and then nothing), look at the capped tenants. Each such
 stream holds its whole bound for as long as it waits, and is then charged it, since the provider never says what it
 cost. Most of them were sent in the two to four minutes before the first was given up (15 when they stall inside a
-thinking block). After that it is 15 to 20 in half an hour, for all tenants together (simulated, at 4 calls a second).
-What they took beyond the estimate of what came:
+thinking block). After that it is 13 to 20 in half an hour, for all tenants together (simulated, at 4 calls a second),
+also when up to half of the other calls are refused with a 400 or a 429. What they took beyond the estimate of what
+came:
 
 ```sql
 SELECT tenant_id, count(*), round(sum(charged_usd - COALESCE(cost_usd_exact, 0)), 2) AS beyond_estimate_usd
@@ -963,6 +964,14 @@ GROUP BY tenant_id ORDER BY 3 DESC LIMIT 20;
 A tenant that gets a 402 for it needs a higher cap until the period ends (`PUT /v1/admin/tenants/{tenant}` replaces the
 whole plan, so send all of it). `ledger reset` gives nothing back: usage_log has the same charge. Compare with the
 provider's bill before you do more.
+
+**When only the streams stall and plain calls to the same model still work**, the breaker cannot settle: each good plain
+call lets the streams in again. With half of each, 947 to 991 of about 3,650 stalled streams were sent in half an hour
+and about 2,600 of 3,600 plain calls refused; with one stream in five nearly all of both went out (1,262 and 1,404
+streams), and this alert did not fire (simulated).
+
+**Half-open for long** (`inferroute_circuit_breaker_state` is 2) is no fault while the model gets nothing but calls it
+refuses (400, 404, 413, 422, 429): they are let through, and the first call it answers closes the breaker.
 
 ### ProviderOutOfRouting
 

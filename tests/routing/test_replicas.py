@@ -518,7 +518,7 @@ async def test_a_shut_replica_gets_its_test_call_and_serves_again_once_it_answer
 
 
 @pytest.mark.asyncio
-async def test_a_shut_replica_that_refuses_its_test_call_as_bad_is_answering_and_serves_again():
+async def test_a_shut_replica_that_refuses_its_test_call_as_bad_serves_the_next_call_at_once():
     server = Server(error=ProviderError.from_status("vllm", 400, "bad request"))
     _, adapter = _provider(server)
     now = await _shut(adapter.pool, adapter.pool.replicas[0])
@@ -532,11 +532,13 @@ async def test_a_shut_replica_that_refuses_its_test_call_as_bad_is_answering_and
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("error, state", [
-    (ProviderError.from_status("vllm", 400, "bad request"), CircuitBreakerState.CLOSED),
+    (ProviderError.from_status("vllm", 400, "bad request"), CircuitBreakerState.HALF_OPEN),
+    (ProviderError.from_status("vllm", 429, "full"), CircuitBreakerState.HALF_OPEN),
     (ProviderUnreachable("vllm"), CircuitBreakerState.HALF_OPEN),
+    (ProviderError.unusable_reply("vllm", "no JSON", code="schema_validation_failed"), CircuitBreakerState.CLOSED),
 ])
 async def test_a_test_call_that_was_refused_or_never_sent_holds_no_slot(error, state):
-    """Refused: the replica answers. Never sent: nothing is known, and the next call may make the test."""
+    """The next call may make the test. A reply that must not be used is the model's all the same."""
     _, adapter = _provider(Server(error=error))
     [replica] = adapter.pool.replicas
     now = await _shut(adapter.pool, replica)

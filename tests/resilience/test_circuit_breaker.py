@@ -1,3 +1,5 @@
+import time
+
 import pytest
 from prometheus_client import REGISTRY
 
@@ -130,3 +132,11 @@ async def test_a_reset_breaker_starts_again_from_the_first_cooldown():
     assert cb.cooldown_s == 15
     await cb.record_failure()
     assert cb.cooldown_s == 15
+
+
+def test_it_runs_on_a_clock_nobody_can_set():
+    """By the time of day, a clock set back an hour while it was open held it open, and Retry-After said 3615 s (ROUTE-N4)."""
+    before = time.monotonic()
+    for breaker in (CircuitBreaker("p"), CircuitBreaker("p").spawn("a tenant's own")):
+        assert before <= breaker._clock() <= time.monotonic()
+        assert before <= breaker._window._clock() <= time.monotonic()

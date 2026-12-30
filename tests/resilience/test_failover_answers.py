@@ -10,7 +10,7 @@ from app.resilience.failover import FailoverChain, NoProviderAvailable, Provider
 from app.resilience.retry_budget import RetryBudget
 from tests.fake_clock import FakeClock
 
-CLOSED, OPEN = CircuitBreakerState.CLOSED, CircuitBreakerState.OPEN
+CLOSED, OPEN, HALF_OPEN = CircuitBreakerState.CLOSED, CircuitBreakerState.OPEN, CircuitBreakerState.HALF_OPEN
 
 
 class P:
@@ -109,17 +109,58 @@ async def test_only_a_full_pool_counts_as_the_gateway_s_overload(failure, counte
     assert overloaded() - before == counted
 
 
+async def _tested_with(failure: Exception, tenant: str | None = None) -> Chain:
+    """A chain whose one provider was shut, and answers its test call with `failure`."""
+    chain = Chain(15, a=failure)
+    await chain.breakers["a"].record_failure()
+    chain.clock.advance(15)
+    with pytest.raises((ProvidersExhausted, ProviderError)):
+        await chain.call(tenant=tenant)
+    del chain.ends["a"]
+    return chain
+
+
+def _status(status: int, **fields) -> ProviderError:
+    return ProviderError.from_status("a", status, "no", **fields)
+
+
+def _named(value: object) -> str:
+    return str(value.status if isinstance(value, ProviderError) else getattr(value, "name", value))
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("failure", [*map(_status, (400, 404, 413, 422, 429)), _status(429, retry_after_s=30)],
+                         ids=_named)
+async def test_a_refused_test_call_is_no_verdict_and_the_next_call_makes_the_test(failure):
+    """A 400 comes from the front door: it closed the breaker to a provider whose streams still stalled (ROUTE-N3)."""
+    chain = await _tested_with(failure, tenant="t")
+    assert chain.breakers["a"].state is HALF_OPEN
+    assert await chain.call(tenant="u") == "from a"  # at once, though there is one place only
+    assert chain.breakers["a"].state is CLOSED
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize("failure, state", [
     (RuntimeError("boom"), OPEN),  # nobody knows what this was: it counts
-    (refused("a", 422), CLOSED), (ProviderError("a", FailureKind.RATE_LIMITED, 429, "slow down"), CLOSED)])
-async def test_an_answer_is_proof_that_the_provider_is_up_and_a_crash_is_not(failure, state):
+    # The gateway's own key, its credit, or a server that does not manage: no other call would do better.
+    *[(_status(status), OPEN) for status in (401, 402, 403, 408, 409, 500, 503, 529)],
+    (_status(429, code="insufficient_quota"), OPEN),
+    (ProviderError.unusable_reply("a", "not the schema asked for", code="schema_validation_failed"), CLOSED)], ids=_named)
+async def test_a_failure_opens_it_again_and_a_reply_that_must_not_be_used_closes_it(failure, state):
+    chain = await _tested_with(failure)
+    assert chain.breakers["a"].state is state
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("failure", [_status(400), _status(429)], ids=_named)
+async def test_while_the_breaker_is_closed_a_refusal_is_an_answer(failure):
     chain = Chain(15, a=failure)
+    chain.breakers["a"]._failure_threshold = 2
     await chain.breakers["a"].record_failure()
-    chain.clock.advance(15)  # the call is the test: an answer closes the breaker, a refusal too
     with pytest.raises((ProvidersExhausted, ProviderError)):
         await chain.call()
-    assert chain.breakers["a"].state is state
+    await chain.breakers["a"].record_failure()
+    assert chain.breakers["a"].state is CLOSED  # not two failures in a row
 
 
 @pytest.mark.asyncio
