@@ -6,6 +6,8 @@ It needs no key for this, and no limit of the gateway's saw it: 50 MB of headers
 import asyncio
 import contextlib
 import logging
+import re
+from types import SimpleNamespace
 
 import pytest
 from starlette.requests import Request
@@ -13,9 +15,11 @@ from starlette.responses import PlainTextResponse
 from uvicorn.server import ServerState
 
 from app.serve import MAX_HEAD_BYTES, MAX_HEADERS, MAX_REQUESTS_AHEAD, production_config
-from tests.gateway.test_reply_held import asked, served
+from tests.gateway.test_reply_held import PATIENCE, asked, served, timers
+from tests.virtual_time import run_in_virtual_time
 
 HEAD = b"POST / HTTP/1.1\r\nHost: test\r\n"
+GET = b"GET / HTTP/1.1\r\nHost: test\r\n\r\n"
 
 
 async def _sizes(scope, receive, send):
@@ -103,13 +107,13 @@ async def test_a_large_body_is_no_head_however_it_is_sent():
 
 @pytest.mark.asyncio
 async def test_a_few_requests_may_be_sent_ahead_and_no_more():
-    one = b"GET / HTTP/1.1\r\nHost: test\r\n\r\n"
     async with served(_sizes) as port:
-        ahead = await _answers(one * (1 + MAX_REQUESTS_AHEAD), port=port, answers=1 + MAX_REQUESTS_AHEAD)
+        ahead = await _answers(GET * (1 + MAX_REQUESTS_AHEAD), port=port, answers=1 + MAX_REQUESTS_AHEAD)
         assert ahead == [b"200 8 0"] * (1 + MAX_REQUESTS_AHEAD)
-        reader, writer = await asked(port, one * 10_000)
+        reader, writer = await asked(port, GET * 10_000)
         try:
-            answer = await reader.read(-1)  # to its end: the connection was closed
+            async with asyncio.timeout(20):
+                answer = await reader.read(-1)  # to its end: the connection was closed
         except ConnectionError:
             answer = b""
         assert answer.count(b"HTTP/1.1 200") <= 1 + MAX_REQUESTS_AHEAD
@@ -117,11 +121,18 @@ async def test_a_few_requests_may_be_sent_ahead_and_no_more():
 
 
 class Socket(asyncio.Transport):
-    """A connection's other side: what was answered, and whether it was closed."""
+    """A connection's other side: what was answered, and whether it was closed, or given up with what was unsent."""
 
-    def __init__(self):
-        super().__init__({"peername": ("127.0.0.1", 1), "sockname": ("127.0.0.1", 2)})
-        self.answered, self.closed = b"", False
+    def __init__(self, reads: bool = True):
+        super().__init__({"socket": SimpleNamespace(getpeername=lambda: ("127.0.0.1", 1), getsockname=lambda: ("127.0.0.1", 2),
+                                                    fileno=lambda: -1)})
+        self.answered, self.closed, self.reads, self.aborted = b"", False, reads, False
+
+    def get_write_buffer_size(self) -> int:
+        return 0 if self.reads or self.aborted else len(self.answered)
+
+    def abort(self) -> None:
+        self.closed = self.aborted = True
 
     def write(self, data) -> None:
         self.answered += data
@@ -139,26 +150,27 @@ class Socket(asyncio.Transport):
 
 
 @contextlib.asynccontextmanager
-async def _connection():
+async def _connection(app=None, *, reads: bool = True):
     """The server's side of one connection, whose calls do not end by themselves."""
-    async def app(scope, receive, send):
+    async def waits(scope, receive, send):
         await asyncio.Event().wait()
 
-    config, state, connection = production_config(app), ServerState(), Socket()
+    app = app or waits
+    config, state, connection = production_config(app), ServerState(), Socket(reads)
     config.load()
     protocol = config.http_protocol_class(config=config, server_state=state, app_state={})
     protocol.connection_made(connection)
     try:
         yield protocol, connection
     finally:
+        protocol.connection_lost(None)
         for task in state.tasks:
             task.cancel()
         await asyncio.gather(*state.tasks, return_exceptions=True)
-        protocol.connection_lost(None)
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("before", [b"", b"GET / HTTP/1.1\r\nHost: test\r\n\r\n", HEAD + b"Content-Length: 3\r\n\r\nabc"],
+@pytest.mark.parametrize("before", [b"", GET, HEAD + b"Content-Length: 3\r\n\r\nabc"],
                          ids=["the first", "after a request", "after a body"])
 async def test_a_head_may_have_64_kib_and_not_a_byte_more(before, monkeypatch):
     warned = []
@@ -169,16 +181,97 @@ async def test_a_head_may_have_64_kib_and_not_a_byte_more(before, monkeypatch):
         protocol.data_received(HEAD + _headers(64 * 1024 - len(HEAD)))  # and it goes on
         assert not connection.closed and not connection.answered
         protocol.data_received(b"a")
-        assert connection.closed and connection.answered.startswith(b"HTTP/1.1 400 ") and warned == ["Request headers are too large."]
+        assert connection.closed and warned == ["Request headers are too large."]
+        assert connection.answered[:12] == (b"" if before else b"HTTP/1.1 400")  # a call without its reply runs there
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("taken, one_more", [(HEAD + b"a: b\r\n" * 199, b"a: b\r\n" + b"c"),
-                                             (b"GET / HTTP/1.1\r\nHost: test\r\n\r\n" * 17, b"GET / HTTP/1.1\r\nHost: test\r\n\r\n")],
+@pytest.mark.parametrize("taken, one_more, answer", [(HEAD + b"a: b\r\n" * 199, b"a: b\r\n" + b"c", b"HTTP/1.1 400"),
+                                                     (GET * 17, GET, b"")],
                          ids=["200 headers", "16 requests behind the one that runs"])
-async def test_as_many_as_that_and_not_one_more(taken, one_more):
+async def test_as_many_as_that_and_not_one_more(taken, one_more, answer):
     async with _connection() as (protocol, connection):
         protocol.data_received(taken)
         assert not connection.closed
         protocol.data_received(one_more)
-        assert connection.closed and connection.answered.startswith(b"HTTP/1.1 400 ")
+        assert connection.closed and connection.answered[:12] == answer
+
+
+@pytest.mark.asyncio
+async def test_what_is_wrong_in_two_ways_is_answered_once():
+    async with _connection() as (protocol, connection):
+        protocol.data_received(HEAD + b"a: b\r\n" * 200 + _headers(MAX_HEAD_BYTES))
+        assert connection.closed and connection.answered.count(b"HTTP/1.1 400") == 1
+
+
+BODY_BROKEN_OFF = HEAD + b"Transfer-Encoding: chunked\r\n\r\n3\r\nabc\r\n"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("before, sent_of_reply, answered", [
+    (b"", 0, [b"400"]),
+    (GET, 10, [b"200", b"400"]),  # the reply before it is whole
+    (BODY_BROKEN_OFF, 0, [b"400"]),  # what is wrong is in the body of the call that runs
+    (GET, 0, []),  # it may have been paid for
+    (GET, 5, [b"200"]),
+    (BODY_BROKEN_OFF, 5, [b"200"]),
+    (GET + BODY_BROKEN_OFF, 0, []),
+], ids=["nothing", "a reply", "half a body", "a call that runs", "half a reply", "half a reply to half a body", "a call and half a body"])
+async def test_a_400_is_never_read_as_another_request_s_answer(before, sent_of_reply, answered):
+    """17 requests sent while a large reply went out: the 400 was written inside that reply."""
+    async def app(scope, receive, send):
+        if sent_of_reply:
+            await send({"type": "http.response.start", "status": 200, "headers": [(b"content-length", b"10")]})
+            await send({"type": "http.response.body", "body": b"a" * sent_of_reply, "more_body": sent_of_reply < 10})
+        if sent_of_reply < 10:
+            await asyncio.Event().wait()
+
+    async with _connection(app) as (protocol, connection):
+        if before:
+            protocol.data_received(before)
+            for _ in range(5):
+                await asyncio.sleep(0)  # the call runs
+        assert not connection.closed
+        protocol.data_received(b"no HTTP\r\n\r\n")
+        assert connection.closed
+        assert re.findall(rb"HTTP/1\.1 (\d+)", connection.answered) == answered
+
+
+@pytest.mark.parametrize("sent, then, closed_first", [
+    (GET, None, True),  # unused for 5 s
+    (GET * 3, None, True),
+    (GET * (2 + MAX_REQUESTS_AHEAD), None, True),
+    (GET[:-2] + b"Connection: close\r\n\r\n", None, True),
+    (GET, "shutdown", True),
+    (GET, "pause_writing", False),
+], ids=["one", "three", "one too many ahead", "the last by its own words", "a stop", "the next reply cannot begin"])
+def test_a_client_that_takes_none_of_its_small_replies_is_let_go_of(sent, then, closed_first):
+    """Each way to close a connection first sends what is unsent, so for such a client none of them ended. No layer of
+    the gateway is here: a refusal, or the answer to a browser's preflight, is timed like any reply."""
+    async def scenario() -> None:
+        async with _connection(_sizes, reads=False) as (protocol, connection):
+            protocol.data_received(sent)
+            await asyncio.sleep(1)
+            assert connection.answered.count(b"HTTP/1.1 200")
+            if then:
+                getattr(protocol, then)()
+            if then == "pause_writing":
+                protocol.data_received(GET)
+            await asyncio.sleep(PATIENCE - 2)
+            assert connection.closed == closed_first and not connection.aborted
+            await asyncio.sleep(2)
+            assert connection.aborted
+
+    run_in_virtual_time(scenario())
+
+
+def test_a_client_that_hangs_up_leaves_no_timer_behind():
+    async def scenario() -> None:
+        async with _connection(_sizes, reads=False) as (protocol, connection):
+            protocol.data_received(GET[:-2] + b"Connection: close\r\n\r\n")
+            await asyncio.sleep(1)
+            assert connection.answered and timers() == 1
+            protocol.connection_lost(None)
+            assert not timers()
+
+    run_in_virtual_time(scenario())

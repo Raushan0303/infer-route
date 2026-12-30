@@ -753,9 +753,9 @@ add_framework_error_handlers(app)  # FastAPI's own errors in OpenAI's shape too
 app.add_middleware(TracingMiddleware)
 app.add_middleware(RateLimitMiddleware)
 # Inside auth, which names the tenant, and before any route reads a body.
-bodies_in_flight = BodiesInFlight()
-app.add_middleware(InFlightLimitMiddleware, bodies=bodies_in_flight)
+app.add_middleware(InFlightLimitMiddleware)
 app.add_middleware(AuthMiddleware)
+bodies_in_flight = BodiesInFlight()  # the tests look at it
 app.add_middleware(BodySizeLimitMiddleware, bodies=bodies_in_flight)
 # Outside everything that waits, and inside the layers that put their headers on every reply.
 app.add_middleware(StopMiddleware, open_calls=open_calls)

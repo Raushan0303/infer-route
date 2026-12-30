@@ -224,11 +224,19 @@ holds the event loop for up to 0.1 s of CPU. Lower `INFERROUTE_MCP_MAX_RESULT_BY
 It holds for RAG searches too. A tenant had 5 documents of 1.7 MB, sent 200 searches at once and read no reply: 14 were
 answered and 186 refused (429), and 119 MiB were in use where 117 were counted, 130 for a moment. The process grew by 120 MiB in that
 test, whose Postgres was a stand-in; with a real one it grew by 350 to 490, most likely freed memory not given back as above.
-A reply counts at its size until its client has read it, whatever the route; one of up to 64 KiB does not count.
+A reply counts at its size until its client has read it, whatever the route, and from before it begins: it may have to
+wait for earlier replies on its connection to be read. One of up to 64 KiB does not count.
+A large reply to a GET, as of `/v1/usage`, can be asked for again. So it is refused when the tenant's unread replies
+would pass 128 MiB with it (429), or would hold more than they leave free of the 320 MiB (503). With both limits at a
+tenth, six tenants that read nothing held 27.8 of 32 MiB, and another's chat of 600 KB went through each time. A
+model's or a tool's reply is paid for by then and always goes out, so unread ones can go past the 320 MiB: a tenant's up
+to its 128 MiB and what its calls in flight bring at once. While they hold more than three times what is free, that
+tenant's next calls get the 503, small ones too.
 With more memory, raise the settings by as much. One event loop serves every tenant of an
 instance: the largest legal request holds it for up to about 0.3 s of CPU (a 28 MiB text with an
-emoji, or a RAG upsert full of metadata; CHANGES-agents-gateway.md, SEC-R1), so a tenant that sends such
-requests one after the other slows the others' calls on that instance. Size the stores from the instance count:
+emoji; CHANGES-agents-gateway.md, SEC-R1), so a tenant that sends such
+requests one after the other slows the others' calls on that instance. The metadata of a RAG upsert full of numbers takes
+0.6 to 1.2 s of CPU to check, with a turn for the others every 0.1 s. Size the stores from the instance count:
 
 | Store | Per instance | So the server needs |
 |---|---|---|
@@ -507,13 +515,13 @@ tenant from having all of it. First what a call holds while it runs, and gives b
 | Calls in flight (512) | its plan's `max_in_flight`, by default at most half | 480, then 32 more for tenants with at most one | `app/resilience/in_flight.py` |
 | Calls at one backend: a chat provider's account, an MCP tool server, the embeddings API | as above | 360 each while they answer. One that looks hung (30 calls taken since its last answer, and none for 1 s): three quarters of what the calls to the others leave, so 360 when one hangs, 206 each when two do, 144 when three do; 120, 68 or 48 are left for those that answer, and the last 32 places on top. Until its first answer a backend counts as hung, so a burst above these numbers to one that was idle is refused in part for as long as its first reply takes. A lone chat provider has every place | `app/resilience/in_flight.py` |
 | A provider account's rate limit | its share by plan weight, once `INFERROUTE_UPSTREAM_*_PER_MINUTE` is set | the account's | `app/resilience/upstream_share.py` |
-| Memory in flight: bodies, vectors, tool results, the documents a search found, replies until they are read | 128 MiB, and three times what is still free. What is small as sent and large in memory counts as it is in memory ([below](#from-few-bytes-to-many)). While its unread replies fill the 128 MiB, every route is a 429 for it | 320 MiB | `app/gateway/body.py`, `app/gateway/reply.py`, `app/rag/counted.py` |
+| Memory in flight: bodies, vectors, tool results, the documents a search found, replies until they are read | 128 MiB, and three times what is still free. What is small as sent and large in memory counts as it is in memory ([below](#from-few-bytes-to-many)). Large replies to its GETs: 128 MiB of them unread, and as much as they leave free ([Sizing](#deploy-and-sizing)) | 320 MiB, and past it the replies already paid for | `app/gateway/body.py`, `app/gateway/reply.py`, `app/rag/counted.py` |
 | Postgres connections (10) | 2 reads and 1 RAG upsert or deletion at a time; 1 `/v1/usage` read | 5, of them 2 for upserts and deletions; 2 for `/v1/usage`; 2 are left alone for key lookups and usage rows | `app/core/connection_share.py`, `app/gateway/usage.py` |
 | Strict schema checks (2 processes) | 1 at a time, about 32 MiB: a request's schemas have 262,144 characters at most | 2, so 64 MiB beside the gateway's own memory | `app/adapters/schema_check.py` |
 | Redis connections (100 a client) | no limit of its own: each command ends within 1 s, and its calls in flight bound them | 100 | `app/core/redis_store.py` |
 | Copies for the shadow provider (off by default: `INFERROUTE_SHADOW_TRAFFIC_ENABLED`) | **no limit of its own**, and in none of the counts above: one in 10 of its calls routed `auto`, each with its prompt, which takes 2 to 6 times its size (28 MB are 56 to 168) until the shadow has answered | as one tenant | `app/experiments/shadow_traffic.py` |
 | The event loop (one CPU) | **no limit**: its largest requests hold it for up to about 0.3 s each (Sizing) | the CPU | [InferRouteLateLoop](#inferroutelateloop) |
-| Connections to the gateway | **no limit on how many**: one is an open file, and needs no key. Each holds at most 64 KiB of address and headers (and one read more, up to 256 KB), 200 headers and 16 requests ahead of their replies, and is closed past that. A body has 120 s to arrive, and a client that takes nothing of a large reply is let go of after 120 to 240 s. **No time limit** on headers that never end, nor on a reply of up to 64 KiB that nobody reads | the process's open files (16,384): past them new calls get a 503, from every tenant ([InferRouteOpenFilesHigh](#inferrouteopenfileshigh)) | `app/serve.py`, `app/core/open_files.py`; how many is the load balancer's to limit |
+| Connections to the gateway | **no limit on how many**: one is an open file, and needs no key. Each holds at most 64 KiB of address and headers (and one read more, up to 256 KB), 200 headers and 16 requests ahead of their replies, and is closed past that. A body has 120 s to arrive, and a client that takes nothing of its replies is let go of after 120 to 240 s, whether or not a call still waits for it; an event stream that runs has 30 minutes. Up to 128 KiB of small unread replies are in no count, and each further call gives the client its 120 s anew. **No time limit** on headers that never end | the process's open files (16,384): past them new calls get a 503, from every tenant ([InferRouteOpenFilesHigh](#inferrouteopenfileshigh)) | `app/serve.py`, `app/core/open_files.py`; how many is the load balancer's to limit |
 
 Then what stays when the call is over:
 
@@ -543,9 +551,9 @@ How many times what a caller sends it takes in memory, at worst. Every route was
 
 | What is sent | In memory, times what was sent | What bounds it |
 |---|---|---|
-| A search of 50 bytes: its documents and its reply | 170,000 (8.6 MB, with five documents an earlier release let in). Of the longest that go in now, five are 0.4 MB, and the 100 one search may ask for about 7, or 24 when they are all control characters | the memory in flight |
+| A search of 50 bytes: its documents and its reply | 170,000 (8.6 MB, with five documents an earlier release let in). Of the longest that go in now, five are 0.5 MB, and the 100 one search may ask for about 9, or 26 when they are all control characters | the memory in flight |
 | A search with a question of 32 KB, against 110 documents that have all its 10,900 words | 290 (9.2 MiB; it was 23.3) | the memory in flight; 0.19 s of CPU |
-| `GET /v1/usage` with 1,000 groups | a reply of 0.2 to 3 MB, up to 8 MB while it is written | one read a tenant at a time; the reply counts until it is read |
+| `GET /v1/usage` with 1,000 groups | a reply of 0.2 to 3 MB, up to 8 MB while it is written | one read a tenant at a time; the reply counts until it is read, and is refused when too many are unread |
 | `/v1/embeddings` with many short inputs | 750 to 1,500 (20 KB ask for 15 to 30 MiB of vectors) | the memory in flight, before the call is paid for |
 | A chat of many short messages or parts; of small tool calls; of small tools | 29; 21; 20 | the memory in flight |
 | A chat's text; with an emoji; an image; a schema full of numbers | 2; 6; 3; 6 | the memory in flight |
@@ -556,7 +564,8 @@ How many times what a caller sends it takes in memory, at worst. Every route was
 Left as they are, since they are the operator's own: `GET /v1/admin/usage/export` reads 1,000 rows at a time, which are
 0.6 MB, or about 36 when every call carried the most metadata there may be; `GET /v1/admin/keys` lists all keys at once, 220 bytes each; and a
 provider's reply is read whole and unpacked, whatever its size. A lookup in the semantic cache, for a tenant whose plan has
-it, reads up to 200 vectors, 1.6 MB, that are in no count. An event stream whose client reads nothing holds a place
+it, reads up to 200 vectors, 1.6 MB, that are in no count. Postgres writes a document's metadata with a space after each
+comma and colon, up to half as much again as the 40 KB it was let in with. An event stream whose client reads nothing holds a place
 of its tenant's until `INFERROUTE_STREAM_MAX_S` (30 minutes).
 
 ### Room on the Postgres disk
@@ -793,8 +802,8 @@ refused from 480 on, so that a quiet one still gets in), `attempts_in_flight`
 (`INFERROUTE_RETRY_BUDGET_MAX_CONCURRENT`, 512), `connection_pool` (a provider's connections:
 `INFERROUTE_UPSTREAM_MAX_CONNECTIONS`), `provider_share` (one chat provider, one MCP tool server or the embeddings
 API has all the calls it may have: 360, or fewer while it looks hung, `INFERROUTE_PROVIDER_IN_FLIGHT_SHARE`),
-`body_bytes` (request bodies, MCP results, and the vectors asked for, held at once: a tenant has more than three times
-what is still free of `INFERROUTE_MAX_BODY_BYTES_IN_FLIGHT`, 320 MiB), `postgres_connections`
+`body_bytes` (request bodies, MCP results, the vectors asked for and the replies nobody has read yet, held at once: a
+tenant has more than three times what is still free of `INFERROUTE_MAX_BODY_BYTES_IN_FLIGHT`, 320 MiB), `postgres_connections`
 (a write got no pooled connection in time: `INFERROUTE_POSTGRES_POOL_MAX_SIZE`, below) or `open_files` (the process has as
 many files and connections open as it may: go to [InferRouteOpenFilesHigh](#inferrouteopenfileshigh), the rest of this
 section does not help).

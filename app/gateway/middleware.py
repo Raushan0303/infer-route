@@ -21,10 +21,11 @@ from app.gateway.body import (
 )
 from app.gateway.errors import GatewayError, cut_by_the_server, limits_unavailable
 from app.gateway.in_flight import RETRY_AFTER_S
-from app.gateway.reply import CONNECTION_STATE_KEY, ReplyInPieces
+from app.gateway.reply import PIECE_BYTES, ReplyInPieces, announced_length
 from app.observability import genai
 from app.observability.access_log import PROBES_AND_SCRAPES, error_cause, noted, route_template, shown_path
 from app.gateway.write_deadline import mark_admitted
+from app.observability.log_words import reason
 from app.observability.metrics import rate_limit_rejected_total
 from app.observability.trace_context import TraceContext
 from app.ratelimit.outage import LimitsUnavailable, outage_mode
@@ -206,13 +207,14 @@ class BodySizeLimitMiddleware:
         limit = self._limit_for(path)
         header = Headers(scope=scope).get("content-length", "")
         declared = int(header) if header.isdigit() else 0
-        if declared > limit:
-            await _answer(_too_large(limit))(scope, receive, send)
-            return
         body = _ArrivingBody(self.bodies, scope, declared=declared, limit=limit, max_values=json_values_limit_for(path))
+        reply = ReplyInPieces(send, body.hold_reply)
+        if declared > limit:
+            await _answer(_too_large(limit))(scope, receive, reply)
+            return
 
         started = False
-        reply = ReplyInPieces(send, body.count_reply, scope.get("state", {}).get(CONNECTION_STATE_KEY))
+        refusal: GatewayError | None = None
 
         async def counted_receive() -> Message:
             message = await body.next_message(receive)
@@ -221,20 +223,36 @@ class BodySizeLimitMiddleware:
             return message
 
         async def watched_send(message: Message) -> None:
-            nonlocal started
-            started = started or message["type"] == "http.response.start"
+            nonlocal started, refusal
+            if message["type"] == "http.response.start":
+                refusal = body.refusal_of_reply(announced_length(message))
+                if refusal is not None:
+                    raise _ReplyRefused(refusal)
+                started = True
             await reply(message)
 
         try:
-            await self.app(scope, counted_receive, watched_send)
-        except Exception:
-            # A layer or a route that reads the body in a task group wraps the refusal in an exception
-            # group, and one that does not unwrap it (body.py does) ends up here.
-            if started or body.refusal is None:
-                raise
-            await _answer(body.refusal)(scope, receive, send)
+            try:
+                await self.app(scope, counted_receive, watched_send)
+            except Exception:
+                # A layer or a route that reads the body in a task group wraps the refusal in an exception
+                # group, and one that does not unwrap it (body.py does) ends up here.
+                refusal = refusal or body.refusal
+                if started or refusal is None:
+                    raise
+            # Once the exception is gone, and with it the app's hold on the reply that is not sent: the answer may
+            # have to wait for earlier replies to be read.
+            if refusal is not None:
+                await _answer(refusal)(scope, receive, reply)
         finally:
             body.done()
+
+
+class _ReplyRefused(Exception):
+    """Ends the app's call at the start of a reply that finds no room, and says inside what the caller gets instead."""
+
+    def __init__(self, refusal: GatewayError):
+        self.refusal = refusal
 
 
 class _ArrivingBody:
@@ -304,9 +322,16 @@ class _ArrivingBody:
             self._hold = state[BODY_HOLD_STATE_KEY] = BodyHold(self._bodies, state.get("principal"))
         return self._hold
 
-    def count_reply(self, size: int) -> None:
+    def refusal_of_reply(self, size: int) -> GatewayError | None:
+        """The answer in place of a reply too large for what is left. Only to a GET, which did nothing and costs nothing
+        to send again, and only now: before the reply begins nobody knows its size."""
+        if size <= PIECE_BYTES or self._scope["method"] not in ("GET", "HEAD"):
+            return None
+        return self._holding().refusal_of_reply(size)
+
+    def hold_reply(self, size: int) -> None:
         """Of a call without a body too: a GET's reply can be as large."""
-        self._holding().count_reply(size)
+        self._holding().hold_reply(size)
 
     def _refuse(self, error: GatewayError) -> GatewayError:
         """The answer from now on. What came in is not kept, so it counts no more: while it still did, bodies that
@@ -670,11 +695,18 @@ class TracingMiddleware:
 
         async def watched_send(message: Message) -> None:
             nonlocal started
-            if message["type"] == "http.response.start":
-                started = True
-                _record_response(tracing_ctx, span, request, message["status"])
+            if message["type"] != "http.response.start":
+                await send(message)
+                return
+            started, status = True, message["status"]
+            try:
+                await send(message)
+            except _ReplyRefused as refused:
+                status, request.state.error_code = refused.refusal.status, reason(refused.refusal.code)
+                raise
+            finally:
+                _record_response(tracing_ctx, span, request, status)
                 end_unless_the_stream_does()
-            await send(message)
 
         request.state.end_trace_span = end_span
         try:

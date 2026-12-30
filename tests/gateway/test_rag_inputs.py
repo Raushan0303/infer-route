@@ -7,6 +7,7 @@
   number or null was a 200 with persisted false (Postgres refused it, so it
   lived in one instance's memory), and a list or an object was a 500.
 """
+import asyncio
 import json
 import math
 import random
@@ -186,6 +187,27 @@ async def test_metadata_of_long_numbers_is_refused_and_a_few_of_them_are_kept(ha
     assert await refused([1e308] * 5_714) == "documents[1].metadata"
     assert await refused([1e308] * 100 + [3.2e-45] * 100) is None
     assert await refused([0.123456789] * 3_000) is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("sizes, turns", [([40_960] * 4, 4), ([400] * 100, 0), ([20_480, 20_480], 1), ([20_480, 20_479], 0),
+                                          ([40_960, 40_959], 1)])
+async def test_others_get_a_turn_after_each_40_kib_of_metadata_checked(sizes, turns):
+    """A body of nothing else held the event loop for 0.6 to 1.2 s of CPU, and nobody's call moved meanwhile."""
+    had = 0
+
+    async def somebody_else():
+        nonlocal had
+        while True:
+            await asyncio.sleep(0)
+            had += 1
+
+    other = asyncio.create_task(somebody_else())
+    await asyncio.sleep(0)
+    before = had
+    await routes._check_rag_documents([{"id": str(i), "metadata": {"x": "a" * (size - 8)}} for i, size in enumerate(sizes)])
+    other.cancel()
+    assert had - before == turns
 
 
 @pytest.mark.parametrize("value", [[[[]]], {"a": {"b": {}}}, [{"a": []}]])

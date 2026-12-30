@@ -1484,7 +1484,8 @@ def _embedding_inputs(value, param: str) -> list[str]:
 # write, leaving the documents in one instance's memory only.
 RAG_DOCUMENT_ID_MAX_CHARS = 128
 # Pinecone's limit on a record's metadata, so metadata that fits there fits here (but for numbers like 1e308, which
-# Postgres writes out: _number_bytes).
+# Postgres writes out: _number_bytes). Postgres also writes a space after each comma and colon, which is not counted: a
+# list of 20,000 ones is 40,007 bytes here and comes back from it as 60,007. More than half as much again it never is.
 _MAX_RAG_DOCUMENT_METADATA_BYTES = 40 * 1024
 # Levels of objects and arrays a document's metadata may nest. json.loads takes
 # far deeper nesting than json.dumps (here, in the store, in a query's reply)
@@ -1559,7 +1560,7 @@ def _check_document_id(doc_id, where: str) -> None:
     refuse_unstorable(doc_id, where)
 
 
-def _check_rag_documents(documents: list[dict]) -> None:
+async def _check_rag_documents(documents: list[dict]) -> None:
     """A 400 naming the first document field (`documents[i].id`, `.content` or `.metadata`) the RAG store cannot keep.
 
     An id must be a non-empty string the RAG table can hold: Postgres refused
@@ -1570,6 +1571,7 @@ def _check_rag_documents(documents: list[dict]) -> None:
     the request, and both go back in query replies, so both must be JSON a
     reply can carry.
     """
+    checked = 0
     for i, document in enumerate(documents):
         _check_document_id(document["id"], f"documents[{i}].id")
         content = document.get("content")
@@ -1578,15 +1580,20 @@ def _check_rag_documents(documents: list[dict]) -> None:
         metadata = document.get("metadata")
         if metadata is None:
             continue
-        if not isinstance(metadata, dict) or _compact_json_bytes(
-                metadata, max_depth=_MAX_RAG_DOCUMENT_METADATA_DEPTH,
-                max_bytes=_MAX_RAG_DOCUMENT_METADATA_BYTES, where=f"documents[{i}].metadata") is None:
+        size = _compact_json_bytes(
+            metadata, max_depth=_MAX_RAG_DOCUMENT_METADATA_DEPTH, max_bytes=_MAX_RAG_DOCUMENT_METADATA_BYTES,
+            where=f"documents[{i}].metadata") if isinstance(metadata, dict) else None
+        if size is None:
             raise GatewayError(400, f"documents[{i}].metadata must be an object of at most "
                                     f"{_MAX_RAG_DOCUMENT_METADATA_BYTES} bytes as compact JSON, with each "
                                     "number written out in full (1e300 is 301 digits), nested at "
                                     f"most {_MAX_RAG_DOCUMENT_METADATA_DEPTH} levels deep, with no NaN "
                                     "and no Infinity",
                                code="invalid_value", param=f"documents[{i}].metadata")
+        checked += size
+        if checked >= _MAX_RAG_DOCUMENT_METADATA_BYTES:  # a body full of numbers takes most of a second in all
+            checked = 0
+            await asyncio.sleep(0)
 
 
 async def _metered_embedding(request: Request, principal: Principal, model: str, texts: list[str], *,
@@ -1893,7 +1900,7 @@ async def rag_upsert(request: Request):
                            code="invalid_value", param="documents")
     for i, document in enumerate(documents):
         refuse_unknown_fields(document, ("id", "content", "metadata"), where=f"documents[{i}].")
-    _check_rag_documents(documents)
+    await _check_rag_documents(documents)
     texts = _embedding_inputs([d.get("content") for d in documents], "documents.content")
 
     rag_service = getattr(request.app.state, "rag_service", None)

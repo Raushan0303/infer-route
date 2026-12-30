@@ -17,15 +17,19 @@ from prometheus_client import REGISTRY
 from app.adapters.errors import ProviderError
 from app.adapters.stream_events import StreamStart, TextDelta
 from app.auth.keys import Limits
+from app.core.config import settings
 from app.gateway.middleware import METRICS_PATH, PUBLIC_PATHS
 from app.gateway.models import InferRouteUsage
 from app.gateway.readiness import Readiness, ReadyCheck
+from app.gateway.tenancy import tenant_id_for_name
+from app.main import bodies_in_flight
 from app.observability.access_log import PROBES_AND_SCRAPES, _AccessLine, _Response
 from app.observability.logs import configure_logging
 from app.observability.tracing import TracingContext
 from app.observability.tracing_backend import NoopBackend, _langfuse_level
 from app.routing.pricing import CallCost
 from tests.gateway.app_harness import SONNET, FakeAdapter, reply
+from tests.gateway.test_reply_held import report_of_300_kb
 
 CHAT_ROUTE = "/v1/chat/completions"
 SECRET_PROMPT = "Call jane@example.com about the 5,000 quote"
@@ -455,6 +459,29 @@ async def test_a_502_is_an_error_span_naming_the_provider_with_a_failed_child_at
     assert (attempt.attributes["error.type"], attempt.attributes["http.response.status_code"]) == \
         ("provider_error", 500)
     assert attempt.attributes["gen_ai.operation.name"] == "chat"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("held_by, status, error, cause", [
+    ("nobody", 200, None, None), ("its tenant", 429, "tenant_concurrency_limit", "rate_limited"), ("others", 503, "gateway_overloaded", "unavailable")])
+async def test_a_reply_refused_in_its_place_has_the_refusal_on_its_span(held_by, status, error, cause, harness, exported, monkeypatch):
+    """The route had its 200 ready, and the span said so of a caller who got a 429."""
+    report_of_300_kb(monkeypatch)
+    harness.keys_mode()
+    key, tenant = await harness.issue("acme"), tenant_id_for_name("acme")
+    unread = {"nobody": 0, "its tenant": settings.max_body_bytes_in_flight_per_tenant, "others": 0}[held_by]
+    of_others = settings.max_body_bytes_in_flight if held_by == "others" else 0
+    bodies_in_flight.add_unread(tenant, unread)
+    bodies_in_flight.add("others", announced=0, arrived=of_others)
+    try:
+        r = await harness.request("GET", "/v1/usage", key=key)
+    finally:
+        bodies_in_flight.add_unread(tenant, -unread)
+        bodies_in_flight.add("others", announced=0, arrived=-of_others)
+    request_span, _ = _spans(exported)
+    said = [request_span.attributes.get(name) for name in ("http.response.status_code", "error.type", "inferroute.error.cause")]
+    assert r.status_code == status and said == [status, error, cause]
+    assert (request_span.status.status_code == StatusCode.ERROR) == (status == 503)
 
 
 @pytest.mark.asyncio
