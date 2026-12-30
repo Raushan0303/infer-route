@@ -156,7 +156,9 @@ down. An instance is one process on one CPU, and three things bound it. Which co
 long your providers take to answer, and on how much of it is streamed:
 
 - **CPU**, when replies take a few seconds. One process kept up with 200 calls a second of 1 s replies (every call
-  answered, p95 of the added wait 14 ms), and no longer with 250 (262 to 294 ms, against a limit of 100). With 3 s
+  answered, p95 of the added wait 14 ms), and no longer with 250 (262 to 294 ms, against a limit of 100). There is no
+  room to spare in the 200: beside other work on the same laptop it was 132 to 649 ms at 200 a second, and 10 to 70 ms
+  at 150, for the measured version and for later ones alike. So take 150 as what it holds. With 3 s
   replies, 67 calls a second had 200 calls in flight and an added wait of 19 ms at p95. Measured on an Apple M4 Pro
   with limits, budget and exact cache on (`make figures`, `benchmarks/results/gateway_figures.json`); plan for half of
   what you measure on your own machines. A call cost 2.5 ms of CPU at 200 a second and 11 ms at 17 a second, most
@@ -1100,6 +1102,11 @@ the same outbox volume and reads the attempt journal, so look at what ended the 
 container's exit code (137 is a kill), its memory limit, the last deploy's stop grace period
 ([Deploy and sizing](#deploy-and-sizing)). Once in a while after a host failure is expected; after
 each deploy is a grace period that is too short.
+
+A caller that only waited for another's identical call (request coalescing) held budget too, and has no row, since
+nothing was billed for it. When its hold expires after 15 minutes (`INFERROUTE_BUDGET_RESERVATION_TTL_S`), it is
+charged to the tenant's cap in full, because nobody is left to say that it cost nothing. That tenant has so much less
+room until its day or month ends; its usage and its bill are right.
 
 ### CostUnknown
 
