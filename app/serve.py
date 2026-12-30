@@ -121,6 +121,15 @@ class GatewayConnection(HttpToolsProtocol):
         self._head_bytes = 0
         super().on_body(body)
 
+    def send_400_response(self, msg: str) -> None:
+        """uvicorn's, where the client reads it as the answer to what was wrong. While an earlier request has no reply yet,
+        or half of one, it would be read as that: the connection is only closed then."""
+        last = self.cycle
+        if last is None or last.response_complete or not (last.response_started or self.pipeline) and last.more_body:
+            super().send_400_response(msg)
+        else:
+            self.transport.close()
+
 
 class GatewayServer(uvicorn.Server):
     """uvicorn's server, which tells the app the moment shutdown begins, and ends the calls that outlast it."""

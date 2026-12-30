@@ -2,6 +2,7 @@ import asyncio
 import contextlib
 import gc
 import tracemalloc
+from collections import Counter
 from types import SimpleNamespace
 
 import asyncpg
@@ -345,6 +346,25 @@ async def test_keyword_scores_are_okapi_bm25():
     assert await store.query_bm25("tenant_a", "long", "a") == [("short", pytest.approx(2.0240964)),
                                                                ("long", pytest.approx(0.8527919))]
     assert await store.query_bm25("tenant_a", "faq", "z") == await store.query_bm25("tenant_a", "none", "a") == []
+
+
+@pytest.mark.asyncio
+async def test_the_words_of_a_search_are_counted_in_steps(monkeypatch):
+    """A search of 1,000 words finds millions of them in a tenant's documents: half a second, in which nobody's call moved."""
+    steps = []
+
+    class Counting(Counter):
+        def update(self, words=()):
+            steps.extend([len(words)] if words else [])
+            super().update(words)
+
+    store = VectorStore(_UnreachableDatabase())
+    await store.upsert("tenant_a", "faq", [Document(id=str(n), content="a b") for n in range(5)])
+    whole = await store.query_bm25("tenant_a", "faq", "a b")
+    monkeypatch.setattr(store_module, "Counter", Counting)
+    monkeypatch.setattr(store_module, "_WORDS_AT_A_TIME", 4)
+    assert await store.query_bm25("tenant_a", "faq", "a b") == whole and len(whole) == 5
+    assert steps[-3:] == [4, 4, 2]
 
 
 @pytest.mark.asyncio

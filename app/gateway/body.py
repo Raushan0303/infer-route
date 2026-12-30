@@ -295,10 +295,14 @@ class BodiesInFlight:
 
     def __init__(self) -> None:
         self._held: dict[str, int] = {}
+        self._unread: dict[str, int] = {}  # of it, the large replies the caller has not read yet
         self.total = 0
 
     def held_by(self, caller: str) -> int:
         return self._held.get(caller, 0)
+
+    def unread_by(self, caller: str) -> int:
+        return self._unread.get(caller, 0)
 
     def add(self, caller: str, *, announced: int, arrived: int) -> None:
         self.total += arrived
@@ -308,11 +312,12 @@ class BodiesInFlight:
         else:
             self._held.pop(caller, None)
 
-    def refusal_for(self, principal: Principal) -> GatewayError | None:
-        """The 429 for a call that brings no body to count, and may get a large reply: when its tenant's calls hold all
-        they may. No body gets a tenant there, only replies it has not read (reply.py)."""
-        full = self.held_by(principal.tenant_id) >= settings.max_body_bytes_in_flight_per_tenant
-        return _tenant_full(principal) if full and principal.is_tenant else None
+    def add_unread(self, caller: str, more: int) -> None:
+        left = self.unread_by(caller) + more
+        if left:
+            self._unread[caller] = left
+        else:
+            self._unread.pop(caller, None)
 
 
 class BodyHold:
@@ -330,20 +335,24 @@ class BodyHold:
         self._arrived = 0
         self._holders = 1
         self._documents = 0
+        self._reply = 0
         self.reply_counted = False  # the route has counted its reply with grow_by()
 
     def grow_to(self, *, announced: int, arrived: int) -> None:
         """Hold this much, or raise the 429 (the tenant's limit) or 503 (the process's) and hold what it did.
 
         A tenant's only body is not held to the tenant's limit, nor the only
-        one of all to any: each endpoint's byte cap bounds one.
+        one of all to any: each endpoint's byte cap bounds one. A small one is
+        not held to the process's, unless its tenant's unread replies alone are
+        over that tenant's share of it.
         """
         others_of_caller = self._bodies.held_by(self._caller) - self._announced
         if others_of_caller and others_of_caller + announced > settings.max_body_bytes_in_flight_per_tenant:
             raise _tenant_full(self._principal)
         others, whole = self._bodies.total - self._arrived, max(announced, arrived)
         free = settings.max_body_bytes_in_flight - others - whole  # once all of it is here
-        if others and whole > SMALL_BODY_BYTES and others_of_caller + whole > TIMES_WHAT_IS_FREE * free:
+        held = others_of_caller + whole if whole > SMALL_BODY_BYTES else self._bodies.unread_by(self._caller)
+        if others and held > max(SMALL_BODY_BYTES, TIMES_WHAT_IS_FREE * free):
             raise _gateway_full()
         self._set(announced, arrived)
 
@@ -356,9 +365,27 @@ class BodyHold:
             self.give_back()
             raise
 
-    def count_reply(self, more: int) -> None:
-        """Hold the reply's bytes while they go out (ReplyInPieces), and fewer when they have gone. Never refused: it is
-        paid for by now."""
+    def refusal_of_reply(self, size: int) -> GatewayError | None:
+        """The answer in place of a large reply that nothing was paid for, when its tenant's unread replies hold all they
+        may, or would hold more than they leave free for everybody else: tenants that read nothing are refused here,
+        while there is still room for a body of one that holds nothing. Only replies are compared: one body with an
+        emoji may hold more than the tenant's limit, and its tenant's other calls go on. The operator is not refused:
+        /metrics is one of these."""
+        if self._principal is None or not self._principal.is_tenant:
+            return None
+        unread, others = self._bodies.unread_by(self._caller), self._bodies.total
+        if unread and unread + size > settings.max_body_bytes_in_flight_per_tenant:
+            return _tenant_full(self._principal)
+        free = settings.max_body_bytes_in_flight - others - size
+        if others and unread + size > max(SMALL_BODY_BYTES, free):
+            return _gateway_full()
+        return None
+
+    def hold_reply(self, size: int) -> None:
+        """Hold this much of the reply from now on (ReplyInPieces). Never refused here: it is paid for by now, or
+        refusal_of_reply() was asked."""
+        more, self._reply = size - self._reply, size
+        self._bodies.add_unread(self._caller, more)
         if not self.reply_counted:
             self._set(self._announced + more, self._arrived + more)
 
@@ -374,6 +401,7 @@ class BodyHold:
 
     def give_back(self) -> None:
         """Hold nothing from now on: the body was refused, and its bytes are not kept."""
+        self.hold_reply(0)
         self._set(0, 0)
         self._documents = 0
 

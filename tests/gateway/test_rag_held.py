@@ -4,7 +4,9 @@ A search of 50 bytes counted for 50 bytes, and brought five documents of 1.7 MB:
 read nothing, were 480 MiB that no limit saw.
 """
 import asyncio
+import contextlib
 import gc
+import hashlib
 import json
 import sys
 import tracemalloc
@@ -17,6 +19,8 @@ import pytest
 from app.core.config import settings
 from app.core.constants import RAG_KEY_PREFIX
 from app.gateway.body import BodiesInFlight, BodyHold
+from app.gateway.errors import GatewayError
+from app.gateway.routes import _search_reply
 from app.gateway.tenancy import tenant_id_for_name
 from app.main import app, bodies_in_flight
 from app.rag.counted import count_held, counting_documents
@@ -309,6 +313,68 @@ async def test_a_result_of_256_kib_is_cached_and_not_one_of_a_byte_more(harness)
     room = 256 * KIB - len(short)
     assert len(await cached("exact", "whale é" + "a" * room) or b"") == 256 * KIB
     assert await cached("more", "whale é" + "a" * (room + 1)) is None
+
+
+@pytest.mark.asyncio
+async def test_a_result_cached_by_the_release_before_is_another_entry(harness):
+    """Its metadata is an object there, and a text here: read across, one of the two would send the wrong one."""
+    redis, tenant = fakeredis.FakeAsyncRedis(decode_responses=True), tenant_id_for_name("acme")
+    [key] = await _documents(harness, DocumentTable(), {"d1": ("whale", {"page": 1})}, ("acme",), redis)
+    version = await app.state.rag_service._versions.current(tenant, "faq")
+    before = hashlib.sha256(json.dumps(["faq", version, settings.rag_top_k, "whale"]).encode()).hexdigest()
+    entry = json.dumps([{"doc_id": "old", "content": "old", "score": 1.0, "source": "dense", "metadata": {"page": 1}}])
+    await redis.set(f"{RAG_KEY_PREFIX}:{tenant}:{before}", entry)
+    for _ in range(2):
+        r = await harness.request("POST", "/v1/rag/query", key=key, json=QUESTION)
+        assert [(d["doc_id"], d["metadata"]) for d in r.json()["results"]] == [("d1", {"page": 1})]
+    assert await redis.get(f"{RAG_KEY_PREFIX}:{tenant}:{before}") == entry
+
+
+@pytest.mark.asyncio
+async def test_a_search_refused_amid_its_reading_has_given_back_its_connection():
+    """Left to Python, the connection came back at some later turn of the event loop, and the next search waited for it."""
+    class Lent(DocumentTable):
+        lent = 0
+
+        @contextlib.asynccontextmanager
+        async def acquire(self, timeout=None):  # noqa: ASYNC109 - asyncpg's Pool.acquire names it
+            self.lent += 1
+            try:
+                yield self
+            finally:
+                self.lent -= 1
+
+    def refuse(size: int) -> None:
+        assert table.lent == 1
+        raise GatewayError(429, "no room")
+
+    table = Lent()
+    store = VectorStore(table)
+    embedder = RAGEmbeddingService(api_key="test", transport=httpx.MockTransport(_embeddings))
+    await store.upsert("t", "faq", [Document(id=str(i), content="whale", metadata={}) for i in range(3)])
+    with counting_documents(refuse), pytest.raises(GatewayError):
+        try:
+            await RAGService(store, HybridRetriever(store, embedder)).query("t", "faq", "whale")
+        finally:
+            assert table.lent == 0
+
+
+def test_each_document_goes_as_it_is_written_and_is_counted_before_the_next():
+    """All of them held until the reply was whole were the search twice in memory."""
+    documents = [{"doc_id": str(i), "content": "é" * i, "score": 0.5, "source": "dense", "metadata": "{}"} for i in range(4)]
+    left, counted = [], []
+
+    class Hold:
+        def grow_by(self, size: int) -> None:
+            left.append(len(documents))
+            counted.append(size)
+
+        def give_back_documents(self) -> None:
+            left.append("all")
+
+    reply = _search_reply(documents, "faq", Hold())
+    assert left == [3, 2, 1, 0, "all"] and [d["content"] for d in json.loads(reply)["results"]] == ["", "é", "éé", "ééé"]
+    assert sum(counted) == len(reply) - len(b'{"results":[],"namespace":"faq","count":4}')
 
 
 def test_metadata_goes_out_as_other_replies_write_it():

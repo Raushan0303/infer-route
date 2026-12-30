@@ -277,3 +277,12 @@ async def test_a_check_postgres_does_not_answer_fails_no_search(redis):
     table.fetch = fetch
     assert await a.search() == ["price 10"]
     assert await _apart(a, b)
+
+
+@pytest.mark.asyncio
+async def test_a_deletion_counts_what_only_this_process_has_too():
+    a = Instance(fakeredis.FakeAsyncRedis(decode_responses=True), DocumentTable())
+    for doc_id, a.link.cut in (("1", False), ("2", False), ("3", True)):
+        await a.take(doc_id=doc_id)
+    a.link.cut = False
+    assert await a.store.delete("t", "faq") == 3 and await a.store.delete("t", "faq") == 0

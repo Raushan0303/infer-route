@@ -10,24 +10,30 @@ import asyncio
 import contextlib
 import fcntl
 import hashlib
+import json
 import socket
 import struct
 import termios
+import weakref
 from collections.abc import AsyncIterator
 from types import SimpleNamespace
 
 import pytest
+from starlette.requests import Request
 from starlette.responses import Response, StreamingResponse
 from uvicorn.server import ServerState
 
 from app.auth.keys import Limits
 from app.core.config import settings
-from app.gateway.body import BodiesInFlight
+from app.gateway import usage
+from app.gateway.body import BodiesInFlight, BodyHold
 from app.gateway.middleware import BodySizeLimitMiddleware
-from app.gateway.reply import PIECE_BYTES, ReplyInPieces, bytes_not_taken
+from app.gateway.errors import GatewayError
+from app.gateway.reply import CONNECTION_STATE_KEY, PIECE_BYTES, ReplyInPieces, bytes_not_taken
+from app.gateway.tenancy import tenant_id_for_name
 from app.main import app, bodies_in_flight
 from app.serve import production_config
-from tests.gateway.app_harness import ADMIN_TOKEN, reply, until
+from tests.gateway.app_harness import reply, until
 from tests.virtual_time import run_in_virtual_time
 
 LARGE = 24 * 1024 * 1024  # more than the sockets of both sides hold
@@ -41,12 +47,14 @@ def bodies() -> BodiesInFlight:
 
 
 @contextlib.asynccontextmanager
-async def served(asgi) -> AsyncIterator[int]:
+async def served(asgi, state: ServerState | None = None) -> AsyncIterator[int]:
     config = production_config(asgi)
     config.load()
-    state = ServerState()
+    state = state or ServerState()
     server = await asyncio.get_running_loop().create_server(
         lambda: config.http_protocol_class(config=config, server_state=state, app_state={}), "127.0.0.1", 0)
+    # As much as the kernel keeps for a client that reads nothing. Linux gives a fast one some MB.
+    server.sockets[0].setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, 128 * 1024)
     try:
         yield server.sockets[0].getsockname()[1]
     finally:
@@ -94,30 +102,6 @@ async def test_a_reply_nobody_reads_holds_its_call_and_its_bytes_and_no_other_te
 
 
 @pytest.mark.asyncio
-async def test_a_tenant_that_reads_no_reply_is_refused_every_route_and_nobody_else_is(harness, bodies, monkeypatch):
-    """A call without a body has nothing to count before its reply: /v1/usage gives up to 3 MB, ten times a second."""
-    harness.keys_mode()
-    harness.sonnet(reply(content="a" * LARGE))
-    slow, other = await harness.issue("slow"), await harness.issue("other")
-
-    async def models(key: str) -> int:
-        return (await harness.request("GET", "/v1/models", key=key)).status_code
-
-    async with served(app) as port:
-        reader, writer = await asked(port, chat(slow))
-        await reader.readuntil(b"\r\n\r\n")
-        assert await models(slow) == 200  # 24 of its 128 MiB
-        monkeypatch.setattr(settings, "max_body_bytes_in_flight_per_tenant", LARGE)
-        refused = await harness.request("GET", "/v1/models", key=slow)
-        assert (refused.status_code, refused.json()["error"]["code"]) == (429, "tenant_concurrency_limit")
-        assert refused.headers["retry-after"] == "1"
-        assert await models(other) == await models(ADMIN_TOKEN) == 200
-        writer.transport.abort()
-        await until(lambda: not bodies.total)
-        assert await models(slow) == 200
-
-
-@pytest.mark.asyncio
 async def test_a_client_that_goes_away_amid_its_reply_gives_back_its_place(harness, bodies):
     harness.keys_mode()
     harness.sonnet(reply(content="a" * LARGE), reply())
@@ -144,6 +128,22 @@ async def test_a_client_that_never_reads_is_let_go_of_and_its_place_is_free(harn
         assert (await harness.chat(key)).status_code == 200
         with contextlib.suppress(ConnectionError):  # the connection is closed: what is left of the reply never comes
             assert len(await reader.read(-1)) < LARGE
+        writer.close()
+
+
+@pytest.mark.asyncio
+async def test_a_client_that_reads_none_of_its_small_replies_is_let_go_of(harness, monkeypatch):
+    """None of them is large, but the server has the next one wait to begin once enough are unread: for ever, with the
+    call's place among its tenant's."""
+    monkeypatch.setattr(settings, "body_read_timeout_s", 0.3)
+    harness.keys_mode()
+    harness.sonnet(reply(content="a" * 60_000))
+    key, state = await harness.issue("acme", limits=Limits(max_in_flight=1)), ServerState()
+    async with served(app, state) as port:
+        _, writer = await asked(port, chat(key) * 16)
+        await until(lambda: state.connections)
+        await until(lambda: not state.connections and not state.tasks)
+        assert state.total_requests < 16 and (await harness.chat(key)).status_code == 200
         writer.close()
 
 
@@ -205,9 +205,9 @@ async def test_a_client_gets_the_same_bytes_and_headers_as_without_it(shape, met
 class Client:
     """A connection whose client takes `takes` bytes every `every` seconds of the loop's time, or none."""
 
-    def __init__(self, *, takes: int = 0, every: float = 10.0):
+    def __init__(self, *, takes: int = 0, every: float = 10.0, unread: int = 0):
         self.takes, self.every = takes, every
-        self.buffered = 0
+        self.buffered = unread  # of earlier replies
         self.messages: list[dict] = []
         self.aborted_at: float | None = None
 
@@ -222,7 +222,10 @@ class Client:
 
     async def send(self, message: dict) -> None:
         """As uvicorn's: it waits while the server's buffer is full, and says nothing of a client that has gone."""
+        waited = 0
         while self.buffered > 16 * 1024 and self.aborted_at is None:
+            waited += 1
+            assert waited < 10_000, "it waits for ever"
             await asyncio.sleep(self.every)
             self.buffered -= min(self.takes, self.buffered)
         if self.aborted_at is None:
@@ -230,18 +233,20 @@ class Client:
             self.buffered += len(message.get("body", b""))
 
 
-def _send(client: Client, body: bytes, content_type: str = "application/json", *, stop_after: float = 1_000_000.0):
+def _send(client: Client, body: bytes, content_type: str = "application/json", *, stop_after: float = 1_000_000.0,
+          announced: bool = False):
     """Sends one reply in the loop's own time. How long it took, and what was counted meanwhile and is at the end."""
     counted = [0]
 
     async def scenario() -> float:
         loop = asyncio.get_running_loop()
         began = loop.time()
-        sent = ReplyInPieces(client.send, lambda more: counted.append(counted[-1] + more), client)
+        sent = ReplyInPieces(client.send, counted.append, client)
+        length = [(b"content-length", str(len(body)).encode())] if announced else []
         with contextlib.suppress(TimeoutError):
             async with asyncio.timeout(stop_after):
                 await sent({"type": "http.response.start", "status": 200,
-                            "headers": [(b"content-type", content_type.encode())]})
+                            "headers": [(b"content-type", content_type.encode()), *length]})
                 await sent({"type": "http.response.body", "body": body})
         took = loop.time() - began
         await asyncio.sleep(10 * settings.body_read_timeout_s)  # nothing of it is left to wake up
@@ -278,6 +283,63 @@ async def _stops_reading(client: Client, send, message: dict) -> None:
     if len(client.messages) == 5:
         client.takes = 0
     await send(message)
+
+
+def test_a_client_that_takes_something_and_then_no_more_is_let_go_of():
+    """The time begins anew with what it took, not for good."""
+    client = Client(takes=30_000, every=100.0, unread=100_000)
+    client.send = lambda message, send=client.send: _takes_once(client, send, message)
+    took, _ = _send(client, b"")
+    assert 2 * settings.body_read_timeout_s <= client.aborted_at - 1_000 <= 3 * settings.body_read_timeout_s
+
+
+async def _takes_once(client: Client, send, message: dict) -> None:
+    asyncio.get_running_loop().call_later(client.every + 1, setattr, client, "takes", 0)
+    await send(message)
+
+
+def test_the_last_piece_has_to_be_taken_too():
+    """The call is over once the client has nearly all of the reply. One that leaves the last piece is let go of."""
+    client = Client(takes=PIECE_BYTES)
+    client.send = lambda message, send=client.send: _leaves_the_last(client, send, message)
+    took, counted = _send(client, b"a" * 2 * PIECE_BYTES)
+    assert took >= settings.body_read_timeout_s and client.aborted_at is not None
+    assert max(counted) == 2 * PIECE_BYTES and counted[-1] == 0
+
+
+async def _leaves_the_last(client: Client, send, message: dict) -> None:
+    if message.get("body") == b"":
+        client.takes = 0
+    await send(message)
+
+
+@pytest.mark.parametrize("content_type", ["application/json", "text/event-stream"])
+def test_a_reply_that_cannot_begin_counts_and_its_client_is_let_go_of(content_type):
+    """Earlier replies on its connection are unread. 80 such connections held 222 MiB that were counted as nothing."""
+    client = Client(unread=100_000)
+    took, counted = _send(client, b"a" * 1_000_000, content_type, announced=True)
+    assert settings.body_read_timeout_s <= took <= 2 * settings.body_read_timeout_s and client.aborted_at is not None
+    assert not client.messages and counted == [0, 1_000_000, 0]
+
+
+def test_a_reply_waits_for_a_client_that_reads_the_ones_before():
+    client, body = Client(takes=1_000, every=100.0, unread=100_000), b"a" * 100
+    took, counted = _send(client, body, announced=True)
+    assert took > 60 * settings.body_read_timeout_s and client.aborted_at is None and counted == [0]
+    assert [m.get("body") for m in client.messages] == [None, body]
+
+
+def test_a_reply_that_is_ended_before_it_began_is_not_counted_on():
+    client = Client(unread=100_000)
+    bodies, call = BodiesInFlight(), Call(client=client)
+    assert run_in_virtual_time(call.ended_after(50.0, bodies)) == 1_000_000 and not bodies.total and not bodies.unread_by("acme")
+
+
+@pytest.mark.parametrize("sent, declared", [(b"", 1_000_000_000), (b"[" * 1_000, 0)], ids=["too large", "too deep"])
+def test_a_refusal_that_cannot_begin_lets_its_client_go_too(sent, declared):
+    client, bodies = Client(unread=100_000), BodiesInFlight()
+    run_in_virtual_time(Call(method="POST", client=client)(bodies, sent, declared=declared))
+    assert client.aborted_at is not None and not client.messages and not bodies.total
 
 
 def test_an_event_stream_waits_as_long_as_its_client():
@@ -322,11 +384,224 @@ def test_a_call_that_is_ended_while_its_client_reads_gives_back_what_it_counted(
     assert took == 50.0 and max(counted) == 1_000_000 and counted[-1] == 0 and client.aborted_at is None
 
 
-def test_the_operator_is_never_shut_out_by_replies_left_unread():
+class Call:
+    """A call of the tenant `who` through the layer that counts, whose reply waits until it is read."""
+
+    def __init__(self, who: str = "acme", method: str = "GET", *, size: int = 1_000_000, client: Client | None = None,
+                 is_tenant: bool = True):
+        self.principal = SimpleNamespace(tenant_id=who, is_tenant=is_tenant)
+        self.method, self.size, self.client = method, size, client
+        self.status = 0
+        self.code = ""
+        self.read = asyncio.Event()
+
+    async def send(self, message: dict) -> None:
+        if message["type"] == "http.response.start":
+            self.status = message["status"]
+        elif self.status >= 400:
+            self.code = json.loads(message["body"])["error"]["code"]
+        elif not message.get("more_body"):
+            await self.read.wait()
+
+    async def __call__(self, bodies: BodiesInFlight, sent: bytes = b"", *, declared: int = 0) -> None:
+        async def app(scope, receive, send) -> None:
+            if self.method == "POST":
+                await Request(scope, receive).body()
+            await Response(b"a" * self.size)(scope, receive, send)
+
+        async def receive() -> dict:
+            return {"type": "http.request", "body": sent, "more_body": False}
+
+        scope = {"type": "http", "method": self.method, "path": "/v1/chat/completions",
+                 "headers": [(b"content-length", str(declared or len(sent)).encode())],
+                 "state": {"principal": self.principal, CONNECTION_STATE_KEY: self.client}}
+        await BodySizeLimitMiddleware(app, bodies=bodies)(scope, receive, self.client.send if self.client else self.send)
+
+    async def ended_after(self, seconds: float, bodies: BodiesInFlight) -> int:
+        """What was counted then."""
+        task = asyncio.create_task(self(bodies))
+        await asyncio.sleep(seconds)
+        counted = bodies.total
+        task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
+        return counted
+
+
+@contextlib.asynccontextmanager
+async def _calls_left_unread(bodies: BodiesInFlight, *calls: Call) -> AsyncIterator[None]:
+    """One after the other, each until it has its answer; at the end all are read, and nothing is counted then."""
+    async with asyncio.TaskGroup() as group:
+        for call in calls:
+            group.create_task(call(bodies))
+            await until(lambda call=call: call.status)
+        yield
+        for call in calls:
+            call.read.set()
+    assert not bodies.total and not any(bodies.unread_by(call.principal.tenant_id) for call in calls)
+
+
+MIB = 1024 * 1024
+
+
+@pytest.fixture
+def small_limits(monkeypatch) -> None:
+    """A 32nd of the real ones, 128 and 320 MiB: the test's memory is the laptop's."""
+    monkeypatch.setattr(settings, "max_body_bytes_in_flight_per_tenant", 4 * MIB)
+    monkeypatch.setattr(settings, "max_body_bytes_in_flight", 10 * MIB)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("method", ["GET", "HEAD"])
+async def test_a_tenant_s_unread_replies_are_held_to_its_share(method, small_limits):
+    """1,000 groups of /v1/usage are 3 MB, asked for ten times a second and never read."""
     bodies = BodiesInFlight()
-    bodies.add("someone", announced=settings.max_body_bytes_in_flight_per_tenant, arrived=0)
-    refusal = bodies.refusal_for(SimpleNamespace(tenant_id="someone", is_tenant=True))
-    assert refusal is not None and refusal.status == 429
-    assert bodies.refusal_for(SimpleNamespace(tenant_id="someone", is_tenant=False)) is None
-    bodies.add("someone", announced=-1, arrived=0)
-    assert bodies.refusal_for(SimpleNamespace(tenant_id="someone", is_tenant=True)) is None
+    unread = [Call(method=method, size=MIB) for _ in range(4)]
+    more, small, chat, other = Call(method=method, size=65_537), Call(method=method, size=65_536), Call(method="POST"), Call("other")
+    async with _calls_left_unread(bodies, *unread, more, small, chat, other):
+        assert [call.status for call in unread] == [200] * 4 and bodies.unread_by("acme") == 4 * MIB + chat.size
+        assert (more.status, more.code) == (429, "tenant_concurrency_limit")
+        assert small.status == chat.status == other.status == 200  # a chat is paid for by now, and is not refused here
+
+
+@pytest.mark.asyncio
+async def test_a_tenant_that_holds_nothing_finds_room_beside_any_number_that_read_nothing(small_limits):
+    """Six tenants held 2.6 times the process's limit, and from the third on another's chat was a 503."""
+    bodies, one = BodiesInFlight(), MIB // 2
+    calls = [Call(f"tenant {i // 12}", size=one) for i in range(6 * 12)]
+    quiet = Call("quiet", "POST")
+    async with _calls_left_unread(bodies, *calls):
+        unread = [[call.status for call in calls[i:i + 12]].count(200) for i in range(0, len(calls), 12)]
+        assert unread == [8, 6, 3, 1, 1, 0] and bodies.total == 19 * one  # of 20
+        assert {call.code for call in calls} == {"", "tenant_concurrency_limit", "gateway_overloaded"}
+        task = asyncio.create_task(quiet(bodies, b'"' + b"a" * 150_000 + b'"'))
+        await until(lambda: quiet.status)
+        quiet.read.set()
+        await task
+        assert quiet.status == 200
+
+
+@pytest.mark.asyncio
+async def test_a_usage_report_too_many_is_a_429_like_any_other(harness, bodies, monkeypatch):
+    async def nothing(*args, **kwargs):
+        return [], []
+
+    monkeypatch.setattr(usage, "fetch_usage", nothing)
+    monkeypatch.setattr(usage, "_storage_view", nothing)
+    monkeypatch.setattr(usage, "summarize", lambda rows: ({}, [{"model": "m" * 100_000}]))
+    harness.keys_mode()
+    key, tenant = await harness.issue("acme"), tenant_id_for_name("acme")
+    assert (await harness.request("GET", "/v1/usage", key=key)).status_code == 200
+    bodies.add_unread(tenant, settings.max_body_bytes_in_flight_per_tenant)
+    try:
+        refused = await harness.request("GET", "/v1/usage", key=key)
+        small = await harness.request("GET", "/v1/models", key=key)
+    finally:
+        bodies.add_unread(tenant, -settings.max_body_bytes_in_flight_per_tenant)
+    assert (refused.status_code, refused.json()["error"]["code"]) == (429, "tenant_concurrency_limit")
+    assert refused.headers["retry-after"] == "1" and refused.headers["x-request-id"] and small.status_code == 200
+    assert not bodies.total and not bodies.unread_by(tenant)
+
+
+@pytest.mark.asyncio
+async def test_what_a_tenant_s_bodies_hold_refuses_none_of_its_replies():
+    """One chat of 22 MiB with an emoji counts as 132 MiB, and every other route was a 429 for its tenant meanwhile."""
+    bodies, usage = BodiesInFlight(), [Call(size=3 * MIB), Call(size=3 * MIB)]
+    bodies.add("acme", announced=132 * MIB, arrived=132 * MIB)
+    async with _calls_left_unread(bodies, *usage):
+        assert [call.status for call in usage] == [200, 200]
+        bodies.add("acme", announced=-132 * MIB, arrived=-132 * MIB)
+
+
+@pytest.mark.asyncio
+async def test_a_small_reply_and_the_operator_s_go_out_when_nothing_is_left():
+    bodies = BodiesInFlight()
+    bodies.add("others", announced=0, arrived=320 * MIB)
+    small, large, operator = Call(size=256 * 1024), Call(size=256 * 1024 + 1), Call("admin", size=3 * MIB, is_tenant=False)
+    async with _calls_left_unread(bodies, large, small, operator):
+        assert (large.status, large.code) == (503, "gateway_overloaded") and small.status == operator.status == 200
+        bodies.add("others", announced=0, arrived=-320 * MIB)
+
+
+@pytest.mark.asyncio
+async def test_a_large_reply_goes_out_while_it_leaves_as_much_as_it_takes():
+    bodies = BodiesInFlight()
+    bodies.add("others", announced=0, arrived=300 * MIB)
+    half, more = Call(size=10 * MIB), Call("other", size=5 * MIB + 1)
+    async with _calls_left_unread(bodies, half, more):
+        assert (half.status, more.status) == (200, 503)
+        bodies.add("others", announced=0, arrived=-300 * MIB)
+
+
+@pytest.mark.asyncio
+async def test_a_reply_that_is_refused_is_gone_before_its_answer_waits():
+    """The 429 may wait for earlier replies to be read, and would keep the megabytes that it stands for."""
+    class Megabytes(Response):
+        pass
+
+    held: list[weakref.ref] = []
+    bodies = BodiesInFlight()
+    bodies.add_unread("acme", 128 * MIB)
+
+    async def app(scope, receive, send) -> None:
+        reply = Megabytes(b"a" * MIB)
+        held.append(weakref.ref(reply))
+        await reply(scope, receive, send)
+
+    sent = []
+
+    async def send(message: dict) -> None:
+        sent.append((message.get("status"), held[0]()))
+
+    scope = {"type": "http", "method": "GET", "path": "/", "headers": [], "state": {
+        "principal": SimpleNamespace(tenant_id="acme", is_tenant=True)}}
+    await BodySizeLimitMiddleware(app, bodies=bodies)(scope, None, send)
+    assert sent == [(429, None), (None, None)]
+
+
+@pytest.mark.asyncio
+async def test_a_tenant_with_replies_unread_is_the_one_refused_when_nothing_is_left():
+    """A small body always fits otherwise. Without this a tenant's chats of 1 MB each went past the process's limit, as
+    their own is all that held them."""
+    bodies = BodiesInFlight()
+    bodies.add("others", announced=0, arrived=320 * MIB)
+    bodies.add("some", announced=100 * MIB, arrived=0)  # its bodies are not weighed for a small one
+    little, more = Call("some", "POST", size=256 * 1024), Call("some", "POST")
+    much, refused = Call("many", "POST", size=256 * 1024 + 1), Call("many", "POST")
+    async with _calls_left_unread(bodies, little, more, much, refused):
+        assert little.status == more.status == much.status == 200
+        assert (refused.status, refused.code) == (503, "gateway_overloaded")
+        bodies.add("some", announced=-100 * MIB, arrived=0)
+        bodies.add("others", announced=0, arrived=-320 * MIB)
+
+
+def test_a_small_body_is_one_of_up_to_256_kib_whatever_its_tenant_s_others_hold():
+    bodies = BodiesInFlight()
+    bodies.add("acme", announced=100 * MIB, arrived=100 * MIB)
+    bodies.add("others", announced=0, arrived=220 * MIB)
+    hold = BodyHold(bodies, SimpleNamespace(tenant_id="acme", is_tenant=True))
+    hold.grow_to(announced=256 * 1024, arrived=256 * 1024)
+    with pytest.raises(GatewayError) as refused:
+        hold.grow_to(announced=256 * 1024 + 1, arrived=256 * 1024 + 1)
+    assert refused.value.status == 503
+
+
+def test_a_body_given_back_takes_its_reply_with_it():
+    bodies = BodiesInFlight()
+    hold = BodyHold(bodies, SimpleNamespace(tenant_id="acme", is_tenant=True))
+    hold.grow_to(announced=10, arrived=10)
+    hold.hold_reply(100_000)
+    assert (bodies.total, bodies.held_by("acme"), bodies.unread_by("acme")) == (100_010, 100_010, 100_000)
+    hold.give_back()
+    hold.hold_reply(0)  # as its last piece does
+    assert (bodies.total, bodies.held_by("acme"), bodies.unread_by("acme")) == (0, 0, 0)
+
+
+def test_a_reply_its_route_has_counted_is_unread_all_the_same():
+    bodies = BodiesInFlight()
+    hold = BodyHold(bodies, SimpleNamespace(tenant_id="acme", is_tenant=True))
+    hold.grow_by(100_000)
+    hold.reply_counted = True
+    hold.hold_reply(100_000)
+    assert (bodies.total, bodies.unread_by("acme")) == (100_000, 100_000)
+    hold.hold_reply(0)
+    assert (bodies.total, bodies.unread_by("acme")) == (100_000, 0)

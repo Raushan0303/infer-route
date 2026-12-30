@@ -6,8 +6,10 @@ and the memory it counted for, and the reply stayed in memory for as long as nob
 of 8.6 MB each, took the process from 219 to 2,585 MiB; the same goes for any reply, a cached one that costs nothing too.
 
 So a large one goes out in pieces, each once the client has taken nearly all of those before. Until the last has gone
-the call goes on, and the reply counts in the memory in flight. It was paid for by now, so it is never refused for that:
-what its tenant sends next is.
+the call goes on, and the reply counts in the memory in flight, from before its first byte: it may have to wait for
+earlier replies on its connection to be read. A model's or a tool's was paid for by now, so it is never refused for
+that: what its tenant sends next is. What a GET asks for can be asked for again, so it is refused in the place of its
+reply (BodyHold.refusal_of_reply).
 
 A client that never reads would hold its place for good. So one that takes nothing at all of its reply for as long as a
 request body may take to arrive (settings.body_read_timeout_s) is let go of, and its connection closed. A slow one that
@@ -38,42 +40,60 @@ PIECE_BYTES = 64 * 1024
 CONNECTION_STATE_KEY = "inferroute_connection"
 
 
+def announced_length(start: Message) -> int:
+    """The size a reply gives before it begins, or 0: a stream has none."""
+    length = Headers(raw=start.get("headers", [])).get("content-length", "")
+    return int(length) if length.isdigit() else 0
+
+
 def bytes_not_taken(connection: asyncio.Transport) -> int:
     """What the client has left to take of what was sent to it: in this process, and in the kernel, which holds up to
-    some MB for a client that was fast and is slow now."""
+    some MB for a client that was fast and is slow now.
+
+    Only Linux tells the kernel's part. On another system a client that takes less than that in the time it has is let
+    go of, though it reads.
+    """
     in_the_kernel = 0
-    with contextlib.suppress(OSError, ValueError):  # closed meanwhile, or not Linux: only what is in this process then
+    with contextlib.suppress(OSError, ValueError):  # closed meanwhile, or not Linux
         asked = fcntl.ioctl(connection.get_extra_info("socket").fileno(), termios.TIOCOUTQ, struct.pack("i", 0))
         in_the_kernel = struct.unpack("i", asked)[0]
     return connection.get_write_buffer_size() + in_the_kernel
 
 
 class ReplyInPieces:
-    """`send` for one reply. `count` hears the bytes of a large one: more when it begins to go out, less when it has gone."""
+    """`send` for one reply. `count` hears the bytes held of a large one: all before it begins, 0 when it has gone."""
 
     def __init__(self, send: Send, count: Callable[[int], None], connection: asyncio.Transport | None):
         self._send = send
         self._count = count
         self._connection = connection
         self._event_stream = False
+        self._counted = 0
+
+    def _hold(self, size: int) -> None:
+        size = size if size > PIECE_BYTES else 0
+        if size != self._counted:
+            self._counted = size
+            self._count(size)
 
     async def __call__(self, message: Message) -> None:
         if message["type"] == "http.response.start":
+            self._hold(announced_length(message))
+            await self._hand_over(message)  # it waits, as every piece does, while earlier replies on its connection are unread
             self._event_stream = Headers(raw=message.get("headers", [])).get("content-type", "").startswith("text/event-stream")
-            await self._send(message)
             return
         body = message.get("body", b"")
+        self._hold(len(body))
         if len(body) <= PIECE_BYTES:
             await self._hand_over(message)
             return
-        self._count(len(body))
         try:
             for start in range(0, len(body), PIECE_BYTES):
                 await self._hand_over({**message, "body": body[start:start + PIECE_BYTES], "more_body": True})
             if not message.get("more_body", False):
                 await self._hand_over({**message, "body": b""})  # and so once the last piece is nearly gone too
         finally:
-            self._count(-len(body))
+            self._hold(0)
 
     async def _hand_over(self, message: Message) -> None:
         connection = self._connection

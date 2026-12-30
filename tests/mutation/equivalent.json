@@ -1116,6 +1116,14 @@
   "why": "At exactly 2 s after the first try, to the last digit of the clock: one more try or none."
  },
  {
+  "id": "app/gateway/reply.py::announced_length::constant::'0'->'1'#1",
+  "why": "A reply of up to 64 KiB is not counted nor refused, so of a reply that does not say its size 1 byte says as much."
+ },
+ {
+  "id": "app/gateway/reply.py::ReplyInPieces.__call__::constant::'0'->'1'#2",
+  "why": "_hold() takes whatever is not more than a piece as nothing."
+ },
+ {
   "id": "app/gateway/reply.py::ReplyInPieces.__init__::constant::'False'->'True'#1",
   "why": "Every reply begins with http.response.start, which sets it."
  },

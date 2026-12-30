@@ -6,6 +6,7 @@ It needs no key for this, and no limit of the gateway's saw it: 50 MB of headers
 import asyncio
 import contextlib
 import logging
+import re
 
 import pytest
 from starlette.requests import Request
@@ -16,6 +17,7 @@ from app.serve import MAX_HEAD_BYTES, MAX_HEADERS, MAX_REQUESTS_AHEAD, productio
 from tests.gateway.test_reply_held import asked, served
 
 HEAD = b"POST / HTTP/1.1\r\nHost: test\r\n"
+GET = b"GET / HTTP/1.1\r\nHost: test\r\n\r\n"
 
 
 async def _sizes(scope, receive, send):
@@ -103,13 +105,13 @@ async def test_a_large_body_is_no_head_however_it_is_sent():
 
 @pytest.mark.asyncio
 async def test_a_few_requests_may_be_sent_ahead_and_no_more():
-    one = b"GET / HTTP/1.1\r\nHost: test\r\n\r\n"
     async with served(_sizes) as port:
-        ahead = await _answers(one * (1 + MAX_REQUESTS_AHEAD), port=port, answers=1 + MAX_REQUESTS_AHEAD)
+        ahead = await _answers(GET * (1 + MAX_REQUESTS_AHEAD), port=port, answers=1 + MAX_REQUESTS_AHEAD)
         assert ahead == [b"200 8 0"] * (1 + MAX_REQUESTS_AHEAD)
-        reader, writer = await asked(port, one * 10_000)
+        reader, writer = await asked(port, GET * 10_000)
         try:
-            answer = await reader.read(-1)  # to its end: the connection was closed
+            async with asyncio.timeout(20):
+                answer = await reader.read(-1)  # to its end: the connection was closed
         except ConnectionError:
             answer = b""
         assert answer.count(b"HTTP/1.1 200") <= 1 + MAX_REQUESTS_AHEAD
@@ -139,11 +141,12 @@ class Socket(asyncio.Transport):
 
 
 @contextlib.asynccontextmanager
-async def _connection():
+async def _connection(app=None):
     """The server's side of one connection, whose calls do not end by themselves."""
-    async def app(scope, receive, send):
+    async def waits(scope, receive, send):
         await asyncio.Event().wait()
 
+    app = app or waits
     config, state, connection = production_config(app), ServerState(), Socket()
     config.load()
     protocol = config.http_protocol_class(config=config, server_state=state, app_state={})
@@ -158,7 +161,7 @@ async def _connection():
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("before", [b"", b"GET / HTTP/1.1\r\nHost: test\r\n\r\n", HEAD + b"Content-Length: 3\r\n\r\nabc"],
+@pytest.mark.parametrize("before", [b"", GET, HEAD + b"Content-Length: 3\r\n\r\nabc"],
                          ids=["the first", "after a request", "after a body"])
 async def test_a_head_may_have_64_kib_and_not_a_byte_more(before, monkeypatch):
     warned = []
@@ -169,16 +172,57 @@ async def test_a_head_may_have_64_kib_and_not_a_byte_more(before, monkeypatch):
         protocol.data_received(HEAD + _headers(64 * 1024 - len(HEAD)))  # and it goes on
         assert not connection.closed and not connection.answered
         protocol.data_received(b"a")
-        assert connection.closed and connection.answered.startswith(b"HTTP/1.1 400 ") and warned == ["Request headers are too large."]
+        assert connection.closed and warned == ["Request headers are too large."]
+        assert connection.answered[:12] == (b"" if before else b"HTTP/1.1 400")  # a call without its reply runs there
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("taken, one_more", [(HEAD + b"a: b\r\n" * 199, b"a: b\r\n" + b"c"),
-                                             (b"GET / HTTP/1.1\r\nHost: test\r\n\r\n" * 17, b"GET / HTTP/1.1\r\nHost: test\r\n\r\n")],
+@pytest.mark.parametrize("taken, one_more, answer", [(HEAD + b"a: b\r\n" * 199, b"a: b\r\n" + b"c", b"HTTP/1.1 400"),
+                                                     (GET * 17, GET, b"")],
                          ids=["200 headers", "16 requests behind the one that runs"])
-async def test_as_many_as_that_and_not_one_more(taken, one_more):
+async def test_as_many_as_that_and_not_one_more(taken, one_more, answer):
     async with _connection() as (protocol, connection):
         protocol.data_received(taken)
         assert not connection.closed
         protocol.data_received(one_more)
-        assert connection.closed and connection.answered.startswith(b"HTTP/1.1 400 ")
+        assert connection.closed and connection.answered[:12] == answer
+
+
+@pytest.mark.asyncio
+async def test_what_is_wrong_in_two_ways_is_answered_once():
+    async with _connection() as (protocol, connection):
+        protocol.data_received(HEAD + b"a: b\r\n" * 200 + _headers(MAX_HEAD_BYTES))
+        assert connection.closed and connection.answered.count(b"HTTP/1.1 400") == 1
+
+
+BODY_BROKEN_OFF = HEAD + b"Transfer-Encoding: chunked\r\n\r\n3\r\nabc\r\n"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("before, sent_of_reply, answered", [
+    (b"", 0, [b"400"]),
+    (GET, 10, [b"200", b"400"]),  # the reply before it is whole
+    (BODY_BROKEN_OFF, 0, [b"400"]),  # what is wrong is in the body of the call that runs
+    (GET, 0, []),  # it may have been paid for
+    (GET, 5, [b"200"]),
+    (BODY_BROKEN_OFF, 5, [b"200"]),
+    (GET + BODY_BROKEN_OFF, 0, []),
+], ids=["nothing", "a reply", "half a body", "a call that runs", "half a reply", "half a reply to half a body", "a call and half a body"])
+async def test_a_400_is_never_read_as_another_request_s_answer(before, sent_of_reply, answered):
+    """17 requests sent while a large reply went out: the 400 was written inside that reply."""
+    async def app(scope, receive, send):
+        if sent_of_reply:
+            await send({"type": "http.response.start", "status": 200, "headers": [(b"content-length", b"10")]})
+            await send({"type": "http.response.body", "body": b"a" * sent_of_reply, "more_body": sent_of_reply < 10})
+        if sent_of_reply < 10:
+            await asyncio.Event().wait()
+
+    async with _connection(app) as (protocol, connection):
+        if before:
+            protocol.data_received(before)
+            for _ in range(5):
+                await asyncio.sleep(0)  # the call runs
+        assert not connection.closed
+        protocol.data_received(b"no HTTP\r\n\r\n")
+        assert connection.closed
+        assert re.findall(rb"HTTP/1\.1 (\d+)", connection.answered) == answered
