@@ -16,6 +16,7 @@ from app.cache.exact_cache import ExactMatchCache
 from app.cache.semantic_cache import SemanticCache
 from app.cache.coalescer import RequestCoalescer
 from app.gateway.routes import _build_rag_transform
+from app.rag.fencing import PREAMBLE, USER_MARKER
 
 
 def make_request(content="hello", model="gpt-4o-mini", namespace=None):
@@ -55,10 +56,10 @@ async def test_rag_transform_augments_prompt():
     assert original.messages[0].content == "What is our refund policy?"
 
     # Augmented should have context prepended
-    assert "Context:" in augmented.messages[0].content
+    assert PREAMBLE in augmented.messages[0].content
     assert "Refunds within 30 days." in augmented.messages[0].content
     assert "Shipping is free." in augmented.messages[0].content
-    assert "Question: What is our refund policy?" in augmented.messages[0].content
+    assert f"{USER_MARKER}\nWhat is our refund policy?" in augmented.messages[0].content
 
     # Metadata should be populated
     assert rag_metadata["retrieved"] == 2

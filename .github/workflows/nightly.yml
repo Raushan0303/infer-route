@@ -1,0 +1,173 @@
+name: Nightly
+
+# What is too slow or too heavy for every push: mutation testing on the code that bills, refuses and
+# serves (ci/mutate.py, a few thousand test runs, in twelve parallel jobs), the whole one-host deployment
+# started once (ops/smoke_deploy.py), two gateway processes sharing one Redis and one Postgres, and the
+# previous release against today's schema (tests/smoke).
+# `make test-nightly` and `make mutate` run the same steps on a developer's machine.
+on:
+  schedule:
+    - cron: "17 2 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  # Again each night: an advisory comes out when it does, not when somebody pushes.
+  dependency-audit:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.14"
+      - name: Known vulnerabilities in the lock files (pip-audit)
+        run: make audit
+
+  nightly:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    services:
+      redis:
+        image: redis:7
+        ports:
+          - 6390:6379
+        options: >-
+          --health-cmd "redis-cli ping"
+          --health-interval 5s
+          --health-timeout 3s
+          --health-retries 10
+      postgres-vector:
+        image: pgvector/pgvector:pg16
+        env:
+          POSTGRES_HOST_AUTH_METHOD: trust
+        ports:
+          - 5477:5432
+        options: >-
+          --health-cmd "pg_isready -U postgres"
+          --health-interval 5s
+          --health-timeout 3s
+          --health-retries 10
+      postgres-plain:
+        image: postgres:16
+        env:
+          POSTGRES_HOST_AUTH_METHOD: trust
+        ports:
+          - 5478:5432
+        options: >-
+          --health-cmd "pg_isready -U postgres"
+          --health-interval 5s
+          --health-timeout 3s
+          --health-retries 10
+    env:
+      INFERROUTE_TEST_REDIS_URL: redis://localhost:6390/0
+      INFERROUTE_TEST_REDIS_FLUSHABLE: "1"
+      INFERROUTE_TEST_POSTGRES_DSN: postgresql://postgres@localhost:5477/postgres
+      INFERROUTE_TEST_POSTGRES_PLAIN_DSN: postgresql://postgres@localhost:5478/postgres
+    steps:
+      # The whole history: the upgrade test starts the previous release (git archive HEAD~1).
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.14"
+          cache: pip
+          cache-dependency-path: requirements-dev.lock
+      - name: Install the locked dependencies
+        run: python -m pip install --require-hashes -r requirements-dev.lock
+      # All of tests/smoke, so a load test added there runs here too.
+      - name: Two gateways on shared stores, and an upgrade from the previous release
+        run: make test-nightly PYTHON=python
+      # On a kind of processor with no committed figure, the CPU test records this run's and passes: to be
+      # committed as benchmarks/results/cpu_per_call.json. Otherwise the file is the committed one.
+      - name: Keep the CPU figure
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: cpu-per-call
+          path: benchmarks/results/cpu_per_call.json
+          if-no-files-found: ignore
+
+  # All of ops/deploy/compose.yml: the CI job `image` starts only the gateway and its stores. Prometheus,
+  # Alertmanager, Grafana and the backup are asked here, and one alert is seen to arrive and to end, with the
+  # shipped waits: 12 minutes. No secret is used: the script makes its own.
+  deployment:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.14"
+      - name: Start the whole deployment, fill the dashboard, make an alert arrive
+        run: make smoke-deploy PYTHON=python
+
+  # Each job takes whole modules, about a twelfth of the mutants, and is held to the bar by itself. `--shard`
+  # deals out every module in TARGETS, so one added there is in one of the jobs without a change here.
+  # Twelve and 240 minutes: at a laptop's speed the longest takes about 35 minutes with 3 workers, and 105 with the one
+  # worker a runner with 2 CPUs has (a private repository's). A job cut off keeps no report.
+  mutation:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 240
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12]
+    services:
+      redis:
+        image: redis:7
+        ports:
+          - 6390:6379
+        options: >-
+          --health-cmd "redis-cli ping"
+          --health-interval 5s
+          --health-timeout 3s
+          --health-retries 10
+      postgres-vector:
+        image: pgvector/pgvector:pg16
+        env:
+          POSTGRES_HOST_AUTH_METHOD: trust
+        ports:
+          - 5477:5432
+        options: >-
+          --health-cmd "pg_isready -U postgres"
+          --health-interval 5s
+          --health-timeout 3s
+          --health-retries 10
+      postgres-plain:
+        image: postgres:16
+        env:
+          POSTGRES_HOST_AUTH_METHOD: trust
+        ports:
+          - 5478:5432
+        options: >-
+          --health-cmd "pg_isready -U postgres"
+          --health-interval 5s
+          --health-timeout 3s
+          --health-retries 10
+    env:
+      INFERROUTE_TEST_REDIS_URL: redis://localhost:6390/0
+      INFERROUTE_TEST_REDIS_FLUSHABLE: "1"
+      INFERROUTE_TEST_POSTGRES_DSN: postgresql://postgres@localhost:5477/postgres
+      INFERROUTE_TEST_POSTGRES_PLAIN_DSN: postgresql://postgres@localhost:5478/postgres
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.14"
+          cache: pip
+          cache-dependency-path: requirements-dev.lock
+      - name: Install the locked dependencies
+        run: python -m pip install --require-hashes -r requirements-dev.lock
+      - name: Mutation testing (90% killed, every survivor in tests/mutation/equivalent.json)
+        run: make mutate PYTHON=python SHARD=${{ matrix.shard }}/12
+      - name: Keep the mutation report
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: mutation-report-${{ matrix.shard }}
+          path: mutation-report.json
+          if-no-files-found: ignore

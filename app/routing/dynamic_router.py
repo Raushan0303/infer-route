@@ -5,14 +5,18 @@ combines ALL signals into a single score:
   - Latency (EWMA, lower is better)
   - In-flight count (lower is better)
   - Cost per 1M tokens (lower is better)
-  - Circuit breaker state (must be healthy)
+  - Health (must be healthy; the failover chain skips an open breaker)
   - Weight (developer preference)
 
 The developer doesn't pick a strategy. They just list acceptable providers.
 The gateway picks the best one dynamically.
 """
 import logging
+from collections.abc import Iterable
+from dataclasses import replace
+
 from app.routing.config_registry import RoutingConfig, RoutingTarget
+from app.routing.pricing import prices_for
 from app.routing.provider_registry import ProviderRegistry
 from app.routing.strategies import ProviderHealth
 from app.core.constants import STATUS_HEALTHY
@@ -24,6 +28,31 @@ W_LATENCY = 0.35
 W_LOAD = 0.25
 W_COST = 0.20
 W_WEIGHT = 0.20
+
+
+def _asking_for(provider: ProviderHealth, target: RoutingTarget,
+                registered: Iterable[ProviderHealth]) -> ProviderHealth:
+    """`provider` as a config target: its model is the default, and its rates and tier are that model's.
+
+    The registered rates and tier are the provider's default model's:
+    scoring or ordering a Haiku target at Sonnet's rates would rank it
+    wrongly, and the reply would report Sonnet's tier (premium) for Haiku.
+    """
+    model = target.model
+    if model == provider.default_model:
+        return replace(provider)
+    cost_in, cost_out = prices_for(model, provider) or (provider.cost_per_1m_input, provider.cost_per_1m_output)
+    return replace(provider, default_model=model, cost_per_1m_input=cost_in, cost_per_1m_output=cost_out,
+                   tier=_tier_of(model, registered, target))
+
+
+def _tier_of(model: str, registered: Iterable[ProviderHealth], target: RoutingTarget) -> str:
+    """The tier of a model off its provider's default: the deployment's, where a provider has it as its default.
+
+    Else the config's own label for the target (its tier field, "standard"
+    unless the admin set one): nothing else on the gateway says.
+    """
+    return next((p.tier for p in registered if p.default_model == model), target.tier)
 
 
 class DynamicRouter:
@@ -77,51 +106,49 @@ class DynamicRouter:
 
         return score
 
-    def select(
-        self,
-        config: RoutingConfig,
-        circuit_breakers: dict = None,
-    ) -> list[ProviderHealth]:
-        """Select the best provider for a config. Returns ordered list (best first)."""
-        all_providers = {p.provider_id: p for p in self._registry.get_all()}
+    def targets(self, config: RoutingConfig) -> list[ProviderHealth]:
+        """Every target the config lists (its targets, then its fallback targets), healthy or not.
+
+        Each is its provider asking for the target's model as its default
+        model, so whatever reads a candidate's model (the budget bound, the
+        capability check, the attempt) reads the target's. The model used to be
+        dropped: the request went out as "auto", to the provider's default (a
+        target naming claude-haiku-5-5 was served by claude-sonnet-5-5). A
+        target whose provider is not registered, or does not serve its model,
+        is left out; a target listed twice counts once.
+        """
+        registered = {p.provider_id: p for p in self._registry.get_all()}
+        entries: list[ProviderHealth] = []
+        seen: set[tuple[str, str]] = set()
+        for target in [*config.targets, *config.fallback_targets]:
+            provider = registered.get(target.provider)
+            if provider is None or not provider.serves(target.model):
+                logger.debug("Routing config %s: no registered provider %s serves %s",
+                             config.config_id, target.provider, target.model)
+                continue
+            if (target.provider, target.model) in seen:
+                continue
+            seen.add((target.provider, target.model))
+            entries.append(_asking_for(provider, target, registered.values()))
+        return entries
+
+    def select(self, config: RoutingConfig) -> list[ProviderHealth]:
+        """The config's targets, best score first (an unhealthy one last), then its fallback targets in their order.
+
+        Only what the config lists, ever: a call used to go to any healthy
+        provider when none of these was, so a tenant that listed one provider
+        for data reasons could be sent to another. Which of them may be called
+        is routable()'s to say, fallback targets too, once the ones that
+        cannot take the request are out (RoutingService). Breakers are left to
+        the failover chain, which skips an open one and says so in the trail.
+        """
+        entries = {(p.provider_id, p.default_model): p for p in self.targets(config)}
         scored: list[tuple[float, ProviderHealth]] = []
-
         for target in config.targets:
-            provider = all_providers.get(target.provider)
-            if provider is None:
-                logger.debug("Target provider not registered: %s", target.provider)
-                continue
-
-            # Check circuit breaker
-            if circuit_breakers:
-                breaker = circuit_breakers.get(target.provider)
-                if breaker and breaker.state.name == "OPEN":
-                    continue
-
-            score = self._score_provider(provider, target, config)
-            if score < 0:
-                continue
-
-            scored.append((score, provider))
-
-        # Sort by score descending
+            entry = entries.pop((target.provider, target.model), None)
+            if entry is not None:
+                scored.append((self._score_provider(entry, target, config), entry))
         scored.sort(key=lambda x: x[0], reverse=True)
-
-        # Build ordered list: best targets first, then fallback targets
-        ordered = [p for _, p in scored]
-
-        # Add fallback targets (lower priority)
-        for target in config.fallback_targets:
-            provider = all_providers.get(target.provider)
-            if provider and provider not in ordered:
-                if circuit_breakers:
-                    breaker = circuit_breakers.get(target.provider)
-                    if breaker and breaker.state.name == "OPEN":
-                        continue
-                ordered.append(provider)
-
-        # If no matches, fall back to any healthy provider
-        if not ordered:
-            ordered = self._registry.get_healthy()
-
-        return ordered
+        fallbacks = [entries.pop((t.provider, t.model)) for t in config.fallback_targets
+                     if (t.provider, t.model) in entries]
+        return [p for _, p in scored] + fallbacks

@@ -1,0 +1,205 @@
+name: CI
+
+# A branch with a pull request is checked by the pull request's run alone: with a bare `push:` every commit ran twice.
+# A pull request is checked as merged with master, so one that conflicts with it gets no run. A branch without a pull
+# request and a tag get none either: run those by hand.
+on:
+  push:
+    branches: [master]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+# A newer commit of the same pull request stops the run of the older one. Runs on master all finish.
+concurrency:
+  group: ci-${{ github.event.pull_request.number || github.sha }}
+  cancel-in-progress: true
+
+env:
+  # meshloop is not on PyPI yet: this pins the agent-mesh commit the contract suite (tests/contract)
+  # last passed against, a commit on agent-mesh's m0/integration branch, which is on GitHub; move
+  # the pin with meshloop. Installed with --no-deps: its own dependencies (httpx, pydantic)
+  # come from the lock.
+  MESHLOOP_SPEC: "meshloop @ git+https://github.com/Raushan0303/agent-mesh.git@f1b73af06a42c014b6bec54f41894ef68d942302"
+  # The release before this one: the previous-release job runs it on this release's schema, as a
+  # rolling deploy does (tests/core/check_previous_release.py). Move it to each release as it ships.
+  PREVIOUS_RELEASE: "720cead51c6049ea9a744e09b06bc589c6af38fd"
+
+# The runner is named, not ubuntu-latest, which moves: 24.04 has pg_dump and pg_restore 16, the server's version. A
+# later pg_restore sets a parameter that server does not know, and the restore drill stops at its first error.
+#
+# `make ci` runs the steps after the installs, in this order, on a developer's machine:
+# check-lock, lint, check-alerts (PROMTOOL=), test-ci (INFERROUTE_TEST_PROMTOOL, and pg_dump on PATH).
+jobs:
+  lint:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20  # without one, a job that hangs holds the runner for 6 hours
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.14"
+          cache: pip
+          cache-dependency-path: |
+            requirements-dev.lock
+            requirements-lint.lock
+      # Only this job installs the workflow linter (requirements-lint.lock): it builds from source
+      # and downloads its binary, which the test jobs have no use for.
+      - name: Install the locked dependencies
+        run: python -m pip install --require-hashes -r requirements-dev.lock -r requirements-lint.lock
+      - name: The environment is the lock
+        run: make check-lock PYTHON=python
+      - name: Lint (actionlint, ruff, mypy against ci/mypy-baseline.txt)
+        run: make lint PYTHON=python
+      - name: Install promtool (Prometheus 3.5.0, checked against its SHA-256)
+        run: ci/install_promtool.sh "$RUNNER_TEMP/promtool"
+      - name: Alert rules (promtool check and unit tests)
+        run: make check-alerts PROMTOOL="$RUNNER_TEMP/promtool/promtool"
+
+  test:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        python-version: ["3.11", "3.12", "3.13", "3.14"]
+    services:
+      redis:
+        image: redis:7
+        ports:
+          - 6390:6379
+        options: >-
+          --health-cmd "redis-cli ping"
+          --health-interval 5s
+          --health-timeout 3s
+          --health-retries 10
+      # The migration, billing-row and RAG-keying suites need a real server: one with pgvector and
+      # one without (the case where the extension is missing). Throwaway, so no password.
+      postgres-vector:
+        image: pgvector/pgvector:pg16
+        env:
+          POSTGRES_HOST_AUTH_METHOD: trust
+        ports:
+          - 5477:5432
+        options: >-
+          --health-cmd "pg_isready -U postgres"
+          --health-interval 5s
+          --health-timeout 3s
+          --health-retries 10
+      postgres-plain:
+        image: postgres:16
+        env:
+          POSTGRES_HOST_AUTH_METHOD: trust
+        ports:
+          - 5478:5432
+        options: >-
+          --health-cmd "pg_isready -U postgres"
+          --health-interval 5s
+          --health-timeout 3s
+          --health-retries 10
+    env:
+      INFERROUTE_TEST_REDIS_URL: redis://localhost:6390/0
+      # The Redis is this job's own: the suites that FLUSHALL it, flush its scripts or pause it
+      # (tests/budget/test_rebuild_postgres.py, tests/chaos/) run here, where a skip would fail the job.
+      INFERROUTE_TEST_REDIS_FLUSHABLE: "1"
+      INFERROUTE_TEST_POSTGRES_DSN: postgresql://postgres@localhost:5477/postgres
+      INFERROUTE_TEST_POSTGRES_PLAIN_DSN: postgresql://postgres@localhost:5478/postgres
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: ${{ matrix.python-version }}
+          cache: pip
+          cache-dependency-path: requirements-dev.lock
+      - name: Install the locked dependencies
+        run: python -m pip install --require-hashes -r requirements-dev.lock
+      - name: Install meshloop at the pinned commit
+        run: python -m pip install --no-deps "$MESHLOOP_SPEC"
+      - name: The environment is the lock
+        run: make check-lock PYTHON=python LOCKS=requirements-dev.lock
+      # tests/observability/test_alert_rules.py runs promtool, and tests/ops/test_backups.py runs the
+      # runner's pg_dump and pg_restore against the pgvector service: under make test-ci a missing
+      # tool is a failure, not a skip.
+      - name: Install promtool (Prometheus 3.5.0, checked against its SHA-256)
+        run: |
+          ci/install_promtool.sh "$RUNNER_TEMP/promtool"
+          echo "INFERROUTE_TEST_PROMTOOL=$RUNNER_TEMP/promtool/promtool" >> "$GITHUB_ENV"
+      - name: pg_dump and pg_restore for the backup tests
+        run: pg_dump --version | grep -F ' 16.' && pg_restore --version | grep -F ' 16.'
+      # make test-ci sets INFERROUTE_TEST_REQUIRE_SERVICES=1 (a test that skips for a missing service
+      # fails) and INFERROUTE_REQUIRE_MESHLOOP=1 (tests/contract must run).
+      - name: Tests, with every service and meshloop required
+        run: make test-ci PYTHON=python
+
+  # Known holes in the locked packages, and credentials in the files or in anything a commit ever added.
+  # Both run on their own: a new advisory about an old lock must not hide whether the tests pass.
+  dependency-audit:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.14"
+      - name: Known vulnerabilities in the lock files (pip-audit)
+        run: make audit
+
+  secret-scan:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0  # a key a later commit removed is still in the history
+      - name: Credentials in the tracked files, then in the history
+        run: make secret-scan PYTHON=python3
+
+  # The image itself: built, started from ops/deploy/compose.yml beside its real stores and a fake
+  # provider, called once, and stopped with SIGTERM while a call is in flight. The other jobs read the
+  # Dockerfile or run the code outside it. No secret is used: the script makes its own.
+  image:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Build the image, start it, call it once, stop it with SIGTERM
+        run: make smoke-image
+
+  # A migration may only add (expand, then contract: app/core/database.py), so the previous release
+  # must keep working on the schema this release migrates to.
+  previous-release:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    services:
+      postgres-vector:
+        image: pgvector/pgvector:pg16
+        env:
+          POSTGRES_HOST_AUTH_METHOD: trust
+        ports:
+          - 5477:5432
+        options: >-
+          --health-cmd "pg_isready -U postgres"
+          --health-interval 5s
+          --health-timeout 3s
+          --health-retries 10
+    env:
+      INFERROUTE_TEST_POSTGRES_DSN: postgresql://postgres@localhost:5477/postgres
+      INFERROUTE_TEST_PREVIOUS_RELEASE: previous-release
+      INFERROUTE_TEST_REQUIRE_SERVICES: "1"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ env.PREVIOUS_RELEASE }}
+          path: previous-release
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.14"
+          cache: pip
+          cache-dependency-path: requirements-dev.lock
+      - name: Install the locked dependencies
+        run: python -m pip install --require-hashes -r requirements-dev.lock
+      - name: The previous release on this release's schema
+        run: python -m pytest tests/core/check_previous_release.py -q -rs

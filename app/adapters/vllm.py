@@ -1,97 +1,56 @@
-import time
+"""vLLM (and Ollama) speak the OpenAI chat-completions API; only the defaults differ."""
 import httpx
-from app.gateway.models import (
-    InferRouteRequest,
-    InferRouteResponse,
-    InferRouteUsage,
-)
+
+from app.adapters.base import UNSURE, Verdict, shows_up
+from app.adapters.openai import OpenAIAdapter
+from app.adapters.pool import DEFAULT_MAX_CONNECTIONS
 
 
-class VLLMAdapter:
+class VLLMAdapter(OpenAIAdapter):
 
     def __init__(
         self,
         base_url: str,
-        api_key: str = "",
-        max_connections: int = 100,
-        connect_timeout: int = 10,
-        read_timeout: int = 120,
+        api_key: str = "",  # self-hosted servers usually run without a key
+        max_connections: int = DEFAULT_MAX_CONNECTIONS,
+        connect_timeout: float = 10,
+        read_timeout: float = 120,
         provider_id: str = "vllm",
         model_mapping: dict = None,
+        **kwargs,
     ):
-        headers = {"content-type": "application/json"}
-        if api_key:
-            headers["Authorization"] = f"Bearer {api_key}"
-
-        self._provider_id = provider_id
-        self._model_mapping = model_mapping or {}
-        self._client = httpx.AsyncClient(
+        super().__init__(
             base_url=base_url,
-            headers=headers,
-            timeout=httpx.Timeout(connect=connect_timeout, read=read_timeout, write=30, pool=5),
-            limits=httpx.Limits(max_connections=max_connections),
+            api_key=api_key,
+            max_connections=max_connections,
+            connect_timeout=connect_timeout,
+            read_timeout=read_timeout,
+            provider_id=provider_id,
+            model_mapping=model_mapping,
+            **kwargs,
         )
 
-    async def complete(self, request: InferRouteRequest, extra_headers: dict = None) -> InferRouteResponse:
-        start = time.monotonic()
+    async def _shows_up(self, response: httpx.Response) -> Verdict:
+        """Up only when the server lists the model "auto" requests are sent to.
 
-        model = self._model_mapping.get(request.model, self._model_mapping.get("default", request.model))
-        payload = {
-            "model": model,
-            "messages": [{"role": m.role, "content": m.content} for m in request.messages],
-            "temperature": request.temperature,
-        }
-        if request.max_tokens:
-            payload["max_tokens"] = request.max_tokens
-        if request.stop:
-            payload["stop"] = request.stop
-
-        resp = await self._client.post("/chat/completions", json=payload, headers=extra_headers)
-        resp.raise_for_status()
-        data = resp.json()
-
-        latency_ms = (time.monotonic() - start) * 1000
-
-        return InferRouteResponse(
-            id=data.get("id", ""),
-            content=data["choices"][0]["message"]["content"],
-            model=data.get("model", request.model),
-            usage=InferRouteUsage(
-                input_tokens=data["usage"].get("prompt_tokens", 0),
-                output_tokens=data["usage"].get("completion_tokens", 0),
-            ),
-            provider=self._provider_id,
-            latency_ms=latency_ms,
-        )
-
-    async def stream_complete(self, request: InferRouteRequest, extra_headers: dict = None):
-        """Yield SSE chunks from provider. OpenAI-compatible streaming."""
-        model = self._model_mapping.get(request.model, self._model_mapping.get("default", request.model))
-        payload = {
-            "model": model,
-            "messages": [{"role": m.role, "content": m.content} for m in request.messages],
-            "temperature": request.temperature,
-            "stream": True,
-        }
-        if request.max_tokens:
-            payload["max_tokens"] = request.max_tokens
-        if request.stop:
-            payload["stop"] = request.stop
-
-        async with self._client.stream("POST", "/chat/completions", json=payload, headers=extra_headers) as resp:
-            resp.raise_for_status()
-            async for line in resp.aiter_lines():
-                if line.startswith("data: "):
-                    yield line
-                    if line == "data: [DONE]":
-                        break
-
-    async def health_check(self) -> bool:
-        try:
-            resp = await self._client.get("/models")
-            return resp.status_code == 200
-        except Exception:
+        A server that is up without that model loaded answers every call with
+        a 404 (Ollama: "model not found, try pulling it first"); reporting it
+        down keeps routing off it until the model is there. A 503 is a proxy
+        with no server behind it: down too, where a hosted API's is an overload.
+        A 200 whose list cannot be read says that the server is up, not what it serves (UNSURE). One whose list has
+        not come when the probe's time is up did not answer in time, and is down like any probe that hangs.
+        """
+        if response.status_code in (503, 529):
             return False
-
-    async def close(self) -> None:
-        await self._client.aclose()
+        if response.status_code != 200:
+            return shows_up(response.status_code)
+        if not self.default_model:
+            return True
+        try:
+            await response.aread()
+            data = response.json().get("data")
+        except (httpx.RequestError, ValueError, AttributeError, RecursionError):  # cut off, corrupt, not a JSON object
+            return UNSURE
+        listed = {entry.get("id") for entry in data if isinstance(entry, dict)} if isinstance(data, list) else set()
+        # Ollama lists a model with its tag; "name" means "name:latest" there.
+        return self.default_model in listed or f"{self.default_model}:latest" in listed

@@ -1,0 +1,247 @@
+# promtool's unit tests of alerts.yml that last many hours: the others are in alerts.test.yml.
+# Every rule is evaluated at each interval of a case, and at alerts.test.yml's one minute these few took
+# half of the CPU of all the tests. promtool sets the interval once per file, hence this one.
+rule_files:
+  - alerts.yml
+
+evaluation_interval: 10m
+# Every group, in the file's order: promtool takes one that is not named here in no fixed order, and an
+# alert may then read a recorded ratio a round old.
+group_eval_order:
+  - inferroute-failure-ratios
+  - inferroute-availability
+  - inferroute-providers
+  - inferroute-billing
+  - inferroute-limits
+  - inferroute-tracing
+  - inferroute-backups
+  - inferroute-resources
+
+tests:
+  # It looked back one day, so the ticket of a provider still out closed itself on the second.
+  - name: a provider out of routing for days
+    interval: 10m
+    input_series:
+      - series: 'inferroute_provider_healthy{provider="anthropic", job="inferroute", instance="gw-1:8070"}'
+        values: '1x12 0x1500'
+    promql_expr_test:
+      - expr: 'count by (alertname) (ALERTS{alertstate="firing", alertname="ProviderOutOfRouting"})'
+        eval_time: 100h
+        exp_samples: [{labels: '{alertname="ProviderOutOfRouting"}', value: 1}]
+      - expr: 'count by (alertname) (ALERTS{alertstate="firing", alertname="ProviderOutOfRouting"})'
+        eval_time: 200h
+        exp_samples: []
+
+  # The reconcile alert is the cluster's: one instance a night takes the lock, and every instance
+  # exports the last success recorded in the ledger Redis, which a new process reads at start.
+  - name: a healthy cluster of two, where gw-2 never took the lock and has not read Redis
+    interval: 1h
+    input_series:
+      # gw-1 reconciled at 24h (unix time 86400); gw-2 still exports a fresh process's 0.
+      - series: 'inferroute_budget_reconcile_last_success_timestamp_seconds{job="inferroute", instance="gw-1:8070"}'
+        values: '3600x23 86400x10'
+      - series: 'inferroute_budget_reconcile_last_success_timestamp_seconds{job="inferroute", instance="gw-2:8070"}'
+        values: '0x34'
+    alert_rule_test:
+      - eval_time: 30h
+        alertname: BudgetReconcileStale
+        exp_alerts: []
+
+  - name: the reconcile is off
+    interval: 1h
+    input_series:
+      - series: 'inferroute_budget_reconcile_last_success_timestamp_seconds{job="inferroute", instance="gw-1:8070"}'
+        values: '0x40'
+    alert_rule_test:
+      - eval_time: 40h
+        alertname: BudgetReconcileStale
+        exp_alerts: []
+
+  - name: the reconcile has not finished on any instance for over a day
+    interval: 1h
+    input_series:
+      # Both instances read the same last success (unix time 3600) from Redis; nothing finished since.
+      - series: 'inferroute_budget_reconcile_last_success_timestamp_seconds{job="inferroute", instance="gw-1:8070"}'
+        values: '3600x30'
+      - series: 'inferroute_budget_reconcile_last_success_timestamp_seconds{job="inferroute", instance="gw-2:8070"}'
+        values: '3600x30'
+    alert_rule_test:
+      - eval_time: 26h
+        alertname: BudgetReconcileStale
+        exp_alerts: []
+      - eval_time: 28h
+        alertname: BudgetReconcileStale
+        exp_alerts:
+          - exp_labels: {severity: ticket, job: inferroute}
+            exp_annotations:
+              summary: "The nightly budget reconcile has not finished on any instance for over a day"
+              description: "Ledger drift is not being caught."
+              runbook: "OPERATIONS.md#budgetreconcilestale"
+
+  - name: two percent of requests fail all day, too few to page
+    interval: 5m
+    input_series:
+      - series: 'inferroute_http_responses_total{route="/v1/chat/completions", status_code="502", cause="provider_error", provider="openai"}'
+        values: '0+2x300'
+      - series: 'inferroute_http_responses_total{route="/v1/chat/completions", status_code="200", cause="none", provider="openai"}'
+        values: '0+98x300'
+    alert_rule_test:
+      - eval_time: 24h
+        alertname: CallerRequestsFailing
+        exp_alerts: []
+      - eval_time: 24h
+        alertname: CallerRequestsFailingSlowly
+        exp_alerts:
+          - exp_labels: {severity: ticket, route: "/v1/chat/completions"}
+            exp_annotations:
+              summary: "2% of calls to /v1/chat/completions failed over the last day"
+              description: "Too slow a leak to page, but it spends the month's error budget in ten days or less."
+              runbook: "OPERATIONS.md#callerrequestsfailing"
+
+  # The edges of the slow burns' numbers, as alerts.limits.test.yml has them for the others. The routes are
+  # made up, and named for the share of their calls that fails.
+  - name: failures that burn it 6 times too fast, over six hours
+    interval: 1m
+    input_series:
+      - series: 'inferroute_http_responses_total{route="/3.3", status_code="500", cause="internal", provider="none", job="inferroute", instance="gw-1:8070"}'
+        values: '0+3.3x600'
+      - series: 'inferroute_http_responses_total{route="/3.3", status_code="200", cause="none", provider="openai", job="inferroute", instance="gw-1:8070"}'
+        values: '0+96.7x600'
+      - series: 'inferroute_http_responses_total{route="/2.7", status_code="500", cause="internal", provider="none", job="inferroute", instance="gw-1:8070"}'
+        values: '0+2.7x600'
+      - series: 'inferroute_http_responses_total{route="/2.7", status_code="200", cause="none", provider="openai", job="inferroute", instance="gw-1:8070"}'
+        values: '0+97.3x600'
+      # The last half hour is over and the six hours are just under, then the other way round.
+      - series: 'inferroute_http_responses_total{route="/0-then-5", status_code="500", cause="internal", provider="none", job="inferroute", instance="gw-1:8070"}'
+        values: '0+0x360 0+5x240'
+      - series: 'inferroute_http_responses_total{route="/0-then-5", status_code="200", cause="none", provider="openai", job="inferroute", instance="gw-1:8070"}'
+        values: '0+100x360 36000+95x240'
+      - series: 'inferroute_http_responses_total{route="/5-then-2.7", status_code="500", cause="internal", provider="none", job="inferroute", instance="gw-1:8070"}'
+        values: '0+5x360 1800+2.7x240'
+      - series: 'inferroute_http_responses_total{route="/5-then-2.7", status_code="200", cause="none", provider="openai", job="inferroute", instance="gw-1:8070"}'
+        values: '0+95x360 34200+97.3x240'
+    promql_expr_test:
+      - expr: 'count by (alertname, route) (ALERTS{alertstate="firing", alertname=~"CallerRequestsFailing"})'
+        eval_time: 6h40m
+        exp_samples:
+          - {labels: '{alertname="CallerRequestsFailing", route="/3.3"}', value: 1}
+      - expr: 'count by (alertname, route) (ALERTS{alertstate="firing", alertname=~"CallerRequestsFailing"})'
+        eval_time: 9h30m
+        exp_samples:
+          - {labels: '{alertname="CallerRequestsFailing", route="/3.3"}', value: 1}
+      - expr: 'count by (alertname, route) (ALERTS{alertstate="firing", alertname=~"CallerRequestsFailing"})'
+        eval_time: 9h50m
+        exp_samples:
+          - {labels: '{alertname="CallerRequestsFailing", route="/0-then-5"}', value: 1}
+          - {labels: '{alertname="CallerRequestsFailing", route="/3.3"}', value: 1}
+
+  - name: failures that burn the budget 3 times too fast, over a day
+    interval: 5m
+    input_series:
+      - series: 'inferroute_http_responses_total{route="/1.7", status_code="500", cause="internal", provider="none", job="inferroute", instance="gw-1:8070"}'
+        values: '0+1.7x300'
+      - series: 'inferroute_http_responses_total{route="/1.7", status_code="200", cause="none", provider="openai", job="inferroute", instance="gw-1:8070"}'
+        values: '0+98.3x300'
+      - series: 'inferroute_http_responses_total{route="/1.3", status_code="500", cause="internal", provider="none", job="inferroute", instance="gw-1:8070"}'
+        values: '0+1.3x300'
+      - series: 'inferroute_http_responses_total{route="/1.3", status_code="200", cause="none", provider="openai", job="inferroute", instance="gw-1:8070"}'
+        values: '0+98.7x300'
+      # The last two hours are over and the day is just under, then the other way round.
+      - series: 'inferroute_http_responses_total{route="/0-then-2", status_code="500", cause="internal", provider="none", job="inferroute", instance="gw-1:8070"}'
+        values: '0+0x100 0+2x200'
+      - series: 'inferroute_http_responses_total{route="/0-then-2", status_code="200", cause="none", provider="openai", job="inferroute", instance="gw-1:8070"}'
+        values: '0+100x100 10000+98x200'
+      - series: 'inferroute_http_responses_total{route="/2-then-1.3", status_code="500", cause="internal", provider="none", job="inferroute", instance="gw-1:8070"}'
+        values: '0+2x240 480+1.3x60'
+      - series: 'inferroute_http_responses_total{route="/2-then-1.3", status_code="200", cause="none", provider="openai", job="inferroute", instance="gw-1:8070"}'
+        values: '0+98x240 23520+98.7x60'
+      # Every call fails: 11 in six hours, and 9.
+      - series: 'inferroute_http_responses_total{route="/11-in-6h", status_code="500", cause="internal", provider="none", job="inferroute", instance="gw-1:8070"}'
+        values: '0+0.1528x300'
+      - series: 'inferroute_http_responses_total{route="/9-in-6h", status_code="500", cause="internal", provider="none", job="inferroute", instance="gw-1:8070"}'
+        values: '0+0.125x300'
+    promql_expr_test:
+      - expr: 'count by (alertname, route) (ALERTS{alertstate="firing", alertname=~"CallerRequestsFailingSlowly"})'
+        eval_time: 5h40m
+        exp_samples:
+          - {labels: '{alertname="CallerRequestsFailingSlowly", route="/1.7"}', value: 1}
+          - {labels: '{alertname="CallerRequestsFailingSlowly", route="/2-then-1.3"}', value: 1}
+      - expr: 'count by (alertname, route) (ALERTS{alertstate="firing", alertname=~"CallerRequestsFailingSlowly"})'
+        eval_time: 5h50m
+        exp_samples:
+          - {labels: '{alertname="CallerRequestsFailingSlowly", route="/1.7"}', value: 1}
+          - {labels: '{alertname="CallerRequestsFailingSlowly", route="/11-in-6h"}', value: 1}
+          - {labels: '{alertname="CallerRequestsFailingSlowly", route="/2-then-1.3"}', value: 1}
+      - expr: 'count by (alertname, route) (ALERTS{alertstate="firing", alertname=~"CallerRequestsFailingSlowly"})'
+        eval_time: 24h
+        exp_samples:
+          - {labels: '{alertname="CallerRequestsFailingSlowly", route="/1.7"}', value: 1}
+          - {labels: '{alertname="CallerRequestsFailingSlowly", route="/11-in-6h"}', value: 1}
+
+  # A slowdown that stays becomes the provider's normal, and closes its own ticket: after half a day, not before.
+  - name: first tokens that got slower for good
+    interval: 5m
+    input_series:
+      - series: 'inferroute_time_to_first_token_seconds_bucket{provider="anthropic", le="0.5", job="inferroute", instance="gw-1:8070"}'
+        values: '0x480'
+      - series: 'inferroute_time_to_first_token_seconds_bucket{provider="anthropic", le="1.0", job="inferroute", instance="gw-1:8070"}'
+        values: '0+50x288 14400+0x192'
+      - series: 'inferroute_time_to_first_token_seconds_bucket{provider="anthropic", le="30.0", job="inferroute", instance="gw-1:8070"}'
+        values: '0+50x288 14400+0x192'
+      - series: 'inferroute_time_to_first_token_seconds_bucket{provider="anthropic", le="60.0", job="inferroute", instance="gw-1:8070"}'
+        values: '0+50x480'
+      - series: 'inferroute_time_to_first_token_seconds_bucket{provider="anthropic", le="+Inf", job="inferroute", instance="gw-1:8070"}'
+        values: '0+50x480'
+      - series: 'inferroute_time_to_first_token_seconds_count{provider="anthropic", job="inferroute", instance="gw-1:8070"}'
+        values: '0+50x480'
+    promql_expr_test:
+      - expr: 'count by (alertname) (ALERTS{alertstate="firing", alertname="FirstTokenSlow"})'
+        eval_time: 25h
+        exp_samples: [{labels: '{alertname="FirstTokenSlow"}', value: 1}]
+      - expr: 'count by (alertname) (ALERTS{alertstate="firing", alertname="FirstTokenSlow"})'
+        eval_time: 36h
+        exp_samples: [{labels: '{alertname="FirstTokenSlow"}', value: 1}]
+      - expr: 'count by (alertname) (ALERTS{alertstate="firing", alertname="FirstTokenSlow"})'
+        eval_time: 38h
+        exp_samples: []
+
+  # A batch of long replies each night is no slow provider: only its first night raises a ticket.
+  # That is what the other one's third night is.
+  - name: calls that are slow at the same hour every night
+    interval: 10m
+    input_series:
+      - series: 'inferroute_provider_attempt_duration_seconds_bucket{provider="nightly", outcome="success", le="0.5", job="inferroute", instance="gw-1:8070"}'
+        values: '0+0x431'
+      - series: 'inferroute_provider_attempt_duration_seconds_bucket{provider="nightly", outcome="success", le="1.0", job="inferroute", instance="gw-1:8070"}'
+        values: '50+50x11 600+0x11 650+50x131 7200+0x11 7250+50x131 13800+0x11 13850+50x119'
+      - series: 'inferroute_provider_attempt_duration_seconds_bucket{provider="nightly", outcome="success", le="60.0", job="inferroute", instance="gw-1:8070"}'
+        values: '50+50x11 600+0x11 650+50x131 7200+0x11 7250+50x131 13800+0x11 13850+50x119'
+      - series: 'inferroute_provider_attempt_duration_seconds_bucket{provider="nightly", outcome="success", le="120.0", job="inferroute", instance="gw-1:8070"}'
+        values: '50+50x431'
+      - series: 'inferroute_provider_attempt_duration_seconds_bucket{provider="nightly", outcome="success", le="+Inf", job="inferroute", instance="gw-1:8070"}'
+        values: '50+50x431'
+      - series: 'inferroute_provider_attempt_duration_seconds_count{provider="nightly", outcome="success", job="inferroute", instance="gw-1:8070"}'
+        values: '50+50x431'
+      - series: 'inferroute_provider_attempt_duration_seconds_bucket{provider="third-night", outcome="success", le="0.5", job="inferroute", instance="gw-1:8070"}'
+        values: '0+0x431'
+      - series: 'inferroute_provider_attempt_duration_seconds_bucket{provider="third-night", outcome="success", le="1.0", job="inferroute", instance="gw-1:8070"}'
+        values: '50+50x299 15000+0x11 15050+50x119'
+      - series: 'inferroute_provider_attempt_duration_seconds_bucket{provider="third-night", outcome="success", le="60.0", job="inferroute", instance="gw-1:8070"}'
+        values: '50+50x299 15000+0x11 15050+50x119'
+      - series: 'inferroute_provider_attempt_duration_seconds_bucket{provider="third-night", outcome="success", le="120.0", job="inferroute", instance="gw-1:8070"}'
+        values: '50+50x431'
+      - series: 'inferroute_provider_attempt_duration_seconds_bucket{provider="third-night", outcome="success", le="+Inf", job="inferroute", instance="gw-1:8070"}'
+        values: '50+50x431'
+      - series: 'inferroute_provider_attempt_duration_seconds_count{provider="third-night", outcome="success", job="inferroute", instance="gw-1:8070"}'
+        values: '50+50x431'
+    promql_expr_test:
+      - expr: 'count by (alertname, provider) (ALERTS{alertstate="firing", alertname="ProviderCallsSlow"})'
+        eval_time: 27h30m
+        exp_samples: []
+      - expr: 'count by (alertname, provider) (ALERTS{alertstate="firing", alertname="ProviderCallsSlow"})'
+        eval_time: 51h30m
+        exp_samples:
+          - {labels: '{alertname="ProviderCallsSlow", provider="third-night"}', value: 1}
+      - expr: 'count by (alertname, provider) (ALERTS{alertstate="firing", alertname="ProviderCallsSlow"})'
+        eval_time: 56h
+        exp_samples: []

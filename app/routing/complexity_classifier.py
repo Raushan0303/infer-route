@@ -2,6 +2,8 @@ import json
 import logging
 import hashlib
 
+from app.routing.strategies import classified_text, heuristic_complexity
+
 logger = logging.getLogger("inferroute")
 
 CLASSIFIER_SYSTEM_PROMPT = """You are a prompt complexity classifier. Classify the user's prompt into exactly one of three categories:
@@ -35,10 +37,10 @@ class ComplexityClassifier:
 
     async def classify(self, request) -> tuple[str, float, str]:
         """Returns (complexity, confidence, source) where source is 'heuristic', 'cache', or 'llm'."""
-        prompt = " ".join(m.content for m in request.messages if hasattr(m, "content"))
+        prompt, length = classified_text(request)
 
-        # Step 1: Heuristic classification (0ms)
-        complexity, confidence = self._heuristic_classify(prompt, request)
+        # Step 1: Heuristic classification (a few ms at most)
+        complexity, confidence = heuristic_complexity(prompt, length, request)
 
         if confidence >= self._confidence_threshold:
             return complexity, confidence, "heuristic"
@@ -73,62 +75,9 @@ class ComplexityClassifier:
         # No LLM adapter available — fall back to heuristic result
         return complexity, confidence, "heuristic"
 
-    def _heuristic_classify(self, prompt: str, request) -> tuple[str, float]:
-        """Fast keyword + signal based classification. Returns (complexity, confidence)."""
-        prompt_lower = prompt.lower()
-        prompt_len = len(prompt_lower)
-
-        import re
-
-        complex_keywords = [
-            "analyze", "reasoning", "chain of thought", "step by step",
-            "explain why", "design", "architect", "implement", "debug",
-            "optimize", "refactor", "compare and contrast", "evaluate",
-            "derive", "prove", "synthesize", "multi-step", "plan",
-            "strategy", "algorithm", "complex", "nuanced", "critical thinking",
-            "write code", "write a function", "write a class", "write a script",
-            "code review", "system design", "trade-off", "tradeoff",
-        ]
-        simple_keywords = [
-            "hi", "hello", "hey", "thanks", "thank you", "ok", "yes", "no",
-            "what is", "define", "list", "summarize", "translate", "count",
-            "format", "extract", "classify", "label", "sentiment",
-            "what time", "what date", "how many", "calculate", "convert",
-        ]
-
-        complex_score = sum(1 for kw in complex_keywords if re.search(r'\b' + re.escape(kw) + r'\b', prompt_lower))
-        simple_score = sum(1 for kw in simple_keywords if re.search(r'\b' + re.escape(kw) + r'\b', prompt_lower))
-
-        if request.max_tokens and request.max_tokens > 2000:
-            complex_score += 2
-
-        if prompt_len > 2000:
-            complex_score += 2
-        elif prompt_len > 500:
-            complex_score += 1
-        elif prompt_len < 100:
-            simple_score += 1
-
-        # High confidence cases
-        if complex_score >= 3 and simple_score == 0:
-            return "complex", 0.9
-        if simple_score >= 2 and complex_score == 0:
-            return "simple", 0.9
-        if complex_score >= 4:
-            return "complex", 0.85
-        if simple_score >= 3 and complex_score <= 1:
-            return "simple", 0.80
-
-        # Low confidence — needs LLM
-        if complex_score >= 3:
-            return "complex", 0.5
-        if simple_score >= 2:
-            return "simple", 0.5
-
-        return "medium", 0.4
-
     async def _llm_classify(self, prompt: str) -> tuple[str, float]:
         """Use a fast cheap LLM to classify complexity. Returns (complexity, confidence)."""
+        from app.gateway.billing_context import report_gateway_reply
         from app.gateway.models import InferRouteRequest, InferRouteMessage
 
         try:
@@ -143,7 +92,8 @@ class ComplexityClassifier:
             )
 
             response = await self._adapter.complete(request)
-            content = response.content.strip()
+            await report_gateway_reply("classifier", response)  # a paid call: its row (MON-08)
+            content = (response.content or "").strip()
 
             # Parse JSON response
             if content.startswith("{"):

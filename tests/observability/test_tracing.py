@@ -18,10 +18,31 @@ def test_extract_traceparent_invalid():
 
 
 def test_extract_traceparent_case_insensitive():
-    headers = {"Traceparent": "00-abc123-def456-01"}
+    # Changed on purpose: the header name is still matched in either case,
+    # but the value must now be a valid W3C traceparent ("00-abc123-def456-01",
+    # the old value, is not one, and is ignored).
+    headers = {"Traceparent": "00-0af7651916cd43dd8448eb211c80319c-b7ad6b7169203331-01"}
     result = TracingContext.extract_traceparent(headers)
     assert result is not None
-    assert result["trace_id"] == "abc123"
+    assert result["trace_id"] == "0af7651916cd43dd8448eb211c80319c"
+
+
+@pytest.mark.parametrize("value", [
+    "00-abc123-def456-01",  # ids too short
+    "00-0AF7651916CD43DD8448EB211C80319C-b7ad6b7169203331-01",  # uppercase hex
+    "00-00000000000000000000000000000000-b7ad6b7169203331-01",  # all-zero trace id
+    "00-0af7651916cd43dd8448eb211c80319c-0000000000000000-01",  # all-zero parent id
+    "ff-0af7651916cd43dd8448eb211c80319c-b7ad6b7169203331-01",  # version ff is invalid
+    "00-0af7651916cd43dd8448eb211c80319c-b7ad6b7169203331-01-extra",  # version 00 has four fields
+])
+def test_a_malformed_traceparent_is_ignored(value):
+    assert TracingContext.extract_traceparent({"traceparent": value}) is None
+
+
+def test_a_later_version_may_carry_more_fields():
+    result = TracingContext.extract_traceparent(
+        {"traceparent": "01-0af7651916cd43dd8448eb211c80319c-b7ad6b7169203331-01-future"})
+    assert result["trace_id"] == "0af7651916cd43dd8448eb211c80319c"
 
 
 def test_inject_traceparent():
@@ -107,3 +128,24 @@ def test_clear():
     ctx.start_span("span1")
     ctx.clear()
     assert len(ctx._active_spans) == 0
+
+
+def test_a_new_trace_is_exported_under_the_gateway_s_trace_id_even_inside_another_span():
+    from opentelemetry import trace as otel_trace
+    from opentelemetry.sdk.trace.export import SimpleSpanProcessor
+    from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
+
+    tracing = TracingContext(backend=NoopBackend())
+    exporter = InMemorySpanExporter()
+    otel_trace.get_tracer_provider().add_span_processor(SimpleSpanProcessor(exporter))
+    trace_id = "4bf92f3577b34da6a3ce929d0e0e4736"
+    try:
+        with otel_trace.get_tracer("another-library").start_as_current_span("outer"):
+            span = tracing.start_span(name="gateway", trace_id=trace_id, parent_id="")
+            tracing.end_span(span)
+        [exported] = [s for s in exporter.get_finished_spans() if s.name == "gateway"]
+    finally:
+        exporter.shutdown()
+    # Not a child of the span that happened to be current, and not in a trace OpenTelemetry made up.
+    assert f"{exported.context.trace_id:032x}" == trace_id and exported.parent is None
+    assert span.span_id == f"{exported.context.span_id:016x}"

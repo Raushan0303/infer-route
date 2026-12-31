@@ -1,0 +1,35 @@
+{
+  "case": "error_404_model_not_found",
+  "describes": "No provider serves the model",
+  "client_should": "not retry",
+  "request": {
+    "method": "POST",
+    "path": "/v1/chat/completions",
+    "body": {
+      "model": "mistral-large-2",
+      "messages": [
+        {
+          "role": "user",
+          "content": "hi"
+        }
+      ],
+      "max_tokens": 100
+    }
+  },
+  "response": {
+    "status": 404,
+    "headers": {
+      "content-type": "application/json",
+      "x-inferroute-billed": "no"
+    },
+    "body": {
+      "error": {
+        "message": "The model 'mistral-large-2' does not exist or is not served by this gateway",
+        "type": "invalid_request_error",
+        "param": "model",
+        "code": "model_not_found"
+      },
+      "detail": "The model 'mistral-large-2' does not exist or is not served by this gateway"
+    }
+  }
+}

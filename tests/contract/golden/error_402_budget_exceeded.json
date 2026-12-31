@@ -1,0 +1,42 @@
+{
+  "case": "error_402_budget_exceeded",
+  "describes": "The call might cost more than the tenant's USD budget has left",
+  "client_should": "not retry",
+  "request": {
+    "method": "POST",
+    "path": "/v1/chat/completions",
+    "body": {
+      "model": "claude-sonnet-5-5",
+      "messages": [
+        {
+          "role": "user",
+          "content": "hi"
+        }
+      ],
+      "max_tokens": 4000
+    }
+  },
+  "response": {
+    "status": 402,
+    "headers": {
+      "content-type": "application/json",
+      "x-inferroute-billed": "no"
+    },
+    "body": {
+      "error": {
+        "message": "Budget exceeded: this request can cost up to $0.045378, and the tenant's monthly budget of $0.00 has $0.001000 left ($0.000000 spent, $0.000000 held by calls in flight). It resets at <time>.",
+        "type": "insufficient_quota",
+        "param": null,
+        "code": "budget_exceeded",
+        "scope": "tenant",
+        "period": "month",
+        "cap_usd": 0.001,
+        "spent_usd": 0.0,
+        "reserved_usd": 0.0,
+        "requested_usd": 0.04537775,
+        "resets_at": "<time>"
+      },
+      "detail": "Budget exceeded: this request can cost up to $0.045378, and the tenant's monthly budget of $0.00 has $0.001000 left ($0.000000 spent, $0.000000 held by calls in flight). It resets at <time>."
+    }
+  }
+}

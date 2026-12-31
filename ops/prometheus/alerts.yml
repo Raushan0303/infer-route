@@ -1,0 +1,993 @@
+# InferRoute's alert rules (package 14: OP-03, OBS-08, MON-09).
+#
+# Loaded by prometheus.yml (rule_files). Each alert's `runbook` names the
+# section of OPERATIONS.md that says what it means and what to do. Every
+# metric named here is one the gateway exports, which
+# tests/observability/test_alert_rules.py checks against the code, and
+# ops/prometheus/*.test.yml are promtool's unit tests of each rule and of each number in it
+# (`make check-alerts`).
+#
+# severity: "page" wakes someone (money or the bill is being lost, or callers'
+# requests fail); "ticket" is for working hours; "none" is the watchdog's,
+# which fires always. Where each goes is ops/alertmanager/alertmanager.yml.
+#
+# Thresholds are defaults taken 2026-12-26 for the owner to confirm, to be
+# tuned on real traffic (package 22).
+#
+# "Any rise in W" on a counter is written
+#     (x unless x offset W) + 0 and on (instance, job) (python_info offset W)
+#     or increase(x[W])
+# not increase(x[W]) alone. increase() needs two samples of a series, so a
+# series first scraped at 4 (a labelled counter is made by its first inc())
+# and still at 4 shows no rise, and the alert never fired. The first line is
+# each series that did not exist W ago, at its whole value: every count it
+# holds was made inside the window. It counts only where a scrape of the
+# instance succeeded W ago (python_info, which the client library exports on
+# every scrape): after Prometheus was away, or the scrape failed (a wrong
+# metrics token), every series looks new, and their old totals are no rise.
+# `+ 0` drops the metric name, so `or` sees the same labels on both sides and
+# counts no series twice. Still unseen: counts a restarted process made
+# before its first scrape, when no scrape of its instance succeeded in the
+# W before (it was down that long); its next rise is seen.
+
+groups:
+  # The share of callers' requests the gateway or a provider failed (RUN-O1): every other rule here
+  # watches one known cause, so an outage with a cause nobody listed (a bug that answers every chat
+  # with a 500) fired nothing. A failure is every cause that is not the caller's own: each 5xx, a
+  # stream that broke under its 200, and the 429 a caller got because the provider was rate-limited.
+  # The causes left out are CALLER_CAUSES in app/observability/access_log.py, so a cause added there
+  # later counts as a failure until someone says it is the caller's. The caller's own mistakes are
+  # out of the divisor too: a client looping on a bad key would otherwise hide an outage. Health
+  # checks, scrapes and unknown paths are nobody's request. Per route: over all of them together, every
+  # chat failing beside fifteen times as many good embeddings was 6%, and paged only after three hours.
+  - name: inferroute-failure-ratios
+    rules:
+      - record: inferroute:failed_requests:ratio_rate5m
+        expr: |
+          sum by (route) (rate(inferroute_http_responses_total{route!~"/v1/health|/v1/health/live|/v1/health/ready|/metrics|unmatched", cause!~"none|authentication|budget|client_closed|invalid_request|permission|quota|rate_limited|told_to_wait"}[5m]))
+            /
+          sum by (route) (rate(inferroute_http_responses_total{route!~"/v1/health|/v1/health/live|/v1/health/ready|/metrics|unmatched", cause!~"authentication|budget|client_closed|invalid_request|permission|quota|rate_limited|told_to_wait"}[5m]))
+      - record: inferroute:failed_requests:ratio_rate30m
+        expr: |
+          sum by (route) (rate(inferroute_http_responses_total{route!~"/v1/health|/v1/health/live|/v1/health/ready|/metrics|unmatched", cause!~"none|authentication|budget|client_closed|invalid_request|permission|quota|rate_limited|told_to_wait"}[30m]))
+            /
+          sum by (route) (rate(inferroute_http_responses_total{route!~"/v1/health|/v1/health/live|/v1/health/ready|/metrics|unmatched", cause!~"authentication|budget|client_closed|invalid_request|permission|quota|rate_limited|told_to_wait"}[30m]))
+      - record: inferroute:failed_requests:ratio_rate1h
+        expr: |
+          sum by (route) (rate(inferroute_http_responses_total{route!~"/v1/health|/v1/health/live|/v1/health/ready|/metrics|unmatched", cause!~"none|authentication|budget|client_closed|invalid_request|permission|quota|rate_limited|told_to_wait"}[1h]))
+            /
+          sum by (route) (rate(inferroute_http_responses_total{route!~"/v1/health|/v1/health/live|/v1/health/ready|/metrics|unmatched", cause!~"authentication|budget|client_closed|invalid_request|permission|quota|rate_limited|told_to_wait"}[1h]))
+      - record: inferroute:failed_requests:ratio_rate2h
+        expr: |
+          sum by (route) (rate(inferroute_http_responses_total{route!~"/v1/health|/v1/health/live|/v1/health/ready|/metrics|unmatched", cause!~"none|authentication|budget|client_closed|invalid_request|permission|quota|rate_limited|told_to_wait"}[2h]))
+            /
+          sum by (route) (rate(inferroute_http_responses_total{route!~"/v1/health|/v1/health/live|/v1/health/ready|/metrics|unmatched", cause!~"authentication|budget|client_closed|invalid_request|permission|quota|rate_limited|told_to_wait"}[2h]))
+      - record: inferroute:failed_requests:ratio_rate6h
+        expr: |
+          sum by (route) (rate(inferroute_http_responses_total{route!~"/v1/health|/v1/health/live|/v1/health/ready|/metrics|unmatched", cause!~"none|authentication|budget|client_closed|invalid_request|permission|quota|rate_limited|told_to_wait"}[6h]))
+            /
+          sum by (route) (rate(inferroute_http_responses_total{route!~"/v1/health|/v1/health/live|/v1/health/ready|/metrics|unmatched", cause!~"authentication|budget|client_closed|invalid_request|permission|quota|rate_limited|told_to_wait"}[6h]))
+      - record: inferroute:failed_requests:ratio_rate1d
+        expr: |
+          sum by (route) (rate(inferroute_http_responses_total{route!~"/v1/health|/v1/health/live|/v1/health/ready|/metrics|unmatched", cause!~"none|authentication|budget|client_closed|invalid_request|permission|quota|rate_limited|told_to_wait"}[1d]))
+            /
+          sum by (route) (rate(inferroute_http_responses_total{route!~"/v1/health|/v1/health/live|/v1/health/ready|/metrics|unmatched", cause!~"authentication|budget|client_closed|invalid_request|permission|quota|rate_limited|told_to_wait"}[1d]))
+      - record: inferroute:failed_requests:increase1h
+        expr: 'sum by (route) (increase(inferroute_http_responses_total{route!~"/v1/health|/v1/health/live|/v1/health/ready|/metrics|unmatched", cause!~"none|authentication|budget|client_closed|invalid_request|permission|quota|rate_limited|told_to_wait"}[1h]))'
+      - record: inferroute:failed_requests:increase6h
+        expr: 'sum by (route) (increase(inferroute_http_responses_total{route!~"/v1/health|/v1/health/live|/v1/health/ready|/metrics|unmatched", cause!~"none|authentication|budget|client_closed|invalid_request|permission|quota|rate_limited|told_to_wait"}[6h]))'
+
+  - name: inferroute-availability
+    rules:
+      - alert: AlertsNotDelivered
+        # Alertmanager counts a failure once it gives an alert up: at once for an answer that will not change (a
+        # token revoked, a secret's file missing), after one group_interval of tries when nothing answers. It tries
+        # again each group_interval, 5 minutes, while the alert lasts, so 15 minutes hold no gap. The watchdog's
+        # beats do not show it: they go another way. The one alert with a receiver of its own.
+        expr: sum by (instance, integration) (increase(alertmanager_notifications_failed_total{job="inferroute-alertmanager"}[15m])) > 0
+        labels:
+          severity: page
+        annotations:
+          summary: "Alertmanager could not deliver alerts by {{ $labels.integration }}"
+          description: "A page may have reached nobody. Alertmanager's log names the receiver and why, and its page has the alerts that fire now."
+          runbook: "OPERATIONS.md#alertsnotdelivered"
+
+      - alert: AlertmanagerNotScraped
+        # The rule above reads Alertmanager's own numbers: without them no failed delivery is seen. When it is down
+        # altogether, this ticket goes nowhere either, and the outside service that misses the watchdog's beats pages.
+        expr: up{job="inferroute-alertmanager"} == 0
+        for: 10m
+        labels:
+          severity: ticket
+        annotations:
+          summary: "Prometheus cannot scrape Alertmanager at {{ $labels.instance }}"
+          description: "It may be down. If it runs, a page it fails to deliver is seen by nobody."
+          runbook: "OPERATIONS.md#alertmanagernotscraped"
+
+      - alert: Watchdog
+        # Always firing, on purpose: it proves that Prometheus evaluates, Alertmanager routes and the
+        # receiver delivers. The receiver (a dead man's switch) alarms when it stops arriving.
+        expr: vector(1)
+        labels:
+          severity: none
+        annotations:
+          summary: "The alerting pipeline works (this alert always fires)"
+          description: "When it stops arriving, no other alert would arrive either."
+          runbook: "OPERATIONS.md#watchdog"
+
+      - alert: CallerRequestsFailing
+        # Burn rates of a 99.5% objective: 14.4 times the budget over an hour (2% of a month's budget
+        # gone in it), or 6 times over six hours. The short window beside each ends the alert soon
+        # after the failures do. At least 10 failures of the route, so one bad request at night pages nobody.
+        expr: |
+          (
+            inferroute:failed_requests:ratio_rate1h > 14.4 * 0.005
+              and
+            inferroute:failed_requests:ratio_rate5m > 14.4 * 0.005
+              and
+            inferroute:failed_requests:increase1h >= 10
+          )
+          or
+          (
+            inferroute:failed_requests:ratio_rate6h > 6 * 0.005
+              and
+            inferroute:failed_requests:ratio_rate30m > 6 * 0.005
+              and
+            inferroute:failed_requests:increase6h >= 10
+          )
+        for: 2m
+        labels:
+          severity: page
+        annotations:
+          summary: "{{ $value | humanizePercentage }} of calls to {{ $labels.route }} fail"
+          description: "The gateway or a provider failed them, not the callers: 5xx, broken streams, and 429s a provider caused."
+          runbook: "OPERATIONS.md#callerrequestsfailing"
+
+      - alert: CallerRequestsFailingSlowly
+        expr: |
+          inferroute:failed_requests:ratio_rate1d > 3 * 0.005
+            and
+          inferroute:failed_requests:ratio_rate2h > 3 * 0.005
+            and
+          inferroute:failed_requests:increase6h >= 10
+        for: 15m
+        labels:
+          severity: ticket
+        annotations:
+          summary: "{{ $value | humanizePercentage }} of calls to {{ $labels.route }} failed over the last day"
+          description: "Too slow a leak to page, but it spends the month's error budget in ten days or less."
+          runbook: "OPERATIONS.md#callerrequestsfailing"
+
+      - alert: CallersGivingUp
+        # A gateway that hangs answers nothing, so it fails nothing: each client leaves when its own
+        # timeout ends, and that is the caller's cause. When most of them leave, the fault is ours. Over
+        # the calls the gateway took: those it refused are out, so a client looping on a bad key hides nothing.
+        expr: |
+          (
+            sum by (route) (rate(inferroute_http_responses_total{route!~"/v1/health|/v1/health/live|/v1/health/ready|/metrics|unmatched", cause="client_closed"}[10m]))
+              /
+            sum by (route) (rate(inferroute_http_responses_total{route!~"/v1/health|/v1/health/live|/v1/health/ready|/metrics|unmatched", cause!~"authentication|budget|invalid_request|permission|quota|rate_limited|told_to_wait"}[10m]))
+          ) > 0.50
+          and
+          sum by (route) (increase(inferroute_http_responses_total{route!~"/v1/health|/v1/health/live|/v1/health/ready|/metrics|unmatched", cause="client_closed"}[10m])) >= 20
+        for: 5m
+        labels:
+          severity: page
+        annotations:
+          summary: "Clients gave up on {{ $value | humanizePercentage }} of their calls to {{ $labels.route }}"
+          description: "They left before the reply was whole: the gateway or a provider hangs, or got slower than the clients wait."
+          runbook: "OPERATIONS.md#callersgivingup"
+
+      - alert: CallersGivingUpOnInstance
+        # The same for each instance: one that hangs beside healthy ones is half of the route's calls when
+        # there are two, and a tenth when there are ten. Its route's page above silences this one (Alertmanager).
+        expr: |
+          (
+            sum by (instance, route) (rate(inferroute_http_responses_total{route!~"/v1/health|/v1/health/live|/v1/health/ready|/metrics|unmatched", cause="client_closed"}[10m]))
+              /
+            sum by (instance, route) (rate(inferroute_http_responses_total{route!~"/v1/health|/v1/health/live|/v1/health/ready|/metrics|unmatched", cause!~"authentication|budget|invalid_request|permission|quota|rate_limited|told_to_wait"}[10m]))
+          ) > 0.50
+          and
+          sum by (instance, route) (increase(inferroute_http_responses_total{route!~"/v1/health|/v1/health/live|/v1/health/ready|/metrics|unmatched", cause="client_closed"}[10m])) >= 20
+        for: 5m
+        labels:
+          severity: page
+        annotations:
+          summary: "Clients gave up on {{ $value | humanizePercentage }} of their calls to {{ $labels.route }} at {{ $labels.instance }}"
+          description: "This instance hangs, or got slower than the clients wait. The others may be fine: replace it."
+          runbook: "OPERATIONS.md#callersgivingup"
+
+      - alert: SomeCallersGivingUp
+        # A hang that is neither most of a route nor most of an instance: one slow provider or model of
+        # several. A ticket, since some people do stop an answer they no longer want.
+        expr: |
+          (
+            sum by (route) (rate(inferroute_http_responses_total{route!~"/v1/health|/v1/health/live|/v1/health/ready|/metrics|unmatched", cause="client_closed"}[30m]))
+              /
+            sum by (route) (rate(inferroute_http_responses_total{route!~"/v1/health|/v1/health/live|/v1/health/ready|/metrics|unmatched", cause!~"authentication|budget|invalid_request|permission|quota|rate_limited|told_to_wait"}[30m]))
+          ) > 0.15
+          and
+          sum by (route) (increase(inferroute_http_responses_total{route!~"/v1/health|/v1/health/live|/v1/health/ready|/metrics|unmatched", cause="client_closed"}[30m])) >= 20
+        for: 15m
+        labels:
+          severity: ticket
+        annotations:
+          summary: "Clients gave up on {{ $value | humanizePercentage }} of their calls to {{ $labels.route }} in half an hour"
+          description: "Too few to page, but more than change their mind: look for one slow provider, model or tenant."
+          runbook: "OPERATIONS.md#callersgivingup"
+
+      - alert: CallersMostlyRefused
+        # Each refusal is the caller's mistake, unless everybody makes it at once: keys that no longer
+        # resolve, a limit that counts wrong, a release that rejects good bodies. A ticket, not a page: one
+        # client looping on a bad key looks the same here, since the metric names no tenant.
+        expr: |
+          (
+            sum by (route, cause) (rate(inferroute_http_responses_total{route!~"/v1/health|/v1/health/live|/v1/health/ready|/metrics|unmatched", cause=~"authentication|budget|invalid_request|permission|quota|rate_limited|told_to_wait"}[10m]))
+              / on (route) group_left
+            sum by (route) (rate(inferroute_http_responses_total{route!~"/v1/health|/v1/health/live|/v1/health/ready|/metrics|unmatched"}[10m]))
+          ) > 0.50
+          and
+          sum by (route, cause) (increase(inferroute_http_responses_total{route!~"/v1/health|/v1/health/live|/v1/health/ready|/metrics|unmatched", cause=~"authentication|budget|invalid_request|permission|quota|rate_limited|told_to_wait"}[10m])) >= 20
+        for: 5m
+        labels:
+          severity: ticket
+        annotations:
+          summary: "The gateway refuses {{ $value | humanizePercentage }} of calls to {{ $labels.route }} ({{ $labels.cause }})"
+          description: "One client in a loop, or every tenant at once: then the fault is ours."
+          runbook: "OPERATIONS.md#callersmostlyrefused"
+
+      - alert: CallersMostlyRefusedByInstance
+        # One instance with the wrong keys, or an old release, beside healthy ones.
+        expr: |
+          (
+            sum by (instance, route, cause) (rate(inferroute_http_responses_total{route!~"/v1/health|/v1/health/live|/v1/health/ready|/metrics|unmatched", cause=~"authentication|budget|invalid_request|permission|quota|rate_limited|told_to_wait"}[10m]))
+              / on (instance, route) group_left
+            sum by (instance, route) (rate(inferroute_http_responses_total{route!~"/v1/health|/v1/health/live|/v1/health/ready|/metrics|unmatched"}[10m]))
+          ) > 0.50
+          and
+          sum by (instance, route, cause) (increase(inferroute_http_responses_total{route!~"/v1/health|/v1/health/live|/v1/health/ready|/metrics|unmatched", cause=~"authentication|budget|invalid_request|permission|quota|rate_limited|told_to_wait"}[10m])) >= 20
+        for: 5m
+        labels:
+          severity: ticket
+        annotations:
+          summary: "{{ $labels.instance }} refuses {{ $value | humanizePercentage }} of calls to {{ $labels.route }} ({{ $labels.cause }})"
+          description: "One client in a loop on this instance, or the instance itself: compare it with the others."
+          runbook: "OPERATIONS.md#callersmostlyrefused"
+
+      - alert: InferRouteAbsent
+        # InferRouteDown needs a target to be down: one that left discovery (a renamed service, an
+        # empty target list, a deploy scaled to nothing) has no `up` series at all.
+        expr: absent(up{job="inferroute"})
+        for: 5m
+        labels:
+          severity: page
+        annotations:
+          summary: "Prometheus has no InferRoute target at all"
+          description: "No instance is in Prometheus's target list, so no other InferRoute alert can fire."
+          runbook: "OPERATIONS.md#inferrouteabsent"
+
+      - alert: InferRouteDown
+        expr: up{job="inferroute"} == 0
+        for: 2m
+        labels:
+          severity: page
+        annotations:
+          summary: "Prometheus cannot scrape InferRoute at {{ $labels.instance }}"
+          description: "The gateway process is gone, not listening, or refusing the metrics token."
+          runbook: "OPERATIONS.md#inferroutedown"
+
+      - alert: InferRouteRestarting
+        # Each return ends InferRouteDown's 2 minutes, so a process that is away a third of the time paged
+        # nobody (RUN-R3). A process that never lives until a scrape is down all the time, which has that page.
+        # Four deploys of one instance in half an hour page too, on purpose: they cut off as many calls.
+        expr: changes(process_start_time_seconds{job="inferroute"}[30m]) > 3
+        labels:
+          severity: page
+        annotations:
+          summary: "InferRoute at {{ $labels.instance }} keeps restarting"
+          description: "{{ $value }} restarts in 30 minutes. Each cuts off the calls in flight, and refuses every call until the process is back."
+          runbook: "OPERATIONS.md#inferrouterestarting"
+
+      - alert: InferRouteOftenAway
+        # Slower than the page above: away one minute in ten refused a tenth of the calls for as long as it
+        # went on, and a kill every 20 minutes passed unseen. Away over 3 of the last 60 minutes (for one that
+        # was there an hour ago: a new one misses its first scrapes), or started more than 5 times in 3 hours.
+        expr: |
+          (avg_over_time(up{job="inferroute"}[1h]) < 0.95 and up{job="inferroute"} offset 1h)
+          or on (instance, job)
+          changes(process_start_time_seconds{job="inferroute"}[3h]) > 5
+        for: 5m
+        labels:
+          severity: ticket
+        annotations:
+          summary: "InferRoute at {{ $labels.instance }} is away again and again"
+          description: "It missed more than 5% of the last hour's scrapes, or started more than 5 times in 3 hours. Calls sent to it meanwhile are refused, and those in flight are cut off."
+          runbook: "OPERATIONS.md#inferrouteoftenaway"
+
+      - alert: InferRouteNotReady
+        # Or down for the third time in 15 minutes (each time is two changes): one that comes back within
+        # the 2 minutes every time paged nobody.
+        expr: inferroute_dependency_up == 0 or changes(inferroute_dependency_up[15m]) > 4
+        for: 2m
+        labels:
+          severity: page
+        annotations:
+          summary: "{{ $labels.dependency }} is down for InferRoute at {{ $labels.instance }}"
+          description: "Its check has failed for 2 minutes, or keeps failing and coming back. While /v1/health/ready answers 503, the load balancer sends this instance no traffic. Without Postgres that is after about 10 minutes."
+          runbook: "OPERATIONS.md#inferroutenotready"
+
+      - alert: InferRouteDependenciesUnchecked
+        # InferRouteNotReady reads a series the gateway sets every 15 s. Without it that page can never
+        # fire, and nothing else says so.
+        expr: up{job="inferroute"} == 1 unless on (instance, job) inferroute_dependency_up
+        for: 5m
+        labels:
+          severity: ticket
+        annotations:
+          summary: "{{ $labels.instance }} does not say whether its dependencies are up"
+          description: "It exports no inferroute_dependency_up, so InferRouteNotReady cannot fire for it."
+          runbook: "OPERATIONS.md#inferroutedependenciesunchecked"
+
+      - alert: KeyStoreUnavailable
+        expr: |
+          sum(
+            (
+              inferroute_http_responses_total{cause="key_store_unavailable"}
+                unless inferroute_http_responses_total{cause="key_store_unavailable"} offset 5m
+            ) + 0
+              and on (instance, job) (python_info{job="inferroute"} offset 5m)
+            or increase(inferroute_http_responses_total{cause="key_store_unavailable"}[5m])
+          ) > 0
+        labels:
+          severity: page
+        annotations:
+          summary: "Requests are refused because the key store cannot be read"
+          description: "{{ $value | humanize }} requests got 503 key_registry_unavailable in 5 minutes."
+          runbook: "OPERATIONS.md#keystoreunavailable"
+
+      - alert: GatewayOverloaded
+        expr: |
+          sum by (cause) (
+            (
+              inferroute_gateway_overloaded_total
+                unless inferroute_gateway_overloaded_total offset 10m
+            ) + 0
+              and on (instance, job) (python_info{job="inferroute"} offset 10m)
+            or increase(inferroute_gateway_overloaded_total[10m])
+          ) > 0
+        labels:
+          severity: ticket
+        annotations:
+          summary: "The gateway refused calls because it was full ({{ $labels.cause }})"
+          description: "{{ $value | humanize }} calls got 503 gateway_overloaded in 10 minutes."
+          runbook: "OPERATIONS.md#gatewayoverloaded"
+
+      - alert: LatencyP95High
+        # Calls that did not fail, to their last byte, per model route, once there are 20 in 15 minutes. Most
+        # of it is the provider writing. With those the client gave up on: they are the slowest ones.
+        # histogram_quantile guesses inside a bucket: 120 is a bucket's edge.
+        expr: |
+          histogram_quantile(0.95,
+            sum by (route, le) (rate(inferroute_http_request_duration_seconds_bucket{cause=~"none|client_closed", route=~"/v1/chat/completions|/v1/embeddings"}[15m]))
+          ) > 120
+          and
+          sum by (route) (increase(inferroute_http_request_duration_seconds_count{cause=~"none|client_closed", route=~"/v1/chat/completions|/v1/embeddings"}[15m])) >= 20
+        for: 15m
+        labels:
+          severity: ticket
+        annotations:
+          summary: "One {{ $labels.route }} call in 20 takes {{ $value | humanizeDuration }} or longer"
+          description: "The 95th percentile of calls that did not fail has been above 2 minutes for 15 minutes."
+          runbook: "OPERATIONS.md#latencyp95high"
+
+  - name: inferroute-providers
+    rules:
+      # What half of a provider's streams waited for their first token over a day, up to an hour ago: its own
+      # normal, which FirstTokenSlow compares with. Only for a provider that had 100 of them.
+      - record: inferroute:time_to_first_token_median_seconds:rate1d
+        expr: |
+          histogram_quantile(0.5, sum by (provider, le) (rate(inferroute_time_to_first_token_seconds_bucket[1d] offset 1h)))
+          and
+          sum by (provider) (increase(inferroute_time_to_first_token_seconds_count[1d] offset 1h)) >= 100
+
+      - alert: FirstTokenSlow
+        # Against the provider's own normal, not a fixed limit: 40 s is an outage for one that answers in 1 s,
+        # and an ordinary wait for one that thinks first. Three conditions, so that ordinary traffic never
+        # meets them: half of the streams wait three times the normal wait (and over 5 s: 0.3 s to 1 s is
+        # nobody's ticket), and three in four wait longer than half did. The last is for a provider with two
+        # kinds of calls, short ones and thinking ones: its median jumps from one kind to the other by chance.
+        # From 20 streams in 15 minutes on, so that a few slow calls at night raise nothing.
+        expr: |
+          histogram_quantile(0.5, sum by (provider, le) (rate(inferroute_time_to_first_token_seconds_bucket[15m]))) > 5
+          and
+          histogram_quantile(0.5, sum by (provider, le) (rate(inferroute_time_to_first_token_seconds_bucket[15m])))
+            > 3 * inferroute:time_to_first_token_median_seconds:rate1d
+          and
+          histogram_quantile(0.25, sum by (provider, le) (rate(inferroute_time_to_first_token_seconds_bucket[15m])))
+            > inferroute:time_to_first_token_median_seconds:rate1d
+          and
+          sum by (provider) (increase(inferroute_time_to_first_token_seconds_count[15m])) >= 20
+        for: 15m
+        labels:
+          severity: ticket
+        annotations:
+          summary: "Half of {{ $labels.provider }}'s streams wait {{ $value | humanizeDuration }} or longer for their first token"
+          description: "That is more than three times what half of them waited over the last day."
+          runbook: "OPERATIONS.md#firsttokenslow"
+
+      # The same of all its calls that worked: a plain call to its last byte, a stream to its first event.
+      - record: inferroute:provider_attempt_duration_median_seconds:rate1d
+        expr: |
+          histogram_quantile(0.5, sum by (provider, le) (rate(inferroute_provider_attempt_duration_seconds_bucket{outcome="success"}[1d] offset 1h)))
+          and
+          sum by (provider) (increase(inferroute_provider_attempt_duration_seconds_count{outcome="success"}[1d] offset 1h)) >= 100
+
+      - alert: ProviderCallsSlow
+        # FirstTokenSlow sees streams only, and LatencyP95High nothing under two minutes. A plain call takes as long
+        # as its reply is, so this asks for more than FirstTokenSlow does: half of the calls take over 30 s and five
+        # times the provider's normal, and three in four longer than half did, for half an hour. And not when the
+        # same hour of yesterday was that slow too, which is a batch of long replies that runs every night. A first
+        # such batch does raise it, once. From 20 calls in 15 minutes on.
+        expr: |
+          (
+            histogram_quantile(0.5, sum by (provider, le) (rate(inferroute_provider_attempt_duration_seconds_bucket{outcome="success"}[15m]))) > 30
+            and
+            histogram_quantile(0.5, sum by (provider, le) (rate(inferroute_provider_attempt_duration_seconds_bucket{outcome="success"}[15m])))
+              > 5 * inferroute:provider_attempt_duration_median_seconds:rate1d
+            and
+            histogram_quantile(0.25, sum by (provider, le) (rate(inferroute_provider_attempt_duration_seconds_bucket{outcome="success"}[15m])))
+              > inferroute:provider_attempt_duration_median_seconds:rate1d
+            and
+            sum by (provider) (increase(inferroute_provider_attempt_duration_seconds_count{outcome="success"}[15m])) >= 20
+          )
+          unless
+          histogram_quantile(0.5, sum by (provider, le) (rate(inferroute_provider_attempt_duration_seconds_bucket{outcome="success"}[1h] offset 1d))) > 30
+        for: 30m
+        labels:
+          severity: ticket
+        annotations:
+          summary: "Half of {{ $labels.provider }}'s calls take {{ $value | humanizeDuration }} or longer"
+          description: "That is more than five times what half of them took over the last day."
+          runbook: "OPERATIONS.md#providercallsslow"
+
+      - alert: ProviderErrorRatioHigh
+        # Failures the provider caused (an error, no answer, a reply that could not be used) over every
+        # call meant for it; only once there are at least 20 in 5 minutes, so a single failure at night
+        # raises nothing. A call held back because the provider said it was overloaded is one of them: it
+        # made no attempt, and a provider that asks for a wait gets few.
+        expr: |
+          (
+            sum by (provider) (
+              rate(inferroute_provider_attempts_total{outcome=~"provider_error|unanswered|unusable_reply"}[5m])
+                or rate(inferroute_provider_held_back_total{cause="overloaded"}[5m])
+            )
+              /
+            sum by (provider) (
+              rate(inferroute_provider_attempts_total[5m])
+                or rate(inferroute_provider_held_back_total{cause="overloaded"}[5m])
+            )
+          ) > 0.10
+          and
+          sum by (provider) (
+            increase(inferroute_provider_attempts_total[5m])
+              or increase(inferroute_provider_held_back_total{cause="overloaded"}[5m])
+          ) >= 20
+        for: 10m
+        labels:
+          severity: ticket
+        annotations:
+          summary: "{{ $labels.provider }} fails {{ $value | humanizePercentage }} of its calls"
+          description: "Failover hides most of this from callers, at the price of latency and a second attempt."
+          runbook: "OPERATIONS.md#providererrorratiohigh"
+
+      - alert: ModelFailing
+        # One model of several is lost in its provider's ratio above. More than half of an hour's calls and 20 of them
+        # at least, so a model that is little used, or has one bad minute, raises nothing. Once the model's own breaker
+        # is open few calls are sent, and those, one test after another, fail too. A reply that could not be used is
+        # left out: one tenant's schema can be behind all of a model's.
+        expr: |
+          (
+            sum by (provider, model_family) (increase(inferroute_provider_attempts_total{outcome=~"provider_error|unanswered"}[1h]))
+              /
+            sum by (provider, model_family) (increase(inferroute_provider_attempts_total[1h]))
+          ) > 0.5
+          and
+          sum by (provider, model_family) (increase(inferroute_provider_attempts_total{outcome=~"provider_error|unanswered"}[1h])) >= 20
+        for: 10m
+        labels:
+          severity: ticket
+        annotations:
+          summary: "{{ $labels.model_family }} fails {{ $value | humanizePercentage }} of its calls at {{ $labels.provider }}"
+          description: "The provider's other models hide it: its own error ratio may be low."
+          runbook: "OPERATIONS.md#modelfailing"
+
+      - alert: ProviderRateLimiting
+        # Its own rule: a 429 is not a failure of the provider's (the breaker does not count it), so
+        # ProviderErrorRatioHigh leaves it out, and a provider that refused every call raised nothing. With
+        # the calls held back until its Retry-After is over, or because the tenant's share of the account
+        # is used up: they are most of what a limit costs, and none of them is an attempt (RUN-N1).
+        expr: |
+          (
+            sum by (provider) (
+              rate(inferroute_provider_attempts_total{outcome="rate_limited"}[5m])
+                or rate(inferroute_provider_held_back_total{cause=~"rate_limited|share_used_up"}[5m])
+            )
+              /
+            sum by (provider) (
+              rate(inferroute_provider_attempts_total[5m])
+                or rate(inferroute_provider_held_back_total{cause=~"rate_limited|share_used_up"}[5m])
+            )
+          ) > 0.10
+          and
+          sum by (provider) (
+            increase(inferroute_provider_attempts_total[5m])
+              or increase(inferroute_provider_held_back_total{cause=~"rate_limited|share_used_up"}[5m])
+          ) >= 20
+        for: 10m
+        labels:
+          severity: ticket
+        annotations:
+          summary: "{{ $labels.provider }} rate-limits {{ $value | humanizePercentage }} of its calls"
+          description: "The provider account's limit is reached: calls fail over, or their callers get a 429. Most are held back here until its Retry-After is over."
+          runbook: "OPERATIONS.md#providerratelimiting"
+
+      - alert: ProviderRefusesCallers
+        # A 400, 404, 413 or 422 from a provider is the caller's mistake, unless many callers make it at
+        # once: then it is ours (an account out of credit answered as a 400, a model the provider
+        # retired, a request the gateway builds wrong). Three tenants (one refused once counts too: "any
+        # rise", above), or nearly every call, for a deployment with fewer.
+        expr: |
+          (
+            sum by (provider) (rate(inferroute_provider_attempts_total{outcome="caller_error"}[15m]))
+              /
+            sum by (provider) (rate(inferroute_provider_attempts_total[15m]))
+          ) > 0.20
+          and
+          sum by (provider) (increase(inferroute_provider_attempts_total[15m])) >= 20
+          and
+          (
+            count by (provider) (
+              sum by (provider, tenant_id) (
+                (
+                  inferroute_provider_caller_errors_total
+                    unless inferroute_provider_caller_errors_total offset 15m
+                ) + 0
+                  and on (instance, job) (python_info{job="inferroute"} offset 15m)
+                or increase(inferroute_provider_caller_errors_total[15m])
+              ) > 0
+            ) >= 3
+            or
+            (
+              sum by (provider) (rate(inferroute_provider_attempts_total{outcome="caller_error"}[15m]))
+                /
+              sum by (provider) (rate(inferroute_provider_attempts_total[15m]))
+            ) > 0.90
+          )
+        for: 10m
+        labels:
+          severity: ticket
+        annotations:
+          summary: "{{ $labels.provider }} refuses {{ $value | humanizePercentage }} of its calls as invalid"
+          description: "Several tenants, or nearly every call: look for a cause on our side, such as the account's credit or a retired model."
+          runbook: "OPERATIONS.md#providerrefusescallers"
+
+      - alert: CircuitBreakerOpen
+        expr: inferroute_circuit_breaker_state == 1
+        for: 2m
+        labels:
+          severity: ticket
+        annotations:
+          summary: "The circuit breaker for {{ $labels.provider }} has been open for 2 minutes"
+          description: "No traffic goes to {{ $labels.provider }}; its calls fail over to the other providers."
+          runbook: "OPERATIONS.md#circuitbreakeropen"
+
+      - alert: ProviderOutOfRouting
+        # Only a provider that was in routing within the week: vLLM is always registered, and where no
+        # server runs behind it, it has never been healthy, which is nobody's ticket.
+        expr: inferroute_provider_healthy == 0 and max_over_time(inferroute_provider_healthy[7d]) == 1
+        for: 10m
+        labels:
+          severity: ticket
+        annotations:
+          summary: "{{ $labels.provider }} has been out of routing for 10 minutes at {{ $labels.instance }}"
+          description: "Its models list fails, and no call to its default model has succeeded lately. Calls go to the other providers. When its list answers with an error, it gets those no healthy one can take; when it does not answer, none."
+          runbook: "OPERATIONS.md#provideroutofrouting"
+
+      - alert: MCPReplicaDown
+        # As the instance that sees it worst: one that alone cannot reach the replica has a network problem.
+        # A replica's health is how its last call went, so it says nothing of a tool nobody called for an hour.
+        expr: |
+          min by (tool_name, replica_id) (inferroute_mcp_replica_health) == 0
+          and on (tool_name) sum by (tool_name) (increase(inferroute_mcp_tool_invoke_total[1h])) > 0
+        for: 10m
+        labels:
+          severity: ticket
+        annotations:
+          summary: "Replica {{ $labels.replica_id }} of the MCP tool {{ $labels.tool_name }} has answered no call for 10 minutes"
+          description: "Its calls go to the tool's other replicas. Without one, they fail."
+          runbook: "OPERATIONS.md#mcpreplicadown"
+
+  - name: inferroute-billing
+    rules:
+      - alert: UsageRowsDropped
+        expr: |
+          (
+            (
+              inferroute_usage_rows_dropped_total
+                unless inferroute_usage_rows_dropped_total offset 10m
+            ) + 0
+              and on (instance, job) (python_info{job="inferroute"} offset 10m)
+            or increase(inferroute_usage_rows_dropped_total[10m])
+          ) > 0
+        labels:
+          severity: page
+        annotations:
+          summary: "Usage rows were lost on {{ $labels.instance }}"
+          description: "{{ $value | humanize }} billing rows were dropped in 10 minutes: Postgres refused them as invalid, or it was away and the outbox could not keep them."
+          runbook: "OPERATIONS.md#usagerowsdropped"
+
+      - alert: UsageOutboxNotDraining
+        # Not "bytes > 0": every row goes through the outbox, so a busy gateway nearly always has some there.
+        expr: inferroute_usage_outbox_oldest_row_age_seconds > 300
+        for: 5m
+        labels:
+          severity: page
+        annotations:
+          summary: "Usage rows have waited in the local outbox for 10 minutes on {{ $labels.instance }}"
+          description: "The oldest billing row on this instance's disk has waited {{ $value | humanizeDuration }} for usage_log."
+          runbook: "OPERATIONS.md#usageoutboxnotdraining"
+
+      - alert: CallsInterrupted
+        # A process that dies during a call leaves only this: the next one on its volume counts the calls.
+        expr: |
+          sum by (instance) (
+            (
+              inferroute_usage_attempts_interrupted_total
+                unless inferroute_usage_attempts_interrupted_total offset 1h
+            ) + 0
+              and on (instance, job) (python_info{job="inferroute"} offset 1h)
+            or increase(inferroute_usage_attempts_interrupted_total[1h])
+          ) > 0
+        labels:
+          severity: ticket
+        annotations:
+          summary: "A gateway process died during calls to a provider, found at {{ $labels.instance }}"
+          description: "{{ $value | humanize }} calls were cut off in the last hour and are billed at their bound: a crash, an out-of-memory kill, or a stop that did not wait for the drain."
+          runbook: "OPERATIONS.md#callsinterrupted"
+
+      - alert: CostUnknown
+        # The tenants' calls have a model and the gateway's own a purpose, so `or` drops no series of either.
+        expr: |
+          sum by (model, purpose) (
+            (
+              inferroute_cost_unknown_total
+                unless inferroute_cost_unknown_total offset 1h
+            ) + 0
+              and on (instance, job) (python_info{job="inferroute"} offset 1h)
+            or increase(inferroute_cost_unknown_total[1h])
+            or (
+              inferroute_gateway_cost_unknown_total
+                unless inferroute_gateway_cost_unknown_total offset 1h
+            ) + 0
+              and on (instance, job) (python_info{job="inferroute"} offset 1h)
+            or increase(inferroute_gateway_cost_unknown_total[1h])
+          ) > 0
+        labels:
+          severity: ticket
+        annotations:
+          summary: "{{ if $labels.model }}Calls to {{ $labels.model }}{{ else }}The gateway's own calls ({{ $labels.purpose }}){{ end }} were billed at an unknown price"
+          description: "cost_usd was null for {{ $value | humanize }} calls in an hour: spend metrics and budgets under-count them."
+          runbook: "OPERATIONS.md#costunknown"
+
+      - alert: SpendPerHourHigh
+        # The gateway's own paid calls too (the classifier, the semantic cache, shadow traffic): no tenant is billed
+        # for them, and by default no cap stops them. `or` joins the two, and either may be missing: no series shares its labels.
+        expr: |
+          sum(
+            increase(inferroute_cost_usd_total[1h])
+              or increase(inferroute_gateway_cost_usd_total[1h])
+          ) > 50
+        labels:
+          severity: ticket
+        annotations:
+          summary: "Spend in the last hour is ${{ $value | printf \"%.2f\" }}, above $50"
+          description: "Every tenant and the gateway's own calls together, at list prices. The dashboard's spend panels say whose."
+          runbook: "OPERATIONS.md#spendperhourhigh"
+
+  - name: inferroute-limits
+    rules:
+      - alert: LimitChecksFailingOpen
+        expr: |
+          sum by (limit) (
+            (
+              inferroute_limit_checks_failed_open_total
+                unless inferroute_limit_checks_failed_open_total offset 5m
+            ) + 0
+              and on (instance, job) (python_info{job="inferroute"} offset 5m)
+            or increase(inferroute_limit_checks_failed_open_total[5m])
+          ) > 0
+        labels:
+          severity: page
+        annotations:
+          summary: "{{ $labels.limit }} checks are letting requests through uncounted"
+          description: "Redis could not be asked, so {{ $value | humanize }} requests in 5 minutes passed their {{ $labels.limit }} limit unchecked."
+          runbook: "OPERATIONS.md#limitchecksfailingopen"
+
+      - alert: BudgetStoreErrors
+        expr: |
+          sum(
+            (
+              inferroute_limit_checks_without_store_total{limit="budget"}
+                unless inferroute_limit_checks_without_store_total{limit="budget"} offset 5m
+            ) + 0
+              and on (instance, job) (python_info{job="inferroute"} offset 5m)
+            or increase(inferroute_limit_checks_without_store_total{limit="budget"}[5m])
+          ) > 0
+          or
+          sum(
+            (
+              inferroute_budget_settle_failures_total
+                unless inferroute_budget_settle_failures_total offset 5m
+            ) + 0
+              and on (instance, job) (python_info{job="inferroute"} offset 5m)
+            or increase(inferroute_budget_settle_failures_total[5m])
+          ) > 0
+        labels:
+          severity: page
+        annotations:
+          summary: "The budget ledger cannot be reached"
+          description: "Capped tenants get 503 limits_unavailable, and settled costs are missing from the ledger."
+          runbook: "OPERATIONS.md#budgetstoreerrors"
+
+      - alert: LedgerRedisBreakerOpen
+        expr: inferroute_redis_breaker_open{client="ledger"} == 1
+        for: 1m
+        labels:
+          severity: page
+        annotations:
+          summary: "The ledger Redis has stopped answering {{ $labels.instance }}"
+          description: "Budgets, quotas and rate limits are not being checked against Redis."
+          runbook: "OPERATIONS.md#ledgerredisbreakeropen"
+
+      - alert: CacheRedisBreakerOpen
+        expr: inferroute_redis_breaker_open{client="cache"} == 1
+        for: 10m
+        labels:
+          severity: ticket
+        annotations:
+          summary: "The cache Redis has not answered {{ $labels.instance }} for 10 minutes"
+          description: "Nothing fails, but every lookup misses: each call is made and paid for again."
+          runbook: "OPERATIONS.md#cacheredisbreakeropen"
+
+      - alert: BudgetLedgerDrift
+        expr: inferroute_budget_ledger_drift_usd{direction="ledger_below_log"} > 1
+        labels:
+          severity: ticket
+        annotations:
+          summary: "The budget ledger was ${{ $value | printf \"%.2f\" }} below usage_log at the last reconcile"
+          description: "The reconcile raised the ledger to the log; find out why spend went missing."
+          runbook: "OPERATIONS.md#budgetledgerdrift"
+
+      - alert: BudgetReconcileStale
+        # One instance a night takes the lock and reconciles; every instance exports the last success
+        # any of them recorded in the ledger Redis (app/budget/rebuild.py), so the cluster's newest is
+        # the one that counts. 0 everywhere: the reconcile is off (or Redis was never read).
+        expr: |
+          time() - max by (job) (inferroute_budget_reconcile_last_success_timestamp_seconds) > 26 * 3600
+          and
+          max by (job) (inferroute_budget_reconcile_last_success_timestamp_seconds) > 0
+        labels:
+          severity: ticket
+        annotations:
+          summary: "The nightly budget reconcile has not finished on any instance for over a day"
+          description: "Ledger drift is not being caught."
+          runbook: "OPERATIONS.md#budgetreconcilestale"
+
+  - name: inferroute-tracing
+    rules:
+      - alert: TraceSpansLost
+        expr: |
+          sum by (instance) (rate(inferroute_trace_spans_exported_total{outcome=~"failed|dropped"}[15m]))
+            /
+          sum by (instance) (rate(inferroute_trace_spans_exported_total[15m]))
+            > 0.10
+        for: 30m
+        labels:
+          severity: ticket
+        annotations:
+          summary: "{{ $labels.instance }} loses {{ $value | humanizePercentage }} of its trace spans"
+          description: "The trace collector refuses them or does not answer. Calls are not affected, but nobody can look one up."
+          runbook: "OPERATIONS.md#tracespanslost"
+
+  - name: inferroute-backups
+    rules:
+      - alert: BackupStale
+        # Written by ops/backup/pg_backup.sh, not by the gateway: node_exporter's textfile collector
+        # exports it (ops/deploy/). No series at all is as bad as an old one, since nothing else says that
+        # the job was never set up. Where the Postgres host makes the backups, silence it for good.
+        expr: |
+          time() - max(inferroute_backup_last_success_timestamp_seconds) > 26 * 3600
+          or
+          absent(inferroute_backup_last_success_timestamp_seconds)
+        for: 1h
+        labels:
+          severity: ticket
+        annotations:
+          summary: "Postgres has had no good backup for over 26 hours, or none is reported"
+          description: "The bill of record is in Postgres. The nightly backup failed, did not run, or its metric is not scraped."
+          runbook: "OPERATIONS.md#backupstale"
+
+      - alert: BackupShrunk
+        # A dump of the wrong database, or of one that lost its tables, is whole and restores: only its size tells.
+        # Against the largest of a week, so one bad night cannot become the measure of the next.
+        expr: |
+          max(inferroute_backup_last_size_bytes)
+            < 0.5 * max(max_over_time(inferroute_backup_last_size_bytes[7d]))
+        labels:
+          severity: ticket
+        annotations:
+          summary: "The last Postgres backup is {{ $value | humanize1024 }}B, under half the largest of the week"
+          description: "It was written and read back, but much of what the ones before it held is not in it."
+          runbook: "OPERATIONS.md#backupshrunk"
+
+  # What stops a process that has no bug: the CPU, the memory and the disk it runs on (RUN-R1, RUN-R5).
+  # The node_ series are the one-host deployment's (ops/deploy/), whose node_exporter sees Docker's own
+  # disk. A deployment with managed stores watches those disks where they are.
+  - name: inferroute-resources
+    rules:
+      - alert: InferRouteCpuHigh
+        # The number OPERATIONS.md, "Sizing", says to add instances at. One process uses one CPU at most.
+        expr: rate(process_cpu_seconds_total{job="inferroute"}[10m]) > 0.5
+        for: 10m
+        labels:
+          severity: ticket
+        annotations:
+          summary: "InferRoute at {{ $labels.instance }} uses {{ $value | humanizePercentage }} of its CPU"
+          description: "Above 50% there is little left for a burst, and past about 80% every call on the instance waits. Add an instance."
+          runbook: "OPERATIONS.md#inferroutecpuhigh"
+
+      - alert: InferRouteLateLoop
+        # What callers feel of a full CPU, and of a CPU that others on the host take: up to 0.07 s with room
+        # left, and 0.18 to 1.3 s once a process is sent more than it can serve. At 0.18 one caller in 16 could
+        # not connect: with a connection for each call they wait outside the process, so its own delay says
+        # little of theirs. The table is in OPERATIONS.md.
+        expr: |
+          rate(inferroute_event_loop_delay_seconds_sum[5m])
+            /
+          rate(inferroute_event_loop_delay_seconds_count[5m])
+            > 0.1
+        for: 5m
+        labels:
+          severity: page
+        annotations:
+          summary: "Every call on {{ $labels.instance }} waits {{ $value | humanizeDuration }} or more for the CPU"
+          description: "The process has more work than one CPU can do, so all its tenants wait, and new connections wait longer still. Add an instance, or find who sends so much."
+          runbook: "OPERATIONS.md#inferroutelateloop"
+
+      - alert: InferRouteLoopStalls
+        # The page above reads an average: a loop that stops for 20 s in every 5 minutes is 0.04 s there. Here each
+        # stop counts, as one measurement over 2.5 s. More work than the CPU can do gives 0.2 to 1.3 s, and the largest
+        # requests 0.3, so neither comes here; a laptop that slept or one bad moment of the host does, once. Three an
+        # hour is something in the process that stops it again and again.
+        expr: |
+          increase(inferroute_event_loop_delay_seconds_count[1h])
+            - ignoring (le)
+          increase(inferroute_event_loop_delay_seconds_bucket{le="2.5"}[1h])
+            > 2.5
+        labels:
+          severity: ticket
+        annotations:
+          summary: "{{ $labels.instance }} stood still {{ $value | printf \"%.0f\" }} times in an hour, for over 2.5 s each"
+          description: "Every call on the instance waited meanwhile. The average delay hides it."
+          runbook: "OPERATIONS.md#inferroutelateloop"
+
+      - alert: InferRouteMemoryHigh
+        expr: process_resident_memory_bytes{job="inferroute"} / on (instance, job) inferroute_memory_limit_bytes > 0.8
+        for: 15m
+        labels:
+          severity: ticket
+        annotations:
+          summary: "InferRoute at {{ $labels.instance }} uses {{ $value | humanizePercentage }} of the memory it may have"
+          description: "At 100% the kernel kills the process, and every call in flight on it is cut off."
+          runbook: "OPERATIONS.md#inferroutememoryhigh"
+
+      - alert: InferRouteMemoryAlmostOut
+        expr: process_resident_memory_bytes{job="inferroute"} / on (instance, job) inferroute_memory_limit_bytes > 0.9
+        for: 5m
+        labels:
+          severity: page
+        annotations:
+          summary: "InferRoute at {{ $labels.instance }} is about to be killed: {{ $value | humanizePercentage }} of its memory is used"
+          description: "At 100% the kernel kills the process, and every call in flight on it is cut off."
+          runbook: "OPERATIONS.md#inferroutememoryhigh"
+
+      - alert: InferRouteOpenFilesHigh
+        # A connection is an open file. Linux only: the client library reads both numbers from /proc.
+        expr: process_open_fds{job="inferroute"} / process_max_fds{job="inferroute"} > 0.8
+        for: 15m
+        labels:
+          severity: ticket
+        annotations:
+          summary: "InferRoute at {{ $labels.instance }} has {{ $value | humanizePercentage }} of the files open that it may"
+          description: "At 100% it refuses new calls with a 503, and may close connections without an answer."
+          runbook: "OPERATIONS.md#inferrouteopenfileshigh"
+
+      - alert: InferRouteOpenFilesAlmostOut
+        # Over five minutes: a scrape is a connection too, and some fail once there is no file left.
+        expr: avg_over_time(process_open_fds{job="inferroute"}[5m]) / avg_over_time(process_max_fds{job="inferroute"}[5m]) > 0.95
+        for: 2m
+        labels:
+          severity: page
+        annotations:
+          summary: "InferRoute at {{ $labels.instance }} is out of files to open: {{ $value | humanizePercentage }} are in use"
+          description: "It refuses new calls with a 503, for every tenant, and may close connections without an answer."
+          runbook: "OPERATIONS.md#inferrouteopenfileshigh"
+
+      - alert: LogLinesLost
+        # Calls go on without their log. What is lost for good is a line that is the only record of a usage row, and
+        # UsageRowsDropped has paged for the row itself. A write lasts microseconds while anybody reads.
+        expr: |
+          sum by (instance, job) (increase(inferroute_log_lines_lost_total[30m])) > 0
+            or
+          inferroute_log_write_stuck_seconds > 60
+        labels:
+          severity: ticket
+        annotations:
+          summary: "The log of {{ $labels.instance }} is not read, or not fast enough"
+          description: "The gateway keeps its newest lines in memory for the reader and drops the oldest. A process that dies now takes those with it."
+          runbook: "OPERATIONS.md#loglineslost"
+
+      - alert: HostMemoryLow
+        # The stores have no limit of their own there: the kernel kills whichever is largest.
+        expr: node_memory_MemAvailable_bytes{job="inferroute-backup"} / node_memory_MemTotal_bytes{job="inferroute-backup"} < 0.1
+        for: 10m
+        labels:
+          severity: page
+        annotations:
+          summary: "The host that {{ $labels.instance }} runs on has {{ $value | humanizePercentage }} of its memory left"
+          description: "When it runs out, the kernel kills a process of its choice: the gateway, Postgres or a Redis."
+          runbook: "OPERATIONS.md#inferroutememoryhigh"
+
+      - alert: OutboxNotWritable
+        # At once, and by itself: such a volume has room, so OutboxDiskLow says nothing, and the rows go straight to
+        # Postgres, so nothing is lost until Postgres goes away or the process is killed. Then nothing says so. The
+        # same for a file there that cannot be read: the rows of all others go past it, so no other alert has it.
+        expr: inferroute_usage_outbox_writable == 0
+        labels:
+          severity: page
+        annotations:
+          summary: "{{ $labels.instance }} cannot write or read its usage outbox"
+          description: "Either no new usage row can be kept: each call it is killed during, and each call served with Postgres away, is billed to nobody. Or a file that an earlier process left there cannot be read, and what is in it is not billed. The log names the file."
+          runbook: "OPERATIONS.md#outboxnotwritable"
+
+      - alert: OutboxDiskLow
+        # Twice INFERROUTE_USAGE_OUTBOX_MIN_FREE_BYTES as the instance has it (256 MiB), below which rows that
+        # wait make it not ready. A volume that cannot be asked counts as full.
+        expr: inferroute_usage_outbox_free_bytes < on (instance, job) 2 * inferroute_usage_outbox_min_free_bytes
+        for: 2m
+        labels:
+          severity: page
+        annotations:
+          summary: "The disk of the usage outbox on {{ $labels.instance }} has {{ $value | humanize1024 }}B left"
+          description: "When it is full and Postgres does not take rows either, calls are served and their billing rows are lost."
+          runbook: "OPERATIONS.md#outboxdisklow"
+
+      - alert: HostDiskFilling
+        expr: node_filesystem_avail_bytes{job="inferroute-backup"} / node_filesystem_size_bytes{job="inferroute-backup"} < 0.2
+        for: 15m
+        labels:
+          severity: ticket
+        annotations:
+          summary: "{{ $labels.device }} of the host has {{ $value | humanizePercentage }} of its space left"
+          description: "The outbox, Postgres, the ledger Redis, the backups and Prometheus share it."
+          runbook: "OPERATIONS.md#outboxdisklow"
+
+      - alert: HostDiskAlmostFull
+        expr: node_filesystem_avail_bytes{job="inferroute-backup"} / node_filesystem_size_bytes{job="inferroute-backup"} < 0.1
+        for: 5m
+        labels:
+          severity: page
+        annotations:
+          summary: "{{ $labels.device }} of the host is almost full: {{ $value | humanizePercentage }} of its space is left"
+          description: "The outbox, Postgres, the ledger Redis, the backups and Prometheus share it: when it is full, billing rows are lost and the stores stop."
+          runbook: "OPERATIONS.md#outboxdisklow"

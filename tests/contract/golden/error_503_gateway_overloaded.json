@@ -1,0 +1,36 @@
+{
+  "case": "error_503_gateway_overloaded",
+  "describes": "The gateway is full; nothing was sent: wait Retry-After",
+  "client_should": "retry",
+  "request": {
+    "method": "POST",
+    "path": "/v1/chat/completions",
+    "body": {
+      "model": "claude-sonnet-5-5",
+      "messages": [
+        {
+          "role": "user",
+          "content": "hi"
+        }
+      ],
+      "max_tokens": 100
+    }
+  },
+  "response": {
+    "status": 503,
+    "headers": {
+      "content-type": "application/json",
+      "retry-after": "1",
+      "x-inferroute-billed": "no"
+    },
+    "body": {
+      "error": {
+        "message": "The gateway is at its limit of calls in flight; try again shortly",
+        "type": "server_error",
+        "param": null,
+        "code": "gateway_overloaded"
+      },
+      "detail": "The gateway is at its limit of calls in flight; try again shortly"
+    }
+  }
+}

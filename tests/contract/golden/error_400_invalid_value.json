@@ -1,0 +1,36 @@
+{
+  "case": "error_400_invalid_value",
+  "describes": "The caller's request is malformed: error.param names the field",
+  "client_should": "not retry",
+  "request": {
+    "method": "POST",
+    "path": "/v1/chat/completions",
+    "body": {
+      "model": "claude-sonnet-5-5",
+      "messages": [
+        {
+          "role": "user",
+          "content": "hi"
+        }
+      ],
+      "max_tokens": 100,
+      "max_completion_tokens": 20
+    }
+  },
+  "response": {
+    "status": 400,
+    "headers": {
+      "content-type": "application/json",
+      "x-inferroute-billed": "no"
+    },
+    "body": {
+      "error": {
+        "message": "max_tokens and max_completion_tokens disagree; send one of them",
+        "type": "invalid_request_error",
+        "param": "max_completion_tokens",
+        "code": "invalid_value"
+      },
+      "detail": "max_tokens and max_completion_tokens disagree; send one of them"
+    }
+  }
+}

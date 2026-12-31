@@ -9,7 +9,7 @@ import pytest
 from mcp import Client
 from mcp.server.lowlevel import Server
 
-from app.mcp.gateway import MCPGateway, MCPToolError
+from app.mcp.gateway import MCPGateway, MCPToolError, MCPToolNotFound
 from app.mcp.registry import MCPRegistry
 
 
@@ -29,7 +29,7 @@ def search_server(tag: str) -> Server:
 
 
 def factory(servers: dict, calls: list):
-    def make(endpoint):
+    def make(endpoint, _):
         calls.append(endpoint)
         target = servers[endpoint]
         if isinstance(target, Exception):
@@ -39,10 +39,21 @@ def factory(servers: dict, calls: list):
 
 
 @pytest.mark.asyncio
-async def test_invoke_no_replicas():
+async def test_invoke_an_unregistered_tool_is_not_found():
     gateway = MCPGateway(MCPRegistry())
-    with pytest.raises(RuntimeError, match="No healthy replicas"):
+    with pytest.raises(MCPToolNotFound):
         await gateway.invoke("nonexistent", {})
+
+
+@pytest.mark.asyncio
+async def test_a_replica_marked_unhealthy_is_still_tried_and_recovers():
+    # It was skipped for good ("No healthy replicas"): its circuit breaker now decides.
+    registry = MCPRegistry()
+    registry.register("search", "replica_1", "mcp://a")
+    registry.mark_unhealthy("search", "replica_1")
+    gateway = MCPGateway(registry, factory({"mcp://a": search_server("a")}, []))
+    assert await gateway.invoke("search", {"query": "x"}) == {"result": "a:x"}
+    assert len(registry.get_healthy("search")) == 1
 
 
 @pytest.mark.asyncio

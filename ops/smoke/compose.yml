@@ -1,0 +1,17 @@
+# What ops/smoke_image.sh adds to ops/deploy/compose.yml: a provider that costs nothing, and the
+# address the gateway finds it at. Never part of a deployment.
+services:
+  provider:
+    image: ${GATEWAY_IMAGE:?set by ops/smoke_image.sh}  # any image with a Python: this one is here already
+    command: ["python", "/smoke/fake_provider.py"]
+    volumes: ["${SMOKE_DIR:?set by ops/smoke_image.sh}:/smoke:ro"]
+    healthcheck: {disable: true}
+
+  gateway:
+    environment:
+      INFERROUTE_GROQ_API_KEY: gsk-fake  # Groq's slot, whose address is a setting
+      INFERROUTE_GROQ_BASE_URL: http://provider:8000/v1
+      INFERROUTE_TRACING_ENABLED: "false"
+    depends_on:
+      provider: {condition: service_started}
+    restart: "no"  # a gateway that dies must be seen dead

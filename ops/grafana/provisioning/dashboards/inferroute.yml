@@ -1,0 +1,10 @@
+# Loads every dashboard JSON in /var/lib/grafana/dashboards (ops/grafana/dashboards, mounted read-only).
+apiVersion: 1
+providers:
+  - name: inferroute
+    folder: InferRoute
+    type: file
+    disableDeletion: true
+    allowUiUpdates: false
+    options:
+      path: /var/lib/grafana/dashboards

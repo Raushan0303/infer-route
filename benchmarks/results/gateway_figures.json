@@ -1,0 +1,508 @@
+{
+  "measured_at": "2026-12-28T20:42:11+00:00",
+  "commit": "9c46b5289b83d95613ff5a82ac7ae44cca4dd50d",
+  "uncommitted_changes": false,
+  "machine": {
+    "processor": "Apple M4 Pro",
+    "cpus": 12,
+    "architecture": "arm64",
+    "system": "macOS-26.5.1-arm64-arm-64bit-Mach-O",
+    "python": "3.14.6"
+  },
+  "load_average_before": 2.8,
+  "load_average_after": 4.1,
+  "setup": {
+    "gateway": "one process, app.serve, keys mode, Postgres key store",
+    "on": [
+      "rate limit",
+      "in-flight limit",
+      "token quota",
+      "USD budget",
+      "exact cache",
+      "usage rows and outbox"
+    ],
+    "off": [
+      "semantic cache (its default)",
+      "tracing export",
+      "RAG",
+      "MCP"
+    ],
+    "stub_provider_ms": 50.0,
+    "note": "provider, gateway, stores and callers share the machine"
+  },
+  "added_latency": [
+    {
+      "at_a_time": 1,
+      "calls_a_round": 100,
+      "rounds": [
+        {
+          "direct": {
+            "p50_ms": 53.66,
+            "p95_ms": 54.47
+          },
+          "through_gateway": {
+            "p50_ms": 66.47,
+            "p95_ms": 70.45
+          },
+          "added_p50_ms": 12.81,
+          "added_p95_ms": 15.98,
+          "calls_a_second": 15.1,
+          "direct_calls_a_second": 18.7
+        },
+        {
+          "direct": {
+            "p50_ms": 53.35,
+            "p95_ms": 54.32
+          },
+          "through_gateway": {
+            "p50_ms": 65.66,
+            "p95_ms": 69.64
+          },
+          "added_p50_ms": 12.31,
+          "added_p95_ms": 15.32,
+          "calls_a_second": 15.3,
+          "direct_calls_a_second": 18.7
+        },
+        {
+          "direct": {
+            "p50_ms": 53.39,
+            "p95_ms": 54.43
+          },
+          "through_gateway": {
+            "p50_ms": 65.76,
+            "p95_ms": 70.05
+          },
+          "added_p50_ms": 12.37,
+          "added_p95_ms": 15.62,
+          "calls_a_second": 15.2,
+          "direct_calls_a_second": 18.8
+        }
+      ],
+      "added_p50_ms": 12.37,
+      "added_p95_ms": 15.62,
+      "calls_a_second": 15.2
+    },
+    {
+      "at_a_time": 8,
+      "calls_a_round": 400,
+      "rounds": [
+        {
+          "direct": {
+            "p50_ms": 53.2,
+            "p95_ms": 55.02
+          },
+          "through_gateway": {
+            "p50_ms": 63.04,
+            "p95_ms": 70.26
+          },
+          "added_p50_ms": 9.84,
+          "added_p95_ms": 15.24,
+          "calls_a_second": 125.8,
+          "direct_calls_a_second": 150.0
+        },
+        {
+          "direct": {
+            "p50_ms": 53.36,
+            "p95_ms": 55.4
+          },
+          "through_gateway": {
+            "p50_ms": 64.39,
+            "p95_ms": 70.3
+          },
+          "added_p50_ms": 11.03,
+          "added_p95_ms": 14.9,
+          "calls_a_second": 124.5,
+          "direct_calls_a_second": 150.0
+        },
+        {
+          "direct": {
+            "p50_ms": 53.34,
+            "p95_ms": 56.81
+          },
+          "through_gateway": {
+            "p50_ms": 62.44,
+            "p95_ms": 68.39
+          },
+          "added_p50_ms": 9.1,
+          "added_p95_ms": 11.58,
+          "calls_a_second": 126.3,
+          "direct_calls_a_second": 149.0
+        }
+      ],
+      "added_p50_ms": 9.84,
+      "added_p95_ms": 14.9,
+      "calls_a_second": 125.8
+    },
+    {
+      "at_a_time": 32,
+      "calls_a_round": 1200,
+      "rounds": [
+        {
+          "direct": {
+            "p50_ms": 53.44,
+            "p95_ms": 56.76
+          },
+          "through_gateway": {
+            "p50_ms": 86.27,
+            "p95_ms": 132.14
+          },
+          "added_p50_ms": 32.83,
+          "added_p95_ms": 75.38,
+          "calls_a_second": 342.6,
+          "direct_calls_a_second": 586.6
+        },
+        {
+          "direct": {
+            "p50_ms": 53.26,
+            "p95_ms": 56.25
+          },
+          "through_gateway": {
+            "p50_ms": 86.83,
+            "p95_ms": 128.12
+          },
+          "added_p50_ms": 33.57,
+          "added_p95_ms": 71.87,
+          "calls_a_second": 348.2,
+          "direct_calls_a_second": 592.0
+        },
+        {
+          "direct": {
+            "p50_ms": 53.05,
+            "p95_ms": 56.96
+          },
+          "through_gateway": {
+            "p50_ms": 84.49,
+            "p95_ms": 136.29
+          },
+          "added_p50_ms": 31.44,
+          "added_p95_ms": 79.33,
+          "calls_a_second": 349.4,
+          "direct_calls_a_second": 593.1
+        }
+      ],
+      "added_p50_ms": 32.83,
+      "added_p95_ms": 75.38,
+      "calls_a_second": 348.2
+    }
+  ],
+  "exact_hit": {
+    "calls": 300,
+    "p50_ms": 2.58,
+    "p95_ms": 3.9
+  },
+  "calls_in_flight": [
+    {
+      "calls_a_second": 16.7,
+      "reply_s": 3.0,
+      "in_flight": 50,
+      "calls": 166,
+      "answers": {
+        "200": 166
+      },
+      "added_p50_ms": 18.23,
+      "added_p95_ms": 25.42,
+      "cpu_ms_per_call": 11.22
+    },
+    {
+      "calls_a_second": 33.3,
+      "reply_s": 3.0,
+      "in_flight": 100,
+      "calls": 333,
+      "answers": {
+        "200": 333
+      },
+      "added_p50_ms": 16.0,
+      "added_p95_ms": 23.19,
+      "cpu_ms_per_call": 9.34
+    },
+    {
+      "calls_a_second": 66.7,
+      "reply_s": 3.0,
+      "in_flight": 200,
+      "calls": 666,
+      "answers": {
+        "200": 666
+      },
+      "added_p50_ms": 12.02,
+      "added_p95_ms": 18.92,
+      "cpu_ms_per_call": 6.59
+    },
+    {
+      "calls_a_second": 133.3,
+      "reply_s": 3.0,
+      "in_flight": 400,
+      "calls": 1333,
+      "answers": {
+        "200": 1189,
+        "503 gateway_overloaded": 144
+      },
+      "added_p50_ms": 8.22,
+      "added_p95_ms": 18.31,
+      "cpu_ms_per_call": 3.58
+    }
+  ],
+  "calls_a_second": {
+    "keeps_up_means": "every call answered, and p95 of the added wait under 100 ms",
+    "one_process_keeps_up_with": 200,
+    "steps": [
+      {
+        "calls_a_second": 50,
+        "reply_s": 1.0,
+        "in_flight": 50,
+        "calls": 500,
+        "answers": {
+          "200": 500
+        },
+        "added_p50_ms": 12.81,
+        "added_p95_ms": 20.02,
+        "cpu_ms_per_call": 7.36
+      },
+      {
+        "calls_a_second": 100,
+        "reply_s": 1.0,
+        "in_flight": 100,
+        "calls": 1000,
+        "answers": {
+          "200": 1000
+        },
+        "added_p50_ms": 8.77,
+        "added_p95_ms": 16.0,
+        "cpu_ms_per_call": 4.34
+      },
+      {
+        "calls_a_second": 150,
+        "reply_s": 1.0,
+        "in_flight": 150,
+        "calls": 1500,
+        "answers": {
+          "200": 1500
+        },
+        "added_p50_ms": 6.72,
+        "added_p95_ms": 12.02,
+        "cpu_ms_per_call": 2.9
+      },
+      {
+        "calls_a_second": 200,
+        "reply_s": 1.0,
+        "in_flight": 200,
+        "calls": 2000,
+        "answers": {
+          "200": 2000
+        },
+        "added_p50_ms": 5.64,
+        "added_p95_ms": 14.4,
+        "cpu_ms_per_call": 2.46
+      },
+      {
+        "calls_a_second": 250,
+        "reply_s": 1.0,
+        "in_flight": 250,
+        "calls": 2500,
+        "answers": {
+          "200": 2500
+        },
+        "added_p50_ms": 6.73,
+        "added_p95_ms": 294.37,
+        "cpu_ms_per_call": 2.54
+      },
+      {
+        "calls_a_second": 250,
+        "reply_s": 1.0,
+        "in_flight": 250,
+        "calls": 2500,
+        "answers": {
+          "200": 2500
+        },
+        "added_p50_ms": 6.38,
+        "added_p95_ms": 262.33,
+        "cpu_ms_per_call": 2.51
+      }
+    ]
+  },
+  "streams": {
+    "openai": {
+      "keeps_up_means": "every stream whole, p95 of the first chunk's wait and of a later chunk's delay under 100 ms",
+      "chunks_a_second_each": 50,
+      "one_process_keeps_up_with": 300,
+      "steps": [
+        {
+          "streams": 50,
+          "whole": 50,
+          "statuses": {
+            "200": 50
+          },
+          "cpus_used": 0.3,
+          "cpu_us_per_chunk": 126.2,
+          "chunk_late_p50_ms": 1.4,
+          "chunk_late_p95_ms": 3.0,
+          "first_chunk_p95_ms": 10.5
+        },
+        {
+          "streams": 100,
+          "whole": 100,
+          "statuses": {
+            "200": 100
+          },
+          "cpus_used": 0.31,
+          "cpu_us_per_chunk": 69.9,
+          "chunk_late_p50_ms": 1.2,
+          "chunk_late_p95_ms": 4.4,
+          "first_chunk_p95_ms": 37.9
+        },
+        {
+          "streams": 150,
+          "whole": 150,
+          "statuses": {
+            "200": 150
+          },
+          "cpus_used": 0.33,
+          "cpu_us_per_chunk": 53.5,
+          "chunk_late_p50_ms": 1.2,
+          "chunk_late_p95_ms": 4.9,
+          "first_chunk_p95_ms": 11.4
+        },
+        {
+          "streams": 200,
+          "whole": 200,
+          "statuses": {
+            "200": 200
+          },
+          "cpus_used": 0.39,
+          "cpu_us_per_chunk": 48.8,
+          "chunk_late_p50_ms": 1.7,
+          "chunk_late_p95_ms": 3.6,
+          "first_chunk_p95_ms": 12.2
+        },
+        {
+          "streams": 300,
+          "whole": 300,
+          "statuses": {
+            "200": 300
+          },
+          "cpus_used": 0.52,
+          "cpu_us_per_chunk": 48.2,
+          "chunk_late_p50_ms": 2.7,
+          "chunk_late_p95_ms": 5.3,
+          "first_chunk_p95_ms": 16.3
+        },
+        {
+          "streams": 400,
+          "whole": 360,
+          "statuses": {
+            "200": 360,
+            "503": 40
+          },
+          "cpus_used": 0.61,
+          "cpu_us_per_chunk": 45.2,
+          "chunk_late_p50_ms": 2.7,
+          "chunk_late_p95_ms": 6.2,
+          "first_chunk_p95_ms": 20.1
+        },
+        {
+          "streams": 400,
+          "whole": 360,
+          "statuses": {
+            "200": 360,
+            "503": 40
+          },
+          "cpus_used": 0.6,
+          "cpu_us_per_chunk": 44.7,
+          "chunk_late_p50_ms": 3.0,
+          "chunk_late_p95_ms": 6.5,
+          "first_chunk_p95_ms": 18.3
+        }
+      ]
+    },
+    "claude": {
+      "keeps_up_means": "every stream whole, p95 of the first chunk's wait and of a later chunk's delay under 100 ms",
+      "chunks_a_second_each": 50,
+      "one_process_keeps_up_with": 200,
+      "steps": [
+        {
+          "streams": 50,
+          "whole": 50,
+          "statuses": {
+            "200": 50
+          },
+          "cpus_used": 0.29,
+          "cpu_us_per_chunk": 122.8,
+          "chunk_late_p50_ms": 1.6,
+          "chunk_late_p95_ms": 3.4,
+          "first_chunk_p95_ms": 10.7
+        },
+        {
+          "streams": 100,
+          "whole": 100,
+          "statuses": {
+            "200": 100
+          },
+          "cpus_used": 0.31,
+          "cpu_us_per_chunk": 71.1,
+          "chunk_late_p50_ms": 1.3,
+          "chunk_late_p95_ms": 3.6,
+          "first_chunk_p95_ms": 12.5
+        },
+        {
+          "streams": 150,
+          "whole": 150,
+          "statuses": {
+            "200": 150
+          },
+          "cpus_used": 0.42,
+          "cpu_us_per_chunk": 67.4,
+          "chunk_late_p50_ms": 2.1,
+          "chunk_late_p95_ms": 4.1,
+          "first_chunk_p95_ms": 14.1
+        },
+        {
+          "streams": 200,
+          "whole": 200,
+          "statuses": {
+            "200": 200
+          },
+          "cpus_used": 0.53,
+          "cpu_us_per_chunk": 67.3,
+          "chunk_late_p50_ms": 2.2,
+          "chunk_late_p95_ms": 5.4,
+          "first_chunk_p95_ms": 17.2
+        },
+        {
+          "streams": 300,
+          "whole": 300,
+          "statuses": {
+            "200": 300
+          },
+          "cpus_used": 0.73,
+          "cpu_us_per_chunk": 68.2,
+          "chunk_late_p50_ms": 3.4,
+          "chunk_late_p95_ms": 9.1,
+          "first_chunk_p95_ms": 141.7
+        },
+        {
+          "streams": 300,
+          "whole": 300,
+          "statuses": {
+            "200": 300
+          },
+          "cpus_used": 0.73,
+          "cpu_us_per_chunk": 68.7,
+          "chunk_late_p50_ms": 3.9,
+          "chunk_late_p95_ms": 9.5,
+          "first_chunk_p95_ms": 102.9
+        }
+      ]
+    }
+  },
+  "long_reply": {
+    "openai": {
+      "chunks": 2000,
+      "cpu_ms_whole": 13.6,
+      "cpu_ms_streamed": 250.2
+    },
+    "claude": {
+      "chunks": 2000,
+      "cpu_ms_whole": 214.3,
+      "cpu_ms_streamed": 206.3
+    }
+  }
+}

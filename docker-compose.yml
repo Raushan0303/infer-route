@@ -1,21 +1,34 @@
 version: "3.8"
 
+# For development on one machine only: every port is published on 127.0.0.1,
+# never on the network, and every password comes from the environment (or a
+# .env file next to this one) with no default, so `docker compose up` stops
+# and names the one that is unset. Redis and Postgres hold every tenant's
+# cached replies, documents, usage and budget counters. README "Quick Start"
+# says how to set the passwords and point the gateway at them.
+
 services:
   redis:
     image: redis/redis-stack:latest
     ports:
-      - "6379:6379"
-      - "8001:8001"
+      - "127.0.0.1:6379:6379"
+      - "127.0.0.1:8001:8001"
+    environment:
+      # redis-stack passes REDIS_ARGS on to redis-server. The budget ledger
+      # lives here too, so Redis keeps an append-only file and never evicts:
+      # keys mode refuses to start otherwise (app/budget/startup.py).
+      - REDIS_ARGS=--requirepass ${REDIS_PASSWORD:?set REDIS_PASSWORD (README, Quick Start)} --appendonly yes --maxmemory-policy noeviction
     volumes:
       - redis_data:/data
 
   postgres:
     image: pgvector/pgvector:pg15
     ports:
-      - "5432:5432"
+      - "127.0.0.1:5432:5432"
     environment:
       - POSTGRES_USER=postgres
-      - POSTGRES_PASSWORD=postgres
+      # Read when the volume is first created: an existing postgres_data keeps its old password.
+      - POSTGRES_PASSWORD=${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD (README, Quick Start)}
       - POSTGRES_DB=inferroute
     volumes:
       - postgres_data:/var/lib/postgresql/data
@@ -23,14 +36,35 @@ services:
   prometheus:
     image: prom/prometheus:latest
     ports:
-      - "9090:9090"
+      - "127.0.0.1:9090:9090"
     volumes:
       - ./prometheus.yml:/etc/prometheus/prometheus.yml
+      # The alert rules alone: their promtool tests sit beside them in ops/prometheus.
+      - ./ops/prometheus/alerts.yml:/etc/prometheus/rules/inferroute.yml:ro
+      # The /metrics bearer token: see prometheus.yml.
+      - ./.inferroute/prometheus:/etc/prometheus/secrets:ro
+
+  alertmanager:
+    image: prom/alertmanager:v0.28.1
+    ports:
+      - "127.0.0.1:9093:9093"
+    volumes:
+      # Its receiver is a placeholder: fill it in before relying on a page (OPERATIONS.md, "Alerts").
+      - ./ops/alertmanager/alertmanager.yml:/etc/alertmanager/alertmanager.yml:ro
+      # Files for its receivers' secrets (ops/alertmanager/secrets/README.md): git ignores them.
+      - ./ops/alertmanager/secrets:/etc/alertmanager/secrets:ro
 
   grafana:
     image: grafana/grafana:latest
     ports:
-      - "3000:3000"
+      - "127.0.0.1:3000:3000"
+    environment:
+      # Grafana's login: admin, and this password.
+      - GF_SECURITY_ADMIN_PASSWORD=${GRAFANA_ADMIN_PASSWORD:?set GRAFANA_ADMIN_PASSWORD (README, Quick Start)}
+    volumes:
+      # The Prometheus data source and the InferRoute dashboard, provisioned at start.
+      - ./ops/grafana/provisioning:/etc/grafana/provisioning:ro
+      - ./ops/grafana/dashboards:/var/lib/grafana/dashboards:ro
     depends_on:
       - prometheus
 

@@ -11,10 +11,12 @@ from unittest.mock import AsyncMock, MagicMock
 import httpx
 import pytest
 
+from app.auth.authenticator import Authenticator
 from app.cache.coalescer import RequestCoalescer
 from app.cache.pipeline import CachePipeline
 from app.experiments.ab_router import ABRouter
 from app.gateway.models import InferRouteResponse, InferRouteUsage
+from app.gateway.tenancy import tenant_id_for_key
 from app.main import app
 from app.routing.provider_registry import ProviderRegistry
 from app.routing.routing_service import RoutingService
@@ -71,7 +73,8 @@ async def test_each_request_is_served_by_its_variants_provider(with_cache):
     served = {"A": set(), "B": set()}
     for i in range(40):
         user = f"user-{i}"
-        variant = ab.assign_variant("tenant-x", user)
+        # The gateway buckets by the opaque tenant ID, never the raw key.
+        variant = ab.assign_variant(tenant_id_for_key("tenant-x"), user)
         body = await _chat(user)
         served[variant].add(body["x_routing"]["provider"])
     assert served == {"A": {"control"}, "B": {"challenger"}}, f"variant -> providers that served it: {served}"
@@ -87,20 +90,30 @@ async def test_variant_falls_back_when_its_provider_is_unhealthy():
     assert body["x_routing"]["provider"] == "control"
 
 
+ADMIN_TOKEN = "test-admin-token-0123456789abcdef0123456789"
+
+
 @pytest.mark.asyncio
-async def test_promote_swaps_providers_and_logs_the_swap():
+async def test_promote_swaps_providers_and_logs_the_swap(monkeypatch):
     ab = _setup(with_cache=False)
     app.state.redis = None
+    # Promote moves every tenant's traffic, so it takes the admin token.
+    monkeypatch.setattr(app.state, "auth", Authenticator(mode="open", registry=None, admin_token=ADMIN_TOKEN),
+                        raising=False)
+    admin = {"Authorization": f"Bearer {ADMIN_TOKEN}"}
     for i in range(20):
         await _chat(f"user-{i}")
     transport = httpx.ASGITransport(app=app)
     async with httpx.AsyncClient(transport=transport, base_url="http://t") as c:
-        refused = await c.post("/v1/experiments/promote", json={"min_samples": 1000})
+        as_tenant = await c.post("/v1/experiments/promote", headers={"Authorization": "Bearer tenant-x"},
+                                 json={"min_samples": 5})
+        assert as_tenant.status_code == 403 and as_tenant.json()["error"]["code"] == "admin_required"
+        refused = await c.post("/v1/experiments/promote", headers=admin, json={"min_samples": 1000})
         assert refused.status_code == 409  # not enough evidence yet
-        r = await c.post("/v1/experiments/promote",
+        r = await c.post("/v1/experiments/promote", headers=admin,
                          json={"reason": "challenger cheaper, same latency", "min_samples": 5})
         assert r.status_code == 200, r.text
-        swaps = (await c.get("/v1/experiments/swaps")).json()["swaps"]
+        swaps = (await c.get("/v1/experiments/swaps", headers=admin)).json()["swaps"]
     assert len(swaps) == 1
     assert swaps[0]["from_provider"] == "control" and swaps[0]["to_provider"] == "challenger"
     assert swaps[0]["stats_at_swap"]["A"]["served_by"] == {"control": swaps[0]["stats_at_swap"]["A"]["count"]}

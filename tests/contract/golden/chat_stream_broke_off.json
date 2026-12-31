@@ -1,0 +1,69 @@
+{
+  "case": "chat_stream_broke_off",
+  "describes": "A stream the provider cut off part-way: a 200, an error event, no [DONE]",
+  "client_should": "not retry",
+  "request": {
+    "method": "POST",
+    "path": "/v1/chat/completions",
+    "body": {
+      "model": "claude-sonnet-5-5",
+      "messages": [
+        {
+          "role": "user",
+          "content": "hi"
+        }
+      ],
+      "max_tokens": 100,
+      "stream": true
+    }
+  },
+  "response": {
+    "status": 200,
+    "headers": {
+      "content-type": "text/event-stream; charset=utf-8"
+    },
+    "events": [
+      {
+        "id": "<id>",
+        "object": "chat.completion.chunk",
+        "created": "<time>",
+        "model": "claude-sonnet-5-5",
+        "choices": [
+          {
+            "index": 0,
+            "delta": {
+              "role": "assistant",
+              "content": ""
+            },
+            "finish_reason": null
+          }
+        ]
+      },
+      {
+        "id": "<id>",
+        "object": "chat.completion.chunk",
+        "created": "<time>",
+        "model": "claude-sonnet-5-5",
+        "choices": [
+          {
+            "index": 0,
+            "delta": {
+              "content": "TCP deli"
+            },
+            "finish_reason": null
+          }
+        ]
+      },
+      {
+        "error": {
+          "message": "The reply stopped part-way: anthropic returned 502: the provider's stream broke off",
+          "type": "server_error",
+          "param": null,
+          "code": "stream_cut_off_maybe_billed",
+          "provider": "anthropic",
+          "billed": "maybe"
+        }
+      }
+    ]
+  }
+}

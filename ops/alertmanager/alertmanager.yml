@@ -1,0 +1,87 @@
+# Where InferRoute's alerts go (ops/prometheus/alerts.yml). The receiver is a placeholder for the
+# owner to fill: a Slack or PagerDuty integration, or any webhook. Until it is filled in, alerts
+# are visible in Alertmanager (http://127.0.0.1:9093) and Prometheus, and are sent nowhere.
+#
+# Default taken 2026-12-26, owner to confirm: severity "page" goes to the on-call receiver at once
+# and repeats every hour; "ticket" is grouped and repeats every 12 hours.
+route:
+  receiver: on-call
+  group_by: [alertname, instance]
+  group_wait: 30s
+  group_interval: 5m
+  repeat_interval: 1h
+  routes:
+    # Alertmanager could not deliver an alert, perhaps a page: it goes another way than the one that may be broken.
+    - matchers: ['alertname="AlertsNotDelivered"']
+      receiver: second-way
+    # The watchdog fires always. It goes to a dead man's switch, never to a person: a service that
+    # alarms when the beat stops (Dead Man's Snitch, healthchecks.io, PagerDuty's heartbeat).
+    - matchers: ['severity="none"']
+      receiver: watchdog
+      group_wait: 0s
+      group_interval: 1m
+      # Under group_interval, or every other beat is skipped: a beat goes out only when the one before it is
+      # older than this, and one a minute ago, to the millisecond, sometimes is not (RUN-R4-8).
+      repeat_interval: 50s
+    - matchers: ['severity="ticket"']
+      receiver: tickets
+      repeat_interval: 12h
+
+receivers:
+  # OWNER: replace each webhook with the real integration, for example
+  #   slack_configs: [{api_url_file: /etc/alertmanager/secrets/slack_url, channel: "#inferroute"}]
+  #   pagerduty_configs: [{routing_key_file: /etc/alertmanager/secrets/pagerduty_key}]
+  #   webhook_configs: [{url_file: /etc/alertmanager/secrets/watchdog_url, send_resolved: false}]
+  # Keep secrets in files, never in this file: put them in ops/alertmanager/secrets, which the compose files
+  # mount at /etc/alertmanager/secrets and git ignores. A file that is missing or cannot be read stops nothing at the
+  # start: each alert to that receiver then fails, so send one of each kind (OPERATIONS.md, "Alerts").
+  - name: on-call
+    webhook_configs:
+      - url: http://alert-receiver.invalid/inferroute/page
+        send_resolved: true
+  # OWNER: the dead man's switch's own URL, set to alarm after about 5 minutes without a beat. It
+  # must be outside this host: it is what says that Prometheus, Alertmanager or the host is gone.
+  - name: watchdog
+    webhook_configs:
+      - url: http://alert-receiver.invalid/inferroute/watchdog
+        send_resolved: false
+  # OWNER: another service than on-call's, or the two break together: an e-mail (email_configs, with
+  # auth_password_file) beside Slack or PagerDuty. It hears only that an alert was not delivered.
+  - name: second-way
+    webhook_configs:
+      - url: http://alert-receiver.invalid/inferroute/second-way
+        send_resolved: true
+  - name: tickets
+    webhook_configs:
+      - url: http://alert-receiver.invalid/inferroute/ticket
+        send_resolved: true
+
+inhibit_rules:
+  # While the scrape is down, every other alert from that instance is noise.
+  - source_matchers: ['alertname="InferRouteDown"']
+    target_matchers: ['alertname!="InferRouteDown"']
+    equal: [instance]
+  # The page for a whole route already says what these two say of an instance or of a smaller share.
+  - source_matchers: ['alertname="CallersGivingUp"']
+    target_matchers: ['alertname=~"CallersGivingUpOnInstance|SomeCallersGivingUp"']
+    equal: [route]
+  - source_matchers: ['alertname="CallersMostlyRefused"']
+    target_matchers: ['alertname="CallersMostlyRefusedByInstance"']
+    equal: [route, cause]
+  # Nearly gone says all that running low does.
+  - source_matchers: ['alertname="InferRouteMemoryAlmostOut"']
+    target_matchers: ['alertname="InferRouteMemoryHigh"']
+    equal: [instance]
+  - source_matchers: ['alertname="InferRouteOpenFilesAlmostOut"']
+    target_matchers: ['alertname="InferRouteOpenFilesHigh"']
+    equal: [instance]
+  # A provider that fails altogether fails with each of its models.
+  - source_matchers: ['alertname=~"ProviderErrorRatioHigh|CircuitBreakerOpen"']
+    target_matchers: ['alertname="ModelFailing"']
+    equal: [provider]
+  - source_matchers: ['alertname="InferRouteLateLoop"']
+    target_matchers: ['alertname="InferRouteLoopStalls"']
+    equal: [instance]
+  - source_matchers: ['alertname="HostDiskAlmostFull"']
+    target_matchers: ['alertname="HostDiskFilling"']
+    equal: [instance, device]

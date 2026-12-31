@@ -57,8 +57,8 @@ def test_pricing_follows_the_served_model():
     assert prices_for("gpt-4o", provider) == (2.50, 10.00)
     assert prices_for("gpt-4o-mini-2024-07-18", provider) == (0.15, 0.60)
     assert prices_for("llama-3.3-70b-versatile") == (0.59, 0.79)
-    # Unknown model → provider's registered rates.
-    assert prices_for("email-classifier:latest", provider) == (0.15, 0.60)
+    # Unknown model → unknown price, never the provider's (another model's) rates.
+    assert prices_for("email-classifier:latest", provider) is None
 
 
 def test_hosted_llama_70b_is_more_expensive_than_gpt_4o_mini():

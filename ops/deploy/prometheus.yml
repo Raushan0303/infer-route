@@ -1,0 +1,29 @@
+# Prometheus for ops/deploy/compose.yml. (prometheus.yml at the top of the repo is the development
+# stack's: its gateway runs on the host, outside compose.)
+global:
+  scrape_interval: 15s
+  evaluation_interval: 15s
+
+rule_files:
+  - /etc/prometheus/rules/*.yml
+
+alerting:
+  alertmanagers:
+    - static_configs:
+        - targets: ["alertmanager:9093"]
+
+scrape_configs:
+  # The job's name is what the rules look for: InferRouteDown and InferRouteAbsent match on it.
+  - job_name: inferroute
+    static_configs:
+      - targets: ["gateway:8070"]
+    authorization:
+      type: Bearer
+      credentials_file: /etc/prometheus/secrets/metrics_token
+  - job_name: inferroute-backup
+    static_configs:
+      - targets: ["backup-metrics:9100"]
+  # Whether the alerts it sends arrive (AlertsNotDelivered): without this job nobody sees a receiver that is broken.
+  - job_name: inferroute-alertmanager
+    static_configs:
+      - targets: ["alertmanager:9093"]

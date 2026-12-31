@@ -1,15 +1,15 @@
 """Measure cache-hit latency of CachePipeline.process against a real Redis.
 
   exact     : exact-match hit (one Redis GET)
-  semantic@N: semantic hit with N entries in the tenant's index (the exact
-              tier is forced cold so the timing is the semantic tier only)
+  semantic@N: semantic hit with N answers in the partition (the exact tier is
+              forced cold so the timing is the semantic tier only). The most
+              it can hold is INFERROUTE_CACHE_SEMANTIC_MAX_ENTRIES
 
 The embedding service is a local stub (deterministic 1536-d vectors, no
 network), so the numbers EXCLUDE the embedding API call that a real
 semantic lookup makes first. Add that provider round trip on top.
 
-Also reports hit rate and the index size before/after each run, which is
-how the old per-entry XFetch eviction bug showed up.
+Also reports hit rate and the index size before/after each run.
 
 Usage: python -m benchmarks.cache_latency --label after
 Writes benchmarks/results/cache_latency_<label>.json
@@ -30,7 +30,9 @@ import redis.asyncio as aioredis
 from app.cache.coalescer import RequestCoalescer
 from app.cache.exact_cache import ExactMatchCache
 from app.cache.pipeline import CachePipeline
-from app.cache.semantic_cache import SemanticCache
+from app.cache.policy import CachePolicy
+from app.cache.semantic_cache import SemanticCache, semantic_partition
+from app.core.config import settings
 from app.gateway.models import InferRouteMessage, InferRouteRequest, InferRouteResponse, InferRouteUsage
 
 REDIS_URL = os.environ.get("INFERROUTE_TEST_REDIS_URL", "redis://localhost:6390/0")
@@ -74,7 +76,9 @@ def pct(xs, p):
     return xs[min(len(xs) - 1, int(len(xs) * p))]
 
 
-async def timed(fn, n, expect):
+async def timed(fn, n, expect, warmup=5):
+    for _ in range(warmup):  # first calls pay connection setup; keep them out of the tail
+        await fn()
     out, hits = [], 0
     for _ in range(n):
         t0 = time.perf_counter()
@@ -82,10 +86,12 @@ async def timed(fn, n, expect):
         out.append((time.perf_counter() - t0) * 1000)
         hits += source == expect
     return {"n": n, "hit_rate": round(hits / n, 3),
-            "p50_ms": round(statistics.median(out), 3), "p99_ms": round(pct(out, 0.99), 3)}
+            "p50_ms": round(statistics.median(out), 3), "p95_ms": round(pct(out, 0.95), 3),
+            "p99_ms": round(pct(out, 0.99), 3), "max_ms": round(max(out), 3)}
 
 
-async def main(label):
+async def main(args):
+    label = args.label
     redis = aioredis.from_url(REDIS_URL, decode_responses=True)
     exact, semantic = ExactMatchCache(redis), SemanticCache(redis, StubEmbedding())
     pipeline = CachePipeline(exact, semantic, RequestCoalescer(), CountingUpstream())
@@ -97,23 +103,26 @@ async def main(label):
     async def exact_hit():
         _, source = await pipeline.process(tenant, req("exact prompt"))
         return source
-    results["exact"] = await timed(exact_hit, 500, "exact")
+    results["exact"] = await timed(exact_hit, args.exact_trials, "exact")
 
     semantic_pipeline = CachePipeline(ColdExact(redis), semantic, RequestCoalescer(), CountingUpstream())
-    for n in (10, 100, 1000):
+    policy = CachePolicy(semantic=True)  # what a plan that opts in gives a request
+    for n in sorted({10, 100, settings.cache_semantic_max_entries}):
         tenant = f"bench-{uuid.uuid4().hex[:8]}"
         for i in range(n):
             await semantic.set(tenant, req(f"entry {i}"), RESP)
-        before = await redis.scard(semantic._index_key(tenant))
-        trials = 30 if n == 1000 else 100
+        index_key = semantic._index_key(tenant, None, semantic_partition(req("any entry")))
+        before = await redis.scard(index_key)
+        trials = args.trials
 
         async def semantic_hit():
             # identical text → similarity 1.0 → should be a semantic hit
-            _, source = await semantic_pipeline.process(tenant, req(f"entry {n // 2}"))
+            _, source = await semantic_pipeline.process(tenant, req(f"entry {n // 2}"), policy=policy)
             return source
         results[f"semantic@{n}"] = await timed(semantic_hit, trials, "semantic")
         results[f"semantic@{n}"]["entries_before"] = before
-        results[f"semantic@{n}"]["entries_after"] = await redis.scard(semantic._index_key(tenant))
+        results[f"semantic@{n}"]["entries_after"] = await redis.scard(index_key)
+        await semantic.forget_tenant(tenant)
 
     await redis.aclose()
     out = pathlib.Path(__file__).parent / "results" / f"cache_latency_{label}.json"
@@ -125,4 +134,6 @@ async def main(label):
 if __name__ == "__main__":
     p = argparse.ArgumentParser()
     p.add_argument("--label", default="run")
-    asyncio.run(main(p.parse_args().label))
+    p.add_argument("--trials", type=int, default=100, help="semantic lookups per index size")
+    p.add_argument("--exact-trials", type=int, default=500)
+    asyncio.run(main(p.parse_args()))
