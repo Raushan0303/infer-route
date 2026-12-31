@@ -88,11 +88,12 @@ def _read_on(writer: LogWriter, stdout: Stdout) -> None:
 def test_the_thread_that_logs_writes_nothing_itself_and_many_lines_go_out_in_one_write():
     stdout = Stdout()
     writer = LogWriter(stdout)
-    _put(writer, range(500))
+    with writer._changed:  # the thread cannot run in between, however slow the machine is
+        _put(writer, range(500))
     _read_on(writer, stdout)
     assert stdout.numbers == list(range(500))
     assert threading.current_thread() not in stdout.threads and len(stdout.threads) == 1
-    assert len(stdout.writes) < 50  # it was a write for each line, and each on the event loop
+    assert len(stdout.writes) < 20  # one for each BATCH_BYTES: it was one for each line, and each on the event loop
 
 
 def _until(writer: LogWriter, done) -> bool:
@@ -768,7 +769,7 @@ def test_the_metrics_say_what_was_lost_and_how_long_a_write_waits(stuck, monkeyp
     monkeypatch.setattr(writer, "_clock", lambda: began + 75)
     assert REGISTRY.get_sample_value(f"{LINES_LOST}_total", {"line": "other"}) == 2
     assert REGISTRY.get_sample_value(f"{LINES_LOST}_total", {"line": "usage_row"}) == 1
-    assert REGISTRY.get_sample_value(WRITE_STUCK) == 75
+    assert REGISTRY.get_sample_value(WRITE_STUCK) == pytest.approx(75)
     _read_on(writer, stdout)
     assert REGISTRY.get_sample_value(WRITE_STUCK) == 0
 

@@ -6,6 +6,7 @@ API: tenants of a healthy provider got 503 gateway_overloaded. One rule now
 holds for them all: at most three times as many places as are free.
 """
 import asyncio
+import itertools
 import random
 
 import httpx
@@ -207,25 +208,30 @@ async def test_a_stream_cancelled_at_any_step_gives_its_place_back_and_is_billed
     adapter = harness.sonnet()
     key = await harness.issue("acme")
     assert (await harness.chat(key)).status_code == 200  # the app is up, its middlewares built
-    before_it_was_sent = steps = told = 0
-    while True:
-        rows, sent = len(harness.usage_rows), len(adapter.requests)
-        call = asyncio.create_task(harness.chat(key, stream=True))
-        for _ in range(steps):
-            await asyncio.sleep(0)
-        if call.done():
-            break
-        monkeypatch.setattr(app.state.open_calls, "ended", True)
-        call.cancel()
-        [answer] = await asyncio.gather(call, return_exceptions=True)
-        monkeypatch.setattr(app.state.open_calls, "ended", False)
-        if len(adapter.requests) > sent and getattr(answer, "status_code", 0) == 504:
-            assert answer.headers["x-inferroute-billed"] != "no", steps
-            told += 1
-        await finishing_streams_done(timeout_s=5)
-        assert app_in_flight().total == 0 and not app_in_flight()._at_backend, steps
-        assert adapter.open_streams == 0, steps
-        assert len(harness.usage_rows) - rows == len(adapter.requests) - sent, steps
-        before_it_was_sent += len(adapter.requests) == sent
-        steps += 1
-    assert told and 5 < before_it_was_sent < steps - 5  # both sides of the moment it is sent were tried
+    tried, told = {False: 0, True: 0}, 0
+    # Counted from its start, and from when the provider has it: with a real Redis no count of turns says when that is.
+    for from_when_it_was_sent in (False, True):
+        for turns in itertools.count():
+            rows, sent = len(harness.usage_rows), len(adapter.requests)
+            call = asyncio.create_task(harness.chat(key, stream=True))
+            while from_when_it_was_sent and len(adapter.requests) == sent and not call.done():  # noqa: ASYNC110 - a list, with no event to wait on
+                await asyncio.sleep(0)
+            for _ in range(turns):
+                await asyncio.sleep(0)
+            if call.done() or (not from_when_it_was_sent and len(adapter.requests) > sent):
+                assert (await call).status_code == 200
+                await finishing_streams_done(timeout_s=5)
+                break
+            monkeypatch.setattr(app.state.open_calls, "ended", True)
+            call.cancel()
+            [answer] = await asyncio.gather(call, return_exceptions=True)
+            monkeypatch.setattr(app.state.open_calls, "ended", False)
+            if len(adapter.requests) > sent and getattr(answer, "status_code", 0) == 504:
+                assert answer.headers["x-inferroute-billed"] != "no", turns
+                told += 1
+            await finishing_streams_done(timeout_s=5)
+            assert app_in_flight().total == 0 and not app_in_flight()._at_backend, turns
+            assert adapter.open_streams == 0, turns
+            assert len(harness.usage_rows) - rows == len(adapter.requests) - sent, turns
+            tried[from_when_it_was_sent] += 1
+    assert told and min(tried.values()) > 3  # both sides of the moment it is sent were tried
